@@ -83,6 +83,13 @@ pub struct PrivateExport {
     pub(crate) cleanup: Arc<dyn axon_object_commit::CommitStore>,
     pub(crate) fence: Arc<axon_leaf_client::SendBudget>,
     pub(crate) stop_requested: std::sync::atomic::AtomicBool,
+    pub(crate) stop: tokio::sync::Mutex<PrivateExportStop>,
+}
+
+#[derive(Default)]
+pub(crate) struct PrivateExportStop {
+    work_before_stop: Option<(u64, u64)>,
+    confirmed: Option<serde_json::Value>,
 }
 
 fn export_leaf_only(plan: &Planned, shape: &crate::budget::PlanShape) -> bool {
@@ -382,21 +389,38 @@ impl FrontDoor {
         let Some(profile) = &self.private_export else {
             return error(StatusCode::NOT_FOUND, "not_found", None);
         };
-        if profile.stop_requested.swap(true, Ordering::AcqRel) {
-            return error(StatusCode::CONFLICT, "private_export_stop_spent", None);
+        let Ok(mut attempt) = profile.stop.try_lock() else {
+            return error(
+                StatusCode::CONFLICT,
+                "private_export_stop_in_progress",
+                None,
+            );
+        };
+        if let Some(receipt) = &attempt.confirmed {
+            return reply(StatusCode::OK, receipt.clone(), None);
         }
-        let work_before_stop = profile.work.remaining();
-        profile.work.close();
+        profile.stop_requested.store(true, Ordering::Release);
+        let work_before_stop = *attempt
+            .work_before_stop
+            .get_or_insert_with(|| profile.work.close());
         self.cancel_all("stopped: private export launch retired");
         let root = &self.config.run.authorized;
         let store = profile.cleanup.as_ref();
-        let record = StopRecordV1::new(
-            self.config.stop_owner.clone().unwrap_or_default(),
-            "private export launch retired",
-            now_ms(),
-        );
         let fence = async {
-            axon_object_commit::set_stop(store, root, &record).await?;
+            // A prior attempt may have landed STOP or closed an execution without delivering
+            // its response. Re-read the record and let the existing fence classify each marker.
+            let record = match axon_object_commit::read_stop(store, root).await? {
+                Some(record) => record,
+                None => {
+                    let record = StopRecordV1::new(
+                        self.config.stop_owner.clone().unwrap_or_default(),
+                        "private export launch retired",
+                        now_ms(),
+                    );
+                    axon_object_commit::set_stop(store, root, &record).await?;
+                    record
+                }
+            };
             let report = axon_object_commit::fence_running(
                 store,
                 root,
@@ -408,26 +432,29 @@ impl FrontDoor {
                 && axon_object_commit::read_stop(store, root).await?.as_ref() == Some(&record);
             Ok::<_, axon_object_commit::StoreError>((confirmed, report))
         };
-        let outcome = tokio::time::timeout(Duration::from_secs(45), fence).await;
+        // The Worker owns an 18-second delivery lease. Its alarm can retry before teardown.
+        let outcome = tokio::time::timeout(Duration::from_secs(15), fence).await;
         let (confirmed, report) = match outcome {
             Ok(Ok((confirmed, report))) => (confirmed, serde_json::to_value(report).ok()),
             _ => (false, None),
         };
-        let fence_remaining = profile.fence.remaining();
-        profile.fence.close();
+        let receipt = serde_json::json!({
+            "publication_fenced": confirmed,
+            "execution_id": profile.execution_id,
+            "fence": report,
+            "work_remaining_before_stop": work_before_stop,
+            "fence_remaining": profile.fence.remaining(),
+        });
+        if confirmed {
+            attempt.confirmed = Some(receipt.clone());
+        }
         reply(
             if confirmed {
                 StatusCode::OK
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             },
-            serde_json::json!({
-                "publication_fenced": confirmed,
-                "execution_id": profile.execution_id,
-                "fence": report,
-                "work_remaining_before_stop": work_before_stop,
-                "fence_remaining": fence_remaining,
-            }),
+            receipt,
             None,
         )
     }

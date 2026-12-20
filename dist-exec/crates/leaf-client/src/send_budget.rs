@@ -41,7 +41,10 @@ impl SendBudget {
         *self.remaining.lock().expect("HTTP budget mutex")
     }
 
-    pub fn close(&self) {
-        self.remaining.lock().expect("HTTP budget mutex").0 = 0;
+    pub fn close(&self) -> (u64, u64) {
+        let mut remaining = self.remaining.lock().expect("HTTP budget mutex");
+        let receipt = *remaining;
+        remaining.0 = 0;
+        receipt
     }
 }

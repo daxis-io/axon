@@ -429,6 +429,7 @@ pub fn for_private_export(
         cleanup: output_store(env, &config.run.authorized, Some(&fence))?,
         fence: fence.budget,
         stop_requested: Default::default(),
+        stop: Default::default(),
     };
     Ok((config, reach, profile))
 }
@@ -721,12 +722,22 @@ mod tests {
             .await
             .unwrap();
         let work = Arc::new(axon_leaf_client::SendBudget::new(0, 0));
+        let cleanup = Arc::new(
+            axon_object_commit::FaultyStore::new(store.clone()).with_rule(
+                axon_object_commit::FaultRule::new(
+                    axon_object_commit::Op::PutIfAbsent,
+                    "_ops/stop.json",
+                    axon_object_commit::Fault::FailAfter,
+                ),
+            ),
+        );
         let profile = crate::server::PrivateExport {
             execution_id: marker.execution_id.clone(),
             work,
-            cleanup: store.clone(),
+            cleanup: cleanup.clone(),
             fence: Arc::new(axon_leaf_client::SendBudget::new(128, 8 << 20)),
             stop_requested: Default::default(),
+            stop: Default::default(),
         };
         let door = crate::FrontDoor::with_private_export(config, Some(profile));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -742,6 +753,11 @@ mod tests {
                 .header("x-axon-coordinator-secret", "coordinator-secret")
                 .send()
         };
+        assert_eq!(post().await.unwrap().status(), 503);
+        let landed = axon_object_commit::read_stop(store.as_ref(), &authorized)
+            .await
+            .unwrap()
+            .expect("the STOP write landed despite the lost acknowledgement");
         let response = post().await.unwrap();
         assert_eq!(response.status(), 200);
         let receipt: serde_json::Value = response.json().await.unwrap();
@@ -750,11 +766,22 @@ mod tests {
             receipt["fence"]["tombstoned"],
             serde_json::json!(["w2-fence"])
         );
-        assert!(axon_object_commit::read_stop(store.as_ref(), &authorized)
-            .await
-            .unwrap()
-            .is_some());
-        assert_eq!(post().await.unwrap().status(), 409);
+        assert_eq!(
+            axon_object_commit::read_stop(store.as_ref(), &authorized)
+                .await
+                .unwrap()
+                .unwrap(),
+            landed
+        );
+        let count = cleanup.log().len();
+        let repeated = post().await.unwrap();
+        assert_eq!(repeated.status(), 200);
+        assert_eq!(repeated.json::<serde_json::Value>().await.unwrap(), receipt);
+        assert_eq!(
+            cleanup.log().len(),
+            count,
+            "a lost HTTP reply cannot repeat a confirmed fence"
+        );
         server.abort();
     }
 

@@ -190,3 +190,6 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod s3_test;

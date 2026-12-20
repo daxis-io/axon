@@ -355,8 +355,16 @@ const boundedQuery = (path = "/v1/queries") => boundedRequest(path, {
   }),
 });
 
-function boundedContext() {
+const STOP_ROUTE = "/v1/private-export/stop";
+const stopReceipt = () => Response.json({
+  execution_id: "w2-test", publication_fenced: true, fence: { failed: [] },
+});
+const requestStop = door => door.fetch(boundedRequest(STOP_ROUTE, { method: "POST" }));
+const requestReceipt = door => door.fetch(boundedRequest("/v1/private-export/receipt")).then(r => r.json());
+
+function boundedContext(stop = stopReceipt) {
   const calls = [];
+  const pending = [];
   const records = new Map();
   const storage = {
     get: async key => records.get(key),
@@ -390,12 +398,17 @@ function boundedContext() {
         calls.push(["port", path]);
         return path === "/healthz"
           ? new Response("axon-private-export-v1")
-          : Response.json(path === "/v1/private-export/stop" ? { publication_fenced: true } : { state: "published" });
+          : path === STOP_ROUTE ? stop() : Response.json({ state: "published" });
       },
     }),
   };
-  const ctx = { id: { name: "private-export" }, storage, container, exports: { ExportLeafOutbound: {}, ExportR2Outbound: {} } };
-  return { ctx, calls, records };
+  const ctx = {
+    id: { name: "private-export" }, storage, container,
+    exports: { ExportLeafOutbound: {}, ExportR2Outbound: {} },
+    waitUntil: promise => pending.push(promise),
+  };
+  const drain = () => Promise.all(pending.splice(0));
+  return { ctx, calls, records, drain };
 }
 
 test("export launch refuses missing reservation and unavailable HTTPS before estimate or metrics starts", async () => {
@@ -437,23 +450,100 @@ test("export claims once and a warm query, alternate execution and DO restart do
   assert.equal((await native.fetch(task("axon-native.internal", "/v3/tasks"))).status, 404);
 });
 
-test("STOP is single-use even when ordinary forward slots are spent and records inactivity separately", async () => {
-  const { ctx, calls, records } = boundedContext();
+test("only one STOP delivery runs and the verified receipt is replayed without a port call", async () => {
+  let release;
+  let entered;
+  const sending = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  const { ctx, calls, records } = boundedContext(async () => {
+    entered();
+    await held;
+    return stopReceipt();
+  });
   const env = boundedEnv();
   const door = new CoordinatorContainer(ctx, env);
   for (let call = 0; call < 8; call++) assert.equal((await door.fetch(boundedRequest())).status, 200);
   assert.equal((await door.fetch(boundedRequest())).status, 409);
-  const stop = () => boundedRequest("/v1/private-export/stop", { method: "POST" });
-  const results = await Promise.all([door.fetch(stop()), door.fetch(stop())]);
-  assert.deepEqual(results.map(r => r.status).sort(), [200, 503]);
-  assert.equal(calls.filter(([, path]) => path === "/v1/private-export/stop").length, 1);
-  const read = () => door.fetch(boundedRequest("/v1/private-export/receipt")).then(r => r.json());
-  assert.equal((await read()).stop.receipt.publication_fenced, true);
-  assert.equal((await read()).inactivity, null);
+  const first = requestStop(door);
+  await sending;
+  const restarted = new CoordinatorContainer(ctx, env);
+  assert.equal((await requestStop(restarted)).status, 503);
+  assert.equal((await requestReceipt(restarted)).stop.confirmed, false);
+  release();
+  assert.equal((await first).status, 200);
+  assert.equal((await requestStop(restarted)).status, 200);
+  assert.equal(calls.filter(([, path]) => path === STOP_ROUTE).length, 1);
+  assert.equal((await requestReceipt(restarted)).stop.receipt.publication_fenced, true);
   records.get("private-export-launch").deadline = Date.now() - 1;
+  await restarted.alarm();
+  assert.equal((await requestReceipt(restarted)).inactivity.observed_inactive, true);
+});
+
+for (const failure of ["before delivery", "after the fence lands"]) {
+  test(`STOP reconciles ${failure} across a DO restart and the scheduled cleanup tail`, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    let deliveries = 0;
+    let fenceWrites = 0;
+    const { ctx, calls, drain } = boundedContext(() => {
+      deliveries++;
+      if (deliveries === 1 && failure === "before delivery") throw new Error("port unavailable");
+      // Model the Rust receipt cache and idempotent fence. A second delivery must not repeat the effect.
+      if (!fenceWrites) fenceWrites++;
+      if (deliveries === 1) throw new Error("reply lost");
+      return stopReceipt();
+    });
+    const env = boundedEnv();
+    const deadline = Number(env.PRIVATE_EXPORT_DEADLINE_MS);
+    const door = new CoordinatorContainer(ctx, env);
+    assert.equal((await door.fetch(boundedRequest())).status, 200);
+    // The first manual STOP loses its outcome shortly before the scheduled alarm.
+    now = deadline - 61_000;
+    assert.equal((await requestStop(door)).status, 503);
+    assert.equal((await requestReceipt(door)).stop.receipt, undefined);
+    const restarted = new CoordinatorContainer(ctx, env);
+    assert.equal((await restarted.fetch(boundedRequest())).status, 503);
+    now = deadline - 60_000;
+    await restarted.alarm();
+    await drain();
+    assert.equal(deliveries, 1, "the alarm cannot overlap an ambiguous delivery lease");
+    now = calls.at(-1)[1];
+    await restarted.alarm();
+    await drain();
+    assert.equal(deliveries, 2);
+    assert.equal(fenceWrites, 1);
+    assert.equal((await requestReceipt(restarted)).stop.confirmed, true);
+    now = deadline;
+    await restarted.alarm();
+    assert.equal((await requestReceipt(restarted)).inactivity.observed_inactive, true);
+    assert.equal(calls.filter(([event]) => event === "start").length, 1);
+  });
+}
+
+test("manual STOP cannot consume the alarm delivery and unverified replies still lead to destruction", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let deliveries = 0;
+  const { ctx, calls, drain } = boundedContext(() => {
+    deliveries++;
+    return Response.json({ execution_id: "other", publication_fenced: true, fence: { failed: [] } });
+  });
+  const env = boundedEnv();
+  const door = new CoordinatorContainer(ctx, env);
+  assert.equal((await door.fetch(boundedRequest())).status, 200);
+  assert.equal((await requestStop(door)).status, 503);
+  assert.equal((await requestStop(door)).status, 503);
+  assert.equal((await requestStop(door)).status, 503);
+  assert.equal(deliveries, 2);
+  now = Number(env.PRIVATE_EXPORT_DEADLINE_MS) - 60_000;
   await door.alarm();
-  assert.equal((await read()).inactivity.observed_inactive, true);
-  assert.equal((await read()).running, false);
+  await drain();
+  assert.equal(deliveries, 3);
+  assert.equal((await requestReceipt(door)).stop.confirmed, false);
+  now = Number(env.PRIVATE_EXPORT_DEADLINE_MS);
+  await door.alarm();
+  assert.equal((await requestReceipt(door)).inactivity.observed_inactive, true);
+  assert.equal(calls.filter(([event]) => event === "destroy").length, 1);
 });
 
 test("scoped R2 relay passes signed inputs to one manual-redirect fetch and rejects alternate routing", async () => {

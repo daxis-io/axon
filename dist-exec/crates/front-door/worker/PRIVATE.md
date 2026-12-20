@@ -260,20 +260,23 @@ separately authorized qualification.
   allowance. Nonempty S3 bodies must be fixed-length. Debits occur atomically
   before send and are kept on ambiguous outcomes. Private export disables Leaf
   resends, export task retries, object_store retries and reqwest policy retries.
-- **STOP and publication fence**. One authenticated invocation can spend up to
-  128 additional S3 requests and 8 MiB. It closes the work allowance and uses
-  the existing STOP record and running-marker fence. The independent allowance
-  is shared by manual STOP and the deadline-triggered attempt. A 503 or missing
-  receipt leaves the fence unconfirmed. A fence acknowledgement governs
-  publication. It does not establish that already dispatched Leaf work has
-  stopped.
+- **STOP and publication fence**. The first STOP closes the work allowance. The
+  independent S3 allowance of 128 requests and 8 MiB is shared across at most
+  three STOP deliveries, with at most two manual deliveries. The alarm can
+  reconcile an unconfirmed delivery before teardown and keeps a delivery slot
+  even if both manual slots were used. A durable lease serializes deliveries
+  across Durable Object restarts. The coordinator also serializes the fence,
+  re-reads any landed STOP, fences its running markers and caches only a
+  confirmed receipt. A failed read or ambiguous outcome keeps its debit.
+  A fence acknowledgement governs future publication. Already dispatched Leaf
+  work can continue until it observes STOP or reaches its own deadline.
 - **Coordinator responses and lifetime**. The 19 ordinary forwarded requests
-  and one STOP have a combined response body ceiling of 20 MiB. Readiness
+  and at most three STOP deliveries have a combined response body ceiling of 22 MiB. Readiness
   returns a fixed short body, uses the existing 10-second setup deadline and
   250-ms probe spacing, with at most one probing sequence per forwarded
   admission round. The DO stops accepting work 60 seconds before the deadline
-  and schedules STOP then. The process exits at the fixed deadline and the DO
-  uses `destroy()` as the instance backstop. The configured inactivity timer
+  and schedules STOP reconciliation then. The process exits at the fixed
+  deadline and the DO uses `destroy()` independently of the fence outcome. The configured inactivity timer
   also applies. Alarm delivery, teardown and billing finalization are
   provider-controlled.
 - **Attribution**. `GET /v1/private-export/receipt` returns the durable launch
@@ -284,6 +287,16 @@ separately authorized qualification.
   allocated resources across launch through drain, and wait for billing lag.
   A missing receipt or uncertain drain keeps the provider reserve held.
   [Cloudflare usage metrics](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-container-metrics/)
+
+The coordinator charges its own Leaf task POSTs, S3 planning reads, exchange
+verification and readback, publication and control calls, including STOP
+polling and fencing. The Leaf Worker reads table metadata and Parquet ranges
+through `TABLES` and writes Parquet parts, manifest pages and receipts directly
+through its `OUTPUT` R2 binding. Its output-binding reads and conditional writes
+also stay on the Leaf side. The hosted Leaf's `STOP_STATUS` service checks the
+STOP object via a control-bucket HEAD in the Door Worker. Those binding
+operations, the Leaf response body and reads by an independent export verifier
+do not debit the coordinator's outbound request allowance.
 
 The charged application HTTP inputs have a 264 MiB ceiling, plus the bounded
 coordinator responses and readiness replies above. Cloudflare does not specify a

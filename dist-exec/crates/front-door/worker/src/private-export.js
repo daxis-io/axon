@@ -7,6 +7,8 @@ const LEAF_URL = "http://axon-leaf.internal/v3/tasks";
 const STOP_PATH = "/v1/private-export/stop";
 const RECEIPT_PATH = "/v1/private-export/receipt";
 const TAIL_MS = 60_000;
+const STOP_DELIVERY_MS = 18_000;
+const STOP_ATTEMPTS = 3;
 
 export const boundedExport = env => env.PRIVATE_EXPORT_BOUND === "1";
 export const exportControlPath = path => path === STOP_PATH || path === RECEIPT_PATH;
@@ -211,28 +213,70 @@ export class ExportLaunch {
     }, 200, { "cache-control": "no-store" });
   }
 
-  async stop() {
+  async stop(backstop = false) {
     this.retired = true;
+    if (this.stopDelivery) return reject();
+    this.stopDelivery = true;
+    try {
+      return await this.deliverStop(backstop);
+    } finally {
+      this.stopDelivery = false;
+    }
+  }
+
+  async deliverStop(backstop) {
     const { storage, container } = this.ctx;
     const claim = await storage.get(CLAIM);
-    if (!claim || !container.running || Date.now() >= claim.deadline) return reject();
-    const claimed = await storage.transaction(async tx => {
-      if (await tx.get(STOP)) return false;
-      await tx.put(STOP, { dispatched_at: Date.now() });
-      return true;
+    if (!claim) return reject();
+    const attempt = await storage.transaction(async tx => {
+      const previous = await tx.get(STOP);
+      const now = Date.now();
+      if (previous?.confirmed) return previous;
+      const attempts = previous?.attempts ?? 0;
+      // Keep one delivery for the alarm even if the operator has used both manual deliveries.
+      if (!container.running || now >= claim.deadline || previous?.active_until > now ||
+          attempts >= STOP_ATTEMPTS - Number(!backstop)) return null;
+      const next = {
+        attempts: attempts + 1,
+        confirmed: false,
+        dispatched_at: now,
+        active_until: Math.min(claim.deadline, now + STOP_DELIVERY_MS),
+      };
+      await tx.put(STOP, next);
+      return next;
     });
-    if (!claimed) return reject();
+    if (!attempt) return reject();
+    if (attempt.confirmed) return json(attempt.receipt, 200, { "cache-control": "no-store" });
+
+    const remaining = attempt.active_until - Date.now();
+    if (remaining <= 0) return reject();
+    const signal = AbortSignal.timeout(remaining);
     try {
       const response = await container.getTcpPort(8090).fetch(`http://container${STOP_PATH}`, {
         method: "POST",
         headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
-        signal: AbortSignal.timeout(50_000),
+        signal,
       });
       const body = await readLimited(response, 1 << 20);
-      if (body === null) return reject();
-      await storage.put(STOP, { status: response.status, receipt: JSON.parse(body), received_at: Date.now() });
-      return new Response(body, { status: response.status, headers: { "content-type": "application/json" } });
+      const receipt = JSON.parse(body);
+      const confirmed = response.status === 200 &&
+        receipt?.execution_id === claim.execution_id && receipt?.publication_fenced === true &&
+        Array.isArray(receipt?.fence?.failed) && receipt.fence.failed.length === 0;
+      const recorded = await storage.transaction(async tx => {
+        // A late reply cannot replace a later delivery or its confirmation.
+        const current = await tx.get(STOP);
+        if (current?.attempts !== attempt.attempts || current.confirmed || signal.aborted ||
+            Date.now() >= attempt.active_until) return false;
+        await tx.put(STOP, {
+          ...attempt, active_until: null, confirmed, status: response.status, received_at: Date.now(),
+          ...(confirmed ? { receipt } : {}),
+        });
+        return confirmed;
+      });
+      return recorded ? json(receipt, 200, { "cache-control": "no-store" }) : reject();
     } catch {
+      // An ambiguous delivery holds its lease through the timeout. The next attempt
+      // reconciles durable state inside the coordinator using the same cleanup allowance.
       return reject();
     }
   }
@@ -242,10 +286,12 @@ export class ExportLaunch {
     const claim = await storage.get(CLAIM);
     if (!claim) return;
     this.retired = true;
-    if (Date.now() < claim.deadline) {
-      await storage.setAlarm(claim.deadline);
-      // Attempt the independent fence before the hard process/instance deadline.
-      await this.stop();
+    const now = Date.now();
+    if (now < claim.deadline) {
+      const current = await storage.get(STOP);
+      const reconcile = container.running && !current?.confirmed && (current?.attempts ?? 0) < STOP_ATTEMPTS;
+      await storage.setAlarm(reconcile ? Math.min(claim.deadline, now + STOP_DELIVERY_MS + 1000) : claim.deadline);
+      if (reconcile) this.ctx.waitUntil(this.stop(true));
       return;
     }
     if (await storage.get(INACTIVE)) return;
