@@ -477,6 +477,7 @@ export function makeFrontDoor(mode) {
       const unauthorized = mode.gate(env);
       if (unauthorized) return unauthorized;
       const bounded = mode.boundedExport?.(env);
+      if (bounded && url.search) return refuse(404, "not_found");
       if (bounded && mode.exportControlPath(path)) return coordinator(env).fetch(request);
       if (path === "/v1/metrics") {
         return coordinator(env).fetch(new Request(`https://coordinator${path}`, request));

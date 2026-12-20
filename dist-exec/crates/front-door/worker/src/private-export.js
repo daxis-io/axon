@@ -156,7 +156,7 @@ export class ExportLaunch {
   async forward(request, process) {
     const config = exportSettings(this.env);
     if (!config || !this.ctx.container ||
-        this.ctx.id?.toString() !== this.env.COORDINATOR.idFromName("private-export").toString()) return reject();
+        this.ctx.id?.name !== "private-export") return reject();
     const url = new URL(request.url);
     if (url.search || url.hash) return refuse(404, "not_found");
     if (url.pathname === RECEIPT_PATH && request.method === "GET") return this.receipt();
@@ -205,6 +205,7 @@ export class ExportLaunch {
       launch: await storage.get(CLAIM) ?? null,
       stop: await storage.get(STOP) ?? null,
       inactivity: await storage.get(INACTIVE) ?? null,
+      observed_at: Date.now(),
       running: container.running,
     }, 200, { "cache-control": "no-store" });
   }

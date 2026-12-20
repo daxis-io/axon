@@ -394,7 +394,7 @@ function boundedContext() {
       },
     }),
   };
-  const ctx = { id: "private-export", storage, container, exports: { ExportLeafOutbound: {}, ExportR2Outbound: {} } };
+  const ctx = { id: { name: "private-export" }, storage, container, exports: { ExportLeafOutbound: {}, ExportR2Outbound: {} } };
   return { ctx, calls, records };
 }
 
@@ -417,6 +417,9 @@ test("export launch refuses missing reservation and unavailable HTTPS before est
 test("export claims once and a warm query, alternate execution and DO restart do not forward", async () => {
   const { ctx, calls, records } = boundedContext();
   const env = boundedEnv();
+  const alternate = new CoordinatorContainer({ ...ctx, id: { name: "coordinator" } }, env);
+  assert.equal((await alternate.fetch(boundedRequest())).status, 503);
+  assert.equal(calls.length, 0);
   const door = new CoordinatorContainer(ctx, env);
   const [estimate, first, second] = await Promise.all([
     door.fetch(boundedQuery("/v1/estimates")), door.fetch(boundedQuery()), door.fetch(boundedQuery()),
