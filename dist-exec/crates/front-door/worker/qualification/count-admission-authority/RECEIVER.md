@@ -21,7 +21,7 @@ executable and lockfile hashes, test output, and the joined receipt. The latter 
 fixture and Worker module hashes, runtime versions, per-case HTTP replies, Store call counts,
 durable state, R2 provenance, external traffic and listener shutdown. The test covers 33,315 and
 33,316 bytes, same-execution replay, a real conditional collision, R2 STOP preflight, SQLite STOP
-refusal and an ambiguous result after a real PUT.
+refusal and an unusable Store acknowledgement after a real PUT.
 
 The branch is stacked directly on #295 at `4bb323a1dbe37656b664461f635598468c3932d7`.
 The byte-for-byte `fixtures/count-scoped-preflight-38d1bc61.js` copy comes from #290 at

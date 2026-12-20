@@ -49,6 +49,9 @@ async function create(env, store, request, text) {
     fault: env.COUNT_QUALIFICATION_FAULT || null,
   });
   admissions.push({ body, ...outcome });
+  if (outcome.status === "crashed" && outcome.stage === "after-put") {
+    return new Response("{", { headers: { "content-type": "application/json" } });
+  }
   if (outcome.status === "settled" && outcome.created && outcome.disposition === "settled") {
     return reply({ status: "created", etag: outcome.receipt.etag, size: outcome.receipt.bytes });
   }

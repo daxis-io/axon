@@ -190,6 +190,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         if (mode === "normal") assert.deepEqual(admission.receipt, {
           key: physical, sha256: sha(admission.body), bytes: readback.size, etag: readback.etag,
         });
+        else assert.deepEqual([admission.status, admission.stage, admission.state], ["crashed", "after-put", "pending"]);
       } else if (mode === "collision") {
         assert.deepEqual([admission.status, admission.recorded, readback.text, readback.provenance],
           ["collision", true, "foreign receipt", null]);
