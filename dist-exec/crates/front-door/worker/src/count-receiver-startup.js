@@ -1,9 +1,9 @@
 // Opt-in, UNWIRED startup for ONE coordinator COUNT receiver Container. Nothing in a deployed entry, route, binding or
 // wrangler file references this module. It performs no query, dispatch, storage or retirement work.
 //
-// Profile bytes. This worker never sees the profile file. The caller passes `profileSha256` as trusted owner input, and
+// Direct start. This path never sees the profile file. The caller passes `profileSha256` as trusted owner input, and
 // the start command carries it. The real receiver checks the bytes against that digest on load (Profile::load). The
-// native test stand-in checks them too. Staging the file belongs to the separate supervisor. This module delivers nothing.
+// native test stand-in checks them too. The separate supervised opt-in delivers through the private guest helper.
 //
 // Owner. `liveHandle` is a trusted reader of the handle this owner holds NOW. It is read at every check, never a
 // snapshot. A caller's ctx is not proof of ownership. Every provider dispatch and every readiness dispatch needs a
@@ -21,8 +21,8 @@
 // 3. startCountRoleContainer registers the intercepts, then starts once. The admit callback is asked before each provider
 //    operation.
 // 4. inspectCountRoleLaunch confirms the provider reports this claim's image and label on the captured handle.
-// 5. The readiness verifier probes the receiver. Each readiness call is guarded at invocation. Inspection runs again, and
-//    only then is the launch published. Until then, probes are refused.
+// 5. The direct path verifies readiness then inspects again before publishing the launch. The supervised path
+//    runs one profile exec and one readiness exec, inspecting before each input and after each result.
 //
 // Time. Each attempt, start or probe, has one monotonic budget, set before its first provider call. The caller gets its
 // answer at the cutoff, even while a provider promise is still held. The work keeps its fence (no second activation)
@@ -32,10 +32,13 @@
 // this module claims.
 //
 // Residual limits: burned ids and the published launch live in one isolate's memory, so a Durable Object restart forgets
-// them. This is a deployment seam. Inspection's own 2 s deadline can return before its provider call settles, and that
-// call's slot is per handle. The launcher tracks readiness calls, not inspection calls.
+// them. This is a deployment seam. Provider inspections and direct readiness calls stay tracked when their inner
+// deadlines return ahead of settlement.
 import { inspectCountRoleLaunch, startCountRoleContainer } from "./count-role-bootstrap.js";
 import { createCountReceiverReadinessVerifier } from "./count-receiver-readiness.js";
+import {
+  isSupervisorEnv, MAX_PROFILE_BYTES, startSupervisorReceiver, SUPERVISOR,
+} from "./count-receiver-supervisor.js";
 
 export const RECEIVER_BINARY = "axon-orders-revenue";
 export const RECEIVER_PROFILE_PATH = "/run/axon-count-receiver/profile.json";
@@ -62,9 +65,9 @@ function closedLaunch(launch) {
   const readinessBearer = launch.readinessBearer;
   const port = launch.port;
   const source = launch.receiverEnv;
-  if (typeof launchId !== "string" || !UUID.test(launchId) ||
-      typeof profileSha256 !== "string" || !DIGEST.test(profileSha256) ||
-      typeof readinessBearer !== "string" || !DIGEST.test(readinessBearer) ||
+  if (typeof launchId !== "string" || launchId.length !== 36 || !UUID.test(launchId) ||
+      typeof profileSha256 !== "string" || profileSha256.length !== 64 || !DIGEST.test(profileSha256) ||
+      typeof readinessBearer !== "string" || readinessBearer.length !== 64 || !DIGEST.test(readinessBearer) ||
       !Number.isInteger(port) || port < 1 || port > 65535 || !plain(source)) throw unavailable();
   const receiverEnv = {};
   for (const key of Object.keys(source)) {
@@ -80,7 +83,7 @@ function pinned(env, profileSha256) {
   const image = env?.COUNT_RECEIVER_IMAGE;
   const profilePin = env?.COUNT_RECEIVER_PROFILE_SHA256;
   if (env?.COUNT_RECEIVER_STARTUP_ENABLED !== "1" || typeof image !== "string" || image.length > 255 ||
-      !IMAGE_PIN.test(image) || (profilePin !== undefined && profilePin !== profileSha256)) {
+      image.trim() !== image || !IMAGE_PIN.test(image) || (profilePin !== undefined && profilePin !== profileSha256)) {
     throw unavailable();
   }
   return image;
@@ -119,6 +122,17 @@ function trackedPort(port, reads, guard) {
 }
 
 export function createCountReceiverLauncher(options = {}) {
+  return createLauncher(options, false);
+}
+
+// Startup-only: the guest readiness helper reports readiness once. A subsequent readiness transport
+// needs its own provider reachability proof. The trusted owner supplies a one-shot Blob of raw profile bytes.
+export function createCountReceiverSupervisorLauncher(options = {}) {
+  const { busy, start } = createLauncher(options, true);
+  return Object.freeze({ busy, start });
+}
+
+function createLauncher(options, supervised) {
   const budgetMs = options.budgetMs ?? ATTEMPT_BUDGET_MS;
   const probeBudgetMs = options.probeBudgetMs ?? PROBE_BUDGET_MS;
   const maxBurned = options.maxBurned ?? MAX_BURNED_LAUNCHES;
@@ -133,6 +147,7 @@ export function createCountReceiverLauncher(options = {}) {
   let live = null; // the one claim the verifier may accept right now
   let guard = () => false; // readiness guard for the current operation; checked at each fetch invocation
   const burned = new Set();
+  const consumed = new WeakSet();
   const reads = new Set(); // unsettled readiness calls, across every launch of this owner
   // Unsettled provider inspections. Each stays in the fence until its own provider call settles, even when the helper
   // has already returned on its deadline. A second inspection is never started behind it.
@@ -158,12 +173,35 @@ export function createCountReceiverLauncher(options = {}) {
   const busy = () => attempt !== null || probing || reads.size > 0 || inspects.size > 0;
 
   // The one activation. Its own checks run at every await, and it releases the fence only when it has settled.
-  async function activate(token, ctx, env, next, handle, ownedNow, image) {
+  async function activate(token, ctx, env, next, handle, ownedNow, image, profile, exec) {
     try {
-      const entrypoint = [RECEIVER_BINARY, "--authorized-handoff", RECEIVER_PROFILE_PATH, next.profileSha256];
+      let bytes;
+      if (supervised) {
+        bytes = new Uint8Array(await profile.arrayBuffer());
+        if (!ownedNow()) throw unavailable();
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+        const hex = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+        if (hex !== next.profileSha256 || !ownedNow()) throw unavailable();
+      }
+      const entrypoint = supervised
+        ? [SUPERVISOR, next.profileSha256, next.launchId, `127.0.0.1:${next.port}`]
+        : [RECEIVER_BINARY, "--authorized-handoff", RECEIVER_PROFILE_PATH, next.profileSha256];
       await startCountRoleContainer(ctx, env, "coordinator", next.receiverEnv, {
         entrypoint, admit: ownedNow, expectedImage: image,
       });
+      if (supervised) {
+        const admit = () => handle.running === true && handle.images?.base === image && ownedNow();
+        const confirm = async () => {
+          if (!admit()) throw unavailable();
+          if ((await inspectCountRoleLaunch(ctx, env, "coordinator", {
+            track: trackInspect, admit,
+          })) !== true || !admit()) throw unavailable();
+        };
+        await confirm();
+        const bootId = await startSupervisorReceiver(handle, exec, next, bytes, admit, confirm);
+        if (!admit()) throw unavailable();
+        return bootId;
+      }
       if (!ownedNow()) throw unavailable();
       if ((await inspectCountRoleLaunch(ctx, env, "coordinator", inspection)) !== true) throw unavailable();
       if (!ownedNow()) throw unavailable();
@@ -196,7 +234,7 @@ export function createCountReceiverLauncher(options = {}) {
     // Resolves with the boot id once the receiver answers for exactly this launch and profile, and the owner still holds
     // this handle, and the provider still reports this launch. Resolves refusal (rejects) at the cutoff at the latest.
     // Never retries, and never stops or destroys a process.
-    async start(ctx, env, launch) {
+    async start(ctx, env, launch, rawProfile = undefined) {
       if (busy()) throw unavailable(); // busy: no state change and no effect
       // Reserve the activation before any caller-controlled read (launch, env, ctx, the owner's reader). A nested call made
       // from inside one of those reads finds the fence up, refuses with no effect, and cannot overwrite this token.
@@ -205,6 +243,8 @@ export function createCountReceiverLauncher(options = {}) {
       let next;
       let image;
       let handle;
+      let profile;
+      let exec;
       try {
         forget();
         next = closedLaunch(launch);
@@ -212,6 +252,15 @@ export function createCountReceiverLauncher(options = {}) {
         if (burned.has(next.launchId) || burned.size >= maxBurned) throw unavailable();
         handle = ctx?.container; // read once; every later check compares against this captured handle
         if (!owned(handle)) throw unavailable();
+        if (supervised) {
+          exec = handle.exec;
+          if (typeof exec !== "function" || !isSupervisorEnv(next.receiverEnv) || consumed.has(rawProfile)) {
+            throw unavailable();
+          }
+          profile = Blob.prototype.slice.call(rawProfile, 0, MAX_PROFILE_BYTES + 1);
+          if (profile.size === 0 || profile.size > MAX_PROFILE_BYTES) throw unavailable();
+          consumed.add(rawProfile);
+        }
       } catch {
         // An early refusal, before any provider operation: release only the token this call still owns.
         if (attempt === token) attempt = null;
@@ -219,8 +268,16 @@ export function createCountReceiverLauncher(options = {}) {
       }
       token.budget = budgetFor(budgetMs);
       burned.add(next.launchId); // burned before the first provider operation, and never released
-      const ownedNow = () => token.budget.live() && attempt === token && owned(handle) && ctx.container === handle;
-      const work = activate(token, ctx, env, next, handle, ownedNow, image).then(
+      const ownedNow = () => {
+        try {
+          return token.budget.live() && attempt === token &&
+            (!supervised || (pinned(env, next.profileSha256) === image && handle.exec === exec)) &&
+            ctx.container === handle && owned(handle) && token.budget.live();
+        } catch {
+          return false;
+        }
+      };
+      const work = activate(token, ctx, env, next, handle, ownedNow, image, profile, exec).then(
         (bootId) => ({ ok: true, bootId }),
         () => ({ ok: false }),
       );

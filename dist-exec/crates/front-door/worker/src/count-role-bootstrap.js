@@ -255,11 +255,12 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv, optio
 // - Once an observation begins, any refusal (mismatch, empty value, timeout, rejection, identity drift) is sticky for
 //   this claim. Launch state is never changed here.
 export async function inspectCountRoleLaunch(ctx, env, role, options) {
-  // Optional { track }: receives the provider's own settlement promise at invocation. A caller can then keep a fence until
-  // the provider call settles, even after this helper has returned on its own deadline. Nothing else changes.
-  const track = options === undefined ? undefined : options?.track;
+  // track receives the provider's settlement promise even if this helper returns on its deadline.
+  // admit checks the live owner and its enclosing deadline before dispatch and before accepting the result.
+  const { track, admit } = options ?? {};
   if (options !== undefined && (options === null || typeof options !== "object" ||
-      Object.keys(options).some((key) => key !== "track") || (track !== undefined && typeof track !== "function"))) {
+      Object.keys(options).some((key) => key !== "track" && key !== "admit") ||
+      (track !== undefined && typeof track !== "function") || (admit !== undefined && typeof admit !== "function"))) {
     throw unavailable();
   }
   const record = attempts.get(ctx?.container);
@@ -279,7 +280,7 @@ export async function inspectCountRoleLaunch(ctx, env, role, options) {
     // A throwing live getter (ctx, env, container) is a refusal of this claim, not a pass and not an unhandled error.
     const sound = () => {
       try {
-        return holds(snap, ctx, env, true);
+        return holds(snap, ctx, env, true) && (admit === undefined || admit() === true);
       } catch {
         return false;
       }

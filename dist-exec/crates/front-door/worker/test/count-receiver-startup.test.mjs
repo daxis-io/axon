@@ -483,7 +483,7 @@ async function owner(t, prov, dispatches, launcher) {
           { type: "ESModule", path: "main.js", contents: OWNER_SOURCE },
           ...await Promise.all([
             "count-receiver-startup.js", "count-role-bootstrap.js", "count-receiver-readiness.js", "lib.js",
-            "count-egress.js", "count-store-egress.js",
+            "count-egress.js", "count-store-egress.js", "count-receiver-supervisor.js",
           ].map(read)),
         ],
         durableObjects: { OWNER: { className: "ReceiverOwner", useSQLite: true } },

@@ -137,3 +137,39 @@ the process listens; readiness is gated on a real-port `GET /healthz` probe, and
 coordinator and native ports, the start-to-listen interval, and intercept re-registration on every start are NOT proven
 against the provider (local tests use mocks only); (5) `wrangler dev` remote service binding to a Worker with no public ingress; (6) private STOP, caps, binding
 and teardown end to end.
+
+### Supervised COUNT receiver startup
+
+`createCountReceiverSupervisorLauncher({ liveHandle })` is an unwired owner-side
+entry point. Its `start(ctx, env, launch, rawProfile)` consumes a one-shot
+`Blob` of raw bytes supplied by the trusted coordinator owner. The launcher
+checks the 65,536-byte limit and the SHA-256 pin before registration or start.
+The start uses the role's existing intercepts and disables Internet access.
+The profile and the readiness bearer go to separate invocations of
+`/usr/local/bin/axon-count-receiver-exec` through stdin. The supervisor command,
+input bounds and helper replies are pinned to the guest sources at
+[Axon `2571a130`](https://github.com/daxis-io/axon/tree/2571a130c2fef8d4e9f72080570bbd172876ae39/dist-exec/crates/orders-revenue/src).
+
+The supervisor's readiness helper returns one startup boot ID. It replies
+`ALREADY_READY` on later calls. The supervised launcher returns the startup
+boot ID to its owner and exposes `busy()` for the owner to fence handle changes.
+Recurring readiness requires a separately qualified private transport to the
+receiver. The Workerd test uses a simulated Container handle and checks the
+private API contract, including failure and outstanding-call behavior.
+
+The caller's deadline covers digest verification, start, inspections and both
+execs. A timeout burns the launch ID and holds the fence until the outstanding
+provider promises settle. A rejected exec or exit promise can leave guest state
+unknown. The owner must keep the spent handle out of service. The launcher
+never retries a delivery or invokes provider destruction. In particular, an
+exec can start before the supervisor has bound its control socket. That
+refusal ends this attempt under the same one-shot rule.
+
+The owner must exclusively control the lifetime of the handle during this
+sequence. [Cloudflare's Container API](https://developers.cloudflare.com/containers/api/durable-object-container/#exec)
+exposes point-in-time inspection and exec on a handle. It does not expose a
+launch-label-conditioned exec. A deployment must establish that inspection
+and exec address the same VM generation, including through an owner restart,
+or supply a provider primitive that enforces it. The in-memory burn and
+settlement fence is scoped to the owner isolate. The image digest, supervisor
+startup and stdin/exit behavior still require proof on the real provider.
