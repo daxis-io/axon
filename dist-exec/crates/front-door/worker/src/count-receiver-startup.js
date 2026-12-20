@@ -31,9 +31,8 @@
 // Container. It also never retries. Whether a held provider call can be cancelled is a provider question, not something
 // this module claims.
 //
-// Residual limits: burned ids and the published launch live in one isolate's memory, so a Durable Object restart forgets
-// them. This is a deployment seam. Provider inspections and direct readiness calls stay tracked when their inner
-// deadlines return ahead of settlement.
+// Burned ids and readiness live in isolate memory. The durable supervised adapter separately fences activation across
+// owner lifetimes. Provider inspections and direct readiness calls stay tracked until they settle.
 import { inspectCountRoleLaunch, startCountRoleContainer } from "./count-role-bootstrap.js";
 import { createCountReceiverReadinessVerifier } from "./count-receiver-readiness.js";
 import {
@@ -52,6 +51,7 @@ const IMAGE_PIN = /^(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])(?:\.(?:[
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const PROXY_VARIABLE = /^(https?|all)_proxy$/i;
+const ACTIVATION_KEY = "count-receiver-supervised-activation";
 
 const unavailable = () => new Error("COUNT receiver launch is unavailable");
 const plain = (value) => value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
@@ -132,7 +132,30 @@ export function createCountReceiverSupervisorLauncher(options = {}) {
   return Object.freeze({ busy, start });
 }
 
-function createLauncher(options, supervised) {
+// Bind once to the trusted, named SQLite Durable Object state that owns the Container. No request can select storage.
+export function createDurableCountReceiverSupervisorLauncher(ctx, options = {}) {
+  const { id, storage } = ctx;
+  const ownerName = id.name;
+  const ownerId = id.toString();
+  if (typeof ownerName !== "string" || ownerName.length < 1 || ownerName.length > 128 ||
+      typeof storage?.transactionSync !== "function" || typeof storage.sync !== "function") {
+    throw unavailable();
+  }
+  async function claimActivation(env, image, { launchId, profileSha256 }) {
+    if (env.COUNT_COORDINATOR_CONTAINER_AUTHORITY !== ownerName) throw unavailable();
+    storage.transactionSync(() => {
+      // Any existing row fences this owner, including an unacknowledged attempt or an unknown row format.
+      if (storage.kv.get(ACTIVATION_KEY) !== undefined) throw unavailable();
+      storage.kv.put(ACTIVATION_KEY, { ownerId, ownerName, role: "coordinator", image, launchId, profileSha256 });
+    });
+    // Output gates cover network sends. Wait explicitly before invoking any Container operation.
+    await storage.sync();
+  }
+  const { busy, start } = createLauncher(options, true, claimActivation);
+  return Object.freeze({ busy, start: (env, launch, rawProfile) => start(ctx, env, launch, rawProfile) });
+}
+
+function createLauncher(options, supervised, claimActivation) {
   const budgetMs = options.budgetMs ?? ATTEMPT_BUDGET_MS;
   const probeBudgetMs = options.probeBudgetMs ?? PROBE_BUDGET_MS;
   const maxBurned = options.maxBurned ?? MAX_BURNED_LAUNCHES;
@@ -186,6 +209,10 @@ function createLauncher(options, supervised) {
       const entrypoint = supervised
         ? [SUPERVISOR, next.profileSha256, next.launchId, `127.0.0.1:${next.port}`]
         : [RECEIVER_BINARY, "--authorized-handoff", RECEIVER_PROFILE_PATH, next.profileSha256];
+      if (claimActivation) {
+        await claimActivation(env, image, next);
+        if (!ownedNow()) throw unavailable();
+      }
       await startCountRoleContainer(ctx, env, "coordinator", next.receiverEnv, {
         entrypoint, admit: ownedNow, expectedImage: image,
       });
