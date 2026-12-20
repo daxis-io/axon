@@ -1149,7 +1149,22 @@ pub async fn resolve_kernel_snapshot(
     let evaluation = driver.allocate_evaluation().map_err(task_protocol_error)?;
     let mut task = ScanMetadataTask::try_new(id, evaluation, snapshot.clone(), limits)
         .map_err(snapshot_error)?;
-    let batches = drive_task(&mut task, &mut driver, limits).await?;
+    let batches = drive_task(&mut task, &mut driver, limits)
+        .await
+        .map_err(|error| {
+            // ScanMetadataTask disables stats in its producer. Its combined refusal here
+            // identifies a live deletion vector even when the table property is disabled.
+            if error.code == QueryErrorCode::UnsupportedFeature
+                && error.message == "stats and DVs are outside JSON operation tasks"
+            {
+                error.with_fallback_reason(query_contract::FallbackReason::CapabilityGate {
+                    capability: query_contract::CapabilityKey::DeletionVectors,
+                    required_state: query_contract::CapabilityState::Supported,
+                })
+            } else {
+                error
+            }
+        })?;
     let mut live = Vec::new();
     for batch in batches.iter() {
         live = batch
