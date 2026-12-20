@@ -109,6 +109,7 @@ pub enum QueryErrorCode {
 pub enum QueryResource {
     OperatorMemory,
     ResultOutput,
+    SnapshotResolution,
     SpillStorage,
 }
 

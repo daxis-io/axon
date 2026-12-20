@@ -55,8 +55,13 @@ for (const file of [
 copyFileSync(tarball, join(work, 'engine.tgz'));
 
 const localFixtureRoot = process.env.AXON_SDK_LOCAL_FIXTURE_ROOT;
+const liveS3 = process.env.AXON_SDK_VERIFY_LIVE_S3 === '1';
 assert(
-  process.env.GITHUB_EVENT_NAME !== 'pull_request' || localFixtureRoot,
+  Boolean(localFixtureRoot) !== liveS3,
+  'supply the generated SDK fixture with AXON_SDK_LOCAL_FIXTURE_ROOT, or explicitly select the live S3 range smoke',
+);
+assert(
+  !liveS3 || process.env.GITHUB_EVENT_NAME !== 'pull_request',
   'pull request SDK verification requires a local range fixture',
 );
 const fixture = localFixtureRoot

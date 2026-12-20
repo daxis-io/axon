@@ -1304,6 +1304,8 @@ test.describe('editor (Phase 1 smoke)', () => {
         persistedTable.name,
       );
       await expect(page.locator('.queryref-bar .qref')).toContainText(persistedTable.name);
+      // Require the query's page-side descriptor resolution after the connection and reload.
+      await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
       await page
         .locator('.code-input')
         .fill(`SELECT COUNT(*) AS row_count FROM "${persistedTable.name}"`);

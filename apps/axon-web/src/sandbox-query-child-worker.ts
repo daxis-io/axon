@@ -233,7 +233,7 @@ async function handleOpenDeltaTable(
   const request = command.snapshot;
   let adopted: BrowserHttpSnapshotDescriptor | undefined;
   let opened: string;
-  if ('snapshot_selection' in request && request.browser_source) {
+  if ('snapshot_selection' in request && (request.browser_source || request.public_storage)) {
     adopted = await resolveBrowserOwnedSnapshot(request, signal);
     signal?.throwIfAborted();
     opened = await session.open_delta_table(command.name, JSON.stringify(adopted));
@@ -250,7 +250,7 @@ async function handleOpenDeltaTable(
     opened: {
       request_id: command.request_id,
       name: command.name,
-      ...(adopted
+      ...(adopted && 'snapshot_selection' in request && request.browser_source
         ? {
             snapshot_reader: 'delta_kernel',
             snapshot_version: adopted.snapshot_version,
@@ -266,13 +266,18 @@ async function resolveBrowserOwnedSnapshot(
   signal: AbortSignal | undefined,
 ): Promise<BrowserHttpSnapshotDescriptor> {
   const source = request.browser_source;
-  if (!source) throw queryError('invalid_request', 'missing browser Delta source');
   const version =
     request.snapshot_selection === 'latest' ? undefined : request.snapshot_selection.version;
   let tableUri: string;
   let objects: unknown[];
   let dataUrl: (path: string, size: number) => string;
-  if (source.kind === 'public_object_storage') {
+  if (request.public_storage) {
+    if (source) throw queryError('invalid_request', 'conflicting browser Delta sources');
+    const root = parsePublicCheckpointRoot(request.public_storage, new URL(request.table_uri));
+    tableUri = request.table_uri;
+    objects = await listBoundedPublicCheckpointObjects(root, { signal });
+    dataUrl = (path) => publicObjectUrlForDeltaPath(root, path);
+  } else if (source?.kind === 'public_object_storage') {
     const root = parsePublicObjectStorageTableRoot(source);
     if (request.table_uri !== source.tableUri) {
       throw queryError('invalid_request', 'public Delta table authority changed');
@@ -280,7 +285,7 @@ async function resolveBrowserOwnedSnapshot(
     tableUri = root.tableUri;
     ({ objects } = await buildPublicDeltaLogManifest(root, { signal }));
     dataUrl = (path) => publicObjectUrlForDeltaPath(root, path);
-  } else {
+  } else if (source?.kind === 'local_files') {
     if (!request.table_uri.startsWith('browser-local://delta-table/')) {
       throw queryError('invalid_request', 'invalid local Delta table authority');
     }
@@ -325,6 +330,8 @@ async function resolveBrowserOwnedSnapshot(
       }
       return file.url;
     };
+  } else {
+    throw queryError('invalid_request', 'missing browser Delta source');
   }
   const json = await resolveKernelSnapshot(
     axonWasm.resolve_delta_snapshot_from_manifest,
@@ -385,23 +392,7 @@ async function openCanonicalCheckpointTable(
   if (!Number.isSafeInteger(version) || (selection !== 'latest' && version < 0)) {
     throw new Error('invalid checkpoint selection');
   }
-  const publicStorage = descriptor.public_storage;
-  const manifest: {
-    objects: Array<{
-      relative_path: string;
-      sha256?: string;
-      size_bytes: number;
-      etag?: string;
-      url?: string;
-    }>;
-  } = publicStorage
-    ? {
-        objects: await listBoundedPublicCheckpointObjects(
-          parsePublicCheckpointRoot(publicStorage, root),
-          { signal },
-        ),
-      }
-    : await fetchCheckpointFixtureManifest(root, signal);
+  const manifest = await fetchCheckpointFixtureManifest(root, signal);
   if (
     !Array.isArray(manifest.objects) ||
     manifest.objects.length === 0 ||
@@ -420,12 +411,10 @@ async function openCanonicalCheckpointTable(
       seen.has(object.relative_path) ||
       !Number.isSafeInteger(object.size_bytes) ||
       object.size_bytes < 0 ||
-      (publicStorage
-        ? !object.etag || !object.url
-        : !object.sha256 ||
-          !/^[a-f0-9]{64}$/.test(object.sha256) ||
-          object.url !== undefined ||
-          object.etag !== undefined)
+      !object.sha256 ||
+      !/^[a-f0-9]{64}$/.test(object.sha256) ||
+      'url' in object ||
+      'etag' in object
     ) {
       throw new Error('checkpoint manifest object is invalid');
     }
@@ -434,21 +423,17 @@ async function openCanonicalCheckpointTable(
     if (total > MAX_CHECKPOINT_STAGED_BYTES)
       throw new Error('checkpoint fixture exceeds its byte limit');
     const encoded = object.relative_path.split('/').map(encodeURIComponent).join('/');
-    const response = await fetch(object.url ?? new URL(encoded, root), {
+    const response = await fetch(new URL(encoded, root), {
       credentials: 'omit',
       redirect: 'error',
-      ...(object.etag ? { headers: { 'If-Match': object.etag } } : {}),
       signal,
     });
     const bytes = await boundedCheckpointBody(response, object.size_bytes);
     const digest = await checkpointSha256(bytes);
-    if (object.sha256 !== undefined && digest !== object.sha256) {
+    if (digest !== object.sha256) {
       throw new Error('checkpoint object failed its pinned digest');
     }
-    if (
-      bytes.byteLength !== object.size_bytes ||
-      (object.etag !== undefined && response.headers.get('etag') !== object.etag)
-    ) {
+    if (bytes.byteLength !== object.size_bytes) {
       throw new Error('checkpoint object changed during its admitted read');
     }
     const modified = Date.parse(response.headers.get('last-modified') ?? '');

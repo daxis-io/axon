@@ -2052,6 +2052,8 @@ function contractQueryResource(
       return ContractQueryResource.SPILL_STORAGE;
     case 'result_output':
       return ContractQueryResource.RESULT_OUTPUT;
+    case 'snapshot_resolution':
+      return ContractQueryResource.UNSPECIFIED;
   }
 }
 

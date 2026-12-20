@@ -69,7 +69,7 @@ export type QueryErrorCode =
   | 'security_policy_violation'
   | 'unsupported_feature';
 
-export type QueryResource = 'operator_memory' | 'spill_storage' | 'result_output';
+export type QueryResource = 'operator_memory' | 'spill_storage' | 'result_output' | 'snapshot_resolution';
 
 export type QueryResourceReason = 'unavailable' | 'quota_exceeded' | 'io_failure';
 
@@ -6048,6 +6048,7 @@ const QUERY_RESOURCES = [
   'operator_memory',
   'spill_storage',
   'result_output',
+  'snapshot_resolution',
 ] as const satisfies readonly QueryResource[];
 const QUERY_RESOURCE_REASONS = [
   'unavailable',

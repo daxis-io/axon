@@ -33,8 +33,8 @@ use parquet::arrow::arrow_reader::{
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::{ParquetMetaDataLimits, ParquetMetaDataOptions};
 use query_contract::{
-    validate_browser_object_url, BrowserObjectUrlPolicy, QueryError, QueryErrorCode,
-    ResolvedFileDescriptor, ResolvedSnapshotDescriptor,
+    validate_browser_object_url, BrowserObjectUrlPolicy, QueryError, QueryErrorCode, QueryResource,
+    QueryResourceDetails, QueryResourceReason, ResolvedFileDescriptor, ResolvedSnapshotDescriptor,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -42,7 +42,9 @@ use wasm_http_object_store::HttpRangeReader;
 
 const MAX_OBJECTS: usize = 64;
 const MAX_MANIFEST_OBJECTS: usize = 50_000;
-const MAX_UNVERSIONED_LOG_BYTES: usize = 32 << 20;
+const MAX_UNVERSIONED_LOG_CACHE_BYTES: usize = 32 << 20;
+const MAX_LIVE_CHECKPOINT_BYTES: usize = 64 << 20;
+const MAX_LOG_BYTES_FOR_WORK_ALLOWANCE: usize = 64 << 20;
 const LOG_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STAGED_BYTES: usize = 8 << 20;
 const MAX_REQUEST_JSON_BYTES: usize = 32 << 20;
@@ -104,6 +106,7 @@ struct LiveLogObject {
 }
 
 struct UnversionedLogObject {
+    fingerprint: OnceLock<[u8; 32]>,
     bytes: OnceLock<Bytes>,
     retained_bytes: Arc<AtomicUsize>,
 }
@@ -122,35 +125,32 @@ impl LiveLogObject {
         if let Some(bytes) = unversioned.bytes.get() {
             return Ok(bytes.clone());
         }
-        // An origin without a strong ETag is read once into a bounded immutable buffer.
-        // Every subsequent Kernel effect observes those exact bytes.
-        unversioned
+        // Retain small histories in memory. Beyond the cache capacity, pin the first
+        // bounded read by content so later Kernel effects cannot observe changed bytes.
+        let bytes = fetch().await?;
+        let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
+        if *unversioned.fingerprint.get_or_init(|| fingerprint) != fingerprint {
+            return Err(transport_error(QueryError::new(
+                QueryErrorCode::ObjectStoreProtocol,
+                "Delta log content changed between reads without a strong ETag",
+                crate::runtime_target(),
+            )));
+        }
+        if unversioned
             .retained_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current
                     .checked_add(size)
-                    .filter(|next| *next <= MAX_UNVERSIONED_LOG_BYTES)
+                    .filter(|next| *next <= MAX_UNVERSIONED_LOG_CACHE_BYTES)
             })
-            .map_err(|current| ResourceExhausted {
-                resource: Resource::TaskStateBytes,
-                limit: MAX_UNVERSIONED_LOG_BYTES,
-                observed: current.saturating_add(size),
-            })?;
-        match fetch().await {
-            Ok(bytes) => {
-                unversioned
-                    .bytes
-                    .set(bytes.clone())
-                    .map_err(|_| OperationFailure::malformed_response())?;
-                Ok(bytes)
-            }
-            Err(error) => {
-                unversioned
-                    .retained_bytes
-                    .fetch_sub(size, Ordering::Relaxed);
-                Err(error)
-            }
+            .is_ok()
+            && unversioned.bytes.set(bytes.clone()).is_err()
+        {
+            unversioned
+                .retained_bytes
+                .fetch_sub(size, Ordering::Relaxed);
         }
+        Ok(bytes)
     }
 }
 
@@ -212,7 +212,12 @@ struct SidecarReference {
 pub(crate) struct StagedAuthority {
     logs: Vec<LogObject>,
     sidecars: Vec<LogObject>,
-    live_checkpoints: Option<Arc<object_store::memory::InMemory>>,
+    live_checkpoints: Option<LiveCheckpoints>,
+}
+
+struct LiveCheckpoints {
+    store: Arc<object_store::memory::InMemory>,
+    retained_bytes: AtomicUsize,
 }
 
 impl StagedAuthority {
@@ -348,7 +353,10 @@ impl StagedAuthority {
         let mut authority = Self {
             logs: Vec::new(),
             sidecars: Vec::new(),
-            live_checkpoints: Some(store.clone()),
+            live_checkpoints: Some(LiveCheckpoints {
+                store: store.clone(),
+                retained_bytes: AtomicUsize::new(0),
+            }),
         };
         let mut seen = BTreeSet::new();
         let retained_bytes = Arc::new(AtomicUsize::new(0));
@@ -390,6 +398,7 @@ impl StagedAuthority {
                 .ok_or_else(OperationFailure::malformed_response)?;
             let etag = strong.map(str::to_owned);
             let unversioned = (!local && etag.is_none()).then(|| UnversionedLogObject {
+                fingerprint: OnceLock::new(),
                 bytes: OnceLock::new(),
                 retained_bytes: retained_bytes.clone(),
             });
@@ -1000,15 +1009,30 @@ impl AdmittedJsonLogStorage for StagedAuthority {
                     ))
                 })
                 .ok_or_else(OperationFailure::malformed_response)?;
-            if let Some(store) = &self.live_checkpoints {
+            if let Some(checkpoints) = &self.live_checkpoints {
                 let location = url::Url::parse(&file.path)
                     .ok()
                     .and_then(|url| Path::parse(url.path().trim_start_matches('/')).ok())
                     .ok_or_else(OperationFailure::malformed_response)?;
-                store
-                    .put(&location, bytes.into())
-                    .await
-                    .map_err(|_| OperationFailure::malformed_response())?;
+                if checkpoints.store.head(&location).await.is_err() {
+                    checkpoints
+                        .retained_bytes
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |retained| {
+                            retained
+                                .checked_add(bytes.len())
+                                .filter(|next| *next <= MAX_LIVE_CHECKPOINT_BYTES)
+                        })
+                        .map_err(|retained| ResourceExhausted {
+                            resource: Resource::TaskStateBytes,
+                            limit: MAX_LIVE_CHECKPOINT_BYTES,
+                            observed: retained.saturating_add(bytes.len()),
+                        })?;
+                    checkpoints
+                        .store
+                        .put(&location, bytes.into())
+                        .await
+                        .map_err(|_| OperationFailure::malformed_response())?;
+                }
             }
             Ok(AdmittedParquetInput {
                 identity: file.identity,
@@ -1026,6 +1050,27 @@ pub async fn resolve_kernel_snapshot(
     version: Option<u64>,
     objects: Vec<ManifestLogObject>,
 ) -> Result<ResolvedSnapshotDescriptor, QueryError> {
+    // Kernel precharges byte-linear JSON framing and decoding against WorkUnits.
+    // Give that work an allowance proportional to the discovered commits, while
+    // keeping a fixed ceiling and leaving its read, record and memory bounds intact.
+    let json_bytes = objects.iter().fold(0usize, |total, object| {
+        let commit = object
+            .relative_path
+            .strip_prefix("_delta_log/")
+            .and_then(|path| path.strip_suffix(".json"))
+            .is_some_and(|version| {
+                version.len() == 20 && version.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if commit {
+            total
+                .saturating_add(
+                    usize::try_from(object.size_bytes.unwrap_or(0)).unwrap_or(usize::MAX),
+                )
+                .min(MAX_LOG_BYTES_FOR_WORK_ALLOWANCE)
+        } else {
+            total
+        }
+    });
     let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
     let session = datafusion::prelude::SessionContext::new_with_config(config);
     let registration = StagedAuthority::install_manifest(&session, objects)
@@ -1038,7 +1083,7 @@ pub async fn resolve_kernel_snapshot(
         .with_limit(Resource::TurnInputBytes, 8 << 20)
         .with_limit(Resource::TaskStateBytes, 96 << 20)
         .with_limit(Resource::MetadataAllocatedBytes, 96 << 20)
-        .with_limit(Resource::WorkUnits, 4_000_000);
+        .with_limit(Resource::WorkUnits, 4_000_000 + 4 * json_bytes);
 
     let host = datafusion_executor::JsonTaskHost::new(&session, &origin, limits)
         .map_err(|error| snapshot_execution_error(error.to_string()))?;
@@ -1263,7 +1308,11 @@ fn snapshot_error(error: OperationFailure) -> QueryError {
             QueryErrorCode::ResourceExhausted,
             error.to_string(),
             crate::runtime_target(),
-        ),
+        )
+        .with_resource_details(QueryResourceDetails {
+            resource: QueryResource::SnapshotResolution,
+            reason: QueryResourceReason::QuotaExceeded,
+        }),
         _ => kernel_error(error.into_error()),
     }
 }

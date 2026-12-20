@@ -376,13 +376,16 @@ jobs:
         run: |
           node --test packages/browser-engine/worker-assets.test.mjs
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            export AXON_SDK_LOCAL_FIXTURE_ROOT="$RUNNER_TEMP/sdk-range-fixture"
-            env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
-              cargo run --locked -p axon-web-wasm --features fixture-generator \
-                --bin generate-s3-perf-fixture -- "$AXON_SDK_LOCAL_FIXTURE_ROOT"
+          fixture="$RUNNER_TEMP/sdk-range-fixture"
+          env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
+            cargo run --locked -p axon-web-wasm --features fixture-generator \
+              --bin generate-s3-perf-fixture -- "$fixture"
+          AXON_SDK_LOCAL_FIXTURE_ROOT="$fixture" \
+            node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            AXON_SDK_VERIFY_LIVE_S3=1 \
+              node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
           fi
-          node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
           sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
 
       - name: Retain the tested CI preview tarball
@@ -435,6 +438,13 @@ jobs:
         run: |
           npx playwright test tests/opfs-external-memory.spec.ts --project=chromium --project=firefox \
             --output "$RUNNER_TEMP/browser-wasm-evidence/opfs"
+
+      - name: Qualify public browser Kernel compatibility and admission
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: |
+          npx playwright test tests/browser-kernel-review.spec.ts --project=chromium \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/kernel-review"
 
       - name: Generate the native spill oracle and fixture
         id: spill_fixture

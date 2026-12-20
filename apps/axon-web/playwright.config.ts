@@ -11,7 +11,7 @@ const browserWorkerPort = new URL(browserWorkerBaseURL).port || '443';
 const browserWorkerMatrixConfig = defineConfig({
   testDir: './tests',
   testMatch:
-    /(?:browser-worker-matrix|canonical-checkpoint-worker|canonical-checkpoint-multipart|internal-arrow-ipc-stream|opfs-external-memory)\.spec\.ts/,
+    /(?:browser-kernel-review|browser-worker-matrix|canonical-checkpoint-worker|canonical-checkpoint-multipart|internal-arrow-ipc-stream|opfs-external-memory)\.spec\.ts/,
   workers: 1,
   timeout: 60_000,
   use: {

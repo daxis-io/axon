@@ -752,7 +752,8 @@ export async function listBoundedPublicCheckpointObjects(
     throw accessFailed('public checkpoint listing requires an S3 or GCS table root');
   }
   const fetcher = options.fetch ?? globalThis.fetch;
-  const listUrl = publicObjectStorageListUrl(root, undefined, `${root.prefix}/`, 65);
+  const logPrefix = `${root.prefix}/_delta_log/`;
+  const listUrl = publicObjectStorageListUrl(root, undefined, logPrefix, 65);
   const response = await fetcher(listUrl, {
     credentials: 'omit',
     redirect: 'error',
@@ -779,8 +780,8 @@ export async function listBoundedPublicCheckpointObjects(
   const seen = new Set<string>();
   return page.keys.map((entry) => {
     const prefix = `${root.prefix}/`;
-    if (!entry.key.startsWith(prefix))
-      throw accessFailed('public checkpoint object is outside root');
+    if (!entry.key.startsWith(logPrefix) || entry.key === logPrefix)
+      throw accessFailed('public checkpoint object is outside the Delta log');
     const relativePath = entry.key.slice(prefix.length);
     if (
       !relativePath ||

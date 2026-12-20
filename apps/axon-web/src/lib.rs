@@ -695,11 +695,17 @@ pub async fn resolve_delta_snapshot_from_manifest(
     let snapshot_version = validated_js_snapshot_version(snapshot_version)
         .map_err(|message| JsValue::from_str(message))?;
     if manifest_json.len() > 32 * 1024 * 1024 {
-        return Err(query_error_to_js_value(QueryError::new(
-            QueryErrorCode::ResourceExhausted,
-            "browser Delta manifest exceeded its encoded byte limit",
-            ExecutionTarget::BrowserWasm,
-        )));
+        return Err(query_error_to_js_value(
+            QueryError::new(
+                QueryErrorCode::ResourceExhausted,
+                "browser Delta manifest exceeded its encoded byte limit",
+                ExecutionTarget::BrowserWasm,
+            )
+            .with_resource_details(query_contract::QueryResourceDetails {
+                resource: query_contract::QueryResource::SnapshotResolution,
+                reason: query_contract::QueryResourceReason::QuotaExceeded,
+            }),
+        ));
     }
     let manifest = serde_json::from_str::<ManifestInput>(&manifest_json)
         .map_err(|_| JsValue::from_str("invalid Delta log manifest"))?;
