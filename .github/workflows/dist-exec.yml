@@ -86,6 +86,7 @@ jobs:
           node --test
       - run: node --test
         working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
+      - run: node --test crates/dist-bench/scripts/worker-range-cap.test.mjs
       - run: cargo clippy -p axon-scan-leaf-worker --target wasm32-unknown-unknown --locked -- -D warnings
       - run: crates/scan-leaf/scripts/check-wasm.sh
       - run: crates/scan-leaf-worker/scripts/smoke.sh

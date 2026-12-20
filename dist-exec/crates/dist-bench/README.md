@@ -418,3 +418,120 @@ to infer provider price, throughput, spill headroom or cold-start behavior.
 Credentials come from the environment only: `COORDINATOR_SECRET`, `LEAF_SHARED_SECRET` (for
 executor metrics), `BENCH_OUTPUT_ACCESS_KEY_ID` / `BENCH_OUTPUT_SECRET_ACCESS_KEY` (read the
 output and control buckets), and `AWS_*` for a hosted table store.
+
+## Matched scan Worker range-cap qualification
+
+This scorecard uses the real scan Worker WASM in local workerd with Miniflare R2.
+Both arms use the same native benchmark binary for Delta planning, the independent
+DataFusion oracle, and result verification. Only the Worker build changes. The
+runner requires PR #261 to be merged into Axon main and verifies both clean source
+checkouts. It pairs the landed commit with its first parent. A merge must name
+the reviewed head as its second parent and have the exact tree produced by a
+clean `git merge-tree --write-tree` of those parents. A single-parent landing
+must carry the full reviewed patch with identical pre- and post-image blobs. The runner rejects
+a rebase tail or a squash whose patch differs. Fetch PR #261's reviewed head
+before running so that the reviewed diff is available for squash validation.
+
+The existing tiny fixture is 250,000 physical rows and 12 fact Parquet files.
+The `fixtures` command fixes the generator seed at 42, and the runner records
+and verifies that seed in the pinned manifest. Its SHA-256 is
+`29f5fa0b90a83bba8e7d78d0126fce549235641cc35a5c9037d7a6241a69430b`.
+Both Delta snapshots are version 0. The measured task projects adjacent
+`id` and `bucket` INT64 chunks from row group 0 of `fact/part-00000.parquet`.
+The residual `id < 1024` keeps IPC output small and the oracle applies the same
+filter independently over the pinned Delta snapshot with deletion vectors.
+The Worker receives the identical v1 task at every cap except for the buffer cap.
+
+The default sweep executes five serial iterations of 128, 320, 448, 640 and
+16,384 KiB. The two uncompressed INT64 chunks total about 256 KiB for 16,384
+rows. Coalescing with copy-out needs roughly 512 KiB plus the retained bitmap
+for that step. The middle caps bracket the expected exact-read band and 640 KiB
+is a predicted coalesced candidate. The enforced high control is 16 MiB, where
+both arms must return the oracle result with matching GET attempts and completed
+body bytes. Every iteration also needs an avoided refusal at 320 or 448 KiB
+whose successful post attempt starts more GETs and reads at most as many complete
+body bytes as the high control. The scorecard records `qualification: "unmet"` when that signature
+is absent. Adjacent chunks can transfer equal bytes with different GET attempt
+counts and accounted peaks.
+
+From the harness checkout root, prepare the fixture and verify only its identity,
+plan and oracle with the following commands. The retained fixture inventory
+totals 84,229,321 bytes across 19 objects, plus the 4,056-byte manifest. Check
+physical availability on the evidence and resolved Cargo target volumes before
+starting the builds. If space is tight, choose a destination with room for the
+retained evidence or defer the run. Keep existing targets and evidence.
+
+```bash
+target=$(cargo shared metadata --locked --no-deps --format-version 1 \
+  --manifest-path dist-exec/Cargo.toml | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+df -h . "${target%/*}"
+cargo shared build --offline --locked --manifest-path dist-exec/Cargo.toml -p axon-dist-bench -j 1
+bench="$target/debug/axon-dist-bench"
+proof=$(mktemp -d "$PWD/.worker-range-cap.XXXXXX")
+mkdir "$proof/scratch"
+"$bench" fixtures --dir "$proof/fixture" --rows 250000 --files 12
+"$bench" worker-range-cap --tables-dir "$proof/fixture" --scratch "$proof/scratch" \
+  --receipt "$proof/inputs.jsonl"
+```
+
+After #261 lands, prepare clean detached worktrees for the landed revision and
+its first parent. Install the locked Worker tools in the harness checkout with
+`npm ci --prefix dist-exec/crates/scan-leaf-worker` and use the Worker build
+prerequisites documented in the [scan Worker README](../scan-leaf-worker/README.md).
+Keep Rust and Node toolchains fixed for the pair. The runner uses the existing
+`release-worker` profile with the `local-stop` scan-only harness. Use
+`worker-build` 0.9.0 and set `WASM_BINDGEN_BIN` to the pinned 0.2.130 executable
+if the default on PATH differs. The runner uses the locked npm esbuild binary by
+default and records any explicit `ESBUILD_BIN` override. Set the macOS wasm
+compiler and archiver variables as documented in the Worker README.
+
+```bash
+post=$(gh pr view 261 --repo daxis-io/axon --json state,mergeCommit \
+  --jq 'select(.state == "MERGED") | .mergeCommit.oid')
+test -n "$post"
+git fetch origin main
+git fetch origin refs/pull/261/head
+pre=$(git rev-parse "$post^1")
+git worktree add --detach "$proof/pre-source" "$pre"
+git worktree add --detach "$proof/post-source" "$post"
+df -h "$proof"
+node dist-exec/crates/dist-bench/scripts/worker-range-cap.mjs \
+  "$bench" "$proof/pre-source" "$proof/post-source" "$proof/fixture" "$proof/matched"
+```
+
+`run.json` identifies the host, exact tool versions, tool executables, npm lock,
+Cargo home config, and source pair. Each arm captures its source tree, Cargo
+lock, workspace/profile manifest, build invocation and loaded Worker module
+identities. The two worktrees build serially using the target directory returned
+by `cargo shared metadata`. Cargo may reuse fingerprinted dependencies in the
+shared target. Each arm keeps its own bundled JS/WASM, Miniflare persistence,
+oracle scratch, and receipts outside that target. The runner snapshots the
+native benchmark executable once and checks that both receipts identify it.
+These receipts identify the actual build inputs and artifacts for the pair.
+
+The runner records `df -Pk` before each Worker build for the shared Cargo target
+and the evidence destination. Its evidence preflight budgets the measured native
+executable size plus 168,458,642 bytes of object payload for the two retained R2
+copies, and rechecks each R2 copy budget after its Worker build. Allow additional
+space for Miniflare metadata, artifacts, scratch and any Cargo cache growth.
+Compile space depends on the existing target, including which fingerprints and
+artifacts are reusable. There is no portable deterministic build-space minimum.
+Defer the build when the resolved target volume cannot support it.
+
+All scans run against one local isolate per arm. `table_get_attempts` counts
+TABLES GETs started, even if a started read fails or is dropped.
+`table_completed_body_bytes` counts bytes from bodies read to completion by the
+binding. An admitted v1 task returns HTTP 200 with a typed `LeafResultV1`, including
+`outcome.Err.kind == "LimitExceeded"` for a budget refusal. The
+[Worker smoke test](../scan-leaf-worker/scripts/smoke.sh) checks this contract
+with an eight-byte trailer read. Each scorecard row requires HTTP 200, the exact
+matched request hash, matching response identity, and reconciliation of completed
+body bytes with `metrics.bytes_fetched`. HTTP errors, missing counts, and byte
+mismatches retain raw evidence and fail qualification.
+
+The leaf's accounted peak is present on success. Wall time covers local HTTP
+submission through response body receipt. The measurement covers local workerd
+and Miniflare R2, with Worker CPU time unmeasured. An avoided refusal requires a
+pre `LimitExceeded` and a post success whose digest, row count and column types
+agree with DataFusion. The runner retains both arms' JSONL receipts, including
+when `scorecard.json` records an unmet qualification.
