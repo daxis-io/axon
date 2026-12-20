@@ -382,10 +382,23 @@ impl FrontDoor {
         })
     }
 
-    async fn private_export_stop(&self, headers: HeaderMap) -> Response {
+    async fn private_export_stop(self: Arc<Self>, headers: HeaderMap) -> Response {
         if !self.authenticated(&headers) {
             return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
         }
+        // A disconnected Door delivery must not cancel an in-flight fence. A redelivery
+        // joins through the same mutex and receives the cached receipt if it completed.
+        match tokio::spawn(async move { self.reconcile_private_export_stop().await }).await {
+            Ok(response) => response,
+            Err(_) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_export_stop_unconfirmed",
+                None,
+            ),
+        }
+    }
+
+    async fn reconcile_private_export_stop(&self) -> Response {
         let Some(profile) = &self.private_export else {
             return error(StatusCode::NOT_FOUND, "not_found", None);
         };
@@ -432,7 +445,7 @@ impl FrontDoor {
                 && axon_object_commit::read_stop(store, root).await?.as_ref() == Some(&record);
             Ok::<_, axon_object_commit::StoreError>((confirmed, report))
         };
-        // The Worker owns an 18-second delivery lease. Its alarm can retry before teardown.
+        // Bound each reconciliation independently of the Worker delivery and process deadlines.
         let outcome = tokio::time::timeout(Duration::from_secs(15), fence).await;
         let (confirmed, report) = match outcome {
             Ok(Ok((confirmed, report))) => (confirmed, serde_json::to_value(report).ok()),

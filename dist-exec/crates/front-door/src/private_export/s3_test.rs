@@ -229,6 +229,7 @@ async fn budgeted_s3_and_leaf_export_match_the_typed_snapshot_and_seal_digest() 
             .with_secret_access_key("offline-test")
             .with_endpoint(&origin)
             .with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
             .with_retry(object_store::RetryConfig {
                 max_retries: 0,
                 ..Default::default()

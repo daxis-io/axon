@@ -758,9 +758,21 @@ mod tests {
             .await
             .unwrap()
             .expect("the STOP write landed despite the lost acknowledgement");
-        let response = post().await.unwrap();
+        let (response, joined) = tokio::join!(post(), post());
+        let response = response.unwrap();
         assert_eq!(response.status(), 200);
         let receipt: serde_json::Value = response.json().await.unwrap();
+        let joined = joined.unwrap();
+        assert_eq!(joined.status(), 200);
+        assert_eq!(joined.json::<serde_json::Value>().await.unwrap(), receipt);
+        assert_eq!(
+            cleanup
+                .log()
+                .iter()
+                .filter(|entry| entry.op == axon_object_commit::Op::List)
+                .count(),
+            1
+        );
         assert_eq!(receipt["publication_fenced"], true);
         assert_eq!(
             receipt["fence"]["tombstoned"],

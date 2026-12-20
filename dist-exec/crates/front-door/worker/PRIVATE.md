@@ -255,7 +255,7 @@ separately authorized qualification.
 
 - **Work**. Up to 4,096 admitted HTTP requests and 256 MiB of charged HTTP/1
   request bytes across coordinator Leaf and S3 calls. This includes planning,
-  estimate, background STOP polling, reconciliation and writes. The debit covers
+  estimate, background STOP polling, and the query’s verification and publication writes. The debit covers
   the request body, target, all headers and a 1 KiB HTTP/1 serialization
   allowance. Nonempty S3 bodies must be fixed-length. Debits occur atomically
   before send and are kept on ambiguous outcomes. Private export disables Leaf
@@ -264,14 +264,17 @@ separately authorized qualification.
   independent S3 allowance of 128 requests and 8 MiB is shared across at most
   three STOP deliveries, with at most two manual deliveries. The alarm can
   reconcile an unconfirmed delivery before teardown and keeps a delivery slot
-  even if both manual slots were used. A durable lease serializes deliveries
-  across Durable Object restarts. The coordinator also serializes the fence,
-  re-reads any landed STOP, fences its running markers and caches only a
-  confirmed receipt. A failed read or ambiguous outcome keeps its debit.
+  even if both manual slots were used. The Durable Object waits for the
+  durable delivery lease to expire before redelivering an ambiguous STOP.
+  A timed-out delivery can still be live, so the coordinator serializes
+  operations even across overlapping HTTP deliveries. It keeps the fence
+  running if its caller disconnects, verifies the STOP and running markers,
+  and caches only a confirmed receipt. A failed read or ambiguous outcome keeps its debit.
   A fence acknowledgement governs future publication. Already dispatched Leaf
   work can continue until it observes STOP or reaches its own deadline.
-- **Coordinator responses and lifetime**. The 19 ordinary forwarded requests
-  and at most three STOP deliveries have a combined response body ceiling of 22 MiB. Readiness
+- **Coordinator responses and lifetime**. The coordinator caps each profile
+  app response body at 1 MiB before forwarding. The 19 ordinary requests and
+  at most three STOP deliveries have a combined response body ceiling of 22 MiB. Readiness
   returns a fixed short body, uses the existing 10-second setup deadline and
   250-ms probe spacing, with at most one probing sequence per forwarded
   admission round. The DO stops accepting work 60 seconds before the deadline

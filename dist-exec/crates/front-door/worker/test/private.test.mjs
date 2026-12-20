@@ -520,12 +520,60 @@ for (const failure of ["before delivery", "after the fence lands"]) {
   });
 }
 
+test("an expired delivery lease across a DO restart cannot replace the receipt from reconciliation", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let deliveries = 0;
+  let release;
+  let entered;
+  const held = new Promise(resolve => { release = resolve; });
+  const sending = new Promise(resolve => { entered = resolve; });
+  const { ctx, calls, drain } = boundedContext(async () => {
+    const delivery = ++deliveries;
+    entered();
+    // Both deliveries join the same outstanding coordinator fence.
+    await held;
+    return Response.json({
+      execution_id: "w2-test", publication_fenced: true,
+      fence: { failed: [], terminal: [delivery === 1 ? "stale" : "w2-test"] },
+    });
+  });
+  const env = boundedEnv();
+  const deadline = Number(env.PRIVATE_EXPORT_DEADLINE_MS);
+  const door = new CoordinatorContainer(ctx, env);
+  assert.equal((await door.fetch(boundedRequest())).status, 200);
+  now = deadline - 61_000;
+  const first = requestStop(door);
+  await sending;
+  const restarted = new CoordinatorContainer(ctx, env);
+  now = deadline - 60_000;
+  await restarted.alarm();
+  await drain();
+  assert.equal(deliveries, 1);
+  now = calls.at(-1)[1];
+  await restarted.alarm();
+  release();
+  await drain();
+  assert.equal((await first).status, 503);
+  const stop = (await requestReceipt(restarted)).stop;
+  assert.equal(deliveries, 2);
+  assert.equal(stop.confirmed, true);
+  assert.deepEqual(stop.receipt.fence.terminal, ["w2-test"]);
+});
+
 test("manual STOP cannot consume the alarm delivery and unverified replies still lead to destruction", async (t) => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   let deliveries = 0;
-  const { ctx, calls, drain } = boundedContext(() => {
-    deliveries++;
+  let release;
+  let started;
+  const held = new Promise(resolve => { release = resolve; });
+  const sending = new Promise(resolve => { started = resolve; });
+  const { ctx, calls, drain } = boundedContext(async () => {
+    if (++deliveries === 3) {
+      started();
+      await held;
+    }
     return Response.json({ execution_id: "other", publication_fenced: true, fence: { failed: [] } });
   });
   const env = boundedEnv();
@@ -537,13 +585,16 @@ test("manual STOP cannot consume the alarm delivery and unverified replies still
   assert.equal(deliveries, 2);
   now = Number(env.PRIVATE_EXPORT_DEADLINE_MS) - 60_000;
   await door.alarm();
-  await drain();
+  await sending;
   assert.equal(deliveries, 3);
   assert.equal((await requestReceipt(door)).stop.confirmed, false);
   now = Number(env.PRIVATE_EXPORT_DEADLINE_MS);
   await door.alarm();
   assert.equal((await requestReceipt(door)).inactivity.observed_inactive, true);
   assert.equal(calls.filter(([event]) => event === "destroy").length, 1);
+  release();
+  await drain();
+  assert.equal((await requestReceipt(door)).stop.confirmed, false);
 });
 
 test("scoped R2 relay passes signed inputs to one manual-redirect fetch and rejects alternate routing", async () => {
