@@ -174,6 +174,36 @@ fn owned_marker(root: &OutputRootV3, id: &str, owner: &str) -> RunningMarkerV1 {
 }
 
 #[tokio::test]
+async fn running_marker_storage_matches_the_shared_workerd_golden() {
+    let mut golden = include_str!("support/running-marker-v1.txt").lines();
+    let bucket = "r2://axon-dist-bench-exchange/";
+    let marker_key = golden.next().unwrap().strip_prefix(bucket).unwrap();
+    let slot_key = golden.next().unwrap().strip_prefix(bucket).unwrap();
+    let body = golden.next().unwrap();
+    let root = OutputRootV3::parse("r2://axon-dist-bench-exchange/bench/").unwrap();
+    let id = "c".repeat(64);
+    let owner = format!("r{}", "a".repeat(32));
+    let marker = RunningMarkerV1 {
+        at_ms: 123,
+        ..owned_marker(&root, &id, &owner)
+    };
+    let store = store();
+    mark_running(&store, &root, &marker).await.unwrap();
+    let stored_marker = store.get(marker_key, 4096).await.unwrap().unwrap();
+    assert_eq!(stored_marker.bytes.as_ref(), body.as_bytes());
+    let slot = store.get(slot_key, 4096).await.unwrap().unwrap();
+    assert_eq!(slot.bytes.as_ref(), owner.as_bytes());
+
+    assert!(unmark_running(&store, &root, &id, &owner).await.unwrap());
+    assert!(store.get(marker_key, 4096).await.unwrap().is_none());
+    let released = store.get(slot_key, 4096).await.unwrap().unwrap();
+    assert_eq!(
+        released.bytes.as_ref(),
+        format!("released:{owner}").as_bytes()
+    );
+}
+
+#[tokio::test]
 async fn the_stop_fence_cancels_every_marked_running_execution_by_cas() {
     let store = store();
     let clock = axon_object_commit::clock::SystemClock;
