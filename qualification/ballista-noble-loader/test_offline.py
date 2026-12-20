@@ -109,6 +109,8 @@ class Offline(unittest.TestCase):
     def test_pinned_recipe_no_credentials_in_runtime(self):
         workflow = (HERE.parent.parent / ".github/workflows/ballista-noble-loader.yml").read_text()
         self.assertIn("types: [labeled]", workflow)
+        self.assertIn(f"github.event.pull_request.base.sha == '{pins.BASE}'", workflow)
+        self.assertIn(f"github.event.pull_request.head.ref == '{pins.BRANCH}'", workflow)
         self.assertIn("github.run_attempt == '1'", workflow)
         self.assertEqual(workflow.count("PREP_ACTIONS_TOKEN"), 1)
         self.assertNotRegex(workflow, r"workflow_dispatch|pull_request_target|id-token|contents: write|actions: write")

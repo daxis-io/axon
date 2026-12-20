@@ -15,9 +15,9 @@ jobs:
   noble-loader:
     if: >-
       github.repository == 'daxis-io/axon' && github.run_attempt == '1' && github.event.pull_request.draft &&
-      github.event.pull_request.base.sha == '38e2c227341f0b3462d10b9c4bc58a850595b420' &&
+      github.event.pull_request.base.sha == '804f9ebab8ceafe6f5b94897825ee62b167ff881' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'qualification/ballista-noble-loader' &&
+      github.event.pull_request.head.ref == 'qualification/ballista-noble-loader-once' &&
       github.event.label.name == format('nls-{0}', github.event.pull_request.head.sha)
     permissions:
       contents: read
