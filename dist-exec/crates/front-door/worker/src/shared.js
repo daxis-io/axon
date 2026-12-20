@@ -491,10 +491,10 @@ export function makeFrontDoor(mode) {
           const stopped = await stopRefusal(env);
           if (stopped) return stopped;
         }
-        let headers = request.headers;
+        let requestHeaders = request.headers;
         if (bounded) {
-          headers = new Headers(headers);
-          headers.set(PRIVATE_EXPORT_ARRIVED_HEADER, String(Date.now()));
+          requestHeaders = new Headers(requestHeaders);
+          requestHeaders.set(PRIVATE_EXPORT_ARRIVED_HEADER, String(Date.now()));
         }
         // The limit is in UTF-8 bytes and enforced while the body streams.
         const body = await readLimited(request, MAX_QUERY_BYTES);
@@ -512,7 +512,7 @@ export function makeFrontDoor(mode) {
         }
         if (estimating) {
           const response = await coordinator(env).fetch(new Request("https://coordinator/v1/estimates", {
-            method: "POST", headers, body,
+            method: "POST", headers: requestHeaders, body,
           }));
           if (root == null || !response.ok) return response;
           const headers = new Headers(response.headers);
@@ -523,7 +523,7 @@ export function makeFrontDoor(mode) {
         if (!validExecutionId(id)) return refuse(400, "invalid_execution_id");
         if (bounded) {
           return coordinator(env).fetch(new Request("https://coordinator/v1/queries", {
-            method: "POST", headers, body,
+            method: "POST", headers: requestHeaders, body,
           }));
         }
         const execution = env.EXECUTION.get(env.EXECUTION.idFromName(id));
