@@ -267,6 +267,23 @@ entrypoint check are unchanged. A caller opts in per run with
 - Lifecycle: the whole startup has one deadline. TERM is handled at every stage. A child exit fails
   the supervisor. Only owned children are signalled, first with TERM and then with KILL after a
   bound, and both are reaped. Readiness does not query the store.
+- Artifacts and trust contract (what is provable on Linux). The supervisor deletes no pathname, ever.
+  A launch needs a fresh, empty control directory: any entry already there is refused, and the
+  launch touches nothing in it. The socket and the profile are created with `bind` and `create_new`,
+  which never replace an entry. The profile's descriptor is held for the launch's whole life, and at
+  stop its bytes are zeroed through that descriptor, so the step looks up no name: whatever the name
+  refers to by then, nothing else is written, and this launch's bytes are overwritten. The profile
+  name and the socket name are left as found; a stopped socket accepts no connection. This is exact
+  for the descriptor the launch holds. It is not a claim about pathnames, which are not checked or
+  changed, and it is not protection from a process with root in the guest, which can read the
+  profile while the launch runs. The trust boundary is the private guest: the 0700 directory, owned
+  by the receiver's uid, and the container's own storage, which is disposed of with the launch.
+- Helper reply contract: exit 0 only for the exact success for the request's kind (`delivered`, two
+  fields; `ready`, six fields with a loopback receiver address, a v4 launch id, the profile digest
+  and a v4 boot id); the reply must be one canonical compact JSON line. Exit 1 is a well-formed
+  refusal with a stable code and bounded fields. Exit 3 is a transport or wire failure
+  (`HELPER_UNAVAILABLE`, `HELPER_TIMEOUT`, `HELPER_IO`, `HELPER_NO_REPLY`) or a reply that is not
+  that shape (`HELPER_REPLY`); its content is never printed.
 
 Proof in this PR is image and runtime only:
 

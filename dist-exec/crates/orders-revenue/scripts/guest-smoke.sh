@@ -60,6 +60,7 @@ launch=$(tr -d '\n' < "$fixture/launch.txt")
 # profile's own deadline must be bounded and still open: the receiver refuses an expired profile at
 # readiness (504), and this admission was made just before the smoke, so it must have time left.
 [[ "$(sha256sum "$fixture/profile.json" | cut -d' ' -f1)" == "$sha" ]] || fail "the admitted profile bytes differ from the pinned digest"
+profile_bytes=$(wc -c < "$fixture/profile.json")
 deadline_ms=$(jq -r '.deadline_at_ms' "$fixture/profile.json")
 remaining_s=$(( (deadline_ms - $(date +%s) * 1000) / 1000 ))
 (( remaining_s >= 240 && remaining_s <= 600 )) || fail "admitted profile has ${remaining_s}s left; expected 240..600 (bounded expiry)"
@@ -244,11 +245,13 @@ grep -Eq 'children stopped: forwarder signal: 15.*; receiver signal: 15' "$evide
   || fail "shutdown log lacks both children's TERM status"
 observe shutdown
 [[ "$(sudo sha256sum "$stop_file" | cut -d' ' -f1)" == "$stop_before" ]] || fail "the STOP record changed during the run"
-sudo test ! -e "$ctl/profile.json" || fail "the profile was not removed on shutdown"
-sudo test ! -e "$ctl/control.sock" || fail "the control socket was not removed on shutdown"
+# Nothing is deleted at stop. The profile name is left as found, at its original length, and this
+# launch's bytes were zeroed through the descriptor the supervisor held. The socket name is inert.
+[[ "$(sudo stat -c %s "$ctl/profile.json")" == "$profile_bytes" ]] || fail "the profile length changed on shutdown"
+[[ -z "$(sudo tr -d '\000' < "$ctl/profile.json")" ]] || fail "the profile bytes were not zeroed on shutdown"
 # The bearer and the profile bytes never reach the logs.
 if grep -Fq "$(cat "$fixture/bearer.txt")" "$evidence/container-logs.txt" || grep -Fq '"bearer_sha256"' "$evidence/container-logs.txt"; then
   fail "container logs contain a bearer or profile key"
 fi
-log "shutdown: exit 0, not OOM-killed, children TERM'd and reaped, profile and socket removed, STOP record unchanged"
+log "shutdown: exit 0, not OOM-killed, children TERM'd and reaped, profile zeroed in place (no name removed), STOP record unchanged"
 log "PASS: guest smoke on $image (no query submitted, no outbound traffic, not published)"

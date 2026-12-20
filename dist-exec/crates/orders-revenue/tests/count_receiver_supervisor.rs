@@ -340,9 +340,28 @@ async fn exact_delivery_reaches_ready_and_stops_cleanly() -> TestResult {
     assert!(status.success(), "clean TERM must exit 0: {status}");
     assert_closed(sup.forwarder);
     assert_closed(receiver);
-    assert!(!sup.ctl.join("profile.json").exists());
-    assert!(!sup.ctl.join("control.sock").exists());
+    assert_scrubbed(&sup.ctl, fx.profile.len());
+    assert_no_listener(&sup.ctl);
     Ok(())
+}
+
+/// After a stop the launch has zeroed its own profile bytes and left the name as found. Nothing is
+/// deleted: the entry is still there, at the same length, with no byte of the launch left in it.
+fn assert_scrubbed(ctl: &Path, original_len: usize) {
+    let bytes = std::fs::read(ctl.join("profile.json")).expect("the profile name is left as found");
+    assert_eq!(bytes.len(), original_len, "the profile length is unchanged");
+    assert!(
+        bytes.iter().all(|byte| *byte == 0),
+        "the profile bytes were not zeroed"
+    );
+}
+
+/// After a stop the socket name is inert: nothing listens on it.
+fn assert_no_listener(ctl: &Path) {
+    assert!(
+        std::os::unix::net::UnixStream::connect(ctl.join("control.sock")).is_err(),
+        "the control socket still accepts connections after the stop"
+    );
 }
 
 #[tokio::test]
@@ -677,24 +696,26 @@ async fn a_forwarder_that_dies_during_a_probe_never_reports_ready() -> TestResul
     Ok(())
 }
 
-/// Plants a profile entry this launch did not create, in a control directory the supervisor will
-/// accept (mode 0700, owned by us).
-fn plant_profile(fx: &Fixture) -> PathBuf {
+/// Plants an entry this launch did not create, in a control directory the supervisor would otherwise
+/// accept (mode 0700, owned by us). Returns the entry's path.
+fn plant_entry(fx: &Fixture, name: &str) -> PathBuf {
     use std::os::unix::fs::DirBuilderExt as _;
     let ctl = fx.root.path().join("ctl");
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&ctl)
         .expect("the control directory");
-    let path = ctl.join("profile.json");
-    std::fs::write(&path, b"PRE").expect("the pre-existing profile");
+    let path = ctl.join(name);
+    std::fs::write(&path, b"PRE").expect("the pre-existing entry");
     path
 }
 
+/// A control directory that is not fresh is refused before any child starts, and the entry in it is
+/// left exactly as it was: a launch never deletes or replaces what it did not create.
 #[tokio::test]
-async fn a_preexisting_profile_survives_refused_deliveries_and_a_clean_stop() -> TestResult {
+async fn a_non_fresh_control_directory_is_refused_before_any_child_starts() -> TestResult {
     let fx = fixture()?;
-    let path = plant_profile(&fx);
+    let path = plant_entry(&fx, "profile.json");
     let mut sup = spawn_supervisor(
         &fx,
         free_port(),
@@ -702,20 +723,7 @@ async fn a_preexisting_profile_survives_refused_deliveries_and_a_clean_stop() ->
         &fx.launch,
         Duration::from_secs(30),
     );
-    wait_for_socket(&sup.ctl).await;
-    let mut changed = fx.profile.clone();
-    changed[1] ^= 0x01;
-    assert_eq!(
-        deliver(&sup.ctl, "profile", &changed).await.code(),
-        Some("PROFILE_DIGEST_MISMATCH")
-    );
-    // The exact bytes are refused too, because the entry exists and is not ours to replace.
-    assert_eq!(
-        deliver(&sup.ctl, "profile", &fx.profile).await.code(),
-        Some("PROFILE_WRITE_FAILED")
-    );
-    terminate(&sup.child);
-    assert!(wait_exit(&mut sup.child).await.success());
+    assert!(!wait_exit(&mut sup.child).await.success());
     assert_eq!(
         std::fs::read(&path)?,
         b"PRE",
@@ -724,10 +732,11 @@ async fn a_preexisting_profile_survives_refused_deliveries_and_a_clean_stop() ->
     Ok(())
 }
 
+/// A stale socket name is refused the same way: bind never replaces an existing entry.
 #[tokio::test]
-async fn a_preexisting_profile_survives_an_early_term() -> TestResult {
+async fn a_stale_socket_name_is_refused_and_left_as_it_was() -> TestResult {
     let fx = fixture()?;
-    let path = plant_profile(&fx);
+    let path = plant_entry(&fx, "control.sock");
     let mut sup = spawn_supervisor(
         &fx,
         free_port(),
@@ -735,44 +744,12 @@ async fn a_preexisting_profile_survives_an_early_term() -> TestResult {
         &fx.launch,
         Duration::from_secs(30),
     );
-    wait_for_socket(&sup.ctl).await;
-    terminate(&sup.child);
-    assert!(wait_exit(&mut sup.child).await.success());
-    assert_eq!(std::fs::read(&path)?, b"PRE");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_preexisting_profile_survives_a_startup_deadline() -> TestResult {
-    let fx = fixture()?;
-    let path = plant_profile(&fx);
-    let mut sup = spawn_supervisor(
-        &fx,
-        free_port(),
-        &fx.sha,
-        &fx.launch,
-        Duration::from_millis(1500),
-    );
     assert!(!wait_exit(&mut sup.child).await.success());
-    assert_eq!(std::fs::read(&path)?, b"PRE");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_preexisting_profile_survives_a_forwarder_bind_failure() -> TestResult {
-    let fx = fixture()?;
-    let path = plant_profile(&fx);
-    let held = TcpListener::bind("127.0.0.1:0")?;
-    let mut sup = spawn_supervisor(
-        &fx,
-        held.local_addr()?,
-        &fx.sha,
-        &fx.launch,
-        Duration::from_secs(30),
+    assert_eq!(
+        std::fs::read(&path)?,
+        b"PRE",
+        "the stale socket name was touched"
     );
-    assert!(!wait_exit(&mut sup.child).await.success());
-    assert_eq!(std::fs::read(&path)?, b"PRE");
-    drop(held);
     Ok(())
 }
 
@@ -817,53 +794,154 @@ async fn an_owned_profile_replaced_by_another_entry_is_left_alone() -> TestResul
     Ok(())
 }
 
-/// Serves one helper connection the way a supervisor's wire would: reads the request to the client's
-/// half-close and answers with `reply`, or with nothing.
-fn fake_supervisor(ctl: &Path, reply: Option<&'static [u8]>) -> std::thread::JoinHandle<()> {
+/// What the fake supervisor does after it has read the helper's request to the client's half-close.
+enum Answer {
+    /// Writes these exact bytes and closes.
+    Write(&'static [u8]),
+    /// Closes without writing anything.
+    Close,
+    /// Holds the connection silently for this long, so the helper's own bound is what ends it.
+    Hold(Duration),
+}
+
+/// Runs the helper with `kind` and a body that is valid for that kind, against a fake supervisor
+/// that answers as `answer` says. `reply_timeout` shortens the helper's own read and write bound.
+async fn run_helper(kind: &str, answer: Answer, reply_timeout: Option<Duration>) -> Reply {
     use std::io::{Read as _, Write as _};
-    let listener = std::os::unix::net::UnixListener::bind(ctl.join("control.sock"))
+    let dir = private_dir().expect("a private directory");
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("control.sock"))
         .expect("bind the fake control socket");
-    std::thread::spawn(move || {
+    let server = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut request = Vec::new();
             let _ = stream.read_to_end(&mut request);
-            if let Some(reply) = reply {
-                let _ = stream.write_all(reply);
+            match answer {
+                Answer::Write(bytes) => {
+                    let _ = stream.write_all(bytes);
+                }
+                Answer::Close => {}
+                Answer::Hold(hold) => std::thread::sleep(hold),
             }
         }
-    })
+    });
+    // A body that is valid for the kind: a 64-digit bearer for readiness, any bytes for a profile.
+    let body: Vec<u8> = if kind == "readiness" {
+        "d".repeat(64).into_bytes()
+    } else {
+        b"{}".to_vec()
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_axon-count-receiver-exec"));
+    command
+        .arg(kind)
+        .env_clear()
+        .env("AXON_COUNT_RECEIVER_TEST_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(bound) = reply_timeout {
+        command.env(
+            "AXON_COUNT_RECEIVER_TEST_REPLY_TIMEOUT_MS",
+            bound.as_millis().to_string(),
+        );
+    }
+    let mut child = command.spawn().expect("spawn the exec helper");
+    let mut stdin = child.stdin.take().expect("helper stdin");
+    let _ = stdin.write_all(&body).await;
+    drop(stdin);
+    let output = child.wait_with_output().await.expect("helper output");
+    server.join().expect("the fake supervisor");
+    Reply {
+        success: output.status.success(),
+        exit: output.status.code(),
+        json: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
 }
 
-async fn exchange(reply: Option<&'static [u8]>) -> Reply {
-    let dir = private_dir().expect("a private directory");
-    let handle = fake_supervisor(dir.path(), reply);
-    let out = deliver(dir.path(), "profile", b"{}").await;
-    handle.join().expect("the fake supervisor");
-    out
-}
-
-/// The helper's exit classes: a well-formed success passes through; a well-formed refusal exits 1
-/// with its code; a malformed or missing reply is a wire failure (3) whose content is never printed;
-/// and no socket at all is a wire failure too, not a refusal.
+/// The helper's replies, classified by exact shape and framing. Only the canonical one-line success
+/// for the request's kind is a success; a well-formed refusal exits 1 with its stable code; every
+/// wire failure is distinct and exits 3 with a structured line that never echoes the reply.
 #[tokio::test]
-async fn the_helper_separates_a_refusal_from_a_wire_failure() -> TestResult {
-    let delivered = exchange(Some(&b"{\"ok\":true,\"state\":\"delivered\"}\n"[..])).await;
+async fn the_helper_classifies_each_reply_and_each_wire_failure() -> TestResult {
+    const READY: &[u8] = b"{\"boot_id\":\"e02af116-ed3b-4501-9318-23f22ad90134\",\"launch_id\":\"1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed\",\"ok\":true,\"profile_sha256\":\"f845d054189e3c550296a8e793108c22bb23ec94734564d5c08c2a12b661d571\",\"receiver\":\"127.0.0.1:41291\",\"state\":\"ready\"}\n";
+
+    // Success: the delivery and the readiness shapes, each exact for its kind.
+    let delivered = run_helper(
+        "profile",
+        Answer::Write(b"{\"ok\":true,\"state\":\"delivered\"}\n"),
+        None,
+    )
+    .await;
     assert_eq!(delivered.exit, Some(0), "{}", delivered.stderr);
     assert_eq!(delivered.json["state"].as_str(), Some("delivered"));
+    let ready = run_helper("readiness", Answer::Write(READY), None).await;
+    assert_eq!(ready.exit, Some(0), "{}", ready.stderr);
+    assert_eq!(ready.json["state"].as_str(), Some("ready"));
 
-    let refused = exchange(Some(&b"{\"ok\":false,\"error\":\"NOT_STARTED\"}\n"[..])).await;
+    // A success for the other kind is malformed for this request.
+    let wrong_kind = run_helper("profile", Answer::Write(READY), None).await;
+    assert_eq!(wrong_kind.exit, Some(3), "{}", wrong_kind.stderr);
+    assert_eq!(wrong_kind.code(), Some("HELPER_REPLY"));
+
+    // Framing: pretty-printed and repeated lines are not one canonical line.
+    let pretty = run_helper(
+        "readiness",
+        Answer::Write(b"{\n  \"ok\": true,\n  \"state\": \"ready\"\n}\n"),
+        None,
+    )
+    .await;
+    assert_eq!(pretty.code(), Some("HELPER_REPLY"), "{}", pretty.stderr);
+    let repeated = run_helper(
+        "profile",
+        Answer::Write(
+            b"{\"ok\":true,\"state\":\"delivered\"}\n{\"ok\":true,\"state\":\"delivered\"}\n",
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(repeated.exit, Some(3));
+    assert_eq!(repeated.code(), Some("HELPER_REPLY"));
+
+    // A truncated reply (no newline) is malformed, not a success.
+    let truncated = run_helper(
+        "profile",
+        Answer::Write(b"{\"ok\":true,\"state\":\"delivered\"}"),
+        None,
+    )
+    .await;
+    assert_eq!(truncated.code(), Some("HELPER_REPLY"));
+
+    // Well-formed refusals keep their stable code and their structured fields.
+    let refused = run_helper(
+        "readiness",
+        Answer::Write(b"{\"cause\":\"receiver_expired\",\"detail\":\"status 504\",\"error\":\"READINESS_DEADLINE\",\"ok\":false}\n"),
+        None,
+    )
+    .await;
     assert_eq!(refused.exit, Some(1), "{}", refused.stderr);
-    assert_eq!(refused.code(), Some("NOT_STARTED"));
+    assert_eq!(refused.code(), Some("READINESS_DEADLINE"));
+    assert_eq!(refused.json["cause"].as_str(), Some("receiver_expired"));
 
-    let garbage = exchange(Some(&b"garbage <script>\n"[..])).await;
+    // Malformed content is never echoed, not even inside a helper refusal.
+    let garbage = run_helper("profile", Answer::Write(b"garbage <script>\n"), None).await;
     assert_eq!(garbage.exit, Some(3), "{}", garbage.stderr);
-    assert_eq!(garbage.code(), Some("HELPER_WIRE"));
+    assert_eq!(garbage.code(), Some("HELPER_REPLY"));
     assert!(!garbage.json.to_string().contains("<script>"));
     assert!(!garbage.stderr.contains("<script>"));
 
-    let silent = exchange(None).await;
+    // Transport failures are distinct from one another and from any refusal.
+    let closed = run_helper("profile", Answer::Close, None).await;
+    assert_eq!(closed.exit, Some(3), "{}", closed.stderr);
+    assert_eq!(closed.code(), Some("HELPER_NO_REPLY"));
+    let silent = run_helper(
+        "profile",
+        Answer::Hold(Duration::from_secs(3)),
+        Some(Duration::from_millis(300)),
+    )
+    .await;
     assert_eq!(silent.exit, Some(3), "{}", silent.stderr);
-    assert_eq!(silent.code(), Some("HELPER_WIRE"));
+    assert_eq!(silent.code(), Some("HELPER_TIMEOUT"));
 
     let absent = private_dir()?;
     let unavailable = deliver(absent.path(), "profile", b"{}").await;

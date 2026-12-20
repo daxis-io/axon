@@ -78,43 +78,22 @@ struct Pins {
     forwarder: SocketAddr,
 }
 
-/// The identity of a filesystem entry: removal is only ever of the same device and inode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Owned {
-    dev: u64,
-    ino: u64,
+/// The profile this launch created, held by its own descriptor for the whole launch. The bytes are
+/// zeroed through this descriptor at stop, so the step never looks up a pathname: whatever the name
+/// refers to by then, this launch's bytes are overwritten, and nothing else is written.
+#[derive(Debug)]
+struct OwnedProfile {
+    file: fs::File,
+    len: u64,
 }
 
-fn identity(meta: &fs::Metadata) -> Owned {
-    Owned {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    }
-}
-
-/// Removes `path` only if it is still the entry identified by `owned`. A missing entry, or one that
-/// was replaced by another file or link, is not this launch's and is left alone. Returns whether
-/// this call removed it.
-fn remove_if_owned(path: &Path, owned: Owned) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if identity(&meta) == owned => {
-            fs::remove_file(path)?;
-            Ok(true)
-        }
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// The children this process spawned, and the profile entry this launch created.
+/// The children this process spawned, and the profile this launch created.
 #[derive(Default)]
 struct Children {
     forwarder: Option<Child>,
     receiver: Option<Child>,
     receiver_stdout: Option<BufReader<ChildStdout>>,
-    /// Recorded the moment the profile entry exists, before its first byte is written.
-    profile: Option<(PathBuf, Owned)>,
+    profile: Option<OwnedProfile>,
 }
 
 /// One request from a control connection. The main loop owns all state and writes the reply.
@@ -200,16 +179,7 @@ async fn run() -> Outcome<()> {
     prepare_dir(&dir)?;
     let socket = dir.join(SOCKET_NAME);
     let mut children = Children::default();
-    let mut socket_owned = None;
-    let outcome = serve(
-        &pins,
-        &dir,
-        &socket,
-        until,
-        &mut children,
-        &mut socket_owned,
-    )
-    .await;
+    let outcome = serve(&pins, &dir, &socket, until, &mut children).await;
 
     // Every owned child is stopped and reaped, even after a failure; the report aggregates them.
     let stopped = stop_children(&mut children).await;
@@ -221,14 +191,11 @@ async fn run() -> Outcome<()> {
         Ok(report) => eprintln!("count receiver supervisor: children stopped: {report}"),
         Err(report) => failures.push(format!("owned children not all reaped: {report}")),
     }
-    if let Some((path, owned)) = children.profile.take() {
-        if let Err(error) = remove_if_owned(&path, owned) {
-            failures.push(format!("profile cleanup failed: {error}"));
-        }
-    }
-    if let Some(owned) = socket_owned {
-        if let Err(error) = remove_if_owned(&socket, owned) {
-            failures.push(format!("socket cleanup failed: {error}"));
+    // Only after the receiver is reaped: zero this launch's profile bytes through its own descriptor.
+    // No pathname is looked up or removed here, by design; the name and the socket are left as found.
+    if let Some(mut profile) = children.profile.take() {
+        if let Err(error) = scrub_profile(&mut profile) {
+            failures.push(format!("profile bytes were not zeroed: {error}"));
         }
     }
     if failures.is_empty() {
@@ -246,11 +213,10 @@ async fn serve(
     socket: &Path,
     until: Instant,
     children: &mut Children,
-    socket_owned: &mut Option<Owned>,
 ) -> Outcome<()> {
+    // `bind` never replaces an existing entry; the socket is inert once the listener is closed. It is
+    // reachable only through the 0700 control directory, so no pathname mode change is made here.
     let listener = UnixListener::bind(socket)?;
-    *socket_owned = Some(identity(&fs::symlink_metadata(socket)?));
-    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
     let (requests_tx, mut requests) = mpsc::channel(ACCEPT_QUEUE);
     let accept = tokio::spawn(accept_loop(listener, requests_tx));
     let mut terminate = signal(SignalKind::terminate())?;
@@ -303,6 +269,14 @@ fn prepare_dir(dir: &Path) -> Outcome<()> {
         Ok(meta) => {
             if !meta.is_dir() || meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
                 return Err("control directory must be an owned directory with mode 0700".into());
+            }
+            // A launch needs fresh storage. An entry already here is a pre-existing artifact: the
+            // launch refuses and touches nothing, so nothing is ever deleted or replaced.
+            if fs::read_dir(dir)?.next().is_some() {
+                return Err(
+                    "control directory is not fresh: a launch needs an empty control directory; nothing in it was touched"
+                        .into(),
+                );
             }
             Ok(())
         }
@@ -585,48 +559,42 @@ fn accept_profile(
     Ok(profile)
 }
 
-/// Creates the profile entry with create_new, so an existing entry (including one this launch did
-/// not create) is never replaced. The entry is recorded as this launch's before anything else, so a
-/// later failure or partial write still lets this launch remove exactly what it created.
-fn create_profile_entry(dir: &Path, owned: &mut Option<(PathBuf, Owned)>) -> io::Result<fs::File> {
-    let path = dir.join(PROFILE_NAME);
+/// Creates the profile with create_new, so an existing entry is never replaced, at mode 0600. The
+/// descriptor is what this launch keeps, for its whole life; the bytes are written through it.
+fn create_profile(dir: &Path, len: u64) -> io::Result<OwnedProfile> {
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)?;
-    match file.metadata() {
-        Ok(meta) => {
-            *owned = Some((path, identity(&meta)));
-            Ok(file)
-        }
-        Err(error) => {
-            // We just created this entry, so it is ours to remove.
-            let _ = fs::remove_file(&path);
-            Err(error)
-        }
-    }
-}
-
-fn write_profile(dir: &Path, body: &[u8], owned: &mut Option<(PathBuf, Owned)>) -> io::Result<()> {
-    use std::io::Write as _;
-    let mut file = create_profile_entry(dir, owned)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    let Some((path, ours)) = owned.as_ref() else {
-        return Err(io::Error::other("the profile entry was not recorded"));
-    };
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file()
-        || identity(&meta) != *ours
-        || meta.mode() & 0o777 != 0o600
-        || meta.uid() != effective_uid()
-    {
+        .open(dir.join(PROFILE_NAME))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.uid() != effective_uid() {
         return Err(io::Error::other(
-            "the profile entry is not our private regular file",
+            "the profile is not our private regular file",
         ));
     }
-    Ok(())
+    Ok(OwnedProfile { file, len })
+}
+
+/// Records the profile before its first byte is written, so a failed or partial write is still
+/// zeroed at stop.
+fn write_profile(dir: &Path, body: &[u8], slot: &mut Option<OwnedProfile>) -> io::Result<()> {
+    use std::io::Write as _;
+    let profile = slot.insert(create_profile(dir, body.len() as u64)?);
+    profile.file.write_all(body)?;
+    profile.file.sync_all()
+}
+
+/// Overwrites this launch's profile bytes with zeros through the descriptor it holds, then sets the
+/// length to the one it wrote. No pathname is involved, so the name may refer to anything by now and
+/// nothing else is written.
+fn scrub_profile(profile: &mut OwnedProfile) -> io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let zeros = vec![0u8; usize::try_from(profile.len).map_err(io::Error::other)?];
+    profile.file.seek(SeekFrom::Start(0))?;
+    profile.file.write_all(&zeros)?;
+    profile.file.set_len(profile.len)?;
+    profile.file.sync_all()
 }
 
 /// The receiver prints its bound loopback address as its first line; it is the authoritative
@@ -1110,56 +1078,76 @@ mod tests {
         ));
     }
 
-    /// A profile entry this launch created is removed; a replacement is not; and an existing entry
-    /// that this launch did not create is never touched by the create.
+    /// The bytes are zeroed through the launch's own descriptor. A hard link to the same inode shows
+    /// that the scrub reached it, and the scrub uses no name at all.
     #[test]
-    fn profile_removal_is_limited_to_the_entry_this_launch_created() {
+    fn scrub_zeroes_this_launchs_bytes_through_its_descriptor() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(PROFILE_NAME);
-
-        let mut owned = None;
-        write_profile(dir.path(), b"{\"a\":1}", &mut owned).expect("first write");
-        let (_, ours) = owned.clone().expect("recorded");
-        fs::write(dir.path().join("other"), b"other").expect("other");
-        fs::rename(dir.path().join("other"), &path).expect("replace the entry");
-        assert!(!remove_if_owned(&path, ours).expect("check"));
-        assert_eq!(fs::read(&path).expect("kept"), b"other");
-
-        fs::remove_file(&path).expect("clear");
-        let mut owned = None;
-        write_profile(dir.path(), b"{\"a\":1}", &mut owned).expect("second write");
-        let (_, ours) = owned.expect("recorded");
-        assert!(remove_if_owned(&path, ours).expect("remove"));
-        assert!(!path.exists());
+        let keep = dir.path().join("keep");
+        let mut slot = None;
+        write_profile(dir.path(), b"{\"secret\":1}", &mut slot).expect("write");
+        fs::hard_link(&path, &keep).expect("a second name for the same inode");
+        scrub_profile(slot.as_mut().expect("held")).expect("scrub");
+        assert_eq!(fs::read(&path).expect("name"), vec![0u8; 12]);
+        assert_eq!(fs::read(&keep).expect("link"), vec![0u8; 12]);
     }
 
+    /// A replaced name is never written: the scrub reaches this launch's inode, which the launch still
+    /// holds, and the entry that now bears the name keeps its own bytes.
     #[test]
-    fn an_existing_profile_is_neither_replaced_nor_recorded_as_ours() {
+    fn a_replaced_name_is_left_alone_and_this_launchs_inode_is_still_zeroed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROFILE_NAME);
+        let keep = dir.path().join("keep");
+        let mut slot = None;
+        write_profile(dir.path(), b"{\"secret\":1}", &mut slot).expect("write");
+        fs::hard_link(&path, &keep).expect("link");
+        fs::write(dir.path().join("other"), b"OTHER").expect("other");
+        fs::rename(dir.path().join("other"), &path).expect("replace the name");
+        scrub_profile(slot.as_mut().expect("held")).expect("scrub");
+        assert_eq!(fs::read(&path).expect("replacement"), b"OTHER");
+        assert_eq!(fs::read(&keep).expect("our inode"), vec![0u8; 12]);
+    }
+
+    /// A pre-existing profile is refused by the create and is never held as this launch's.
+    #[test]
+    fn an_existing_profile_is_refused_and_never_held() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(PROFILE_NAME);
         fs::write(&path, b"PRE").expect("pre-existing");
-        let mut owned = None;
-        assert!(write_profile(dir.path(), b"{}", &mut owned).is_err());
-        assert!(
-            owned.is_none(),
-            "a refused create must not record ownership"
-        );
+        let mut slot = None;
+        assert!(write_profile(dir.path(), b"{}", &mut slot).is_err());
+        assert!(slot.is_none(), "a refused create must not be held as ours");
         assert_eq!(fs::read(&path).expect("kept"), b"PRE");
     }
 
-    /// A partial write is still this launch's: the entry was recorded before the first byte, so the
-    /// cleanup removes it.
+    /// A partial write is still held and zeroed: the descriptor is held before the first byte, so the
+    /// scrub covers whatever reached the disk.
     #[test]
-    fn a_partial_write_is_removed_because_it_was_recorded_first() {
+    fn a_partial_write_is_held_and_zeroed() {
         use std::io::Write as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(PROFILE_NAME);
-        let mut owned = None;
-        let mut file = create_profile_entry(dir.path(), &mut owned).expect("create");
-        file.write_all(b"{\"half").expect("partial write");
-        drop(file);
-        let (_, ours) = owned.expect("recorded before the write");
-        assert!(remove_if_owned(&path, ours).expect("cleanup"));
-        assert!(!path.exists());
+        let mut profile = create_profile(dir.path(), 12).expect("create");
+        profile.file.write_all(b"{\"half").expect("partial write");
+        scrub_profile(&mut profile).expect("scrub");
+        assert_eq!(fs::read(&path).expect("read"), vec![0u8; 12]);
+    }
+
+    /// The control directory must be fresh: an entry already there is refused, and it is untouched.
+    #[test]
+    fn a_non_fresh_control_directory_is_refused_and_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stale = dir.path().join(PROFILE_NAME);
+        fs::write(&stale, b"PRE").expect("stale entry");
+        assert!(prepare_dir(dir.path()).is_err());
+        assert_eq!(fs::read(&stale).expect("kept"), b"PRE");
+    }
+
+    #[test]
+    fn a_fresh_control_directory_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(prepare_dir(dir.path()).is_ok());
     }
 }

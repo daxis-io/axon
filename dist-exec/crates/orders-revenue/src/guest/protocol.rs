@@ -102,6 +102,22 @@ pub fn bounded_detail(text: &str) -> String {
         .collect()
 }
 
+/// The exec helper's bound on each control read and write. Test builds may shorten it so a silent
+/// supervisor is a fast, deterministic timeout; production uses the default.
+#[cfg(feature = "gate-suite")]
+pub fn reply_timeout() -> Duration {
+    std::env::var("AXON_COUNT_RECEIVER_TEST_REPLY_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(30))
+}
+
+#[cfg(not(feature = "gate-suite"))]
+pub fn reply_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
 /// The readiness probe's test-only delay: each probe waits this long before it sends, so a test
 /// can force a late answer. Production builds have no delay.
 #[cfg(feature = "gate-suite")]
