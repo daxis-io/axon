@@ -16,12 +16,26 @@ Only a fresh settled create yields the Store's `created` reply. The receiver the
 ambiguous attempts exit through the same isolated branch. The branch does not construct the direct
 S3 backend.
 
-The workflow uploads the exact checkout and parent, build invocation and selected Cargo artifact,
-executable and lockfile hashes, test output, and the joined receipt. The latter includes the
-fixture and Worker module hashes, runtime versions, per-case HTTP replies, Store call counts,
-durable state, R2 provenance, external traffic and listener shutdown. The test covers 33,315 and
-33,316 bytes, same-execution replay, a real conditional collision, R2 STOP preflight, SQLite STOP
-refusal and an unusable Store acknowledgement after a real PUT.
+An elapsed deadline during binding or STOP preflight returns `deadline_exceeded`. Once the
+receiver starts the create call, an elapsed deadline, lost response, or unusable response returns
+`outcome_unknown`. A well-formed Store refusal carries a definitive no-write outcome. The receiver
+sends each Store request once per invocation. Explicitly submitting the same execution again can
+reach the Store. The authority tracks an identical receipt, or refuses a different receipt for
+the same action and generation. Neither case dispatches another conditional PUT.
+
+The hosted workflow builds the scoped and default binaries from the exact checkout and runs both
+with only loopback networking. The default binary gets the same scoped endpoint setting and the same
+direct S3 stub configuration. Its STOP read and conditional admission PUT exercise the S3 destination
+that the scoped tests require to have zero arrivals. The absent capture directory then produces the
+ordinary snapshot refusal.
+
+The artifact records the checkout, actual PR base relationship, verified reviewed authority
+ancestor, byte-verified #290 fixture commit and hash, both build invocations and executable hashes,
+lockfile hashes, runtime versions, and per-case observations. The test covers 33,315 and 33,316
+bytes, scope and wire refusals, same-ID replay, conditional collision, both local STOP checks, and
+unusable acknowledgement. The held-dispatch case observes a pending authority operation and absent
+R2 claim when the receiver times out, releases the held write, and verifies the late landed claim
+and zero additional dispatches or PUTs on explicit replay.
 
 The branch is stacked directly on #295 at `4bb323a1dbe37656b664461f635598468c3932d7`.
 The byte-for-byte `fixtures/count-scoped-preflight-38d1bc61.js` copy comes from #290 at

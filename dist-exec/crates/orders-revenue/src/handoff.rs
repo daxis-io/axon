@@ -334,6 +334,8 @@ enum Rejection {
     Stopped,
     #[cfg(feature = "count-admission-qualification")]
     QualificationAdmissionSettled,
+    #[cfg(feature = "count-admission-qualification")]
+    ScopedAdmissionRefused,
 }
 
 impl IntoResponse for Rejection {
@@ -347,7 +349,9 @@ impl IntoResponse for Rejection {
             Self::ExecutionFailed | Self::OutcomeUnknown => StatusCode::BAD_GATEWAY,
             Self::Stopped => StatusCode::SERVICE_UNAVAILABLE,
             #[cfg(feature = "count-admission-qualification")]
-            Self::QualificationAdmissionSettled => StatusCode::SERVICE_UNAVAILABLE,
+            Self::QualificationAdmissionSettled | Self::ScopedAdmissionRefused => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         };
         (
             status,
@@ -524,41 +528,41 @@ async fn receive(
     {
         return Err(Rejection::OutputLimitExceeded);
     }
-    let result = tokio::time::timeout_at(
-        body_deadline
-            .min(tokio::time::Instant::now() + Duration::from_millis(deadline_at_ms - now)),
-        async {
-            #[cfg(feature = "count-admission-qualification")]
-            if let Some(scoped) = &state.scoped {
-                scoped.reserve(&state.profile_sha, deadline_at_ms).await?;
-                return Err(Rejection::QualificationAdmissionSettled);
-            }
-            if let Some(hosted) = &state.hosted {
-                hosted.reserve(&state.profile_sha, deadline_at_ms).await?;
-            } else {
-                tokio::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&state.used_marker)
-                    .await
-                    .map_err(|error| match error.kind() {
-                        io::ErrorKind::AlreadyExists => Rejection::ExecutionUsed,
-                        _ => Rejection::ExecutionFailed,
-                    })?;
-            }
-            if now_ms() >= deadline_at_ms {
-                return Err(Rejection::DeadlineExceeded);
-            }
-            execute_count(
-                profile,
-                &state.manifest,
-                deadline_at_ms,
-                scan_cap,
-                state.hosted.as_ref(),
-            )
-            .await
-        },
-    )
+    let request_deadline = body_deadline
+        .min(tokio::time::Instant::now() + Duration::from_millis(deadline_at_ms - now));
+    #[cfg(feature = "count-admission-qualification")]
+    if let Some(scoped) = &state.scoped {
+        scoped
+            .reserve(&state.profile_sha, deadline_at_ms, request_deadline)
+            .await?;
+        return Err(Rejection::QualificationAdmissionSettled);
+    }
+    let result = tokio::time::timeout_at(request_deadline, async {
+        if let Some(hosted) = &state.hosted {
+            hosted.reserve(&state.profile_sha, deadline_at_ms).await?;
+        } else {
+            tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&state.used_marker)
+                .await
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::AlreadyExists => Rejection::ExecutionUsed,
+                    _ => Rejection::ExecutionFailed,
+                })?;
+        }
+        if now_ms() >= deadline_at_ms {
+            return Err(Rejection::DeadlineExceeded);
+        }
+        execute_count(
+            profile,
+            &state.manifest,
+            deadline_at_ms,
+            scan_cap,
+            state.hosted.as_ref(),
+        )
+        .await
+    })
     .await
     .map_err(|_| Rejection::DeadlineExceeded)??;
     let count = validate_count(&result.batch)?;

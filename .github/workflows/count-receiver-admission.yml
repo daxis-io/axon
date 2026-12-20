@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -34,36 +34,74 @@ jobs:
           node-version: '22'
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
-      - name: Build the exact native receiver
+      - name: Verify the source and build both native receivers
         env:
-          STACK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          AUTHORITY: 4bb323a1dbe37656b664461f635598468c3932d7
+          PREFLIGHT: 38d1bc61fe2d29157341c344cb7467f9ac074e1c
+          PREFLIGHT_SHA256: 81cbbc76d7f1942f8345db357fbcab77a1513db3293e7b2bf3efed05f78cb962
         run: |
           set -euo pipefail
           receipts="$RUNNER_TEMP/count-admission"
-          mkdir -p "$receipts"
-          git rev-parse HEAD HEAD^ > "$receipts/source-and-parent.txt"
-          printf '%s\n' "$STACK_BASE_SHA" > "$receipts/pull-request-base.txt"
-          cargo fmt -p axon-orders-revenue --check
-          command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification --message-format=json-render-diagnostics)
-          printf '%s\n' "${command[*]}" > "$receipts/build-command.txt"
-          if ! "${command[@]}" > "$RUNNER_TEMP/receiver-build.jsonl"; then
-            jq -r 'select(.reason == "compiler-message") | .message.rendered' "$RUNNER_TEMP/receiver-build.jsonl" | tee "$receipts/native-build-errors.txt"
-            exit 1
+          bins="$RUNNER_TEMP/count-admission-bin"
+          mkdir -p "$receipts" "$bins"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          git merge-base --is-ancestor "$AUTHORITY" HEAD
+          # A retargeted base may have advanced, so retain its relationship to this head.
+          base_ancestor=false
+          if [[ -n "$PR_BASE" ]]; then
+            git cat-file -e "$PR_BASE^{commit}"
+            if git merge-base --is-ancestor "$PR_BASE" HEAD; then base_ancestor=true; fi
           fi
-          jq -es '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .target.kind == ["bin"])] | if length == 1 then .[0] else error("expected exactly one receiver executable") end' "$RUNNER_TEMP/receiver-build.jsonl" > "$receipts/native-build.json"
-          bin=$(jq -er '.executable' "$receipts/native-build.json")
-          test -x "$bin"
-          sha256sum "$bin" > "$receipts/native-sha256.txt"
+          if ! git cat-file -e "$PREFLIGHT^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$PREFLIGHT"
+          fi
+          worker=crates/front-door/worker
+          fixture="$worker/qualification/count-admission-authority/fixtures/count-scoped-preflight-38d1bc61.js"
+          git show "$PREFLIGHT:dist-exec/$worker/src/count-scoped-preflight.js" | cmp - "$fixture"
+          printf '%s  %s\n' "$PREFLIGHT_SHA256" "$fixture" | sha256sum -c -
+          cargo fmt -p axon-orders-revenue --check
+          for variant in default scoped; do
+            command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics)
+            if [[ "$variant" == scoped ]]; then command+=(--features count-admission-qualification); fi
+            printf '%s\n' "${command[*]}" > "$receipts/$variant-build-command.txt"
+            if ! "${command[@]}" > "$RUNNER_TEMP/receiver-build.jsonl"; then
+              jq -r 'select(.reason == "compiler-message") | .message.rendered' "$RUNNER_TEMP/receiver-build.jsonl" | tee "$receipts/$variant-build-errors.txt"
+              exit 1
+            fi
+            jq -es '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .target.kind == ["bin"])] | if length == 1 then .[0] else error("expected exactly one receiver executable") end' "$RUNNER_TEMP/receiver-build.jsonl" > "$receipts/$variant-native-build.json"
+            test "$(jq '.features | contains(["count-admission-qualification"])' "$receipts/$variant-native-build.json")" = "$([[ "$variant" == scoped ]] && echo true || echo false)"
+            bin=$(jq -er '.executable' "$receipts/$variant-native-build.json")
+            test -x "$bin"
+            cp "$bin" "$bins/$variant"
+          done
+          sha256sum "$bins/default" "$bins/scoped" > "$receipts/native-sha256.txt"
           sha256sum Cargo.lock crates/scan-leaf-worker/package-lock.json > "$receipts/lockfiles-sha256.txt"
-          printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\n' "$bin" >> "$GITHUB_ENV"
-      - name: Drive the native receiver and real Workerd lifecycle
+          jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
+            --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
+            --arg default "$(sha256sum "$bins/default" | cut -d' ' -f1)" \
+            --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
+            '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
+              reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
+              defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
+          printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\nAXON_COUNT_ADMISSION_DEFAULT_BIN=%s\n' "$bins/scoped" "$bins/default" >> "$GITHUB_ENV"
+      - name: Drive both native receivers and Workerd on loopback only
         timeout-minutes: 3
         working-directory: dist-exec/crates/front-door/worker
         run: |
           set -euo pipefail
           export AXON_COUNT_ADMISSION_RECEIPT="$RUNNER_TEMP/count-admission/joined.json"
-          node --test test/count-admission-authority.test.mjs test/count-receiver-admission.test.mjs | tee "$RUNNER_TEMP/count-admission/test.tap"
-          test -s "$AXON_COUNT_ADMISSION_RECEIPT"
+          export AXON_COUNT_ADMISSION_PROVENANCE="$RUNNER_TEMP/count-admission/provenance.json"
+          # Build and dependency installation are complete. The test processes have only loopback.
+          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-receiver-admission.test.mjs' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
+          jq -e --slurpfile source "$AXON_COUNT_ADMISSION_PROVENANCE" \
+            '.provenance == $source[0] and (.results | has("default") and has("create-timeout") and has("refusals"))' \
+            "$AXON_COUNT_ADMISSION_RECEIPT"
       - name: Retain the source-bound qualification receipts
         if: always()
         uses: actions/upload-artifact@v4

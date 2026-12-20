@@ -54,24 +54,12 @@ impl ScopedAdmission {
         &self,
         profile_sha: &str,
         deadline_at_ms: u64,
+        deadline: tokio::time::Instant,
     ) -> std::result::Result<(), Rejection> {
-        let reply = self
-            .post(BINDING_REQUEST.to_vec(), 4096)
+        tokio::time::timeout_at(deadline, self.preflight())
             .await
-            .map_err(|_| Rejection::OutcomeUnknown)?;
-        let bound = ScopeBinding::from_wire(&reply).map_err(|_| Rejection::OutcomeUnknown)?;
-        let transport = ScopedStopTransport {
-            config: self,
-            bound,
-        };
-        let store = CountStoreClient::new_expecting(transport, &self.scope)
-            .map_err(|_| Rejection::OutcomeUnknown)?;
-        match axon_object_commit::read_stop(&store, &self.root).await {
-            Ok(Some(_)) => return Err(Rejection::Stopped),
-            Ok(None) => {}
-            Err(_) => return Err(Rejection::OutcomeUnknown),
-        }
-        if now_ms() >= deadline_at_ms {
+            .map_err(|_| Rejection::DeadlineExceeded)??;
+        if tokio::time::Instant::now() >= deadline || now_ms() >= deadline_at_ms {
             return Err(Rejection::DeadlineExceeded);
         }
         let receipt =
@@ -85,10 +73,12 @@ impl ScopedAdmission {
             ),
             body: receipt.into(),
         };
-        let reply = self
-            .post(request.to_wire(), MAX_REPLY_BYTES)
-            .await
-            .map_err(|_| Rejection::OutcomeUnknown)?;
+        // Cancellation after starting the create cannot tell us whether the authority dispatched it.
+        let reply =
+            tokio::time::timeout_at(deadline, self.post(request.to_wire(), MAX_REPLY_BYTES))
+                .await
+                .map_err(|_| Rejection::OutcomeUnknown)?
+                .map_err(|_| Rejection::OutcomeUnknown)?;
         match CountReply::from_wire(request.op(), &reply) {
             Ok(CountReply::Created {
                 size,
@@ -103,7 +93,36 @@ impl ScopedAdmission {
                 Err(Rejection::ExecutionUsed)
             }
             Ok(CountReply::Stopped) => Err(Rejection::Stopped),
+            Ok(CountReply::Rejected { reason, .. }) if reason == "scope_mismatch" => {
+                Err(Rejection::ScopeMismatch)
+            }
+            Ok(CountReply::Rejected { reason, .. }) if reason == "deadline" => {
+                Err(Rejection::DeadlineExceeded)
+            }
+            Ok(CountReply::Rejected { .. } | CountReply::StopUnknown) => {
+                Err(Rejection::ScopedAdmissionRefused)
+            }
             _ => Err(Rejection::OutcomeUnknown),
+        }
+    }
+
+    async fn preflight(&self) -> std::result::Result<(), Rejection> {
+        let reply = self
+            .post(BINDING_REQUEST.to_vec(), 4096)
+            .await
+            .map_err(|_| Rejection::ScopedAdmissionRefused)?;
+        let bound =
+            ScopeBinding::from_wire(&reply).map_err(|_| Rejection::ScopedAdmissionRefused)?;
+        let transport = ScopedStopTransport {
+            config: self,
+            bound,
+        };
+        let store = CountStoreClient::new_expecting(transport, &self.scope)
+            .map_err(|_| Rejection::ScopeMismatch)?;
+        match axon_object_commit::read_stop(&store, &self.root).await {
+            Ok(Some(_)) => Err(Rejection::Stopped),
+            Ok(None) => Ok(()),
+            Err(_) => Err(Rejection::ScopedAdmissionRefused),
         }
     }
 
