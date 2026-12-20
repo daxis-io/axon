@@ -1,24 +1,25 @@
 name: Ballista Noble native loader self-check
 
 on:
-  pull_request:
-    types: [labeled]
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full lowercase main commit SHA approved for this one-shot
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: noble-loader-${{ github.event.pull_request.number }}
+  group: noble-loader
   cancel-in-progress: false
 
 jobs:
   noble-loader:
     if: >-
-      github.repository == 'daxis-io/axon' && github.run_attempt == '1' && github.event.pull_request.draft &&
-      github.event.pull_request.base.sha == '804f9ebab8ceafe6f5b94897825ee62b167ff881' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'qualification/ballista-noble-loader-once' &&
-      github.event.label.name == format('nls-{0}', github.event.pull_request.head.sha)
+      github.repository == 'daxis-io/axon' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      inputs.reviewed_sha == github.sha
     permissions:
       contents: read
       actions: read
@@ -31,11 +32,11 @@ jobs:
       - name: Check out exact reviewed head without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify pins and prepare only approved inputs
         env:
-          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_HEAD: ${{ github.sha }}
           PREP_ACTIONS_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -46,7 +47,7 @@ jobs:
             "$scratch/prep" "$scratch/report" "$GITHUB_EVENT_PATH" "$REVIEW_HEAD" "$(git rev-parse HEAD)"
       - name: Loader list and exact self-check in isolated native namespace
         env:
-          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_HEAD: ${{ github.sha }}
         run: |
           set -euo pipefail
           q=qualification/ballista-noble-loader

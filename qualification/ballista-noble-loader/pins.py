@@ -1,11 +1,9 @@
 import re
 
-BASE = "804f9ebab8ceafe6f5b94897825ee62b167ff881"
 SOURCE_HEAD = "b34ae81a090e24e95ed9495ab94a6c763273190f"
 SOURCE_RUN = 50558697070
 ARTIFACT_ID = 17337754911
 ARTIFACT_NAME = "ballista-axon-joined-elf-50558697070-1"
-LABEL_PREFIX = "nls-"
 INDEX = "168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
 ELF_READELF = "799d4e9dfb9fa24c9b4352aeb61ba7096600caf48370272b2c0fe549e9207731"
 MANIFEST = (424, "b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486")
@@ -19,7 +17,6 @@ SOURCE_BUILD = {"axon_reviewed_head": SOURCE_HEAD, "review_trigger_label": "baw-
                 "executable_sha256": ELF[1]}
 REPO = "daxis-io/axon"
 REPO_ID = 1187496542
-BRANCH = "qualification/ballista-noble-loader-once"
 MIB = 1024 * 1024
 MIN_FREE = 4 * 1024 * MIB
 XZ_MAX = 100 * MIB

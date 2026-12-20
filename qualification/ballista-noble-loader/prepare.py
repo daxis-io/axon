@@ -46,16 +46,13 @@ def record(report, **value):
     part.replace(report / "prep.json")
 
 
-def review(event, head, checkout):
-    pr = event["pull_request"]
-    require(re.fullmatch(r"[0-9a-f]{40}", head) and checkout == head, "WRONG_CHECKOUT")
-    require(event["action"] == "labeled" and event["label"]["name"] == pins.LABEL_PREFIX + head,
-            "WRONG_REVIEW_LABEL")
-    require(pr["draft"] and pr["state"] == "open" and
-            pr["head"]["sha"] == head and pr["head"]["repo"]["full_name"] == pins.REPO and
-            pr["head"]["ref"] == pins.BRANCH and pr["base"]["ref"] == "main" and
-            pr["base"]["sha"] == pins.BASE and pr["base"]["repo"]["full_name"] == pins.REPO,
-            "WRONG_DRAFT")
+def review(event, head, checkout, env):
+    require(env.get("GITHUB_REPOSITORY") == pins.REPO and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and env.get("GITHUB_REF") == "refs/heads/main", "WRONG_DISPATCH")
+    require(env.get("GITHUB_RUN_ATTEMPT") == "1", "RUN_ATTEMPT")
+    require(re.fullmatch(r"[0-9a-f]{40}", head) and checkout == head and env.get("GITHUB_SHA") == head,
+            "WRONG_CHECKOUT")
+    require(event.get("inputs", {}).get("reviewed_sha") == head, "WRONG_REVIEW_SHA")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -193,8 +190,7 @@ def main(tmp, report, event, head, checkout):
     os.umask(0o077)
     stage = "activation"
     try:
-        review(json.loads(event.read_bytes()), head, checkout)
-        require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "RUN_ATTEMPT")
+        review(json.loads(event.read_bytes()), head, checkout, os.environ)
         require(os.uname().sysname == "Linux" and os.uname().machine == "x86_64", "NOT_NATIVE_LINUX_X64")
         tmp.mkdir()
         require(shutil.disk_usage(tmp).free >= pins.MIN_FREE, "SCRATCH_FLOOR")
