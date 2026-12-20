@@ -132,6 +132,13 @@ defaults to `--concurrency 1 --reps 0` and rejects other schedules. It runs the
 matrix W1 SQL once, with phase `cold_requested` and cache state `unverified`.
 The attempt receipt and terminal summary carry `mode: "tiny-w1-smoke"`.
 
+Use `--1g-j-c8-focus --fixture-prefix 1g/` with the pinned 1g manifest and
+catalog roots `1g/fact/` and `1g/dim/`, both at snapshot version 0. This mode
+runs the matrix J SQL in two concurrency-8 batches, with one cold-requested
+batch and one warm-requested batch. The 16 attempts use the same exact typed
+digest comparison as the full matrix. Both receipts identify the mode and
+record the configured memory and spill caps.
+
 ## Targets
 
 `bench-local.sh` uses `cargo shared` for metadata and builds when `cargo-shared` is on
@@ -281,6 +288,16 @@ flags. Completion requires a smoke-mode summary with one complete W1 result,
 the exact SQL SHA-256, and the three Int64 columns in the multiset digest. The
 receipt records the expected mode in `benchmark_expected.mode`. The default
 `benchmark_mode` is `matrix`, which continues to require all ten workloads.
+
+For the focused 1g AWS join run, set `"benchmark_mode": "1g-j-c8-focus"`,
+`"fixture_prefix": "1g/"`, and both snapshot versions to the JSON integer `0`.
+Pin the 1g manifest SHA-256. Set `"memory_bytes": 2147483648` and
+`"spill_bytes": 4294967296` for the planned 2 GiB memory pool and 4 GiB spill cap.
+The runbook supplies the mode and byte flags. Leave these flags and the
+concurrency and repetition flags out of `benchmark_command`. Completion
+requires exactly 16 J attempts, the pinned J SQL and typed multiset digest,
+and a summary that echoes the configured caps. A failed batch can produce a
+partial diagnostic summary under the existing failure contract.
 
 ### Retain native attempt timings
 

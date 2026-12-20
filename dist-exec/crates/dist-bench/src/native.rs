@@ -41,18 +41,23 @@ pub struct Args {
     /// Run only cold-requested W1 at concurrency 1 against the version-zero tiny tier.
     #[arg(long)]
     tiny_w1_smoke: bool,
+    /// Run only J at concurrency 8, cold and warm, against the version-zero 1g tier.
+    #[arg(long = "1g-j-c8-focus", conflicts_with = "tiny_w1_smoke")]
+    join_focus: bool,
     #[arg(
         long,
         value_delimiter = ',',
         default_value = "1,8",
-        default_value_if("tiny_w1_smoke", "true", "1")
+        default_value_if("tiny_w1_smoke", "true", "1"),
+        default_value_if("join_focus", "true", "8")
     )]
     concurrency: Vec<u32>,
     /// Warm-requested repetitions following the first batch at each concurrency.
     #[arg(
         long,
         default_value = "3",
-        default_value_if("tiny_w1_smoke", "true", "0")
+        default_value_if("tiny_w1_smoke", "true", "0"),
+        default_value_if("join_focus", "true", "1")
     )]
     reps: u32,
     /// Per-setup and per-cell deadline, including native SQL stream and digest.
@@ -75,6 +80,7 @@ pub fn validate_schedule(concurrency: &[u32], reps: u32) -> Result<(), Error> {
 }
 
 pub const TINY_W1_SMOKE: &str = "tiny-w1-smoke";
+const JOIN_FOCUS: &str = "1g-j-c8-focus";
 
 pub fn validate_tiny_w1(
     concurrency: &[u32],
@@ -175,6 +181,13 @@ async fn measure(
 ) -> Result<(), Error> {
     if args.tiny_w1_smoke {
         validate_tiny_w1(&args.concurrency, args.reps, args.fixture_prefix.as_deref())?;
+    } else if args.join_focus {
+        if args.concurrency != [8] || args.reps != 1 {
+            return Err("--1g-j-c8-focus requires concurrency 8 and one warm rep".into());
+        }
+        if args.fixture_prefix.as_deref() != Some("1g/") {
+            return Err("--1g-j-c8-focus requires --fixture-prefix 1g/".into());
+        }
     } else {
         validate_schedule(&args.concurrency, args.reps)?;
     }
@@ -228,6 +241,9 @@ async fn measure(
     if args.tiny_w1_smoke {
         validate_tiny_pins(&pins)?;
     }
+    if args.join_focus && pins.iter().any(|(_, _, version)| *version != 0) {
+        return Err("--1g-j-c8-focus requires both snapshot pins at version 0".into());
+    }
     receipt["fixture_verification_us"] = json!(verified.elapsed().as_micros() as u64);
     receipt["pins"] = json!(pins);
     let oracle = bounded(
@@ -244,7 +260,7 @@ async fn measure(
     let attempts = receipt["attempts"].as_array_mut().unwrap();
     for w in workloads::matrix()
         .into_iter()
-        .filter(|w| !args.tiny_w1_smoke || w.id == "W1")
+        .filter(|w| (!args.tiny_w1_smoke || w.id == "W1") && (!args.join_focus || w.id == "J"))
     {
         let sql_sha256 = fixtures::sha256(w.sql.as_bytes());
         let mut reference = None;
@@ -319,6 +335,8 @@ pub async fn run(args: Args) -> Result<bool, Error> {
     });
     if args.tiny_w1_smoke {
         receipt["mode"] = json!(TINY_W1_SMOKE);
+    } else if args.join_focus {
+        receipt["mode"] = json!(JOIN_FOCUS);
     }
     let mut workloads = Vec::new();
     let result = measure(&args, &mut receipt, &mut workloads, &source).await;
@@ -342,8 +360,12 @@ pub async fn run(args: Args) -> Result<bool, Error> {
         "pins": receipt["pins"], "attempts_path": args.receipt,
         "attempts_sha256": fixtures::sha256(&bytes), "workloads": workloads,
     });
-    if args.tiny_w1_smoke {
-        summary["mode"] = receipt["mode"].clone();
+    if let Some(mode) = receipt.get("mode") {
+        summary["mode"] = mode.clone();
+    }
+    if args.join_focus {
+        summary["memory_bytes"] = receipt["memory_bytes"].clone();
+        summary["spill_bytes"] = receipt["spill_bytes"].clone();
     }
     let line = serde_json::to_string(&summary)?;
     if line.len() > 16_384 {
