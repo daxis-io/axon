@@ -1105,6 +1105,43 @@ pub async fn resolve_kernel_snapshot(
             configuration,
         )?;
 
+    if let Some((capability, _)) = capabilities.capabilities.iter().find(|(_, state)| {
+        matches!(
+            state,
+            query_contract::CapabilityState::NativeOnly
+                | query_contract::CapabilityState::Unsupported
+        )
+    }) {
+        let features = capabilities
+            .capabilities
+            .iter()
+            .filter_map(|(capability, state)| {
+                matches!(
+                    state,
+                    query_contract::CapabilityState::NativeOnly
+                        | query_contract::CapabilityState::Unsupported
+                )
+                .then(|| {
+                    serde_json::to_value(capability)
+                        .ok()?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .flatten()
+            })
+            .collect::<Vec<_>>();
+        let label = features.join(", ");
+        return Err(QueryError::new(
+            QueryErrorCode::UnsupportedFeature,
+            format!("Selected Delta table requires unsupported features: {label}."),
+            crate::runtime_target(),
+        )
+        .with_fallback_reason(query_contract::FallbackReason::CapabilityGate {
+            capability: *capability,
+            required_state: query_contract::CapabilityState::Supported,
+        }));
+    }
+
     let host = datafusion_executor::JsonTaskHost::new(&session, &origin, limits)
         .map_err(|error| snapshot_execution_error(error.to_string()))?;
     let (id, mut driver) =

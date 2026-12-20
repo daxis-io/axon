@@ -326,7 +326,13 @@ async function resolveBrowserOwnedSnapshot(
       return file.url;
     };
   }
-  const json = await resolveKernelSnapshot(JSON.stringify({ objects }), tableUri, version, signal);
+  const json = await resolveKernelSnapshot(
+    axonWasm.resolve_delta_snapshot_from_manifest,
+    JSON.stringify({ objects }),
+    tableUri,
+    version,
+    signal,
+  );
   const { snapshot_reader, ...selected } = JSON.parse(json) as ResolvedSnapshotDescriptor & {
     snapshot_reader?: string;
   };

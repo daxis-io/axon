@@ -216,7 +216,8 @@ export function ConnectModal({
           region: publicProvider === 'r2' ? undefined : form.region,
           endpoint: form.endpoint,
           signal: controller.signal,
-          resolveDeltaSnapshotFromManifest: resolveKernelSnapshot,
+          resolveDeltaSnapshotFromManifest: (...args) =>
+            resolveKernelSnapshot(wasm.resolve_delta_snapshot_from_manifest, ...args),
           onMetrics: (metrics) => {
             descriptorResolutionMetrics = metrics;
           },

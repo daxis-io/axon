@@ -1,7 +1,7 @@
 import { create } from '@bufbuild/protobuf';
 import { NullValue } from '@bufbuild/protobuf/wkt';
 import { resolveKernelSnapshot } from '../kernel-snapshot.ts';
-import init from '../wasm/axon_web_wasm.js';
+import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
 import {
   BrowserHttpFileDescriptorSchema,
   BrowserHttpSnapshotDescriptorSchema,
@@ -353,12 +353,46 @@ async function buildLocalDeltaRuntime(
       size_bytes: object.size_bytes,
     })),
   };
-  const snapshotJson = await resolveKernelSnapshot(
-    JSON.stringify(wasmManifest),
-    tableUri,
-    options.snapshotVersion,
-    options.signal,
-  );
+  let snapshotJson: string;
+  try {
+    snapshotJson = await resolveKernelSnapshot(
+      resolve_delta_snapshot_from_manifest,
+      JSON.stringify(wasmManifest),
+      tableUri,
+      options.snapshotVersion,
+      options.signal,
+    );
+  } catch (error) {
+    throwIfLocalDeltaAborted(options.signal);
+    if (typeof error === 'string') {
+      let refusal:
+        | {
+            code?: string;
+            message?: string;
+            fallback_reason?: {
+              capability_gate?: { capability?: string };
+            };
+          }
+        | undefined;
+      try {
+        refusal = JSON.parse(error);
+      } catch {
+        // WASM argument errors can still arrive as plain strings.
+      }
+      if (refusal?.code === 'unsupported_feature') {
+        const capability = refusal.fallback_reason?.capability_gate?.capability;
+        const message =
+          capability === 'deletion_vectors'
+            ? 'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.'
+            : refusal.message?.replace('Selected Delta table', 'Selected local Delta table');
+        throw new LocalDeltaError(
+          'unsupported_delta_feature',
+          message ?? 'Unsupported local Delta feature.',
+        );
+      }
+    }
+    throw error;
+  }
   throwIfLocalDeltaAborted(options.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
   const browserCompatibility = generatedCapabilityReport(
@@ -793,9 +827,11 @@ async function readLocalLogFacts(
   signal?: AbortSignal,
 ): Promise<LocalLogFacts> {
   const facts: LocalLogFacts = { partitionColumns: [], commitLogs: [] };
-  const commitEntries = logEntries.filter((entry) =>
-    /^_delta_log\/\d{20}\.json$/.test(entry.relativePath) &&
-    (snapshotVersion === undefined || Number(entry.relativePath.slice(11, 31)) <= snapshotVersion),
+  const commitEntries = logEntries.filter(
+    (entry) =>
+      /^_delta_log\/\d{20}\.json$/.test(entry.relativePath) &&
+      (snapshotVersion === undefined ||
+        Number(entry.relativePath.slice(11, 31)) <= snapshotVersion),
   );
 
   for (const entry of commitEntries) {

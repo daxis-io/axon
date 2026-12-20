@@ -7,7 +7,7 @@ import { clone, create, equals } from '@bufbuild/protobuf';
 import { TimestampSchema, timestampMs } from '@bufbuild/protobuf/wkt';
 import { CanonicalResourceRefSchema } from '../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
 import { resolveKernelSnapshot } from '../kernel-snapshot.ts';
-import init from '../wasm/axon_web_wasm.js';
+import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
 import { browserDataFusionMemoryOverrideBytes } from '../browser-datafusion-memory-policy.ts';
 import {
   BROWSER_MEMORY_PROFILE_QUERY_PARAM,
@@ -1068,6 +1068,7 @@ async function loadSampleFixtureDescriptor(input: {
   };
   const snapshotResolveStartedAt = performance.now();
   const snapshotJson = await resolveKernelSnapshot(
+    resolve_delta_snapshot_from_manifest,
     JSON.stringify(wasmManifest),
     manifest.table_uri,
     input.snapshotVersion,
@@ -1122,7 +1123,8 @@ async function loadPublicObjectStorageDescriptor(input: {
     endpoint: input.endpoint,
     snapshotVersion: input.snapshotVersion,
     signal: input.signal,
-    resolveDeltaSnapshotFromManifest: resolveKernelSnapshot,
+    resolveDeltaSnapshotFromManifest: (...args) =>
+      resolveKernelSnapshot(resolve_delta_snapshot_from_manifest, ...args),
     onMetrics: (metrics) => {
       setupMetrics = sessionSetupMetricsFromPublicObjectStorage(metrics);
     },

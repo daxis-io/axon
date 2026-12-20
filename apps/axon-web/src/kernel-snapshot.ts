@@ -1,6 +1,12 @@
-import { resolve_delta_snapshot_from_manifest } from './wasm/axon_web_wasm.js';
+type SnapshotResolver = (
+  manifest: string,
+  tableUri: string,
+  version?: number,
+  cancellation?: Promise<void>,
+) => Promise<string>;
 
 export async function resolveKernelSnapshot(
+  resolve: SnapshotResolver,
   manifest: string,
   tableUri: string,
   version?: number,
@@ -13,12 +19,6 @@ export async function resolveKernelSnapshot(
   });
   signal?.addEventListener('abort', notify, { once: true });
   try {
-    const resolve = resolve_delta_snapshot_from_manifest as (
-      manifest: string,
-      tableUri: string,
-      version?: number,
-      cancellation?: Promise<void>,
-    ) => Promise<string>;
     const result = signal
       ? await resolve(manifest, tableUri, version, cancellation)
       : await resolve(manifest, tableUri, version);
