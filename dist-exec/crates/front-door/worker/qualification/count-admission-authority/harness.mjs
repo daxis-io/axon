@@ -29,7 +29,7 @@ export class AdmissionLifecycle extends CountLifecycle {
   #rowOf(operation) {
     if (typeof operation?.operation_id !== "string") return null;
     const row = this.ctx.storage.sql.exec(
-      "SELECT operation_id, object_key FROM operations WHERE operation_id = ?", operation.operation_id).toArray()[0];
+      "SELECT operation_id, object_key, action FROM operations WHERE operation_id = ?", operation.operation_id).toArray()[0];
     return row && row.object_key === operation.key ? row : null;
   }
 
@@ -51,12 +51,13 @@ export class AdmissionLifecycle extends CountLifecycle {
   }
 
   // A create-only PUT was refused by R2: the key already held an object. The fence is written first, then
-  // the operation is blocked through the base class, which validates the identity and the generation.
+  // publish is blocked through the base class. Markers stay unresolved behind the same fence.
   async recordCollision({ epoch, generation, operation } = {}) {
     const row = this.#rowOf(operation);
     if (!row) return { ok: false, error: "unknown_operation" };
     this.ctx.storage.sql.exec("INSERT OR IGNORE INTO collisions (operation_id, object_key) VALUES (?, ?)",
       row.operation_id, row.object_key);
+    if (row.action !== "publish") return { ok: false, error: "collision_fail_closed" };
     return super.settleOperation({ epoch, generation, operation, evidence: { operation_id: row.operation_id, observed: "collision" } });
   }
 
@@ -65,11 +66,11 @@ export class AdmissionLifecycle extends CountLifecycle {
   // (collided) operation is refused before any bucket read. A request whose identity does not match a
   // stored row never reaches the bucket, and the base class refuses it.
   async settleOperation({ epoch, generation, operation } = {}) {
-    if (operation?.action === "marker_create" || operation?.action === "marker_remove") {
-      return super.settleOperation({ epoch, generation, operation });
-    }
     if (typeof operation?.operation_id === "string" && this.#fenced(operation.operation_id)) {
       return { ok: false, error: "collision_fail_closed" };
+    }
+    if (operation?.action === "marker_create" || operation?.action === "marker_remove") {
+      return super.settleOperation({ epoch, generation, operation });
     }
     const row = this.#rowOf(operation);
     if (!row) return super.settleOperation({ epoch, generation, operation, evidence: {} });

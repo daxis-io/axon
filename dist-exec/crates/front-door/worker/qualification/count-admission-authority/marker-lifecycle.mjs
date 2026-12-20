@@ -50,6 +50,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return {
       effects: sql.exec("SELECT * FROM marker_effects ORDER BY seq").toArray(),
       operations: sql.exec("SELECT * FROM operations WHERE action != 'publish' ORDER BY seq").toArray(),
+      collisions: sql.exec("SELECT * FROM collisions ORDER BY operation_id").toArray(),
     };
   }
 
@@ -162,7 +163,10 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       const landed = await bucket.put(full, body, {
         onlyIf: op === "create" ? { etagDoesNotMatch: "*" } : { etagMatches: etag },
       });
-      if (!landed) return { status: op === "create" ? "conflict" : "stale" };
+      if (!landed) {
+        if (seq === 2) await this.recordCollision(args);
+        return { status: op === "create" ? "conflict" : "stale" };
+      }
       result = { status: op === "create" ? "created" : "swapped", etag: landed.etag, size: landed.size };
       if (seq === 2 && env.COUNT_QUALIFICATION_FAULT === "hold-marker-ack") {
         await (await env.HOLD.fetch("http://hold/marker-ack")).arrayBuffer();

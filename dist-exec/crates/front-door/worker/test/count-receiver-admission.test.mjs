@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -25,6 +25,7 @@ const root = "receiver-qualification/";
 const execution = "a".repeat(64); // The native synthetic path requires a digest, as in #290.
 const ownerName = "local count owner";
 const owner = sha(ownerName);
+const markerOwnerPin = sha("axon local COUNT marker owner v1");
 const key = `_ops/count-admission-v1/${owner}/${execution}`;
 const physical = root + key;
 const stopKey = root + "_ops/stop.json";
@@ -158,7 +159,10 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
   assert.equal(sourceInputs[pin], pinDigest);
   const executableSha256 = sha(await readFile(bin));
   const defaultExecutableSha256 = defaultBin ? sha(await readFile(defaultBin)) : null;
+  assert.notEqual(markerOwnerPin, owner);
   if (provenance) {
+    assert.equal(provenance.markerOwner, markerOwnerPin);
+    assert.equal(provenance.restoredClientSha256, provenance.checkoutClientSha256);
     assert.equal(provenance.fixtureCommit, fixtureCommit);
     assert.equal(provenance.fixtureSha256, sourceInputs[pin]);
     assert.equal(provenance.scopedSha256, executableSha256);
@@ -167,7 +171,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
   }
 
   const results = {};
-  const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart"];
+  const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart", "marker-collision"];
   if (defaultBin) modes.push("default");
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -178,7 +182,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       const release = () => barrier.resolve();
       st.after(release);
       const markerMode = mode.startsWith("marker-");
-      const markerOwner = markerMode ? randomBytes(32).toString("hex") : "";
+      const markerOwner = markerMode ? markerOwnerPin : "";
       const scope = markerMode ? `${controlBucket}|${outputRoot}|${execution}|${markerOwner}` : "qualification/receiver-admission";
       const boot = (port, fault) => new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
@@ -188,7 +192,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
           bindings: {
             COUNT_LIFECYCLE_SCOPE: scope, COUNT_STORE_ENABLED: "1",
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
-            COUNT_MARKER_OWNER: markerOwner, COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
+            ...(markerMode && { COUNT_MARKER_OWNER: markerOwner }), COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
             COUNT_QUALIFICATION_FAULT: fault,
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
@@ -257,7 +261,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       const child = startBoundedChild(st, mode === "default" ? defaultBin : bin,
         ["--authorized-handoff", profileDir, profileSha], { env: {
           AXON_COUNT_QUALIFICATION_STORE_ENDPOINT: relay?.endpoint ?? endpoint,
-          ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwner || owner } : {}),
+          ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwnerPin } : {}),
           LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
           TABLE_AWS_ENDPOINT: spies.endpoints.table,
           AWS_ENDPOINT_URL_S3: s3.endpoint, OUTPUT_AWS_ENDPOINT: s3.endpoint, CONTROL_AWS_ENDPOINT: s3.endpoint,
@@ -340,10 +344,39 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         assert.deepEqual(short, [413, "read_limit_exceeded"]);
         assert.deepEqual(await evidence(), empty);
         await checkReleaseClosed();
+        if (mode === "marker-collision") {
+          const foreign = "foreign generation marker";
+          await control.put(root + marker, foreign);
+          const queryResult = await query();
+          assert.deepEqual(queryResult, [502, "outcome_unknown"]);
+          const audited = await journal();
+          const [acquire, install] = audited.effects;
+          assert.deepEqual(audited.effects.map(({ op, state }) => [op, state]),
+            [["create", "settled"], ["create", "pending"]]);
+          assert.equal(install.observed_hex, null);
+          assert.equal(audited.operations.length, 1);
+          const [operation] = audited.operations;
+          assertMarkerPayload(install, operation);
+          assert.equal(operation.state, "pending");
+          assert.deepEqual(audited.collisions, [{ operation_id: operation.operation_id, object_key: outputRoot + marker }]);
+          assert.deepEqual(await wire("create", { key: marker, body_hex: install.body_hex }),
+            { status: "rejected", reason: "effect_already_recorded" });
+          assert.deepEqual(await wire("cas", { key: marker, etag: acquire.etag, body_hex: install.body_hex }),
+            { status: "rejected", reason: "out_of_scope" });
+          await checkReleaseClosed();
+          const markerAfter = await read(marker);
+          const slotAfter = await read(slot);
+          assert.equal(markerAfter.text, foreign);
+          assert.deepEqual([slotAfter.text, slotAfter.etag], [markerOwner, acquire.etag]);
+          assert.deepEqual(await journal(), audited);
+          await finish({ short, queryResult, scope, markerOwner, audited, markerAfter, slotAfter });
+          return;
+        }
         if (mode === "marker-release") {
           const queryResult = await query();
           assert.deepEqual(queryResult, [503, "qualification_admission_settled"]);
           const audited = await journal();
+          assert.deepEqual(audited.collisions, []);
           const [acquire, install, remove, releaseSlot] = audited.effects;
           assert.deepEqual(audited.effects.map(({ seq, op, key, condition, state }) => [seq, op, key, condition, state]), [
             [1, "create", root + slot, "*", "settled"],
@@ -599,13 +632,26 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       });
       const controlKeys = (await control.list()).objects.map(object => object.key);
       assert.deepEqual(controlKeys, puts ? [physical] : storeStop ? [stopKey] : []);
-      await finish({ queries, beforeAdmission, first, after, readback, lifecycle });
+      let markerOffRead;
+      if (mode === "normal") {
+        // In marker-off mode every GET reaches the byte-pinned STOP-only fixture, even a refused key.
+        const response = await mf.dispatchFetch(endpoint, {
+          method: "POST", headers: { "x-axon-count-root": root, "x-axon-count-execution": execution,
+            "x-axon-count-owner": owner },
+          body: JSON.stringify({ op: "get", args: { key: `_ops/owners/${execution}` } }),
+        });
+        markerOffRead = { status: response.status, cacheControl: response.headers.get("cache-control"),
+          contentType: response.headers.get("content-type"), body: await response.text() };
+        assert.deepEqual(markerOffRead, { status: 400, cacheControl: "no-store", contentType: null, body: "" });
+        assert.deepEqual(await evidence(), { ...after, arrivals: [...after.arrivals, "POST"] });
+      }
+      await finish({ queries, beforeAdmission, first, after, readback, lifecycle, markerOffRead });
     });
   }
   assert.equal(Object.keys(results).length, modes.length);
   if (receiptPath) await writeFile(receiptPath, JSON.stringify({
     node: process.version, miniflare: require("miniflare/package.json").version, workerd: require("workerd/package.json").version,
     executableSha256, defaultExecutableSha256, provenance, sourceInputs,
-    manifest, role: "coordinator", root, owner, execution, cap, results,
+    manifest, role: "coordinator", root, owner, markerOwner: markerOwnerPin, execution, cap, results,
   }, null, 2) + "\n");
 });

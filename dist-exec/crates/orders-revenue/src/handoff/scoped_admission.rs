@@ -223,6 +223,31 @@ struct ScopedTransport<'a> {
     bound: ScopeBinding,
 }
 
+impl ScopedTransport<'_> {
+    fn allows(&self, request: &CountRequest) -> bool {
+        if self.bound.role() != CountRole::Coordinator {
+            return false;
+        }
+        if matches!(request, CountRequest::Get { key } if key == STOP_RELATIVE_KEY) {
+            return true;
+        }
+        let Some(owner) = &self.config.marker_owner else {
+            return false;
+        };
+        let id = self.bound.execution_id();
+        let legacy = format!("_ops/running/{id}");
+        let marker = format!("{legacy}~{owner}");
+        let slot = format!("_ops/owners/{id}");
+        match request {
+            CountRequest::Get { key } => key == &legacy || key == &marker || key == &slot,
+            CountRequest::Create { key, .. } => key == &slot || key == &marker,
+            CountRequest::Cas { key, .. } => key == &slot,
+            CountRequest::Remove { key } => key == &marker,
+            CountRequest::Head { .. } | CountRequest::List { .. } => false,
+        }
+    }
+}
+
 type ScopedCall<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<CountReply, CallError>> + Send + 'a>,
 >;
@@ -234,11 +259,9 @@ impl CountStoreTransport for ScopedTransport<'_> {
 
     fn call<'a>(&'a self, request: &'a CountRequest) -> ScopedCall<'a> {
         Box::pin(async move {
-            if self.config.marker_owner.is_none()
-                && !matches!(request, CountRequest::Get { key } if key == STOP_RELATIVE_KEY)
-            {
+            if !self.allows(request) {
                 return Err(CallError::NotSent(
-                    "only the scoped STOP read is wired".into(),
+                    "outside the scoped coordinator transport".into(),
                 ));
             }
             let bytes = self.config.post(request.to_wire(), MAX_REPLY_BYTES).await?;

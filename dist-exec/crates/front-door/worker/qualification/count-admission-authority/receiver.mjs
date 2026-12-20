@@ -98,7 +98,8 @@ async function markerCall(env, store, { op, args, ...extra }) {
     const { body, ...metadata } = result;
     return reply({ ...metadata, body: Array.from(body, b => b.toString(16).padStart(2, "0")).join("") });
   }
-  if (args.key !== marker && args.key !== slot) return reply({ status: "rejected", reason: "out_of_scope" });
+  const allowed = args.key === marker ? ["create", "remove"] : args.key === slot ? ["create", "cas"] : [];
+  if (!allowed.includes(op)) return reply({ status: "rejected", reason: "out_of_scope" });
   const expected = { create: "body_hex,key", cas: "body_hex,etag,key", remove: "key" };
   if (!Object.hasOwn(expected, op) || fields !== expected[op] ||
       (op !== "remove" && (typeof args.body_hex !== "string" || !/^(?:[0-9a-f]{2})+$/.test(args.body_hex)))) {
@@ -155,7 +156,8 @@ export default {
       if (env.COUNT_MARKER_OWNER && !markerHeaders(env, request.headers)) {
         return reply({ status: "rejected", reason: "scope_mismatch" });
       }
-      if (text === '{"op":"binding"}' || (wire?.op === "get" && wire.args?.key === "_ops/stop.json")) {
+      if (text === '{"op":"binding"}' ||
+          (wire?.op === "get" && (!env.COUNT_MARKER_OWNER || wire.args?.key === "_ops/stop.json"))) {
         const response = await preflight.fetch(new Request(request.url, { method: "POST", headers: request.headers, body: text }),
           { COUNT_COORDINATOR_STORE: store });
         if (env.COUNT_QUALIFICATION_FAULT === "hold-preflight") {
