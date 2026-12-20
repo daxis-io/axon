@@ -31,8 +31,11 @@ async function bounded(bucket, key, maxBytes) {
 }
 
 export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
+  static markerStorage = env => env.markerReader();
+
   constructor(ctx, env) {
-    super(ctx, env);
+    // The reader closes over this DO's journal and configured bucket, never an RPC argument.
+    super(ctx, { ...env, markerReader: () => this.#markerReader() });
     ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS marker_effects (
         seq INTEGER PRIMARY KEY, op TEXT NOT NULL, key TEXT NOT NULL,
@@ -61,7 +64,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
 
   // Called by #292, with its frozen operation identity. The journal gates all writers: during a
   // create observation cleanup is ineligible, and during a remove observation every effect has acked.
-  markerReader() {
+  #markerReader() {
     const { scope, execution, owner, root, prefix, marker, slot } = markerScope(this.env);
     return {
       binding: { role: "coordinator", scope, root, execution_id: execution, owner },
