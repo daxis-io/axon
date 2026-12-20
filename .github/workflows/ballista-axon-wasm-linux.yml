@@ -18,7 +18,7 @@ jobs:
       github.repository == 'daxis-io/axon' && github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'qualification/ballista-axon-wasm-linux' &&
-      github.event.label.name == 'ballista-axon-wasm-linux-once'
+      github.event.label.name == format('baw-{0}', github.event.pull_request.head.sha)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -33,6 +33,7 @@ jobs:
       - name: Verify exact checkout, input archive, and actual job scratch
         env:
           EXPECT_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_LABEL: ${{ github.event.label.name }}
         run: |
           set -euo pipefail
           scratch="$RUNNER_TEMP/ballista-axon-joined"
@@ -40,17 +41,20 @@ jobs:
           mkdir "$scratch/report" "$scratch/home" "$scratch/work"
           printf 'run=%s attempt=%s head=%s image=%s:%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
             "$EXPECT_HEAD" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" > "$scratch/report/runner.txt"
-          test "$(git rev-parse HEAD)" = "$EXPECT_HEAD"
+          bash qualification/ballista-axon-wasm-linux/check-review-head.sh "$EXPECT_HEAD" "$REVIEW_LABEL" > "$scratch/report/review-head.txt"
           test "$(uname -sm)" = 'Linux x86_64'
           df -Pk "$scratch/work" > "$scratch/report/runner-disk.txt"
           test "$(awk 'END {print $4}' "$scratch/report/runner-disk.txt")" -ge 25165824
           printf '%s  %s\n' 2afa1999be2f560a0442f30da4a813fb38cb02273158b4d81c029182f8857cc5 \
             qualification/ballista-axon-wasm-linux/inputs.tar.gz | sha256sum -c
           python3 -B qualification/ballista-axon-wasm-linux/offline-check.py
+          python3 -B qualification/ballista-axon-wasm-linux/test-review-and-settlement.py
       - name: Prepare the pinned Node runtime
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '25.4.0'
+      - name: Check the Worker settlement observer without launching Workerd
+        run: node --test qualification/ballista-axon-wasm-linux/test-settlement.mjs
       - name: Install system build prerequisites
         run: |
           timeout 4m sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 update
@@ -58,12 +62,16 @@ jobs:
             build-essential ca-certificates cmake curl file git iproute2 libssl-dev pkg-config protobuf-compiler util-linux xz-utils
           dpkg-query -W protobuf-compiler gcc iproute2 util-linux >> "$RUNNER_TEMP/ballista-axon-joined/report/runner.txt"
       - name: Build and exercise one isolated joined fixture
+        env:
+          EXPECT_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_LABEL: ${{ github.event.label.name }}
         run: |
           set -euo pipefail
           scratch="$RUNNER_TEMP/ballista-axon-joined"
           node_dir=$(dirname "$(command -v node)")
           rc=0
           env -i PATH="$node_dir:/usr/sbin:/usr/bin:/sbin:/bin" HOME="$scratch/home" LANG=C LC_ALL=C \
+            EXPECT_HEAD="$EXPECT_HEAD" REVIEW_LABEL="$REVIEW_LABEL" \
             timeout --kill-after=15s 42m bash qualification/ballista-axon-wasm-linux/build-and-join.sh \
               "$scratch/work" "$scratch/report" || rc=$?
           printf '%s\n' "$rc" > "$scratch/report/candidate-exit.txt"

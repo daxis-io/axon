@@ -26,6 +26,9 @@ modules.sort((a,b) => Number(b.type === "ESModule") - Number(a.type === "ESModul
 const bridgeBytes = await readFile(new URL("./read-gate.mjs",import.meta.url));
 modules.unshift({path:join(artifact,"read-gate.mjs"), contents:bridgeBytes.toString("utf8"), type:"ESModule"});
 await writeFile(join(out,"read-gate-module.sha256"),sha(bridgeBytes)+"\n",{flag:"wx"});
+const settlementBytes = await readFile(new URL("./observe-settlement.mjs",import.meta.url));
+modules.push({path:join(artifact,"observe-settlement.mjs"), contents:settlementBytes.toString("utf8"), type:"ESModule"});
+await writeFile(join(out,"settlement-module.sha256"),sha(settlementBytes)+"\n",{flag:"wx"});
 const readGate = async request => {
   const phase = new URL(request.url).pathname.slice(1);
   const data = await request.json();
@@ -35,6 +38,7 @@ const readGate = async request => {
   await log(phase);
   if (phase === "range-ready" && await readFile(join(out,"arm-cancel")).catch(()=>null)) {
     const deadline = Date.now()+4000;
+    await log("gate-held");
     while (!(await readFile(join(out,"release-"+data.query)).catch(()=>null))) {
       if (Date.now()>=deadline) { await log("harness-gate-expired"); return new Response(null,{status:504}); }
       await new Promise(r=>setTimeout(r,15));
@@ -58,7 +62,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     unsafeDirectSockets:[{host:"127.0.0.1",port:0}],
     r2Buckets:{TABLES:root.hostname, OUTPUT:"rows-exchange"},
     serviceBindings:{STOP_STATUS:{name:"front-door", entrypoint:"StopStatus"},READ_GATE:readGate},
-    bindings:{TABLE_URI_PREFIX:packet.root, OUTPUT_URI_PREFIX:"r2://rows-exchange/rows/",
+    bindings:{TABLE_URI_PREFIX:packet.root, OUTPUT_URI_PREFIX:"r2://rows-exchange/rows/", OBSERVED_LEAF_SLOT:name,
       LEAF_SHARED_SECRET:"offline-fixture", MAX_CONCURRENT_SCANS:"1", MAX_BUFFERED_BYTES:"16777216"},
   }))],
 }));
@@ -106,10 +110,16 @@ try {
   await control.delete(stoppedKey);
   const unauthorized=await refusal("unauthorized","wrong",401,"unauthorized");
   const observed=(await readFile(join(out,"worker-gate.jsonl"),"utf8")).trim().split("\n").map(JSON.parse);
-  for (const kind of ["stopped","unauthorized"]) {
-    assert.deepEqual(observed.filter(x=>x.query==="control-"+kind).map(x=>x.event),["leaf-terminal"]);
+  const trials = {};
+  for (const [kind,reply] of Object.entries({stopped,unauthorized})) {
+    const events = observed.filter(x=>x.query==="control-"+kind);
+    assert.deepEqual(events.map(x=>x.event),["leaf-terminal"]);
+    assert.equal(events[0].settlement,"normal_return");
+    assert.equal(events[0].status,reply.status);
+    trials[kind] = {...reply, table_gets:events.filter(x=>x.event==="table-get").length,
+      ranges:events.filter(x=>x.event==="table-get" && x.range!==null).length};
   }
-  await writeFile(join(out,"leaf-controls.json"),JSON.stringify({stopped,unauthorized,ranges:0})+"\n",{flag:"wx"});
+  await writeFile(join(out,"leaf-controls.json"),JSON.stringify(trials)+"\n",{flag:"wx"});
   await writeFile(join(out,"bindings.json"), JSON.stringify(tasks.map(x=>x.task)), {flag:"wx"});
   const runtime = require("workerd");
   assert.equal(process.platform,"linux"); assert.equal(process.arch,"x64");

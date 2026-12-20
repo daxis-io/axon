@@ -9,6 +9,7 @@ export TZ=UTC TMPDIR="$work/tmp"
 mkdir "$TMPDIR" assets toolchain toolchain-input
 phase() { printf '%s\n' "$1" > "$report/phase.txt"; date -u; }
 phase preflight
+test "$(bash "$q/check-review-head.sh" "$EXPECT_HEAD" "$REVIEW_LABEL")" = "$(cat "$report/review-head.txt")"
 test "$(uname -sm)" = "Linux x86_64"
 df -Pk "$work" > "$report/disk-before.txt"
 test "$(awk 'END {print $4}' "$report/disk-before.txt")" -ge 25165824
@@ -70,19 +71,22 @@ test -z "$(git status --porcelain)"
 phase reviewed-adapter-link
 "$python_bin" "$q/link-adapter.py" "$work" "$q/axon_ballista_spike.rs" "$report"
 cd "$work"
+"$python_bin" "$q/proof_identity.py" create "$work/build-identity.json" "$work/axon-ballista-spike" "$EXPECT_HEAD" "$REVIEW_LABEL"
+cp "$work/build-identity.json" "$report/"
 sha256sum axon-ballista-spike > "$report/executable.sha256"
 file axon-ballista-spike > "$report/executable.file"
 grep -Fq 'ELF 64-bit' "$report/executable.file"
 grep -Fq 'x86-64' "$report/executable.file"
 ldd axon-ballista-spike > "$report/executable.ldd"
 mkdir "$work/export"
-tar -cf - axon-ballista-spike | xz -1 -c > "$work/adapter.tmp.tar.xz"
+tar -cf - axon-ballista-spike build-identity.json | xz -1 -c > "$work/adapter.tmp.tar.xz"
 test "$(wc -c < "$work/adapter.tmp.tar.xz")" -le 134217728
 mv "$work/adapter.tmp.tar.xz" "$work/export/axon-ballista-spike.tar.xz"
 (cd "$work/export" && sha256sum axon-ballista-spike.tar.xz > ARCHIVE.sha256)
 phase loopback-only
 node_dir=$(dirname "$node_bin")
 # The root shell executes literal namespace setup only. User scripts run after setpriv.
+run_rc=0
 # shellcheck disable=SC2016
 sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C \
   unshare --net /bin/bash -euo pipefail -c '
@@ -98,5 +102,9 @@ sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C \
     if [[ -n $listeners ]]; then printf "%s\n" "$listeners"; exit 1; fi
     printf "%s\n" no_remaining_tcp_listeners
     exit "$rc"
-  ' _ "$EUID" "$(id -g)" "$node_dir" "$HOME" "$TMPDIR" "$python_bin" "$q/run-joined.py" "$work" "$work/run"
+  ' _ "$EUID" "$(id -g)" "$node_dir" "$HOME" "$TMPDIR" "$python_bin" "$q/run-joined.py" "$work" "$work/run" "$EXPECT_HEAD" "$REVIEW_LABEL" || run_rc=$?
+if [[ -f "$work/run/joined-receipt.json" || $run_rc == 0 ]]; then
+    "$python_bin" "$q/proof_identity.py" receipt "$work/run/joined-receipt.json" "$work/axon-ballista-spike" "$EXPECT_HEAD" "$REVIEW_LABEL"
+fi
+if [[ $run_rc != 0 ]]; then exit "$run_rc"; fi
 phase "done"

@@ -1,14 +1,21 @@
 import Leaf from "./index.js";
+import {observeSettlement} from "./observe-settlement.mjs";
 
 export default {
   async fetch(request, env, ctx) {
     if (new URL(request.url).pathname !== "/scan") {
       return Leaf.prototype.fetch.call({env, ctx}, request);
     }
-    const task = await request.clone().json();
+    const requestBytes = await request.clone().arrayBuffer();
+    const task = JSON.parse(new TextDecoder().decode(requestBytes));
+    const hash = await crypto.subtle.digest("SHA-256",requestBytes);
+    const request_sha256 = Array.from(new Uint8Array(hash), n=>n.toString(16).padStart(2,"0")).join("");
     const event = async (phase, extra = {}) => {
       const reply = await env.READ_GATE.fetch("http://gate.local/" + phase, {
-        method:"POST", body:JSON.stringify({query:task.query_id, task:task.task_id, ...extra})
+        method:"POST", body:JSON.stringify({
+          query:task.query_id, task:task.task_id, attempt:task.attempt,
+          leaf:env.OBSERVED_LEAF_SLOT, request_sha256, ...extra
+        })
       });
       if (!reply.ok) throw new Error("fixture read gate rejected " + phase);
     };
@@ -30,15 +37,7 @@ export default {
         return typeof value === "function" ? value.bind(target) : value;
       }
     });
-    try {
-      const gatedEnv = new Proxy(env, {get:(target, key) => key === "TABLES" ? tables : Reflect.get(target,key,target)});
-      const result = await Leaf.prototype.fetch.call({env:gatedEnv, ctx}, request);
-      const wire = await result.clone().json();
-      await event("leaf-terminal", {status:result.status, outcome:Object.keys(wire.outcome ?? {}), refusal: wire.error ?? null});
-      return result;
-    } catch (error) {
-      await event("leaf-exception", {error:String(error)});
-      throw error;
-    }
+    const gatedEnv = new Proxy(env, {get:(target, key) => key === "TABLES" ? tables : Reflect.get(target,key,target)});
+    return observeSettlement(() => Leaf.prototype.fetch.call({env:gatedEnv, ctx}, request), event);
   }
 };

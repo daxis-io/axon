@@ -11,20 +11,18 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from settlement import SettlementTimeout, identity, observe
+from proof_identity import verify as verify_proof
 
 here = Path(__file__).resolve().parent
 work = Path(sys.argv[1]).resolve()
 out = Path(sys.argv[2]).resolve()
+expected_head, review_label = sys.argv[3:5]
 out.mkdir(exist_ok=False)
 assets = work / "assets"
 binary = work / "axon-ballista-spike"
 (out / "leaf-artifact.json").write_bytes((here / "leaf-artifact.json").read_bytes())
 deps, candidate, payload = assets/"tools", assets/"candidate", assets
-gate = out / "gate"
-gate.mkdir()
-release = gate / "release"
-release.touch()
-(gate / "release_eof").touch()
 processes = {}
 env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
 env["RUST_LOG"] = "info,ballista_scheduler=debug,ballista_executor=debug"
@@ -37,6 +35,7 @@ with contextlib.ExitStack() as stack:
 scheduler, a_flight, a_grpc, b_flight, b_grpc = ports
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 receipt = {"scheduler_ports": ports, "runs": {}, "gates": {}, "status": "incomplete",
+           "build_identity":verify_proof(work/"build-identity.json", binary, expected_head, review_label),
            "adapter_sha256": hashlib.file_digest(binary.open("rb"), "sha256").hexdigest()}
 
 def write(name, value):
@@ -74,8 +73,9 @@ def expect_executors(n):
 def executor(label, flight, grpc, host_port):
     scratch = out / (label + "-scratch")
     scratch.mkdir()
+    # No optional adapter hold path. Only the Workerd read wrapper gates cancellation.
     return launch(label, binary, "executor", str(scheduler), label, str(flight), str(grpc),
-                  str(host_port), scratch, out / "bindings.json", gate)
+                  str(host_port), scratch, out / "bindings.json")
 
 def client(label):
     before = {j["job_id"] for j in call("/api/jobs")}
@@ -238,7 +238,7 @@ def worker_events(jid):
     return [x for line in path.read_text().splitlines() if line.endswith("}")
             if (x:=json.loads(line))["query"]==jid]
 
-def proxy(backend):
+def proxy(backend, leaf):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             size = int(self.headers["Content-Length"])
@@ -248,7 +248,8 @@ def proxy(backend):
             body = self.rfile.read(size)
             assert len(body) == size
             task = json.loads(body)
-            assignment = {"job":task["query_id"], "task":task["task_id"], "backend":backend,
+            assignment = {"job":task["query_id"], "query":task["query_id"], "task":task["task_id"],
+                          "attempt":task["attempt"],"backend":backend,"leaf":leaf,
                           "request_sha256":hashlib.sha256(body).hexdigest()}
             upstream = http.client.HTTPConnection("127.0.0.1",backend,timeout=9)
             try:
@@ -296,7 +297,7 @@ def proxy(backend):
     return server.server_port
 
 def pending(jid):
-    items = [x for x in worker_events(jid) if x["event"]=="range-ready"]
+    items = [x for x in worker_events(jid) if x["event"]=="gate-held"]
     return items if len(items)==2 else None
 
 def let_read_return(jid):
@@ -309,7 +310,7 @@ try:
     launch("workerd","node",here/"serve-leaves.mjs",deps,candidate,out,payload)
     leaf_ports=until(lambda:json.loads((out/"ports.json").read_text()))
     gateway=json.loads((out/"gateway.json").read_text())
-    tcp=[proxy(p) for p in leaf_ports]
+    tcp=[proxy(port,leaf) for port,leaf in zip(leaf_ports,("wasm-rows-a","wasm-rows-b"),strict=True)]
     assert len(set(ports+leaf_ports+tcp+[gateway])) == 10
     receipt.update(leaf_ports=leaf_ports, workerd_gateway_port=gateway, proxy_ports=tcp,
                    runtime=json.loads((out/"runtime.json").read_text()))
@@ -331,14 +332,18 @@ try:
     pre=call(f"/api/job/{jid}")
     requested=events(jid,"leaf_requested")
     assert pre["status"]=="Running" and len(requested)==2
-    assert {x["assignment"]["axon_task_id"] for x in requested}=={x["task"] for x in reads}
+    assert {(x["assignment"]["axon_task_id"],x["assignment"]["axon_attempt"]) for x in requested}=={
+        (x["task"],x["attempt"]) for x in reads}
     assert {x["assignment"]["partition"] for x in requested}=={0,1}
     assert {x["assignment"]["executor"] for x in requested}=={"ax-e1","ax-e2"}
     assert all(x["key"].endswith("/sales.parquet") and x["range"] for x in reads)
     assert not any(x["event"] in {"range-returned","leaf-terminal","harness-gate-expired"} for x in worker_events(jid))
-    assert len([x for x in wire_events(jid) if x["phase"]=="upstream_requested"])==2
+    requests=[x for x in wire_events(jid) if x["phase"]=="upstream_requested"]
+    assert len(requests)==2 and {identity(x) for x in requests}=={identity(x) for x in reads}
+    actual_ranges=[x for x in worker_events(jid) if x["event"]=="range-ready"]
+    assert len(actual_ranges)==2 and {identity(x) for x in actual_ranges}=={identity(x) for x in reads}
     assert not any(x["phase"]=="upstream_response" for x in wire_events(jid))
-    write("active-read-before-cancel",{"job":pre,"reads":reads,"proxy":wire_events(jid)})
+    write("active-read-before-cancel",{"job":pre,"ranges":actual_ranges,"held":reads,"proxy":wire_events(jid)})
     patch=call(f"/api/job/{jid}","PATCH")
     assert patch.get("cancelled") is True
     until(lambda:len([x for x in wire_events(jid) if x["phase"]=="upstream_closed_by_proxy"])==2,seconds=3)
@@ -359,17 +364,28 @@ try:
     assert not any(x["event"] in {"range-returned","leaf-terminal","harness-gate-expired"} for x in worker_events(jid))
     receipt["gates"]["active_rowless_cancel"]="pass"
     receipt["runs"]["cancel"]={"job":jid,"patch":patch,"native_terminal":job["job_status"],"rows":0,"writer_outputs":0}
+    receipt["gates"]["worker_settled_after_release"]="not_observed"
+    receipt["gates"]["fresh_parity"]="not_run_pending_worker_settlement"
+    release_ms=time.time_ns()//1_000_000
     let_read_return(jid)
-    def settled():
-        terminal=[e for e in worker_events(jid) if e["event"]=="leaf-terminal"]
-        return terminal if len(terminal)==2 else None
-    ended=until(settled,seconds=5)
-    assert {e["task"] for e in ended}=={e["task"] for e in reads}
-    assert not any(e["event"] in {"harness-gate-expired","leaf-exception"} for e in worker_events(jid))
-    assert len([e for e in worker_events(jid) if e["event"]=="range-returned"])==2
+    try:
+        ended=observe(lambda:worker_events(jid),reads,release_ms)
+    except SettlementTimeout as err:
+        receipt["gates"]["worker_settled_after_release"]="failed_missing_settlement"
+        receipt["runs"]["cancel"]["worker_partial_outcomes"]=err.observed
+        receipt["runs"]["cancel"]["worker_missing_identities"]=err.missing
+        raise
+    except (KeyError,ValueError):
+        receipt["gates"]["worker_settled_after_release"]="failed_invalid_settlement"
+        raise
+    assert not any(e["event"]=="harness-gate-expired" for e in worker_events(jid))
     receipt["gates"]["worker_settled_after_release"]="pass"
     receipt["runs"]["cancel"]["worker_outcomes"]=ended
+    receipt["runs"]["cancel"]["range_gets_observed"]=len([e for e in worker_events(jid) if e["event"]=="table-get" and e["range"] is not None])
+    receipt["runs"]["cancel"]["held_range_count"]=len(reads)
+    receipt["runs"]["cancel"]["gated_range_returns_observed"]=len([e for e in worker_events(jid) if e["event"]=="range-returned"])
     (out/"arm-cancel").unlink()
+    receipt["gates"]["fresh_parity"]="in_progress"
     proc,fresh=client("fresh-width2")
     receipt["runs"]["fresh_width2"]=completed("fresh-width2",proc,fresh,2)
     receipt["gates"]["fresh_parity"]="pass"
