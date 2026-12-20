@@ -1,6 +1,6 @@
 import re
 
-BASE = "38e2c227341f0b3462d10b9c4bc58a850595b420"
+BASE = "804f9ebab8ceafe6f5b94897825ee62b167ff881"
 SOURCE_HEAD = "b34ae81a090e24e95ed9495ab94a6c763273190f"
 SOURCE_RUN = 50558697070
 ARTIFACT_ID = 17337754911
@@ -19,7 +19,7 @@ SOURCE_BUILD = {"axon_reviewed_head": SOURCE_HEAD, "review_trigger_label": "baw-
                 "executable_sha256": ELF[1]}
 REPO = "daxis-io/axon"
 REPO_ID = 1187496542
-BRANCH = "qualification/ballista-noble-loader"
+BRANCH = "qualification/ballista-noble-loader-once"
 MIB = 1024 * 1024
 MIN_FREE = 4 * 1024 * MIB
 XZ_MAX = 100 * MIB
