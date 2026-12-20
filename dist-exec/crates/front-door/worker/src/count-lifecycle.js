@@ -116,6 +116,10 @@ export class CountLifecycle extends DurableObject {
   // The adapter owns that provenance and the guard. Independent GETs under active writers are insufficient.
   static markerStorage = null;
 
+  markerReader() {
+    return this.constructor.markerStorage?.(this.env) ?? null;
+  }
+
   // RPCs and their in-flight reads are instance-local. Restart retains the operation row and drops
   // the read. A newer read for the execution supersedes an older one across both marker actions.
   #markerAttempts = new Map();
@@ -398,15 +402,15 @@ export class CountLifecycle extends DurableObject {
   }
 
   async #settleMarker(epoch, generation, op, start) {
-    const storage = this.constructor.markerStorage;
-    if (!storage) return refuse("settlement_unverified", { state: start.row.state });
     const attempt = Symbol();
     const execution = op.execution_id;
     this.#markerAttempts.set(execution, attempt);
     try {
       let result;
       try {
-        result = await observeMarker(storage(this.env), frozenCopy(start.key));
+        const reader = this.markerReader();
+        if (!reader) return refuse("settlement_unverified", { state: start.row.state });
+        result = await observeMarker(reader, frozenCopy(start.key));
       } catch {
         result = null;
       }

@@ -1,4 +1,4 @@
-//! Loopback-only reservation transport for the native receiver qualification.
+//! Loopback-only Store transport for the native receiver qualification.
 use super::{
     count_plan, now_ms, reservation_receipt, sha256_hex, Entry, HostedCount, OutputRootV3, Profile,
     Rejection, Result, StatusCode,
@@ -15,6 +15,8 @@ pub(super) struct ScopedAdmission {
     scope: ScopeBinding,
     root: OutputRootV3,
     owner: String,
+    marker_owner: Option<String>,
+    control_bucket: String,
     client: reqwest::Client,
 }
 
@@ -24,11 +26,18 @@ impl ScopedAdmission {
         hosted: &HostedCount,
         entries: &[Entry],
         endpoint: &str,
+        marker_owner: Option<String>,
     ) -> Result<Self> {
         let (_, _, bytes) = count_plan(profile, entries, hosted.planning_read_bytes)?;
         let root = OutputRootV3::parse(&hosted.output_root)?;
         if !root.url().starts_with("r2://") || root.url() != hosted.output_root {
             return Err("scoped COUNT requires a canonical R2 output root".into());
+        }
+        if marker_owner
+            .as_ref()
+            .is_some_and(|owner| !axon_object_commit::synthetic::digest(owner))
+        {
+            return Err("scoped COUNT requires a pinned 64-hex marker owner".into());
         }
         Ok(Self {
             bytes,
@@ -41,6 +50,8 @@ impl ScopedAdmission {
             )?,
             root,
             owner: sha256_hex(profile.binding.enforcement_owner.as_bytes()),
+            marker_owner,
+            control_bucket: hosted.control_bucket.clone(),
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -49,13 +60,56 @@ impl ScopedAdmission {
         })
     }
 
-    pub(super) async fn reserve(
+    pub(super) async fn qualify(
         &self,
         profile_sha: &str,
         deadline_at_ms: u64,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<(), Rejection> {
-        tokio::time::timeout_at(deadline, self.preflight())
+        let bound = self.reserve(profile_sha, deadline_at_ms, deadline).await?;
+        let Some(owner) = &self.marker_owner else {
+            return Ok(());
+        };
+        let store = CountStoreClient::new_expecting(
+            ScopedTransport {
+                config: self,
+                bound,
+            },
+            &self.scope,
+        )
+        .map_err(|_| Rejection::ScopeMismatch)?;
+        let id = self.scope.execution_id();
+        let execution_root = axon_front_door::run::execution_root(&self.root, id)
+            .map_err(|_| Rejection::ScopedAdmissionRefused)?;
+        tokio::time::timeout_at(deadline, async {
+            let marker = axon_object_commit::RunningMarkerV1 {
+                version: 1,
+                execution_id: id.into(),
+                execution_root: execution_root.url(),
+                owner: owner.clone(),
+                at_ms: now_ms(),
+            };
+            axon_object_commit::mark_running(&store, &self.root, &marker)
+                .await
+                .map_err(|_| Rejection::OutcomeUnknown)?;
+            // This branch cannot start an execution. Only the scoped authority may authorize
+            // the DELETE and release CAS, and it requires the create to have settled first.
+            match axon_object_commit::unmark_running(&store, &self.root, id, owner).await {
+                Ok(true) => Ok(()),
+                _ => Err(Rejection::OutcomeUnknown),
+            }
+        })
+        .await
+        .map_err(|_| Rejection::OutcomeUnknown)?
+    }
+
+    async fn reserve(
+        &self,
+        profile_sha: &str,
+        deadline_at_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<ScopeBinding, Rejection> {
+        let bound = tokio::time::timeout_at(deadline, self.preflight())
             .await
             .map_err(|_| Rejection::DeadlineExceeded)??;
         if tokio::time::Instant::now() >= deadline || now_ms() >= deadline_at_ms {
@@ -86,7 +140,7 @@ impl ScopedAdmission {
                 && etag.len() == 32
                 && etag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
             {
-                Ok(())
+                Ok(bound)
             }
             Ok(CountReply::Conflict { .. } | CountReply::Duplicate { .. }) => {
                 Err(Rejection::ExecutionUsed)
@@ -105,39 +159,43 @@ impl ScopedAdmission {
         }
     }
 
-    async fn preflight(&self) -> std::result::Result<(), Rejection> {
+    async fn preflight(&self) -> std::result::Result<ScopeBinding, Rejection> {
         let reply = self
             .post(BINDING_REQUEST.to_vec(), 4096)
             .await
             .map_err(|_| Rejection::ScopedAdmissionRefused)?;
         let bound =
             ScopeBinding::from_wire(&reply).map_err(|_| Rejection::ScopedAdmissionRefused)?;
-        let transport = ScopedStopTransport {
+        let transport = ScopedTransport {
             config: self,
-            bound,
+            bound: bound.clone(),
         };
         let store = CountStoreClient::new_expecting(transport, &self.scope)
             .map_err(|_| Rejection::ScopeMismatch)?;
         match axon_object_commit::read_stop(&store, &self.root).await {
             Ok(Some(_)) => Err(Rejection::Stopped),
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(bound),
             Err(_) => Err(Rejection::ScopedAdmissionRefused),
         }
     }
 
     async fn post(&self, body: Vec<u8>, limit: usize) -> std::result::Result<Vec<u8>, CallError> {
         let lost = |error: reqwest::Error| CallError::Lost(error.to_string());
-        let mut response = self
+        let mut request = self
             .client
             .post(self.endpoint.url())
             .header("content-type", "application/json")
             .header("x-axon-count-root", self.scope.root())
             .header("x-axon-count-execution", self.scope.execution_id())
             .header("x-axon-count-owner", &self.owner)
-            .body(body)
-            .send()
-            .await
-            .map_err(lost)?;
+            .body(body);
+        if let Some(owner) = &self.marker_owner {
+            request = request
+                .header("x-axon-count-marker-owner", owner)
+                .header("x-axon-count-output-root", self.root.url())
+                .header("x-axon-count-control", &self.control_bucket);
+        }
+        let mut response = request.send().await.map_err(lost)?;
         if response.status() != StatusCode::OK
             || response
                 .content_length()
@@ -160,7 +218,7 @@ impl ScopedAdmission {
     }
 }
 
-struct ScopedStopTransport<'a> {
+struct ScopedTransport<'a> {
     config: &'a ScopedAdmission,
     bound: ScopeBinding,
 }
@@ -169,14 +227,16 @@ type ScopedCall<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<CountReply, CallError>> + Send + 'a>,
 >;
 
-impl CountStoreTransport for ScopedStopTransport<'_> {
+impl CountStoreTransport for ScopedTransport<'_> {
     fn binding(&self) -> &ScopeBinding {
         &self.bound
     }
 
     fn call<'a>(&'a self, request: &'a CountRequest) -> ScopedCall<'a> {
         Box::pin(async move {
-            if !matches!(request, CountRequest::Get { key } if key == STOP_RELATIVE_KEY) {
+            if self.config.marker_owner.is_none()
+                && !matches!(request, CountRequest::Get { key } if key == STOP_RELATIVE_KEY)
+            {
                 return Err(CallError::NotSent(
                     "only the scoped STOP read is wired".into(),
                 ));

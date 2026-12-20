@@ -47,3 +47,42 @@ patch can be rebased. Neither requires changing an existing review's branch for 
 
 This covers the receiver-to-authority component boundary with local R2 and SQLite. It does not
 qualify COUNT output, live STOP ordering or any provider.
+
+## Running-marker qualification
+
+The same loopback receiver can opt into the marker sequence with
+`AXON_COUNT_QUALIFICATION_MARKER_OWNER`, a 64-hex token pinned independently of the
+enforcement-owner digest. It runs after the reservation and before capture. The receiver
+calls Rust's `mark_running` and `unmark_running` with the same `CountStoreClient` transport it
+uses for the STOP read. The dedicated Workerd binding pins the coordinator role, physical
+CONTROL and OUTPUT scope, execution, enforcement owner and marker owner. The #247 Store
+still refuses mutations. The qualification Durable Object handles only the exact marker and
+owner slot effects and journals each dispatch in SQLite before calling local R2.
+
+In the release case the Rust helper performs a create-only owner-slot PUT, a create-only
+marker PUT, a marker DELETE, and an ETag-matched owner-slot CAS. The authority checks the
+exact Rust marker bytes with #292 and retains the trusted bytes while the slot still holds the
+owner. After an acknowledged delete and exact marker absence, the authority permits the CAS.
+It settles #292 removal from that retained pin, observed absence and the released slot, then
+permits lifecycle generation release. The pre-capture path has no execution writer, so it can
+prove that execution never started. A started execution would need durable settlement with
+completed fencing, as described by #241 and #243.
+
+The restart case holds the real marker PUT acknowledgement before the authority can journal
+it. It installs lifecycle STOP, lets the native request time out, and replaces Workerd while
+the acknowledgement is held. The replacement retains the pending SQLite effect and active
+generation alongside the actual R2 marker and owner bytes. Exact wire replay cannot dispatch
+a second create. Cleanup and the slot CAS are refused while the create is pending. The native
+receiver's retry sees STOP. This qualifies STOP installation and retention of ownership during
+uncertainty. A recovery contract for that retained intent must establish that the exact earlier
+write is settled, authorize cleanup for the stopped generation, and verify the released slot
+and exact marker absence before clearing generation ownership.
+
+The hosted default executable builds from the branch checkout. The scoped executable uses the
+exact `count_store.rs` blob from #248 at `baf8515476cfa2f648d6e06f3cca39b8e537cc50` as its
+one source overlay. CI checks the base client and Rust marker helper bytes against merged #296
+at `808d3543d1bb89a0563e6405ee42f74cede98e56` and the read-only Store fixtures against #247 at
+`239e58338ad329acca2726089ce5b34cfba4a987`, including its #238 ancestry. The artifact records
+the overlay hash, module and executable hashes, Workerd version, SQLite effect history and
+R2 observations. The default and read-cap controls still run, along with zero arrivals at
+the direct S3, table, leaf and reducer spies for the scoped cases.

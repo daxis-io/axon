@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -28,6 +28,8 @@ const owner = sha(ownerName);
 const key = `_ops/count-admission-v1/${owner}/${execution}`;
 const physical = root + key;
 const stopKey = root + "_ops/stop.json";
+const outputRoot = `r2://exchange/${root}`;
+const controlBucket = "control";
 const preflightOps = ["binding", "binding", "head", "get"];
 const createOps = [...preflightOps, "binding", "get", "create"];
 const bearer = "c".repeat(64);
@@ -126,7 +128,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
     new URL("../../../scan-leaf-worker/package.json", import.meta.url));
   const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
   const files = [
-    `${qual}/receiver.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
+    `${qual}/receiver.mjs`, `${qual}/marker-lifecycle.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
     ...["count-store.js", "lib.js", "count-store-entry.js"].map(name => `${qual}/fixtures/count-store-239e5833/${name}`),
     "src/count-lifecycle.js",
   ];
@@ -165,7 +167,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
   }
 
   const results = {};
-  const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout"];
+  const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart"];
   if (defaultBin) modes.push("default");
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -175,22 +177,22 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       const barrier = Promise.withResolvers();
       const release = () => barrier.resolve();
       st.after(release);
-      const mf = new Miniflare(convertV4MiniflareOptions({
-        host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
+      const markerMode = mode.startsWith("marker-");
+      const markerOwner = markerMode ? randomBytes(32).toString("hex") : "";
+      const scope = markerMode ? `${controlBucket}|${outputRoot}|${execution}|${markerOwner}` : "qualification/receiver-admission";
+      const boot = (port, fault) => new Miniflare(convertV4MiniflareOptions({
+        host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
         resourcePersistencePath: join(dir, "runtime"),
         workers: [{
           name: "receiver", modules, modulesRoot: worker, compatibilityDate: "2026-11-01",
           bindings: {
-            COUNT_LIFECYCLE_SCOPE: "qualification/receiver-admission", COUNT_STORE_ENABLED: "1",
+            COUNT_LIFECYCLE_SCOPE: scope, COUNT_STORE_ENABLED: "1",
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
-            COUNT_QUALIFICATION_FAULT: {
-              "lost-ack": "lose-response-after-put",
-              "preflight-timeout": "hold-preflight",
-              "create-timeout": "hold-before-put",
-            }[mode] ?? "",
+            COUNT_MARKER_OWNER: markerOwner, COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
+            COUNT_QUALIFICATION_FAULT: fault,
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
-          durableObjects: { COUNT_LIFECYCLE: { className: "AdmissionLifecycle", useSQLite: true } },
+          durableObjects: { COUNT_LIFECYCLE: { className: markerMode ? "MarkerAdmissionLifecycle" : "AdmissionLifecycle", useSQLite: true } },
           serviceBindings: {
             STORE_COORDINATOR: { name: "receiver", entrypoint: "CountCoordinatorStore" },
             HOLD: async request => {
@@ -201,6 +203,12 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
           },
         }],
       }));
+      let mf = boot(0, {
+        "lost-ack": "lose-response-after-put",
+        "preflight-timeout": "hold-preflight",
+        "create-timeout": "hold-before-put",
+        "marker-stop-restart": "hold-marker-ack",
+      }[mode] ?? "");
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
       st.after(async () => {
@@ -209,8 +217,8 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         await rm(dir, { recursive: true, force: true });
       });
       const base = await mf.ready;
-      const control = await mf.getR2Bucket("CONTROL", "receiver");
-      const output = await mf.getR2Bucket("OUTPUT", "receiver");
+      let control = await mf.getR2Bucket("CONTROL", "receiver");
+      let output = await mf.getR2Bucket("OUTPUT", "receiver");
       const admin = async (path, body) => {
         const response = await mf.dispatchFetch(new URL(path, base), {
           ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
@@ -235,7 +243,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         manifest_json: manifestJson, binding, deadline_at_ms: Date.now() + 60_000,
         max_scan_bytes: cap, max_arrow_ipc_bytes: 4096,
         hosted: { plan: "one_wasm_scan_one_native_count_reducer", planning_read_bytes: 16384,
-          output_root: `r2://exchange/${root}`, control_bucket: "control" },
+          output_root: outputRoot, control_bucket: controlBucket },
       };
       const bytes = JSON.stringify(profile);
       const profileSha = sha(bytes);
@@ -249,6 +257,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       const child = startBoundedChild(st, mode === "default" ? defaultBin : bin,
         ["--authorized-handoff", profileDir, profileSha], { env: {
           AXON_COUNT_QUALIFICATION_STORE_ENDPOINT: relay?.endpoint ?? endpoint,
+          ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwner || owner } : {}),
           LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
           TABLE_AWS_ENDPOINT: spies.endpoints.table,
           AWS_ENDPOINT_URL_S3: s3.endpoint, OUTPUT_AWS_ENDPOINT: s3.endpoint, CONTROL_AWS_ENDPOINT: s3.endpoint,
@@ -293,6 +302,141 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
             Object.entries(spies.counts).map(([name, requests]) => [name, requests.length])) },
           receiverExit: exit, listenersClosed: true };
       };
+      if (markerMode) {
+        const slot = `_ops/owners/${execution}`;
+        const marker = `_ops/running/${execution}~${markerOwner}`;
+        const read = key => admin("/r2/get", { key: root + key });
+        const journal = () => admin("/marker-journal", {});
+        const releaseGeneration = () => admin("/lc/releaseGeneration", { epoch: 1, generation: 1 });
+        const headers = {
+          "x-axon-count-root": root, "x-axon-count-execution": execution, "x-axon-count-owner": owner,
+          "x-axon-count-marker-owner": markerOwner, "x-axon-count-output-root": outputRoot,
+          "x-axon-count-control": controlBucket,
+        };
+        const wire = async (op, args, changed = {}) => {
+          const response = await mf.dispatchFetch(endpoint, { method: "POST", headers: { ...headers, ...changed },
+            body: JSON.stringify({ op, args }), signal: AbortSignal.timeout(5000) });
+          assert.equal(response.status, 200);
+          return response.json();
+        };
+        const checkReleaseClosed = async () => assert.deepEqual(await releaseGeneration(),
+          { ok: false, error: "marker_release_unsettled" });
+        const assertMarkerPayload = (effect, operation) => {
+          const bytes = Buffer.from(effect.body_hex, "hex");
+          const { at_ms } = JSON.parse(bytes);
+          assert.ok(Number.isSafeInteger(at_ms) && at_ms > 0);
+          assert.deepEqual(bytes, Buffer.from(JSON.stringify({
+            version: 1, execution_id: execution, execution_root: `${outputRoot}x/${execution}/`,
+            owner: markerOwner, at_ms,
+          })));
+          assert.equal(operation.object_key, outputRoot + marker);
+          assert.equal(operation.record_sha256, sha(bytes));
+          assert.equal(operation.bytes, bytes.length);
+          assert.deepEqual([operation.scope, operation.execution_id, operation.epoch, operation.generation],
+            [scope, execution, 1, 1]);
+          return bytes.toString();
+        };
+        const short = await query(cap - 1);
+        assert.deepEqual(short, [413, "read_limit_exceeded"]);
+        assert.deepEqual(await evidence(), empty);
+        await checkReleaseClosed();
+        if (mode === "marker-release") {
+          const queryResult = await query();
+          assert.deepEqual(queryResult, [503, "qualification_admission_settled"]);
+          const audited = await journal();
+          const [acquire, install, remove, releaseSlot] = audited.effects;
+          assert.deepEqual(audited.effects.map(({ seq, op, key, condition, state }) => [seq, op, key, condition, state]), [
+            [1, "create", root + slot, "*", "settled"],
+            [2, "create", root + marker, "*", "settled"],
+            [3, "remove", root + marker, null, "settled"],
+            [4, "cas", root + slot, acquire.etag, "settled"],
+          ]);
+          assert.equal(Buffer.from(acquire.body_hex, "hex").toString(), markerOwner);
+          assert.equal(install.observed_hex, install.body_hex);
+          assert.equal(Buffer.from(releaseSlot.body_hex, "hex").toString(), `released:${markerOwner}`);
+          assert.deepEqual(audited.operations.map(row => [row.action, row.state, JSON.parse(row.result)]),
+            ["marker_create", "marker_remove"].map(action => [action, "settled",
+              { action, record: audited.operations[0].record_sha256 }]));
+          assert.equal(install.operation_id, audited.operations[0].operation_id);
+          assert.equal(remove.operation_id, audited.operations[1].operation_id);
+          assert.equal(releaseSlot.operation_id, remove.operation_id);
+          for (const operation of audited.operations) assertMarkerPayload(install, operation);
+          const markerAfter = await read(marker);
+          const slotAfter = await read(slot);
+          assert.deepEqual(markerAfter, { observed: "absent" });
+          assert.deepEqual([slotAfter.text, slotAfter.etag], [`released:${markerOwner}`, releaseSlot.etag]);
+          const beforeRelease = await lc("status");
+          assert.deepEqual(beforeRelease.operations, { pending: 0, blocked: 0, settled: 3 });
+          assert.equal(beforeRelease.generation.active, 1);
+          assert.deepEqual(await releaseGeneration(), { ok: true, released: 1 });
+          const afterRelease = await lc("status");
+          assert.equal(afterRelease.generation.active, null);
+          const transport = await evidence();
+          assert.deepEqual(transport.storeCalls.slice(createOps.length).map(({ op, key }) => [op, key]), [
+            ["get", `_ops/running/${execution}`], ["binding", null], ["create", slot],
+            ["binding", null], ["create", marker], ["get", slot], ["binding", null], ["remove", marker],
+            ["binding", null], ["cas", slot],
+          ]);
+          assert.deepEqual((await control.list()).objects.map(x => x.key).sort(), [physical, root + slot].sort());
+          await finish({ short, queryResult, scope, markerOwner, transport, audited, markerAfter, slotAfter, beforeRelease, afterRelease });
+          return;
+        }
+
+        const pending = query(cap, Date.now() + 3000);
+        await waitUntil(() => held.length === 1);
+        assert.deepEqual(held, ["/marker-ack"]);
+        const beforeStop = await journal();
+        const [acquire, install] = beforeStop.effects;
+        assert.deepEqual(beforeStop.effects.map(x => [x.op, x.state]), [["create", "settled"], ["create", "pending"]]);
+        assert.equal(beforeStop.operations.length, 1);
+        assert.equal(beforeStop.operations[0].state, "pending");
+        const markerText = assertMarkerPayload(install, beforeStop.operations[0]);
+        const markerRead = await read(marker);
+        const slotRead = await read(slot);
+        assert.equal(markerRead.text, markerText);
+        assert.deepEqual([slotRead.text, slotRead.etag], [markerOwner, acquire.etag]);
+        assert.equal((await lc("installStop", { epoch: 1, request_id: sha("marker ack stop") })).ok, true);
+        await checkReleaseClosed();
+        const timedOut = await pending;
+        assert.deepEqual(timedOut, [502, "outcome_unknown"]);
+        const stopBeforeRestart = await lc("status");
+        assert.deepEqual(stopBeforeRestart.operations, { pending: 1, settled: 1, blocked: 0 });
+        assert.equal(stopBeforeRestart.stop.installed, true);
+        assert.equal(stopBeforeRestart.publication.fenced, false);
+        assert.equal(stopBeforeRestart.provider.drained, false);
+        // Kill Workerd with the acknowledgement still held. The replacement opens the same SQLite and R2.
+        const beforeRestartTransport = await evidence();
+        await dispose();
+        release();
+        disposal = undefined;
+        mf = boot(Number(new URL(base).port), "");
+        assert.equal(new URL(await mf.ready).href, new URL(base).href);
+        control = await mf.getR2Bucket("CONTROL", "receiver");
+        output = await mf.getR2Bucket("OUTPUT", "receiver");
+        assert.deepEqual(await journal(), beforeStop);
+        assert.deepEqual(await lc("status"), stopBeforeRestart);
+        await checkReleaseClosed();
+        const replayArgs = { key: marker, body_hex: install.body_hex };
+        assert.deepEqual(await wire("create", replayArgs, { "x-axon-count-marker-owner": owner }),
+          { status: "rejected", reason: "scope_mismatch" });
+        assert.deepEqual(await wire("create", replayArgs), { status: "rejected", reason: "effect_already_recorded" });
+        assert.deepEqual(await wire("remove", { key: marker }), { status: "rejected", reason: "prior_effect_unsettled" });
+        assert.deepEqual(await wire("cas", { key: slot, etag: acquire.etag,
+          body_hex: Buffer.from(`released:${markerOwner}`).toString("hex") }),
+        { status: "rejected", reason: "prior_effect_unsettled" });
+        const retry = await query(cap, Date.now() + 8000);
+        assert.deepEqual(retry, [503, "stopped"]);
+        await checkReleaseClosed();
+        const afterRestart = await journal();
+        assert.deepEqual(afterRestart, beforeStop);
+        assert.deepEqual(await lc("status"), stopBeforeRestart);
+        assert.deepEqual(await read(marker), markerRead);
+        assert.deepEqual(await read(slot), slotRead);
+        assert.deepEqual((await control.list()).objects.map(x => x.key).sort(), [physical, root + marker, root + slot].sort());
+        await finish({ short, timedOut, retry, scope, markerOwner, beforeStop, markerRead, slotRead,
+          stopBeforeRestart, beforeRestartTransport, afterRestart, afterRestartTransport: await evidence() });
+        return;
+      }
       if (mode === "default") {
         const short = await query(cap - 1, Date.now() + 8000);
         assert.deepEqual(short, [413, "read_limit_exceeded"]);

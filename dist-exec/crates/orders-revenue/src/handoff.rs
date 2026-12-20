@@ -533,7 +533,7 @@ async fn receive(
     #[cfg(feature = "count-admission-qualification")]
     if let Some(scoped) = &state.scoped {
         scoped
-            .reserve(&state.profile_sha, deadline_at_ms, request_deadline)
+            .qualify(&state.profile_sha, deadline_at_ms, request_deadline)
             .await?;
         return Err(Rejection::QualificationAdmissionSettled);
     }
@@ -886,7 +886,13 @@ fn load_ingress(
                 .hosted
                 .as_ref()
                 .ok_or("scoped admission requires a hosted profile")?;
-            scoped_admission::ScopedAdmission::configure(&profile, hosted, &manifest, &endpoint)
+            scoped_admission::ScopedAdmission::configure(
+                &profile,
+                hosted,
+                &manifest,
+                &endpoint,
+                deployment("AXON_COUNT_QUALIFICATION_MARKER_OWNER"),
+            )
         })
         .transpose()?;
     let hosted_profile = profile.hosted.as_ref();

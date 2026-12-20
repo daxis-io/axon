@@ -38,6 +38,11 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
+          MARKER_CLIENT: baf8515476cfa2f648d6e06f3cca39b8e537cc50
+          MARKER_CLIENT_SHA256: 747ad428e9976e9353850f61fab7c1f5ef5d7cd260cb72626ec7ed0f3fb8ff05
+          STORE: 239e58338ad329acca2726089ce5b34cfba4a987
+          STORE_ANCESTOR: 7b52940adbe1e911296e5360b290cc5d7706e77f
           AUTHORITY: 4bb323a1dbe37656b664461f635598468c3932d7
           PREFLIGHT: 38d1bc61fe2d29157341c344cb7467f9ac074e1c
           PREFLIGHT_SHA256: 81cbbc76d7f1942f8345db357fbcab77a1513db3293e7b2bf3efed05f78cb962
@@ -49,6 +54,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=no)"
           git merge-base --is-ancestor "$AUTHORITY" HEAD
+          git merge-base --is-ancestor "$MAIN_PIN" HEAD
+          ops=crates/object-commit/src/ops.rs
+          git show "$MAIN_PIN:dist-exec/$ops" | cmp - "$ops"
           # A retargeted base may have advanced, so retain its relationship to this head.
           base_ancestor=false
           if [[ -n "$PR_BASE" ]]; then
@@ -62,10 +70,30 @@ jobs:
           fixture="$worker/qualification/count-admission-authority/fixtures/count-scoped-preflight-38d1bc61.js"
           git show "$PREFLIGHT:dist-exec/$worker/src/count-scoped-preflight.js" | cmp - "$fixture"
           printf '%s  %s\n' "$PREFLIGHT_SHA256" "$fixture" | sha256sum -c -
+          for commit in "$MARKER_CLIENT" "$STORE" "$STORE_ANCESTOR"; do
+            if ! git cat-file -e "$commit^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$commit"
+            fi
+          done
+          git merge-base --is-ancestor "$STORE_ANCESTOR" "$STORE"
+          for file in count-store.js lib.js count-store-entry.js; do
+            git show "$STORE:dist-exec/$worker/src/$file" |
+              cmp - "$worker/qualification/count-admission-authority/fixtures/count-store-239e5833/$file"
+          done
+          client=crates/object-commit/src/count_store.rs
+          git show "$MAIN_PIN:dist-exec/$client" | cmp - "$client"
+          git show "$MARKER_CLIENT:dist-exec/$client" > "$RUNNER_TEMP/count-marker-client.rs"
+          printf '%s  %s\n' "$MARKER_CLIENT_SHA256" "$RUNNER_TEMP/count-marker-client.rs" | sha256sum -c -
+          sha256sum "$ops" "$worker"/qualification/count-admission-authority/fixtures/count-store-239e5833/*.js > "$receipts/marker-inputs-sha256.txt"
           cargo fmt -p axon-orders-revenue --check
           for variant in default scoped; do
             command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics)
-            if [[ "$variant" == scoped ]]; then command+=(--features count-admission-qualification); fi
+            if [[ "$variant" == scoped ]]; then
+              # Qualification source input only. The default executable above uses the checkout as-is.
+              cp "$RUNNER_TEMP/count-marker-client.rs" "$client"
+              test "$(git diff --name-only)" = "dist-exec/$client"
+              command+=(--features count-admission-qualification)
+            fi
             printf '%s\n' "${command[*]}" > "$receipts/$variant-build-command.txt"
             if ! "${command[@]}" > "$RUNNER_TEMP/receiver-build.jsonl"; then
               jq -r 'select(.reason == "compiler-message") | .message.rendered' "$RUNNER_TEMP/receiver-build.jsonl" | tee "$receipts/$variant-build-errors.txt"
@@ -82,11 +110,14 @@ jobs:
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
+            --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg store "$STORE" --arg storeAncestor "$STORE_ANCESTOR" \
             --arg default "$(sha256sum "$bins/default" | cut -d' ' -f1)" \
             --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
             '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
-              defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
+              mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
+              storeCommit:$store, storeAncestor:$storeAncestor, defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
           printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\nAXON_COUNT_ADMISSION_DEFAULT_BIN=%s\n' "$bins/scoped" "$bins/default" >> "$GITHUB_ENV"
       - name: Drive both native receivers and Workerd on loopback only
         timeout-minutes: 3
@@ -97,10 +128,10 @@ jobs:
           export AXON_COUNT_ADMISSION_PROVENANCE="$RUNNER_TEMP/count-admission/provenance.json"
           # Build and dependency installation are complete. The test processes have only loopback.
           sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE \
-            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-receiver-admission.test.mjs' \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
             bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
           jq -e --slurpfile source "$AXON_COUNT_ADMISSION_PROVENANCE" \
-            '.provenance == $source[0] and (.results | has("default") and has("create-timeout") and has("refusals"))' \
+            '.provenance == $source[0] and (.results | has("default") and has("create-timeout") and has("refusals") and has("marker-release") and has("marker-stop-restart"))' \
             "$AXON_COUNT_ADMISSION_RECEIPT"
       - name: Retain the source-bound qualification receipts
         if: always()
@@ -111,3 +142,4 @@ jobs:
           if-no-files-found: warn
       - run: cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
       - run: cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::tests
+      - run: cargo test --locked -p axon-object-commit --test ops running_marker_storage_matches_the_shared_workerd_golden

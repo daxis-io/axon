@@ -65,6 +65,9 @@ export class AdmissionLifecycle extends CountLifecycle {
   // (collided) operation is refused before any bucket read. A request whose identity does not match a
   // stored row never reaches the bucket, and the base class refuses it.
   async settleOperation({ epoch, generation, operation } = {}) {
+    if (operation?.action === "marker_create" || operation?.action === "marker_remove") {
+      return super.settleOperation({ epoch, generation, operation });
+    }
     if (typeof operation?.operation_id === "string" && this.#fenced(operation.operation_id)) {
       return { ok: false, error: "collision_fail_closed" };
     }
