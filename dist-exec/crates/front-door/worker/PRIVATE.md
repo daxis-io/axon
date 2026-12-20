@@ -182,9 +182,33 @@ refusal ends this attempt under the same one-shot rule.
 
 The owner must exclusively control the lifetime of the handle during this
 sequence and must never restore a superseded handle. [Cloudflare's Container API](https://developers.cloudflare.com/containers/api/durable-object-container/#exec)
-exposes point-in-time inspection and exec on a handle. It does not expose a
-launch-label-conditioned exec. A deployment must establish that inspection
-and exec address the same VM generation, including through an owner restart,
-or supply a provider primitive that enforces it. The in-memory burn and
-settlement fence is scoped to the owner isolate. The image digest, supervisor
-startup and stdin/exit behavior still require proof on the real provider.
+exposes point-in-time inspection and exec on a handle. A deployment must
+establish that inspection and exec address the same VM generation during
+startup or supply a provider primitive that enforces it. The image digest,
+supervisor startup and stdin/exit behavior still require proof on the real
+provider.
+
+For a restart-safe activation fence, the unwired
+`createDurableCountReceiverSupervisorLauncher(ctx, { liveHandle })` binds to
+the trusted, named SQLite-backed Durable Object that owns the Container. Call
+`start(env, launch, rawProfile)` with the coordinator authority pin matching
+the owner's name. After authenticating the profile, the launcher uses one
+`transactionSync` to insert the owner's single activation claim if absent.
+It awaits `storage.sync()` before the first intercept registration. The claim
+contains the owner ID and name, coordinator role, exact image pin, launch ID,
+and profile digest. [Durable Object storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#sync)
+
+Any existing claim closes startup for that owner, even after success, a lost
+acknowledgment, or an ambiguous provider result. A recreated object refuses
+both the recorded launch and a replacement without probing or mutating the
+Container. The boot ID is returned only to the original successful call. The
+durable claim certifies that activation was reserved, while VM generation and
+recoverable readiness require independent evidence.
+
+An integration must route all supervised activations for a given Container
+to its same stable owner and storage from the first launch, and use the
+durable entry point exclusively. The ordinary coordinator's start journal
+serves routing and warm recovery. COUNT lifecycle authority serves STOP and
+write admission. This claim serves startup only. Replacement requires a
+separately verified retirement contract. The local test restarts pinned
+Workerd against the same SQLite storage and uses a simulated Container API.

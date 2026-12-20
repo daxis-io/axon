@@ -1,8 +1,10 @@
 // Workerd runs the actual private launcher with a simulated Container API and synthetic inputs.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 
@@ -37,7 +39,9 @@ const THROUGH_READY = [...THROUGH_DELIVERY, "exec:readiness", "inspect", "stdin:
 
 const OWNER = `
 import { DurableObject } from "cloudflare:workers";
-import { createCountReceiverSupervisorLauncher } from "./count-receiver-startup.js";
+import {
+  createCountReceiverSupervisorLauncher, createDurableCountReceiverSupervisorLauncher,
+} from "./count-receiver-startup.js";
 const BEARER = "${BEARER}";
 const OTHER_BEARER = "${OTHER_BEARER}";
 const IMAGE = "${IMAGE}";
@@ -50,6 +54,7 @@ export class Owner extends DurableObject {
   events = [];
   startedHandles = new Map();
   traffic = 0;
+  instance = crypto.randomUUID();
   launcher = createCountReceiverSupervisorLauncher({
     liveHandle: () => this.live,
     budgetMs: this.env.BUDGET,
@@ -67,6 +72,7 @@ export class Owner extends DurableObject {
       interceptOutboundHttp(host, handlerArg) {
         if (handlerArg !== handler) throw new Error("wrong intercept binding");
         owner.events.push(host);
+        if (owner.env.DURABLE && owner.acknowledged !== launch.launchId) throw new Error("provider called before sync");
       },
       start(options) {
         owner.events.push("start");
@@ -179,8 +185,12 @@ export class Owner extends DurableObject {
 
   async fetch(request) {
     const input = await request.json();
+    if (input.claim) {
+      return Response.json({ instance: this.instance, ownerId: this.ctx.id.toString(),
+        rows: Object.fromEntries(await this.ctx.storage.list()) });
+    }
     if (input.peek) {
-      return Response.json({ busy: this.launcher.busy(), events: this.events, traffic: this.traffic });
+      return Response.json({ busy: this.active?.busy() ?? false, events: this.events, traffic: this.traffic });
     }
     if (input.swap) {
       this.live = {};
@@ -188,7 +198,8 @@ export class Owner extends DurableObject {
     }
     const pins = {
       COUNT_RECEIVER_STARTUP_ENABLED: "1", COUNT_STAGING_ENABLED: "1", COUNT_RECEIVER_IMAGE: IMAGE,
-      COUNT_RECEIVER_PROFILE_SHA256: input.sha, COUNT_COORDINATOR_CONTAINER_AUTHORITY: "coordinator",
+      COUNT_RECEIVER_PROFILE_SHA256: input.sha,
+      COUNT_COORDINATOR_CONTAINER_AUTHORITY: this.env.DURABLE ? input.ownerPin ?? this.ctx.id.name : "coordinator",
       COUNT_EXECUTOR_CONTAINER_AUTHORITY: "executor",
       COUNT_DISPATCH: { fetch: () => { this.traffic++; return refusedTraffic(); } },
       COUNT_COORDINATOR_STORE: { binding: () => { this.traffic++; return refusedTraffic(); } },
@@ -202,21 +213,39 @@ export class Owner extends DurableObject {
       readinessBearer: input.fault === "wrong-bearer" ? OTHER_BEARER : BEARER, port: ${FORWARDER_PORT},
       receiverEnv,
     };
-    const container = input.reuseId
-      ? this.startedHandles.get(input.reuseId)
-      : this.handle(input.fault, launch, pins, input.raw);
+    const container = input.overlap ? this.live : input.reuseId
+      ? this.startedHandles.get(input.reuseId) : this.handle(input.fault, launch, pins, input.raw);
     const ctx = {
       container, id: { name: "coordinator" }, exports: { CountEgress: handler, CountCoordinatorStoreEgress: handler },
       blockConcurrencyWhile: fn => this.ctx.blockConcurrencyWhile(fn),
     };
-    if (!this.launcher.busy()) {
+    let launcher = this.launcher;
+    if (this.env.DURABLE) {
+      const storage = this.ctx.storage;
+      launcher = createDurableCountReceiverSupervisorLauncher({ ...ctx, id: this.ctx.id, storage: {
+        kv: storage.kv,
+        transactionSync: fn => storage.transactionSync(() => {
+          fn();
+          if (input.fault === "claim-rollback") throw new Error("injected transaction failure");
+        }),
+        sync: async () => {
+          await storage.sync();
+          if (input.fault === "claim-ack-held") await this.env.HOLD.fetch("http://hold/");
+          if (input.fault === "claim-ack-lost") throw new Error("injected lost sync acknowledgment");
+          this.acknowledged = input.id;
+        },
+      } }, { liveHandle: () => this.live, budgetMs: this.env.BUDGET });
+    }
+    if (!this.active?.busy()) {
+      this.active = launcher;
       // The stand-in can report a stopped VM without replacing the object or issuing a provider call.
       if (input.reuseId) container.running = false;
       this.live = container;
     }
     const profile = input.reuseBlob ? this.profile : (this.profile = new Blob([input.raw]));
     try {
-      const bootId = await this.launcher.start(ctx, pins, launch, profile);
+      const bootId = this.env.DURABLE ? await launcher.start(pins, launch, profile)
+        : await launcher.start(ctx, pins, launch, profile);
       return Response.json({ bootId });
     } catch {
       return Response.json({ bootId: null });
@@ -224,10 +253,10 @@ export class Owner extends DurableObject {
   }
 }
 export default {
-  fetch(request, env) { return env.OWNER.getByName("test").fetch(request); },
+  fetch(request, env) { return env.OWNER.getByName(new URL(request.url).pathname.slice(1) || "test").fetch(request); },
 };`;
 
-async function fixture(t, budget = 5_000) {
+async function fixture(t, budget = 5_000, durable = false) {
   assert.equal(require("miniflare/package.json").version, "5.20261127.1-beta");
   assert.equal(require("workerd/package.json").version, "1.20261127.1");
   const names = [
@@ -239,23 +268,33 @@ async function fixture(t, budget = 5_000) {
   })));
   const { promise: held, resolve: enter } = Promise.withResolvers();
   const { promise: release, resolve: settle } = Promise.withResolvers();
-  const mf = new Miniflare(convertV4MiniflareOptions({
+  const persistence = durable ? await mkdtemp(join(tmpdir(), "axon-count-activation-")) : undefined;
+  const runtime = () => new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
+    resourcePersistencePath: persistence,
     workers: [{
-      name: "owner", compatibilityDate: "2026-11-01", bindings: { BUDGET: budget },
+      name: "owner", compatibilityDate: "2026-11-01", bindings: { BUDGET: budget, DURABLE: durable },
       modules: [{ type: "ESModule", path: "main.js", contents: OWNER }, ...modules],
       durableObjects: { OWNER: { className: "Owner", useSQLite: true } },
       serviceBindings: { HOLD: async () => { enter(); await release; return new Response(); } },
     }],
   }));
-  t.after(async () => { settle(); await mf.dispose(); });
-  const send = async input => (await mf.dispatchFetch("http://owner.test/", {
+  let mf = runtime();
+  t.after(async () => {
+    settle();
+    await mf.dispose();
+    if (persistence) await rm(persistence, { recursive: true, force: true });
+  });
+  const send = async (input, owner = "test") => (await mf.dispatchFetch("http://owner.test/" + owner, {
     method: "POST", body: JSON.stringify(input),
   })).json();
   return {
-    held, settle, peek: () => send({ peek: true }), swap: () => send({ swap: true }),
-    start: (fault, { id = randomUUID(), reuseId, reuseBlob = false } = {}) =>
-      send({ fault, id, reuseId, reuseBlob, ...profileFor(id, fault) }).then(({ bootId }) => bootId),
+    held, settle, peek: owner => send({ peek: true }, owner), swap: () => send({ swap: true }),
+    claim: owner => send({ claim: true }, owner),
+    async restart() { await mf.dispose(); mf = runtime(); },
+    start: (fault, { id = randomUUID(), reuseId, reuseBlob = false, owner, ownerPin, overlap } = {}) =>
+      send({ fault, id, reuseId, reuseBlob, ownerPin, overlap, ...profileFor(id, fault) }, owner)
+        .then(({ bootId }) => bootId),
   };
 }
 
@@ -328,3 +367,72 @@ test("supervised Workerd startup aborts readiness stdin before EOF after an owne
   assert.equal(await launch, null);
   assert.deepEqual(await f.peek(), { busy: false, events: [...THROUGH_READY, "abort:readiness"], traffic: 0 });
 });
+
+const NO_EFFECTS = { busy: false, events: [], traffic: 0 };
+
+async function assertRestartRefuses(f, id) {
+  const before = await f.claim();
+  assert.deepEqual(before.rows, {
+    "count-receiver-supervised-activation": {
+      ownerId: before.ownerId, ownerName: "test", role: "coordinator", image: IMAGE, launchId: id,
+      profileSha256: profileFor(id).sha,
+    },
+  });
+  await f.restart();
+  const after = await f.claim();
+  assert.notEqual(after.instance, before.instance);
+  assert.equal(after.ownerId, before.ownerId);
+  assert.deepEqual(after.rows, before.rows);
+  assert.equal(await f.start(undefined, { id }), null);
+  assert.equal(await f.start(), null);
+  assert.deepEqual(await f.peek(), NO_EFFECTS);
+  assert.deepEqual((await f.claim()).rows, before.rows);
+}
+
+test("durable startup waits for storage acknowledgment and admits only one launch per owner", { timeout: 10_000 }, async t => {
+  const f = await fixture(t, 5_000, true);
+  const id = randomUUID();
+  const launch = f.start("claim-ack-held", { id });
+  await Promise.race([f.held, launch.then(() => assert.fail("startup settled before storage acknowledgment"))]);
+  assert.deepEqual(await f.peek(), { ...NO_EFFECTS, busy: true });
+  assert.equal(await f.start(undefined, { overlap: true }), null, "another launcher on the same owner cannot claim");
+  assert.deepEqual(await f.peek(), { ...NO_EFFECTS, busy: true });
+  const other = "other-coordinator";
+  assert.equal(await f.start(undefined, { owner: other, ownerPin: "test" }), null);
+  assert.deepEqual((await f.claim(other)).rows, {});
+  assert.deepEqual(await f.peek(other), NO_EFFECTS);
+  assert.equal(await f.start(undefined, { owner: other, id }), BOOT, "an independently pinned owner has its own claim");
+  assert.notEqual((await f.claim(other)).ownerId, (await f.claim()).ownerId);
+  f.settle();
+  assert.equal(await launch, BOOT);
+  assert.deepEqual(await f.peek(), { busy: false, events: [...THROUGH_READY, "inspect"], traffic: 0 });
+  await assertRestartRefuses(f, id);
+});
+
+test("durable startup does not dispatch before commit or after a lost storage acknowledgment", { timeout: 10_000 }, async t => {
+  const f = await fixture(t, 5_000, true);
+  assert.equal(await f.start("claim-rollback"), null);
+  assert.deepEqual(await f.peek(), NO_EFFECTS);
+  await f.restart();
+  assert.deepEqual((await f.claim()).rows, {}, "the failed transaction left no durable claim");
+  const id = randomUUID();
+  assert.equal(await f.start("claim-ack-lost", { id }), null);
+  assert.deepEqual(await f.peek(), NO_EFFECTS);
+  await assertRestartRefuses(f, id);
+});
+
+for (const fault of ["exec-rejected", "exec-held"]) {
+  test(`durable startup refuses all activation after restart following ${fault}`, { timeout: 10_000 }, async t => {
+    const f = await fixture(t, fault === "exec-held" ? 750 : 5_000, true);
+    const id = randomUUID();
+    const launch = f.start(fault, { id });
+    if (fault === "exec-held") {
+      await Promise.race([f.held, launch.then(() => assert.fail("startup settled before exec"))]);
+    }
+    assert.equal(await launch, null);
+    assert.deepEqual(await f.peek(), {
+      busy: fault === "exec-held", events: [...REGISTER, "inspect", "exec:profile"], traffic: 0,
+    });
+    await assertRestartRefuses(f, id);
+  });
+}
