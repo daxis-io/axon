@@ -885,21 +885,12 @@ fn load_ingress(
             scoped_admission::ScopedAdmission::configure(&profile, hosted, &manifest, &endpoint)
         })
         .transpose()?;
-    let configure_hosted = || {
-        profile
-            .hosted
-            .as_ref()
-            .map(|h| HostedAdmission::configure(&profile, sha, h, &manifest, deployment))
-            .transpose()
-    };
+    let hosted_profile = profile.hosted.as_ref();
     #[cfg(feature = "count-admission-qualification")]
-    let hosted = if scoped.is_some() {
-        None
-    } else {
-        configure_hosted()?
-    };
-    #[cfg(not(feature = "count-admission-qualification"))]
-    let hosted = configure_hosted()?;
+    let hosted_profile = hosted_profile.filter(|_| scoped.is_none());
+    let hosted = hosted_profile
+        .map(|h| HostedAdmission::configure(&profile, sha, h, &manifest, deployment))
+        .transpose()?;
     let count_ipc_bytes = encode_count(0)?.len() as u64;
     let readiness = if let Some(config) = profile.readiness.take() {
         if hosted.is_none()

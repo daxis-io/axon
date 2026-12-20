@@ -35,15 +35,21 @@ jobs:
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
       - name: Build the exact native receiver
+        env:
+          STACK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           receipts="$RUNNER_TEMP/count-admission"
           mkdir -p "$receipts"
           git rev-parse HEAD HEAD^ > "$receipts/source-and-parent.txt"
+          printf '%s\n' "$STACK_BASE_SHA" > "$receipts/pull-request-base.txt"
           cargo fmt -p axon-orders-revenue --check
           command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification --message-format=json-render-diagnostics)
           printf '%s\n' "${command[*]}" > "$receipts/build-command.txt"
-          "${command[@]}" > "$RUNNER_TEMP/receiver-build.jsonl"
+          if ! "${command[@]}" > "$RUNNER_TEMP/receiver-build.jsonl"; then
+            jq -r 'select(.reason == "compiler-message") | .message.rendered' "$RUNNER_TEMP/receiver-build.jsonl" | tee "$receipts/native-build-errors.txt"
+            exit 1
+          fi
           jq -es '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .target.kind == ["bin"])] | if length == 1 then .[0] else error("expected exactly one receiver executable") end' "$RUNNER_TEMP/receiver-build.jsonl" > "$receipts/native-build.json"
           bin=$(jq -er '.executable' "$receipts/native-build.json")
           test -x "$bin"

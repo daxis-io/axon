@@ -9,6 +9,7 @@ const counts = { puts: 0, deletes: 0 };
 const arrivals = [];
 const storeCalls = [];
 const admissions = [];
+const admin = new Set(["/lc/status", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
 const digest = /^[0-9a-f]{64}$/;
 const reply = value => Response.json(value, { headers: { "cache-control": "no-store" } });
 
@@ -63,7 +64,10 @@ export default {
     if (url.pathname === "/receiver-evidence" && request.method === "GET") {
       return reply({ arrivals, storeCalls, admissions, counts });
     }
-    if (url.pathname !== "/v1/count-store") return harness.fetch(request, env);
+    if (url.pathname !== "/v1/count-store") {
+      return request.method === "POST" && !url.search && admin.has(url.pathname)
+        ? harness.fetch(request, env) : new Response(null, { status: 404 });
+    }
     arrivals.push(request.method);
     if (request.method !== "POST" || url.search) return new Response(null, { status: 404 });
     const store = Object.fromEntries(["binding", "head", "get"].map(op => [op, (...args) => {

@@ -147,6 +147,11 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       const evidence = () => admin("/receiver-evidence");
       const queries = {};
       if (mode === "normal") {
+        for (const path of ["/admit", "/r2/put-if-absent"]) {
+          const response = await mf.dispatchFetch(new URL(path, base), { method: "POST", body: "{}" });
+          assert.equal(response.status, 404, path);
+          await response.arrayBuffer();
+        }
         queries.short = await query(cap - 1);
         assert.deepEqual(queries.short, [413, "read_limit_exceeded"]);
         queries.expired = await query(cap, Date.now() - 1);
