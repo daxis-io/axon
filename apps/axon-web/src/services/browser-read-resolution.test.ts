@@ -242,18 +242,20 @@ describe('browser read canonical identity', () => {
     const resource = canonicalTableForSelection(localSelection).resource!;
     const firstDeadline = timestampFromMs(1_800_000_120_000);
     const secondDeadline = timestampFromMs(1_800_000_240_000);
+    const firstSignal = new AbortController().signal;
+    const secondSignal = new AbortController().signal;
 
     const first = await resolver.resolve(resource, {
       executionId: 'execution-local-1',
       deadline: firstDeadline,
       snapshotVersion: 12,
-      signal: new AbortController().signal,
+      signal: firstSignal,
     });
     const second = await resolver.resolve(resource, {
       executionId: 'execution-local-2',
       deadline: secondDeadline,
       snapshotVersion: 12,
-      signal: new AbortController().signal,
+      signal: secondSignal,
     });
 
     expect(loadLocalDeltaRuntime).toHaveBeenCalledTimes(2);
@@ -261,6 +263,13 @@ describe('browser read canonical identity', () => {
       schemaName: 'default',
       tableName: 'events',
       snapshotVersion: 12,
+      signal: firstSignal,
+    });
+    expect(loadLocalDeltaRuntime).toHaveBeenNthCalledWith(2, 'local events/2026', {
+      schemaName: 'default',
+      tableName: 'events',
+      snapshotVersion: 12,
+      signal: secondSignal,
     });
     expect(first.outcome.case).toBe('browserRead');
     expect(second.outcome.case).toBe('browserRead');
@@ -565,13 +574,14 @@ describe('browser read canonical identity', () => {
     const resolver = dataAccessResolverForSelection(localSelection, {
       loadLocalDeltaRuntime,
     });
+    const signal = new AbortController().signal;
 
     const resolution = await resolver.resolve(
       canonicalTableForSelection(localSelection).resource!,
       {
         executionId: 'execution-local-latest',
         deadline: timestampFromMs(1_800_000_120_000),
-        signal: new AbortController().signal,
+        signal,
       },
     );
 
@@ -579,6 +589,7 @@ describe('browser read canonical identity', () => {
       schemaName: 'default',
       tableName: 'events',
       snapshotVersion: undefined,
+      signal,
     });
     expect(resolution.outcome.case).toBe('browserRead');
   });

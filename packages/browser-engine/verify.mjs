@@ -31,6 +31,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const work = mkdtempSync(join(realpathSync('/tmp'), 'axon-sdk-consumer-'));
 console.log(`Clean consumer: ${work}`);
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const publicTable = 'r2://axon-sdk-fixture/kernel-table';
 const { HOME, PATH, TMPDIR, PLAYWRIGHT_BROWSERS_PATH } = process.env;
 const env = {
   HOME,
@@ -177,6 +178,7 @@ writeFileSync(
       payload: files,
       fixtureManifestSha256: provenance.manifest_sha256,
       fixtureOrigin: localFixtureRoot ? 'loopback' : 'public-s3',
+      ...(localFixtureRoot ? { publicTable, publicEndpoint: new URL(objectRoot).origin } : {}),
     },
     null,
     2,
@@ -216,16 +218,52 @@ function startFixtureServer(root, files, provenance, tls) {
     assert.equal(digest, checksums.get(`table/${relative_path}`), relative_path);
     return { path, size: size_bytes, etag: `"${digest}"` };
   });
+  const kernelPrefix = '/kernel-table/';
+  const add = (path) => ({
+    add: { path, size: objects[0].size, modificationTime: 1, partitionValues: {}, dataChange: true },
+  });
+  const logs = new Map([
+    ['_delta_log/00000000000000000000.json', Buffer.from([
+      { protocol: { minReaderVersion: 1, minWriterVersion: 2 } },
+      { metaData: {
+        id: 'c4bb2745-2a93-4012-a301-24410f4ca88f',
+        format: { provider: 'parquet', options: {} },
+        schemaString: JSON.stringify({ type: 'struct', fields: [
+          { name: 'event_id', type: 'long', nullable: false, metadata: {} },
+        ] }),
+        partitionColumns: [],
+        configuration: {},
+      } },
+      add('first.parquet'),
+    ].map((action) => JSON.stringify(action)).join('\n') + '\n')],
+    ['_delta_log/00000000000000000001.json', Buffer.from(JSON.stringify(add('second.parquet')) + '\n')],
+  ]);
+  const indexPath = '_axon/public-delta-log-index.json';
+  logs.set(indexPath, Buffer.from(JSON.stringify({
+    schema_version: 1,
+    table_uri: publicTable,
+    objects: [...logs].map(([relative_path, bytes]) => ({ relative_path, size_bytes: bytes.length })),
+  })));
   return createServer(tls, (request, response) => {
     const index = /^\/objects\/(\d+)$/.exec(request.url)?.[1];
-    const object = objects[index];
-    if (!object) return response.writeHead(404).end();
+    const kernelPath = request.url.startsWith(kernelPrefix) && request.url.slice(kernelPrefix.length);
+    const object = kernelPath === 'first.parquet' || kernelPath === 'second.parquet'
+      ? objects[0]
+      : objects[index];
     response.setHeader('Access-Control-Allow-Origin', '*');
     response.setHeader('Access-Control-Allow-Headers', 'Range, If-Range');
     response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD');
     response.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, ETag');
     if (request.method === 'OPTIONS') return response.writeHead(204).end();
     if (request.method !== 'GET' && request.method !== 'HEAD') return response.writeHead(405).end();
+    const log = logs.get(kernelPath);
+    if (log) {
+      response.setHeader('Content-Type', kernelPath === indexPath ? 'application/json' : 'application/x-ndjson');
+      response.setHeader('Content-Length', log.length);
+      response.setHeader('ETag', `"${sha256(log)}"`);
+      return response.writeHead(200).end(request.method === 'GET' ? log : undefined);
+    }
+    if (!object) return response.writeHead(404).end();
 
     const ifRange = request.headers['if-range'];
     const rangeHeader = ifRange && ifRange !== object.etag ? undefined : request.headers.range;

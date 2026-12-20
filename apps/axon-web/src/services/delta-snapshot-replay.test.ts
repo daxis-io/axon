@@ -11,15 +11,14 @@ const DV_FIXTURE_ROOT = new URL(
   import.meta.url,
 );
 const DV_CHECKPOINT = '_delta_log/00000000000000000020.checkpoint.parquet';
-const DV_DATA_FILE = 'part-00000-cb251d5e-b665-437a-a9a7-fbfc5137c77d.c000.snappy.parquet';
-const DV_DATA_FILE_SIZE = 10_499;
 const TABLE_URI = 'browser-local://delta-table/table-with-deletion-logs';
 
-type ResolvedSnapshot = {
-  snapshot_version: number;
-  active_files: Array<{ path: string; size_bytes: number }>;
-  required_capabilities: { capabilities: Record<string, string> };
-  browser_compatibility: { capabilities: Record<string, string> };
+const DV_REFUSAL = {
+  code: 'unsupported_feature',
+  target: 'browser_wasm',
+  fallback_reason: {
+    capability_gate: { capability: 'deletion_vectors', required_state: 'supported' },
+  },
 };
 
 const objectUrls: string[] = [];
@@ -32,28 +31,22 @@ afterEach(() => {
   for (const url of objectUrls.splice(0)) URL.revokeObjectURL(url);
 });
 
-describe('WASM snapshot replay of a Databricks deletion-vector checkpoint', () => {
+describe('browser Kernel admission of a Databricks deletion-vector checkpoint', () => {
   // The checkpoint lists the live add(p, dvB) before the same-path tombstones remove(p, no DV)
   // and remove(p, dvA). Kernel and delta-rs resolve it to one live file carrying a DV.
-  it('keeps the live file that the checkpoint lists before its tombstones', async () => {
-    const snapshot = await resolve({
-      [DV_CHECKPOINT]: vendoredCheckpoint(),
-      '_delta_log/_last_checkpoint': JSON.stringify({ version: 20, size: 5 }),
-    });
-
-    expect(snapshot.snapshot_version).toBe(20);
-    expect(snapshot.active_files).toMatchObject([
-      { path: DV_DATA_FILE, size_bytes: DV_DATA_FILE_SIZE },
-    ]);
-    expect(snapshot.required_capabilities.capabilities).toEqual({
-      deletion_vectors: 'native_only',
-    });
+  it('refuses the checkpoint before returning a browser scan descriptor', async () => {
+    await expect(
+      resolve({
+        [DV_CHECKPOINT]: vendoredCheckpoint(),
+        '_delta_log/_last_checkpoint': JSON.stringify({ version: 20, size: 5 }),
+      }),
+    ).rejects.toMatchObject(DV_REFUSAL);
   });
 
   // Turning delta.enableDeletionVectors off without a purge leaves the deletion vector live, so
   // the live file is the only remaining evidence and must still require the native-only capability.
   it('keeps the deletion-vector gate after the table property is turned off', async () => {
-    const snapshot = await resolve({
+    const opening = resolve({
       [DV_CHECKPOINT]: vendoredCheckpoint(),
       '_delta_log/00000000000000000021.json': [
         {
@@ -90,14 +83,7 @@ describe('WASM snapshot replay of a Databricks deletion-vector checkpoint', () =
       '_delta_log/_last_checkpoint': JSON.stringify({ version: 20, size: 5 }),
     });
 
-    expect(snapshot.snapshot_version).toBe(21);
-    expect(snapshot.active_files.map((file) => file.path)).toEqual([DV_DATA_FILE]);
-    expect(snapshot.required_capabilities.capabilities).toEqual({
-      deletion_vectors: 'native_only',
-    });
-    expect(snapshot.browser_compatibility.capabilities).toEqual({
-      deletion_vectors: 'native_only',
-    });
+    await expect(opening).rejects.toMatchObject(DV_REFUSAL);
   });
 });
 
@@ -114,14 +100,16 @@ function vendoredCheckpoint(): Uint8Array<ArrayBuffer> {
 
 async function resolve(
   logObjects: Record<string, string | Uint8Array<ArrayBuffer>>,
-): Promise<ResolvedSnapshot> {
+): Promise<string> {
   const objects = Object.entries(logObjects).map(([relativePath, body]) => {
     const blob = new Blob([body]);
     const url = URL.createObjectURL(blob);
     objectUrls.push(url);
     return { relative_path: relativePath, url, size_bytes: blob.size };
   });
-  return JSON.parse(
-    await resolve_delta_snapshot_from_manifest(JSON.stringify({ objects }), TABLE_URI, undefined),
-  ) as ResolvedSnapshot;
+  try {
+    return await resolve_delta_snapshot_from_manifest(JSON.stringify({ objects }), TABLE_URI, undefined);
+  } catch (error) {
+    throw typeof error === 'string' ? JSON.parse(error) : error;
+  }
 }

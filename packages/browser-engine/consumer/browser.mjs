@@ -236,6 +236,7 @@ try {
       ),
     );
   }
+  const browserOwnedRequests = new Set();
   if (receipt.fixtureOrigin === 'loopback') {
     const kernel = await page.evaluate(() => window.proof.localKernelProof());
     assert.equal(kernel.exact.snapshot_reader, 'delta_kernel');
@@ -250,9 +251,38 @@ try {
     assert.match(kernel.cancelled.message, /cancel/i);
     assert.equal(kernel.afterCancelRows, kernel.latestRows);
     console.log(`PASS ${name} installed SDK Kernel local replay, exact/latest and rollback`);
+
+    const publicRoot = `${receipt.publicEndpoint}/kernel-table/`;
+    for (const path of [
+      '_axon/public-delta-log-index.json',
+      '_delta_log/00000000000000000000.json',
+      '_delta_log/00000000000000000001.json',
+      'first.parquet',
+      'second.parquet',
+    ]) {
+      browserOwnedRequests.add(publicRoot + path);
+    }
+    const publicResult = await page.evaluate(
+      ({ publicTable, publicEndpoint }) => window.proof.publicKernelProof(publicTable, publicEndpoint),
+      receipt,
+    );
+    assert.equal(publicResult.exact.snapshot_reader, 'delta_kernel');
+    assert.equal(publicResult.exact.location.resolved_snapshot_version, 0);
+    assert.equal(publicResult.exactRows, 131072);
+    assert.equal(publicResult.latest.snapshot_reader, 'delta_kernel');
+    assert.equal(publicResult.latest.location.resolved_snapshot_version, 1);
+    assert.equal(publicResult.latestRows, 262144);
+    for (const url of browserOwnedRequests) {
+      assert(external.some((request) => request.url() === url), `expected browser-owned GET ${url}`);
+    }
+    assert(responses.some((response) =>
+      response.url() === publicRoot + 'second.parquet' && response.status() === 206),
+    'browser-owned public scan must use range reads');
+    console.log(`PASS ${name} installed SDK Kernel public R2 index, exact/latest and range reads`);
   }
   for (const request of external) {
-    assert(sizes.has(request.url()), `unexpected off-origin request: ${request.url()}`);
+    assert(sizes.has(request.url()) || browserOwnedRequests.has(request.url()),
+      `unexpected off-origin request: ${request.url()}`);
     const headers = await request.allHeaders();
     assert(!headers.authorization && !headers.cookie, 'S3 requests must be anonymous');
   }

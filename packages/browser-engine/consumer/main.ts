@@ -154,12 +154,30 @@ async function localKernelProof() {
   }
 }
 
+async function publicKernelProof(tableUri: string, endpoint: string) {
+  const publicClient = createAxonBrowserClient({ workerUrl });
+  const source = { kind: 'public_object_storage', provider: 'r2', tableUri, endpoint } as const;
+  const count = async () => {
+    const result = await publicClient.query('events', 'SELECT COUNT(event_id) AS n FROM events');
+    return Number(tableFromIPC(result.result.bytes).get(0)?.n);
+  };
+  try {
+    const exact = await publicClient.openDeltaLocation('events', { source, snapshotVersion: 0 });
+    const exactRows = await count();
+    const latest = await publicClient.openDeltaLocation('events', { source });
+    return { exact, exactRows, latest, latestRows: await count() };
+  } finally {
+    publicClient.terminate();
+  }
+}
+
 Object.assign(window, {
   proof: {
     open: () => client.openDeltaTable('table', snapshot, { requestId: 'open-v10' }),
     query,
     filtered,
     localKernelProof,
+    publicKernelProof,
     invalidParameter: () =>
       refusal(() => filtered('2026-02-30', 'us-east', 'invalid-binding', true)),
     capability: async () => {
