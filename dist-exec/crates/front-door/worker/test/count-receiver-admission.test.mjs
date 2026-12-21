@@ -192,11 +192,14 @@ test("the joined table facade exposes one exact bounded GET per pinned object", 
   const opts = length => ({ range: { offset: 0, length } });
   await assert.rejects(tables.get("foreign/_fixture.json", opts(8)), /count_table_read_scope/);
   await assert.rejects(tables.get(fixture[0].key, opts(9)), /count_table_read_scope/);
+  await assert.rejects(tables.get(fixture[0].key, { range: { ...opts(8).range, suffix: 1 } }), /count_table_read_scope/);
   assert.deepEqual(calls, []);
   for (const { key, requested, bytes } of fixture) {
-    const object = await tables.get(key, opts(requested));
+    const object = await tables.get(key, { onlyIf: undefined, range: { ...opts(requested).range, suffix: undefined } });
     assert.equal(object.arrayBuffer, undefined);
+    assert.equal(object.bodyUsed, false);
     assert.equal((await new Response(object.body).arrayBuffer()).byteLength, bytes);
+    assert.equal(object.bodyUsed, true);
     await assert.rejects(tables.get(key, opts(requested)), /count_table_read_scope/);
   }
   assert.deepEqual(calls, fixture.map(({ key, requested }) => ({ key, options: opts(requested) })));

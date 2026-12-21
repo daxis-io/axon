@@ -19,7 +19,7 @@ class R2Bucket {
     const read = this.#reads.get(key);
     const range = options?.range;
     if (!read || range?.offset !== 0 || range?.length !== read.requested ||
-        Object.keys(range).sort().join() !== "length,offset" ||
+        Object.entries(range).some(([name, value]) => !["length", "offset"].includes(name) && value !== undefined) ||
         Object.entries(options).some(([name, value]) => name !== "range" && value !== undefined)) {
       throw new Error("count_table_read_scope");
     }
@@ -41,8 +41,10 @@ class R2Bucket {
       throw error;
     }
 
+    let started = false;
     const body = new ReadableStream({
       async pull(controller) {
+        started = true;
         try {
           const { value, done } = await reader.read();
           if (done) {
@@ -61,10 +63,12 @@ class R2Bucket {
         }
       },
       async cancel(reason) {
+        started = true;
         try { await reader.cancel(reason); } finally { await record("cancelled"); }
       },
     }, { highWaterMark: 0 });
-    return { size: read.bytes, body };
+    // workers-rs distinguishes body objects by the presence of bodyUsed.
+    return { size: read.bytes, body, get bodyUsed() { return started || body.locked; } };
   }
 }
 
