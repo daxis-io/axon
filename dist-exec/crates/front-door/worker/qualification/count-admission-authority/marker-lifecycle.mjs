@@ -2,8 +2,11 @@
 // the read-only Store validates the request and no other writer is bound to these two keys.
 import { AdmissionLifecycle } from "./harness.mjs";
 import { cleanProbe, executionClosed, executionEffect, executionJournal, probeJournal } from "./execution-probe.mjs";
-import { authorizeLeaf, dispatchJournal, joinedEffect, leafPut } from "./joined-dispatch.mjs";
+import { authorizeLeaf, dispatchJournal, joinedEffect, leafPut, submit } from "./joined-dispatch.mjs";
 import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
+
+import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet, exchangeJournal,
+  exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal, stopKey, strongETag } from "./joined-exchange.mjs";
 
 const encoder = new TextEncoder();
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
@@ -62,6 +65,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         id INTEGER PRIMARY KEY CHECK (id = 1), task_sha256 TEXT, allocation TEXT, attempt_operation TEXT,
         refused_key TEXT, refused_bytes INTEGER, refused_sha256 TEXT
       )`);
+      if (exchangeEnabled(env)) initializeExchange(sql);
       if (env.COUNT_EXECUTION_PROBE !== "1") return;
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS execution_probe (
         id INTEGER PRIMARY KEY CHECK (id = 1), refusals INTEGER NOT NULL DEFAULT 0,
@@ -88,6 +92,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         probe: probeJournal(sql),
       }),
       ...(this.env.COUNT_JOINED_DISPATCH === "1" && { dispatch: dispatchJournal(sql) }),
+      ...(exchangeEnabled(this.env) && { exchange: exchangeJournal(sql), tableReads: tableJournal(sql), exchangeReads: exchangeReadJournal(sql) }),
       collisions: sql.exec("SELECT * FROM collisions ORDER BY operation_id").toArray(),
     };
   }
@@ -147,24 +152,70 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     };
     const joined = env.COUNT_JOINED_DISPATCH === "1";
     if (joined !== Boolean(dispatchJournal(sql))) return rejected("execution_profile_changed");
+    if (joined && Boolean(this.#exchange()) !== exchangeEnabled(env)) return rejected("execution_profile_changed");
     if (joined) return joinedEffect(this.ctx, env, scope, grant, this.#dispatchGate(grant), wire);
     return executionEffect(this.ctx, env, scope, grant, allowed, wire);
+  }
+
+  #exchange() {
+    const sql = this.ctx.storage.sql;
+    return sql.exec("PRAGMA table_info(joined_exchange)").toArray().length ? exchangeJournal(sql) : null;
+  }
+
+  exchangeLane() {
+    if (!exchangeEnabled(this.env) || this.ctx.id.name !== markerScope(this.env).scope) return rejected("exchange_scope");
+    return { status: this.#capture() ? "used" : "ready" };
+  }
+
+  async joinedNative(op, payload, task) {
+    const env = this.env;
+    const scope = markerScope(env);
+    const grant = this.ctx.storage.sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
+    if (!exchangeEnabled(env) || !this.#exchange() || !grant?.probe) return rejected("native_grant");
+    const allowed = this.#dispatchGate(grant);
+    if (op === "authorize") return authorizeNative(this.ctx, env, scope, grant, allowed, payload);
+    if (typeof task !== "string" || !/^[0-9a-f]{64}$/.test(task) || this.#exchange().native_task !== task ||
+        !fields(payload, "args,op")) return rejected("native_request");
+    if (payload.op === "get") return exchangeGet(this.ctx, env, scope, grant, allowed, payload, "native");
+    const { args } = payload;
+    if (payload.op !== "create" || !fields(args, "body_hex,key") || typeof args.key !== "string" ||
+        typeof args.body_hex !== "string" || args.body_hex.length > 8192 ||
+        !/^(?:[0-9a-f]{2})+$/.test(args.body_hex)) return rejected("native_request");
+    return exchangePut(this.ctx, env, scope, grant, allowed, "final", scope.prefix + args.key, bytes(args.body_hex), submit);
   }
 
   #dispatchGate(grant) {
     const env = this.env;
     const { scope, prefix } = markerScope(env);
-    const current = () => {
+    const ownerCurrent = () => {
       const state = this.status();
       return env.COUNT_JOINED_DISPATCH === "1" && this.ctx.id.name === scope && state.scope_bound &&
-        state.epoch === epoch && state.generation.active === generation && !state.stop.installed &&
+        state.epoch === epoch && state.generation.active === generation &&
         this.#capture()?.state === "pending" && this.#capture()?.identity === grant.identity &&
         Date.now() < JSON.parse(grant.identity).deadline_at_ms;
     };
+    const lifecycleStopped = () => this.status().stop.installed;
+    const current = () => ownerCurrent() && !lifecycleStopped();
     return {
       current,
       check: async () => current() && await this.#heldMarker() &&
-        await env.CONTROL.head(prefix + "_ops/stop.json") === null && current(),
+        await env.CONTROL.head(prefix + stopKey) === null && current(),
+      // The native STOP poll owns one bounded point read. Lifecycle STOP refuses that read.
+      readStop: async () => {
+        if (!ownerCurrent() || !await this.#heldMarker() || !ownerCurrent()) return rejected("native_grant");
+        if (lifecycleStopped()) return rejected("lifecycle_stopped");
+        let object;
+        try {
+          object = await bounded(env.CONTROL, prefix + stopKey, 4096);
+        } catch {
+          return rejected("stop_record_unreadable");
+        }
+        if (!ownerCurrent()) return rejected("native_grant");
+        if (lifecycleStopped()) return rejected("lifecycle_stopped");
+        if (object === null) return { status: "absent" };
+        if (!strongETag.test(object.etag) || object.bytes.byteLength > 4096) return rejected("stop_record_unreadable");
+        return { status: "ok", etag: object.etag, size: object.bytes.byteLength, body: hex(object.bytes) };
+      },
     };
   }
 
@@ -175,6 +226,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (!grant?.probe || !dispatchJournal(sql) || env.COUNT_JOINED_DISPATCH !== "1") return false;
     const scope = markerScope(env);
     const allowed = this.#dispatchGate(grant);
+    if (Boolean(this.#exchange()) !== exchangeEnabled(env)) return false;
+    if (op === "table" && exchangeEnabled(env)) return tableRead(this.ctx, env, ...args, allowed);
     if (op === "authorize") return authorizeLeaf(this.ctx, env, scope, grant, allowed, ...args);
     if (op === "put") return leafPut(this.ctx, env, scope, grant, allowed, ...args);
     return false;
@@ -219,12 +272,20 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     // The persisted mode survives restart or accidentally missing fixture configuration.
     if (grant && Boolean(grant.probe) !== probing) return rejected("execution_probe_disabled");
     if (grant && joined !== Boolean(dispatchJournal(sql))) return rejected("execution_profile_changed");
-    if (joined && ["capture_prove", "capture_finish", "capture_release"].includes(op)) return unknown;
+    const exchange = exchangeEnabled(env);
+    if (grant && Boolean(this.#exchange()) !== exchange) return rejected("execution_profile_changed");
+    if (joined && (!exchange || op === "capture_prove") &&
+        ["capture_prove", "capture_finish", "capture_release"].includes(op)) return unknown;
     const ok = { status: "ok", phase: op, identity: { ...pin, nonce } };
     if (op !== "capture_begin" && op !== "capture_abandon" &&
         (grant?.identity !== identity || grant.nonce !== nonce)) {
       return rejected("capture_grant_mismatch");
     }
+    if (exchange && op === "capture_release") {
+      return grant.state === "closed" && await this.#releaseCapture() ? ok : unknown;
+    }
+    if (exchange && op === "capture_finish" && grant.state === "pending" &&
+        !await exchangeComplete(this.ctx, env, address, grant, this.#dispatchGate(grant))) return unknown;
     if (op === "capture_release") {
       if (probing) {
         const probe = probeJournal(sql);
@@ -238,7 +299,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     }
     if (!await this.#heldMarker()) return rejected("marker_snapshot_changed");
 
-    if (probing && ["capture_prove", "capture_finish"].includes(op)) {
+    if (probing && !exchange && ["capture_prove", "capture_finish"].includes(op)) {
       const probe = probeJournal(sql);
       if (!cleanProbe(probe) || probe.refusals !== 1 ||
           (await env.OUTPUT.list({ limit: 1 })).objects.length) return unknown;
@@ -267,6 +328,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         sql.exec("INSERT INTO capture_grant VALUES (1, ?, ?, ?, ?)", identity, nonce,
           refused ? "refused" : "pending", probing ? 1 : 0);
         if (joined) sql.exec("INSERT INTO joined_dispatch (id) VALUES (1)");
+        if (exchange) sql.exec("INSERT INTO joined_exchange (id) VALUES (1)");
         return refused && op === "capture_begin" ? { ...ok, status: "refused" } : ok;
       }
       if (op === "capture_check" && current?.state === "pending" && !expired) return ok;

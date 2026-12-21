@@ -30,6 +30,7 @@ pub(super) struct ScopedAdmission {
     client: reqwest::Client,
     executor: Option<axon_dist_harness::Executor>,
     dispatch_secret: Option<String>,
+    exchange: bool,
 }
 
 impl ScopedAdmission {
@@ -72,6 +73,7 @@ impl ScopedAdmission {
             control_bucket: hosted.control_bucket.clone(),
             executor: None,
             dispatch_secret: None,
+            exchange: false,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -84,7 +86,7 @@ impl ScopedAdmission {
         mut self,
         deployment: axon_front_door::deploy::Lookup<'_>,
         profile_sha: &str,
-        dispatch: bool,
+        mode: &str,
     ) -> Result<Self> {
         if !self.capture_enabled() {
             return Err("scoped COUNT execution probe requires capture".into());
@@ -106,7 +108,11 @@ impl ScopedAdmission {
             self.owner.clone(),
             profile_sha,
         )?;
-        if dispatch {
+        self.exchange = mode == "exchange";
+        if self.exchange && (self.bytes != 33_316 || self.planning_cap != 16_384) {
+            return Err("unexpected COUNT exchange fixture reservation".into());
+        }
+        if mode != "1" {
             self.dispatch_secret = Some(secret.clone());
         }
         let mut native_pool =
@@ -181,6 +187,8 @@ impl ScopedAdmission {
         ingress: &Ingress,
         deadline_at_ms: u64,
         deadline: tokio::time::Instant,
+        ipc_cap: u64,
+        preview_cap: u64,
     ) -> std::result::Result<Response, Rejection> {
         let profile = &ingress.profile;
         let binding = &profile.binding;
@@ -192,6 +200,21 @@ impl ScopedAdmission {
             .capture_prefix
             .as_deref()
             .ok_or(Rejection::ScopedAdmissionRefused)?;
+        if self.exchange {
+            let body = serde_json::to_vec(&json!({"op": "capture_lane", "args": {}}))
+                .map_err(|_| Rejection::ExecutionFailed)?;
+            let reply = tokio::time::timeout_at(deadline, self.post(body, 128))
+                .await
+                .map_err(|_| Rejection::OutcomeUnknown)?
+                .map_err(|_| Rejection::OutcomeUnknown)?;
+            match serde_json::from_slice::<serde_json::Value>(&reply).ok() {
+                Some(value) if value == json!({"status": "ready"}) => {}
+                Some(value) if value == json!({"status": "used"}) => {
+                    return Err(Rejection::ExecutionUsed)
+                }
+                _ => return Err(Rejection::OutcomeUnknown),
+            }
+        }
         let bound = self
             .reserve(&ingress.profile_sha, deadline_at_ms, deadline)
             .await?;
@@ -240,6 +263,7 @@ impl ScopedAdmission {
 
         // The request can time out while this actor owns the grant. Join every read and planning
         // future before closing it, so a dropped HTTP future cannot release active work.
+        let mut completed = None;
         let result = async {
             if !tokio::time::timeout_at(deadline, self.capture_phase("capture_check", &identity))
                 .await
@@ -332,6 +356,16 @@ impl ScopedAdmission {
                 };
                 spec.partial_limits.max_bytes = EXCHANGE_CAP;
                 spec.final_limits.max_bytes = OUTPUT_CAP;
+                if self.exchange {
+                    spec.partial_limits.max_parts = 1;
+                    spec.final_limits.max_parts = 1;
+                    spec.reducer = Some(axon_scan_task::v3::FinalAggregateLimitsV3 {
+                        max_groups: 1,
+                        max_distinct_values: 1,
+                        max_part_bytes: EXCHANGE_CAP,
+                        max_buffered_bytes: 16 << 20,
+                    });
+                }
             }
             let mut result = json!({
                 "snapshot": snapshot,
@@ -361,6 +395,9 @@ impl ScopedAdmission {
                     native_max_buffered_bytes: 16 << 20,
                     scratch_root: None,
                 };
+                let output = ctx.output.clone();
+                let mut ctx = ctx;
+                ctx.leaf_endpoints = vec![format!("http://{}/probe-leaf", self.endpoint.addr())];
                 // The driver shares the front door actor's non-Send run future.
                 let outcome = tokio::task::spawn_blocking(move || {
                     runtime.block_on(axon_front_door::run::run(
@@ -380,6 +417,45 @@ impl ScopedAdmission {
                     return Err(Rejection::ReadLimitExceeded);
                 }
                 result["planning_read_bytes"] = json!(ops.snapshot().bytes_read);
+                if self.exchange {
+                    let (super::ManifestRefV1::Reduce(seal), metrics) =
+                        outcome.map_err(|error| {
+                            eprintln!("local COUNT exchange: {error}");
+                            Rejection::OutcomeUnknown
+                        })?
+                    else {
+                        return Err(Rejection::OutcomeUnknown);
+                    };
+                    let (batch, _, totals) = axon_dist_harness::read_reduce_bounded(
+                        output.as_ref(),
+                        &seal,
+                        &self.root,
+                        OUTPUT_CAP,
+                    )
+                    .await
+                    .map_err(|error| {
+                        eprintln!("local COUNT readback: {error}");
+                        Rejection::OutcomeUnknown
+                    })?;
+                    if metrics.leaf_invocations != 1
+                        || metrics.native_invocations != 1
+                        || totals.parts != 1
+                        || totals.rows != 1
+                        || totals.bytes != metrics.result_bytes
+                    {
+                        return Err(Rejection::OutcomeUnknown);
+                    }
+                    completed = Some(super::CountResult {
+                        batch,
+                        scan_bytes: self.bytes,
+                        leaf_invocations: metrics.leaf_invocations,
+                        native_invocations: metrics.native_invocations,
+                        files: result["snapshot"]["file_count"]
+                            .as_u64()
+                            .ok_or(Rejection::OutcomeUnknown)?,
+                    });
+                    return Ok(result);
+                }
                 // The dispatch profile owns the attempt only through the leaf read claim.
                 // Without an exchange commit and terminal fence, retain the running owner.
                 if self.dispatch_secret.is_some() || !probe.confirmed(outcome.map(|_| ())) {
@@ -402,6 +478,9 @@ impl ScopedAdmission {
         }
         let _ = self.reconcile("capture_finish", &identity).await;
         self.reconcile("capture_release", &identity).await?;
+        if let Some(result) = completed {
+            return super::count_response(profile, result, deadline_at_ms, ipc_cap, preview_cap);
+        }
         let status = Rejection::QualificationCaptureSettled;
         Ok((
             status.into_response().status(),
@@ -630,7 +709,38 @@ impl ScopedTransport {
                         )
                     })
                 };
+                let seal_key = |key: &str| {
+                    key.strip_prefix(base).is_some_and(|suffix| {
+                        matches!(suffix, "partial/_seal.json" | "final/_seal.json")
+                    })
+                };
+                let part_key = |key: &str| {
+                    let data = format!("x/{id}/{id}/");
+                    key.strip_prefix(&data).is_some_and(|suffix| {
+                        matches!(
+                            suffix.split('/').collect::<Vec<_>>().as_slice(),
+                            [
+                                "partial" | "final",
+                                _,
+                                "00000000000000000001",
+                                "f1-i1",
+                                "_receipt.json" | "_manifest" | "0000000000",
+                                ..
+                            ]
+                        )
+                    })
+                };
                 return match request {
+                    CountRequest::Get { key } if self.config.exchange => {
+                        key == &probe.record
+                            || fence_key(key)
+                            || stage_key(key)
+                            || seal_key(key)
+                            || part_key(key)
+                    }
+                    CountRequest::Create { key, .. } if self.config.exchange && seal_key(key) => {
+                        true
+                    }
                     CountRequest::Get { key } | CountRequest::Cas { key, .. } => {
                         key == &probe.record || fence_key(key)
                     }

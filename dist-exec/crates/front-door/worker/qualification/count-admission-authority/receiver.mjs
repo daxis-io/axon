@@ -5,6 +5,8 @@ import harness from "./harness.mjs";
 import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
 import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
+import { exchangeEnabled, fields } from "./joined-exchange.mjs";
+
 export { MarkerAdmissionLifecycle };
 export { CountDispatch } from "../../src/count-dispatch.js";
 
@@ -12,8 +14,11 @@ export class JoinedLeafAuthority extends WorkerEntrypoint {
   authorize(body, allocation) {
     return lifecycleStub(this.env).joinedLeaf("authorize", body, allocation);
   }
-  put(key, body, options) {
-    return lifecycleStub(this.env).joinedLeaf("put", key, body, options);
+  table(allocation, event) {
+    return lifecycleStub(this.env).joinedLeaf("table", allocation, event);
+  }
+  put(key, body, options, allocation) {
+    return lifecycleStub(this.env).joinedLeaf("put", key, body, options, allocation);
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -37,6 +42,23 @@ const captureCalls = [];
 const admin = new Set(["/lc/status", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
 const digest = /^[0-9a-f]{64}$/;
 const reply = (value, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
+
+async function boundedBytes(request, cap) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request.body ?? []) {
+    size += chunk.byteLength;
+    if (size > cap) throw new Error("receiver_body_limit");
+    chunks.push(chunk);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
 
 async function create(env, store, request, text) {
   const key = reservationKey(env);
@@ -143,6 +165,38 @@ async function markerCall(env, store, { op, args, ...extra }) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (exchangeEnabled(env) && request.method === "POST" && !url.search) {
+      const stub = lifecycleStub(env);
+      if (url.pathname === "/probe-native/v3/tasks" && env.COUNT_NATIVE && env.LEAF_SHARED_SECRET &&
+          request.headers.get("x-leaf-shared-secret") === env.LEAF_SHARED_SECRET) {
+        try {
+          const bytes = await boundedBytes(request, 8192);
+          if (await stub.joinedNative("authorize", bytes) !== true) return reply({ error: "native_grant" }, 403);
+          return env.COUNT_NATIVE.fetch("http://native/v3/tasks", { method: "POST",
+            headers: { "content-type": "application/json", "x-leaf-shared-secret": env.LEAF_SHARED_SECRET },
+            body: bytes });
+        } catch {
+          return reply({ error: "native_ack_unknown" }, 503);
+        }
+      }
+      if (url.pathname === "/reducer/v1/count-store") {
+        const task = request.headers.get("x-axon-count-reducer-task");
+        if (!digest.test(task ?? "") || !digest.test(env.COUNT_REDUCER_CALLER ?? "") ||
+            request.headers.get("x-axon-count-reducer-caller") !== env.COUNT_REDUCER_CALLER ||
+            request.headers.get("x-axon-count-root") !== env.COUNT_STORE_ROOT ||
+            request.headers.get("x-axon-count-execution") !== env.COUNT_STORE_EXECUTION_ID) {
+          return reply({ status: "rejected", reason: "native_caller" });
+        }
+        try {
+          const body = await boundedBytes(request, 9216);
+          const effect = stub.joinedNative("store", JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)), task);
+          ctx.waitUntil(effect.then(() => {}, () => {}));
+          return reply(await effect);
+        } catch {
+          return reply({ status: "unknown", attempted: true });
+        }
+      }
+    }
     if (env.COUNT_EXECUTION_PROBE === "1" &&
         ["/probe-leaf/v3/count", "/probe-native/v3/tasks"].includes(url.pathname)) {
       const role = url.pathname.startsWith("/probe-leaf/") ? "leaf" : "native";
@@ -213,6 +267,9 @@ export default {
           await (await env.HOLD.fetch("http://hold/preflight")).arrayBuffer();
         }
         return response;
+      }
+      if (wire?.op === "capture_lane" && exchangeEnabled(env) && fields(wire, "args,op") && fields(wire.args, "")) {
+        return reply(await lifecycleStub(env).exchangeLane());
       }
       const nonce = request.headers.get("x-axon-count-execution-nonce");
       if (nonce !== null) {

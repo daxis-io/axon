@@ -51,13 +51,20 @@ jobs:
             fi
           done
   joined:
-    # This qualification is bound to #302's stacked parent and pinned candidate.
-    if: github.event.pull_request.number == 302 || github.event_name == 'workflow_dispatch'
+    # Keep the reviewed #302 route and the live #305 regression route explicit.
+    if: github.event.pull_request.number == 302 || github.event.pull_request.number == 305 || github.event_name == 'workflow_dispatch'
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+      REVIEWED_302: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
+      COUNT_305_MAIN: a7f4315035af330a4e9a038928b326dd13f9854b
+      COUNT_305_SOURCE: d40fc42b972309c864f95f5a137433f70e2aee5b
     defaults:
       run:
         working-directory: dist-exec
@@ -77,10 +84,35 @@ jobs:
           node-version: '22'
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
+      - name: Verify the archived review proof for #302
+        if: env.HEAD_REF == 'polly/qualify-count-exchange-reducer'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARENT_ARCHIVE_SHA256: 892f7f76390cda072674dca1f1ab7b0e29db46127538191bd376717db47c5379
+        run: |
+          set -euo pipefail
+          reviewed="$RUNNER_TEMP/count-admission/reviewed-302"
+          mkdir -p "$reviewed"
+          metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17405615579")
+          jq -e --arg head "$REVIEWED_302" --arg digest "sha256:$PARENT_ARCHIVE_SHA256" '
+            .workflow_run.head_sha == $head and .workflow_run.id == 50721555946 and .digest == $digest
+          ' <<< "$metadata"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17405615579/zip" > "$RUNNER_TEMP/reviewed-302.zip"
+          printf '%s  %s\n' "$PARENT_ARCHIVE_SHA256" "$RUNNER_TEMP/reviewed-302.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/reviewed-302.zip" -d "$reviewed"
+          (cd "$reviewed" && sha256sum -c receipts.sha256)
+          jq -e --arg head "$REVIEWED_302" --arg tree "$(git rev-parse "$REVIEWED_302^{tree}")" '
+            .head == $head and .tree == $tree and .pristineRustChecks and .scopedSource == "checkout"
+          ' "$reviewed/provenance.json"
+          jq -n --arg commit "$REVIEWED_302" --arg sha "$PARENT_ARCHIVE_SHA256" '
+            {scope:"approved-ancestor-only", commit:$commit, run:50721555946, job:156514781010,
+             artifact:17405615579, archiveSha256:$sha, archiveVerified:true}
+          ' > "$reviewed/verified-archive.json"
       - name: Verify pristine Rust checks and build both native receivers
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           APPROVED_PARENT: feebae403b1ac6b9d190606c80585fbbb2881250
           PINNED_CHILD_CANDIDATE: c6efc8694a9d813cefb654446e8661ff778c387d
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
@@ -99,10 +131,34 @@ jobs:
           mkdir -p "$receipts" "$bins"
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=no)"
-          verified_base=${PR_BASE:-$APPROVED_PARENT}
-          test "$verified_base" = "$APPROVED_PARENT"
+          lineage_base=${PR_BASE:-$APPROVED_PARENT}
+          lineage_head=HEAD
+          live_source_pin=$PINNED_CHILD_CANDIDATE
+          live_scope=original-qualification
+          verified_base=$lineage_base
+          reviewed_archive=/dev/null
+          if [[ "$HEAD_REF" == polly/qualify-count-exchange-reducer ]]; then
+            verified_base=${PR_BASE:-$COUNT_305_MAIN}
+            test "${PR_BASE_REF:-main}" = main
+            test "$verified_base" = "$COUNT_305_MAIN"
+            git merge-base --is-ancestor "$REVIEWED_302" "$verified_base"
+            lineage_head=$REVIEWED_302
+            live_source_pin=$COUNT_305_SOURCE
+            live_scope=main-candidate-regression
+            reviewed_archive="$receipts/reviewed-302/verified-archive.json"
+            lineage_base=$(jq -er .prBase "$receipts/reviewed-302/provenance.json")
+            jq -e --arg pin "$PINNED_CHILD_CANDIDATE" '.childSource.pinnedCandidate == $pin' \
+              "$receipts/reviewed-302/provenance.json"
+            git merge-base --is-ancestor "$live_source_pin" HEAD
+            # The live candidate may change these two CI files. All build and test inputs stay byte-pinned.
+            git -C .. diff --exit-code "$live_source_pin" HEAD -- . \
+              ':(exclude).github/workflows/count-receiver-admission.yml' \
+              ':(exclude).github/workflows/count-exchange-reducer.yml'
+          fi
+          test "$lineage_base" = "$APPROVED_PARENT"
           git merge-base --is-ancestor "$verified_base" HEAD
-          git merge-base --is-ancestor "$PINNED_CHILD_CANDIDATE" HEAD
+          git merge-base --is-ancestor "$lineage_base" "$lineage_head"
+          git merge-base --is-ancestor "$PINNED_CHILD_CANDIDATE" "$lineage_head"
           qual=crates/front-door/worker/qualification/count-admission-authority
           parent_paths=(
             Cargo.toml Cargo.lock
@@ -116,18 +172,25 @@ jobs:
           printf 'path\tapproved_parent_blob\tverified_base_blob\n' > "$receipts/parent-blobs.tsv"
           for path in "${parent_paths[@]}"; do
             approved_blob=$(git rev-parse --verify "$APPROVED_PARENT:dist-exec/$path")
-            base_blob=$(git rev-parse --verify "$verified_base:dist-exec/$path")
+            base_blob=$(git rev-parse --verify "$lineage_base:dist-exec/$path")
             test "$approved_blob" = "$base_blob"
             printf 'dist-exec/%s\t%s\t%s\n' "$path" "$approved_blob" "$base_blob" >> "$receipts/parent-blobs.tsv"
           done
           printf 'path\tpinned_child_candidate_blob\tcheckout_blob\n' > "$receipts/child-blobs.tsv"
           for path in "${parent_paths[@]}" "$qual"/{joined-dispatch.mjs,joined-leaf.mjs,joined-tables.mjs}; do
             candidate_blob=$(git rev-parse --verify "$PINNED_CHILD_CANDIDATE:dist-exec/$path")
-            checkout_blob=$(git hash-object --no-filters -- "$path")
-            test "$candidate_blob" = "$checkout_blob"
-            test "$checkout_blob" = "$(git rev-parse --verify "HEAD:dist-exec/$path")"
-            printf 'dist-exec/%s\t%s\t%s\n' "$path" "$candidate_blob" "$checkout_blob" >> "$receipts/child-blobs.tsv"
+            lineage_blob=$(git rev-parse --verify "$lineage_head:dist-exec/$path")
+            test "$candidate_blob" = "$lineage_blob"
+            if [[ "$lineage_head" == HEAD ]]; then
+              test "$lineage_blob" = "$(git hash-object --no-filters -- "$path")"
+            fi
+            printf 'dist-exec/%s\t%s\t%s\n' "$path" "$candidate_blob" "$lineage_blob" >> "$receipts/child-blobs.tsv"
           done
+          if [[ "$live_scope" == main-candidate-regression ]]; then
+            cmp "$receipts/reviewed-302/parent-blobs.tsv" "$receipts/parent-blobs.tsv"
+            cmp "$receipts/reviewed-302/child-blobs.tsv" "$receipts/child-blobs.tsv"
+          fi
+          git -C .. ls-tree -r HEAD -- dist-exec > "$receipts/live-candidate-blobs.tsv"
           git merge-base --is-ancestor "$AUTHORITY" HEAD
           git merge-base --is-ancestor "$MAIN_PIN" HEAD
           ops=crates/object-commit/src/ops.rs
@@ -212,10 +275,14 @@ jobs:
           sha256sum "$bins/default" "$bins/scoped" > "$receipts/native-sha256.txt"
           sha256sum Cargo.lock crates/scan-leaf-worker/package-lock.json > "$receipts/lockfiles-sha256.txt"
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
-            --arg base "$PR_BASE" \
+            --arg base "$verified_base" \
+            --arg liveScope "$live_scope" --arg liveSourcePin "$live_source_pin" \
+            --arg liveBlobs "$(sha256sum "$receipts/live-candidate-blobs.tsv" | cut -d' ' -f1)" \
+            --slurpfile reviewedArchive "$reviewed_archive" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
-            --arg approvedParent "$APPROVED_PARENT" --arg verifiedBase "$verified_base" \
+            --arg approvedParent "$APPROVED_PARENT" --arg verifiedBase "$lineage_base" \
             --arg childCandidate "$PINNED_CHILD_CANDIDATE" --arg captureBase "$CAPTURE_BASE" \
+            --arg historicalHead "$(git rev-parse "$lineage_head")" \
             --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg opsPin "$OPS_PIN" \
             --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
             --arg parentBlobsSha256 "$(sha256sum "$receipts/parent-blobs.tsv" | cut -d' ' -f1)" \
@@ -229,7 +296,10 @@ jobs:
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
               parentSource:{approvedCommit:$approvedParent, verifiedBase:$verifiedBase, blobsSha256:$parentBlobsSha256},
               parentReceiptReference:{kind:"informational",run:50714424158,job:156492154787,artifact:17401612377},
-              childSource:{pinnedCandidate:$childCandidate, blobsSha256:$childBlobsSha256},
+              childSource:{pinnedCandidate:$childCandidate, observedAt:$historicalHead, blobsSha256:$childBlobsSha256},
+              reviewedAncestor:$reviewedArchive[0],
+              liveCandidate:{scope:$liveScope, head:$head, tree:$tree, base:$base,
+                pinnedSource:$liveSourcePin, blobsSha256:$liveBlobs},
               captureBase:$captureBase,
               settlementBase:$settlementBase, mainPin:$mainPin, opsPin:$opsPin,
               markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
@@ -359,7 +429,19 @@ jobs:
             test "$hash" = "$(jq -er --arg name "$name" '.leafInputs[$name]' "$AXON_COUNT_ADMISSION_RECEIPT")"
           done < "$RUNNER_TEMP/count-admission/leaf-sha256.txt"
           cd "$RUNNER_TEMP/count-admission"
-          sha256sum provenance.json parent-blobs.tsv child-blobs.tsv joined.json test.tap pristine-rust-checks.txt leaf-{build-command.txt,build.log,sha256.txt} > receipts.sha256
+          files=(provenance.json parent-blobs.tsv child-blobs.tsv live-candidate-blobs.tsv joined.json test.tap
+            pristine-rust-checks.txt leaf-{build-command.txt,build.log,sha256.txt})
+          if [[ "$HEAD_REF" == polly/qualify-count-exchange-reducer ]]; then
+            jq -e --slurpfile reviewed reviewed-302/joined.json '
+              .provenance.liveCandidate.scope == "main-candidate-regression"
+              and .provenance.head == .provenance.liveCandidate.head
+              and (.results | keys) == ($reviewed[0].results | keys)
+            ' joined.json
+            diff -u <(grep -E '^# (tests|pass|fail|skipped) ' reviewed-302/test.tap) \
+              <(grep -E '^# (tests|pass|fail|skipped) ' test.tap)
+            files+=(reviewed-302/verified-archive.json reviewed-302/receipts.sha256)
+          fi
+          sha256sum "${files[@]}" > receipts.sha256
       - name: Retain the source-bound qualification receipts
         if: always()
         uses: actions/upload-artifact@v4

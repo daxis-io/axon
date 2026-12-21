@@ -536,6 +536,7 @@ async fn receive(
     }
     let request_deadline = body_deadline
         .min(tokio::time::Instant::now() + Duration::from_millis(deadline_at_ms - now));
+    let preview_cap = request.max_preview_string_bytes.unwrap_or(u64::MAX);
     #[cfg(feature = "count-admission-qualification")]
     if let Some(scoped) = &state.scoped {
         if scoped.capture_enabled() {
@@ -545,7 +546,13 @@ async fn receive(
                     .as_ref()
                     .ok_or(Rejection::ScopedAdmissionRefused)?;
                 scoped
-                    .capture(&state, deadline_at_ms, request_deadline)
+                    .capture(
+                        &state,
+                        deadline_at_ms,
+                        request_deadline,
+                        ipc_cap,
+                        preview_cap,
+                    )
                     .await
             });
             return tokio::time::timeout_at(request_deadline, actor)
@@ -586,8 +593,18 @@ async fn receive(
     })
     .await
     .map_err(|_| Rejection::DeadlineExceeded)??;
+    count_response(profile, result, deadline_at_ms, ipc_cap, preview_cap)
+}
+
+fn count_response(
+    profile: &Profile,
+    result: CountResult,
+    deadline_at_ms: u64,
+    ipc_cap: u64,
+    preview_cap: u64,
+) -> std::result::Result<Response, Rejection> {
     let count = validate_count(&result.batch)?;
-    if count.to_string().len() as u64 > request.max_preview_string_bytes.unwrap_or(u64::MAX) {
+    if count.to_string().len() as u64 > preview_cap {
         return Err(Rejection::OutputLimitExceeded);
     }
     let bytes = encode_count(count).map_err(|_| Rejection::ExecutionFailed)?;
@@ -958,10 +975,13 @@ fn load_ingress(
     #[cfg(feature = "count-admission-qualification")]
     let scoped = match deployment("AXON_COUNT_QUALIFICATION_EXECUTION").as_deref() {
         None => scoped,
-        Some(mode @ ("1" | "dispatch")) => Some(
+        Some("exchange") if profile.binding.enforcement_owner.trim().is_empty() => {
+            return Err("scoped COUNT exchange requires a named owner".into());
+        }
+        Some(mode @ ("1" | "dispatch" | "exchange")) => Some(
             scoped
                 .ok_or("scoped COUNT execution probe requires a scoped Store endpoint")?
-                .with_execution(deployment, sha, mode == "dispatch")?,
+                .with_execution(deployment, sha, mode)?,
         ),
         Some(_) => return Err("invalid scoped COUNT execution probe opt-in".into()),
     };

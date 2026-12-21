@@ -2,6 +2,8 @@
 import { executionJournal, executionUnknown } from "./execution-probe.mjs";
 import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 
+import { exactSnapshot, exchangeEnabled, exchangeGet, exchangePut, exchangeTransition } from "./joined-exchange.mjs";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
@@ -28,7 +30,7 @@ async function observe(bucket, row) {
     hex(new Uint8Array(await object.arrayBuffer())) === row.body_hex ? object : null;
 }
 
-async function submit(ctx, env, grant, allowed, rows, bucket, key, op, condition, bodyHex) {
+export async function submit(ctx, env, grant, allowed, rows, bucket, key, op, condition, bodyHex) {
   const sql = ctx.storage.sql;
   const seq = rows.length + 1;
   const body = bytes(bodyHex);
@@ -57,6 +59,12 @@ async function submit(ctx, env, grant, allowed, rows, bucket, key, op, condition
     return stopped;
   }
   sql.exec("UPDATE execution_effects SET bucket_attempted = 1 WHERE seq = ?", seq);
+  if (exchangeEnabled(env)) await ctx.storage.sync();
+  if (!allowed.current()) {
+    sql.exec("UPDATE execution_effects SET state = 'refused', bucket_attempted = 0 WHERE seq = ?", seq);
+    await ctx.storage.sync();
+    return stopped;
+  }
   const landed = await bucket.put(key, body, {
     onlyIf: op === "create" ? { etagDoesNotMatch: "*" } : { etagMatches: condition },
     customMetadata: { operation },
@@ -66,12 +74,18 @@ async function submit(ctx, env, grant, allowed, rows, bucket, key, op, condition
     await ctx.storage.sync();
     return { status: op === "create" ? "conflict" : "stale" };
   }
+  if (seq === 10 && exchangeEnabled(env) && fault === "hold-exchange-ack") {
+    await (await env.HOLD.fetch("http://hold/exchange-ack")).arrayBuffer();
+    return executionUnknown;
+  }
+  if (exchangeEnabled(env) && !allowed.current()) return executionUnknown;
   if (seq === 8 && fault === "hold-attempt-ack") {
     await (await env.HOLD.fetch("http://hold/attempt-ack")).arrayBuffer();
     return executionUnknown;
   }
   const candidate = { key, etag: landed.etag, operation_id: operation, body_hex: bodyHex };
-  if (!strongETag.test(landed.etag) || !await observe(bucket, candidate)) return executionUnknown;
+  if (!strongETag.test(landed.etag) || !await observe(bucket, candidate) ||
+      (exchangeEnabled(env) && !allowed.current())) return executionUnknown;
   sql.exec("UPDATE execution_effects SET state = 'settled', etag = ? WHERE seq = ?", landed.etag, seq);
   await ctx.storage.sync();
   return { status: op === "create" ? "created" : "swapped", etag: landed.etag, size: body.length };
@@ -86,6 +100,8 @@ export async function joinedEffect(ctx, env, scope, grant, allowed, wire) {
   const { execution, prefix, root } = scope;
   const record = controlKey(execution, "_execution.json");
   const rows = executionJournal(ctx.storage.sql);
+  const exchange = exchangeEnabled(env);
+  if (op === "get" && exchange) return exchangeGet(ctx, env, scope, grant, allowed, wire, "coordinator");
   if (op === "get" && fields(args, "key") && typeof args.key === "string") {
     const row = rows.findLast(item => item.key === prefix + args.key && !item.key.includes("/_ops/count-read-v1/"));
     if (!row || row.state !== "settled") return reject("execution_effect_unsettled");
@@ -116,6 +132,7 @@ export async function joinedEffect(ctx, env, scope, grant, allowed, wire) {
     Object.entries(common).every(([k, v]) => doc[k] === v) && doc.stage_id === stage &&
     doc.output_root === `${root}x/${execution}/` && doc.output === output &&
     digest.test(doc.schema_fingerprint) && same(doc.partitioning, { version: 1, scheme: "Single" }) &&
+    (!exchange || (fields(doc.limits, "max_bytes,max_open_partitions,max_parts") && doc.limits.max_parts === 1)) &&
     doc.limits?.max_bytes === cap && doc.limits.max_open_partitions === 1 &&
     Array.isArray(doc.tasks) && doc.tasks.length === 1 && fields(doc.tasks[0], "output_partition,task_id") &&
     typeof doc.tasks[0].task_id === "string" && /^[a-z0-9-]{1,64}$/.test(doc.tasks[0].task_id) &&
@@ -163,7 +180,9 @@ export async function joinedEffect(ctx, env, scope, grant, allowed, wire) {
           lease_expires_at_ms: doc.lease_expires_at_ms, max_lease_expires_at_ms: doc.lease_expires_at_ms });
       break;
     default:
-      return reject("execution_operation_exists");
+      if (!exchange) return reject("execution_operation_exists");
+      ({ key, previous, valid } = await exchangeTransition(scope, rows, doc));
+      break;
   }
   if (!valid || args.key !== key || op !== (previous ? "cas" : "create") ||
       (previous && args.etag !== previous.etag)) return reject("execution_transition");
@@ -171,8 +190,10 @@ export async function joinedEffect(ctx, env, scope, grant, allowed, wire) {
     ...(previous && { etag: args.etag }) });
   if (verdict.status !== "rejected" || verdict.reason !== WRITE_REFUSED) return verdict;
   // Use the current exact receipt for every prior key, including immutable stage bytes.
-  if (!(await Promise.all([...new Map(rows.map(row => [row.key, row])).values()]
-    .map(row => observe(env.CONTROL, row)))).every(Boolean)) return reject("execution_snapshot_changed");
+  const exact = exchange ? await exactSnapshot(env, scope, rows) :
+    (await Promise.all([...new Map(rows.map(row => [row.key, row])).values()]
+      .map(row => observe(env.CONTROL, row)))).every(Boolean);
+  if (!exact) return reject("execution_snapshot_changed");
   return submit(ctx, env, grant, allowed, rows, env.CONTROL, prefix + key, op, args.etag ?? "*", args.body_hex);
 }
 
@@ -193,7 +214,11 @@ export async function authorizeLeaf(ctx, env, scope, grant, allowed, body, alloc
   const receipt = await env.CONTROL.get(prefix + reservationKey(env));
   if (!receipt || receipt.size > 1024 || receipt.customMetadata?.operation !== pin.reservation) return false;
   const receiptBytes = new Uint8Array(await receipt.arrayBuffer());
-  const allowance = JSON.parse(decoder.decode(receiptBytes)).leaf_read_bytes;
+  const reservation = JSON.parse(decoder.decode(receiptBytes));
+  const allowance = reservation.leaf_read_bytes;
+  if (exchangeEnabled(env) && (allowance !== 16932 || reservation.planning_read_bytes !== 16384 ||
+      reservation.reserved_table_read_bytes !== 33316 || !digest.test(pin.owner) ||
+      !digest.test(pin.reservation) || !digest.test(pin.marker) || task.contract_version !== 3)) return false;
   if (await sha256Hex(receiptBytes) !== pin.receipt_sha256 || allocation !== `${hash}:${allowance}` ||
       !fields(identity, "execution_id,fence,invocation_id,plan_digest,stage_id,task_id") ||
       identity.execution_id !== execution || identity.stage_id !== "partial" ||
@@ -213,16 +238,19 @@ export async function authorizeLeaf(ctx, env, scope, grant, allowed, body, alloc
   return changed && await allowed.check();
 }
 
-export async function leafPut(ctx, env, scope, grant, allowed, key, body, options) {
+export async function leafPut(ctx, env, scope, grant, allowed, key, body, options, allocation) {
   const sql = ctx.storage.sql;
   const run = dispatchJournal(sql);
-  if (!run?.task_sha256 || !(body instanceof Uint8Array) || !fields(options?.onlyIf, "etagDoesNotMatch") ||
+  if (!run?.task_sha256 || (exchangeEnabled(env) && allocation !== run.allocation) || !(body instanceof Uint8Array) || !fields(options?.onlyIf, "etagDoesNotMatch") ||
       options.onlyIf.etagDoesNotMatch !== "*") return reject("leaf_write_scope");
   const claim = scope.prefix + `_ops/count-read-v1/${scope.execution}`;
   const rows = executionJournal(sql);
   if (key === claim && rows.length === 8 && rows.at(-1).operation_id === run.attempt_operation &&
       body.byteLength === run.allocation.length && decoder.decode(body) === run.allocation) {
       return submit(ctx, env, grant, allowed, rows, env.OUTPUT, key, "create", "*", hex(body));
+  }
+  if (exchangeEnabled(env)) {
+    return exchangePut(ctx, env, scope, grant, allowed, "partial", key, body, submit);
   }
   const task = parse(rows[7].body_hex).task_id;
   const firstPart = `${scope.prefix}x/${scope.execution}/${scope.execution}/partial/${task}/00000000000000000001/f1-i1/0000000000/00000000000000000000.aggstate`;
