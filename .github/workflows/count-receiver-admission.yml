@@ -52,7 +52,7 @@ jobs:
           done
   joined:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -69,6 +69,7 @@ jobs:
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -78,6 +79,10 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          APPROVED_PARENT: feebae403b1ac6b9d190606c80585fbbb2881250
+          PINNED_CHILD_CANDIDATE: c6efc8694a9d813cefb654446e8661ff778c387d
+          CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
+          SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
           OPS_PIN: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           STORE: 239e58338ad329acca2726089ce5b34cfba4a987
@@ -92,17 +97,43 @@ jobs:
           mkdir -p "$receipts" "$bins"
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=no)"
+          verified_base=${PR_BASE:-$APPROVED_PARENT}
+          test "$verified_base" = "$APPROVED_PARENT"
+          git merge-base --is-ancestor "$verified_base" HEAD
+          git merge-base --is-ancestor "$PINNED_CHILD_CANDIDATE" HEAD
+          qual=crates/front-door/worker/qualification/count-admission-authority
+          parent_paths=(
+            Cargo.toml Cargo.lock
+            crates/front-door/src/ops.rs
+            crates/front-door/worker/src/{count-dispatch.js,count-lifecycle.js,lib.js}
+            "$qual"/{marker-lifecycle.mjs,receiver.mjs,execution-probe.mjs,harness.mjs,gate.js}
+            crates/front-door/worker/test/{count-admission-authority.test.mjs,count-lifecycle.test.mjs,count-receiver-admission.test.mjs}
+            crates/orders-revenue/src/{handoff.rs,handoff/scoped_admission.rs}
+            crates/scan-leaf-worker/{private-count.js,package-lock.json,src/lib.rs,src/pure.rs,src/r2_store.rs}
+          )
+          printf 'path\tapproved_parent_blob\tverified_base_blob\n' > "$receipts/parent-blobs.tsv"
+          for path in "${parent_paths[@]}"; do
+            approved_blob=$(git rev-parse --verify "$APPROVED_PARENT:dist-exec/$path")
+            base_blob=$(git rev-parse --verify "$verified_base:dist-exec/$path")
+            test "$approved_blob" = "$base_blob"
+            printf 'dist-exec/%s\t%s\t%s\n' "$path" "$approved_blob" "$base_blob" >> "$receipts/parent-blobs.tsv"
+          done
+          printf 'path\tpinned_child_candidate_blob\tcheckout_blob\n' > "$receipts/child-blobs.tsv"
+          for path in "${parent_paths[@]}" "$qual"/{joined-dispatch.mjs,joined-leaf.mjs,joined-tables.mjs}; do
+            candidate_blob=$(git rev-parse --verify "$PINNED_CHILD_CANDIDATE:dist-exec/$path")
+            checkout_blob=$(git hash-object --no-filters -- "$path")
+            test "$candidate_blob" = "$checkout_blob"
+            test "$checkout_blob" = "$(git rev-parse --verify "HEAD:dist-exec/$path")"
+            printf 'dist-exec/%s\t%s\t%s\n' "$path" "$candidate_blob" "$checkout_blob" >> "$receipts/child-blobs.tsv"
+          done
           git merge-base --is-ancestor "$AUTHORITY" HEAD
           git merge-base --is-ancestor "$MAIN_PIN" HEAD
           ops=crates/object-commit/src/ops.rs
+          git merge-base --is-ancestor "$CAPTURE_BASE" HEAD
+          git merge-base --is-ancestor "$SETTLEMENT_BASE" HEAD
+          test "$OPS_PIN" = "$SETTLEMENT_BASE"
           git merge-base --is-ancestor "$OPS_PIN" HEAD
           git show "$OPS_PIN:dist-exec/$ops" | cmp - "$ops"
-          # A retargeted base may have advanced, so retain its relationship to this head.
-          base_ancestor=false
-          if [[ -n "$PR_BASE" ]]; then
-            git cat-file -e "$PR_BASE^{commit}"
-            if git merge-base --is-ancestor "$PR_BASE" HEAD; then base_ancestor=true; fi
-          fi
           if ! git cat-file -e "$PREFLIGHT^{commit}" 2>/dev/null; then
             git fetch --no-tags origin "$PREFLIGHT"
           fi
@@ -126,11 +157,7 @@ jobs:
           git show "$MARKER_CLIENT:dist-exec/$client" > "$RUNNER_TEMP/count-marker-client.rs"
           printf '%s  %s\n' "$MARKER_CLIENT_SHA256" "$RUNNER_TEMP/count-marker-client.rs" | sha256sum -c -
           sha256sum "$ops" "$worker"/qualification/count-admission-authority/fixtures/count-store-239e5833/*.js > "$receipts/marker-inputs-sha256.txt"
-          scoped_source=checkout
-          if [[ "$checkout_client_hash" != "$MARKER_CLIENT_SHA256" ]]; then
-            git show "$MAIN_PIN:dist-exec/$client" | cmp - "$client"
-            scoped_source=pinned-248-overlay
-          fi
+          test "$checkout_client_hash" = "$MARKER_CLIENT_SHA256"
           assert_clean() {
             test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
             test -z "$(git status --porcelain --untracked-files=no)"
@@ -144,24 +171,26 @@ jobs:
           }
           {
             printf 'head=%s\nclient_sha256=%s\n' "$EXPECTED_HEAD" "$checkout_client_hash"
-            stock_check cargo fmt -p axon-orders-revenue --check
+            stock_check cargo fmt -p axon-orders-revenue -p axon-front-door --check
             stock_check cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
             stock_check cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::tests
-            stock_check cargo test --locked -p axon-object-commit --test ops running_marker_storage_matches_the_shared_workerd_golden
+            stock_check cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::scoped_admission::tests
+            stock_check cargo test --locked -p axon-object-commit --test ops
+            stock_check cargo test --locked -p axon-front-door --lib ops::tests::bounded_capture_refuses_before_underlying_body_read
+            stock_check cargo test --locked -p axon-front-door --test front_door a_stop_set_after_sealing_is_read_at_the_publication_gate
+            stock_check cargo test --locked -p axon-front-door --test front_door an_unknown_outcome_keeps_the_running_marker_until_stop_closes_it
           } 2>&1 | tee "$receipts/pristine-rust-checks.txt"
-          restore_client() {
-            git restore --source="$EXPECTED_HEAD" -- "$client"
-            assert_clean
-          }
+          for case_name in running_marker_storage_matches_the_shared_workerd_golden \
+            stop_requires_completed_fencing_for_interrupted_closures \
+            stop_acknowledges_only_the_installation_that_started_the_sweep \
+            a_stop_set_after_sealing_is_read_at_the_publication_gate \
+            an_unknown_outcome_keeps_the_running_marker_until_stop_closes_it \
+            ops::tests::bounded_capture_refuses_before_underlying_body_read; do
+            grep -F "test $case_name ... ok" "$receipts/pristine-rust-checks.txt"
+          done
           for variant in default scoped; do
             command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics)
             if [[ "$variant" == scoped ]]; then
-              if [[ "$scoped_source" == pinned-248-overlay ]]; then
-                trap restore_client EXIT
-                cp "$RUNNER_TEMP/count-marker-client.rs" "$client"
-                test "$(git diff --name-only)" = "dist-exec/$client"
-                cmp "$RUNNER_TEMP/count-marker-client.rs" "$client"
-              fi
               command+=(--features count-admission-qualification)
             fi
             printf '%s\n' "${command[*]}" > "$receipts/$variant-build-command.txt"
@@ -175,33 +204,57 @@ jobs:
             test -x "$bin"
             cp "$bin" "$bins/$variant"
           done
-          if [[ "$scoped_source" == pinned-248-overlay ]]; then
-            restore_client
-            trap - EXIT
-          fi
           assert_clean
           restored_client_hash=$(sha256sum "$client" | cut -d' ' -f1)
           test "$restored_client_hash" = "$checkout_client_hash"
           sha256sum "$bins/default" "$bins/scoped" > "$receipts/native-sha256.txt"
           sha256sum Cargo.lock crates/scan-leaf-worker/package-lock.json > "$receipts/lockfiles-sha256.txt"
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
-            --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
+            --arg base "$PR_BASE" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
-            --arg mainPin "$MAIN_PIN" --arg opsPin "$OPS_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg approvedParent "$APPROVED_PARENT" --arg verifiedBase "$verified_base" \
+            --arg childCandidate "$PINNED_CHILD_CANDIDATE" --arg captureBase "$CAPTURE_BASE" \
+            --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg opsPin "$OPS_PIN" \
+            --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg parentBlobsSha256 "$(sha256sum "$receipts/parent-blobs.tsv" | cut -d' ' -f1)" \
+            --arg childBlobsSha256 "$(sha256sum "$receipts/child-blobs.tsv" | cut -d' ' -f1)" \
             --arg store "$STORE" --arg storeAncestor "$STORE_ANCESTOR" \
-            --arg markerOwner "$MARKER_OWNER" --arg scopedSource "$scoped_source" \
+            --arg markerOwner "$MARKER_OWNER" --arg scopedSource checkout \
             --arg checkoutClient "$checkout_client_hash" --arg restoredClient "$restored_client_hash" \
             --arg default "$(sha256sum "$bins/default" | cut -d' ' -f1)" \
             --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
-            '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
+            '{head:$head, tree:$tree, prBase:$base,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
-              mainPin:$mainPin, opsPin:$opsPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
+              parentSource:{approvedCommit:$approvedParent, verifiedBase:$verifiedBase, blobsSha256:$parentBlobsSha256},
+              parentReceiptReference:{kind:"informational",run:50714424158,job:156492154787,artifact:17401612377},
+              childSource:{pinnedCandidate:$childCandidate, blobsSha256:$childBlobsSha256},
+              captureBase:$captureBase,
+              settlementBase:$settlementBase, mainPin:$mainPin, opsPin:$opsPin,
+              markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
               storeCommit:$store, storeAncestor:$storeAncestor, markerOwner:$markerOwner,
               pristineRustChecks:true, checkoutClientSha256:$checkoutClient, restoredClientSha256:$restoredClient,
               scopedSource:$scopedSource, defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
           printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\nAXON_COUNT_ADMISSION_DEFAULT_BIN=%s\n' "$bins/scoped" "$bins/default" >> "$GITHUB_ENV"
+      - name: Build the normal COUNT Worker WASM from the exact checkout
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-admission"
+          out="$RUNNER_TEMP/count-joined-leaf"
+          mkdir -p "$out"
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
+          WASM_BINDGEN_BIN=$(command -v wasm-bindgen)
+          export WASM_BINDGEN_BIN
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/count-leaf-target"
+          command=(worker-build --out-dir "$out/build" --profile release-worker --no-opt -- --locked)
+          printf '%s\n' "${command[*]}" > "$receipts/leaf-build-command.txt"
+          "${command[@]}" 2>&1 | tee "$receipts/leaf-build.log"
+          sha256sum "$out/build/index.js" "$out/build/index_bg.wasm" > "$receipts/leaf-sha256.txt"
+          printf 'AXON_COUNT_JOINED_LEAF_BUILD=%s\n' "$out" >> "$GITHUB_ENV"
       - name: Drive both native receivers and Workerd on loopback only
-        timeout-minutes: 3
+        timeout-minutes: 4
         working-directory: dist-exec/crates/front-door/worker
         run: |
           set -euo pipefail
@@ -209,9 +262,10 @@ jobs:
           export AXON_COUNT_ADMISSION_RECEIPT="$RUNNER_TEMP/count-admission/joined.json"
           export AXON_COUNT_ADMISSION_PROVENANCE="$RUNNER_TEMP/count-admission/provenance.json"
           # Build and dependency installation are complete. The test processes have only loopback.
-          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE \
+          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE,AXON_COUNT_JOINED_LEAF_BUILD \
             unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
             bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/count-admission/test.tap"
           jq -e --slurpfile source "$AXON_COUNT_ADMISSION_PROVENANCE" \
             '.provenance == $source[0] and .provenance.pristineRustChecks
               and .markerOwner == .provenance.markerOwner and .markerOwner != .owner
@@ -219,8 +273,91 @@ jobs:
               and .results["marker-stop-restart"].markerOwner == .markerOwner
               and .results["marker-collision"].markerOwner == .markerOwner
               and .results.normal.markerOffRead.status == 400
+              and .provenance.scopedSource == "checkout"
+              and .results["capture-release"].result[1].capture.planned_leaf_tasks == 1
+              and .results["capture-release"].status.generation.active == null
+              and .results["capture-tampered"].result[1].error == "snapshot_mismatch"
+              and .results["capture-begin-refused"].audited.capture.state == "refused"
+              and .results["capture-finish-ack-lost"].status.generation.active == null
+              and .results["capture-finish-unresolved"].audited.capture.state == "pending"
+              and .results["capture-deadline-close"].status.generation.active == null
+              and .results["capture-marker-replaced"].audited.capture.state == "pending"
+              and .results["capture-plan-cap"].result[1].error == "read_limit_exceeded"
+              and .results["capture-plan-rejected"].result[1].error == "execution_failed"
+              and .results["capture-unpinned"].result[1] == "scoped_admission_refused"
+              and .results["capture-stop-restart"].audited.capture.state == "pending"
+              and .results["capture-stop-restart"].status.generation.active == 1
+              and .results["capture-finish-stop-restart"].audited.capture.state == "closed"
+              and .results["capture-finish-stop-restart"].status.generation.active == 1
+              and .results["capture-stop-restart"].status.publication.fenced == false' \
+            "$AXON_COUNT_ADMISSION_RECEIPT"
+          jq -e '
+              .results["capture-execution-refusal"] as $refused
+              | .results["capture-execution-stop"] as $stop
+              | .results["capture-execution-ack-lost"] as $lost
+              | $refused.result[1].capture.execution_refusal == {
+                  key: (.root + "x/" + .execution + "/_control/" + .execution + "/partial/_stage.json"),
+                  reason: "durable_authority_required"
+                }
+              and ([$refused, $stop, $lost] | all(
+                .finalJournal.probe.leaf == 0 and .finalJournal.probe.native == 0
+                and .finalJournal.probe.output == 0 and .outputKeys == []
+                and .externalArrivals == {s3:0, leaf:0, native:0, table:0}))
+              and (.results as $cases | ["wrong-key", "wrong-reason", "malformed", "transport",
+                "unexpected-success", "dispatch", "output"] | all(. as $case |
+                $cases["capture-execution-" + $case] |
+                .result == [502, {error:"outcome_unknown"}] and .beforeRestart.probe.proven == 0
+                and .status.generation.active == 1))
+              and .results["capture-execution-dispatch"].beforeRestart.probe.leaf == 1
+              and .results["capture-execution-dispatch"].beforeRestart.probe.native == 1
+              and .results["capture-execution-output"].beforeRestart.probe.output == 1
+              and .results["capture-legacy-pending"].matchingBoot.capture.probe == 0
+              and .results["capture-legacy-pending"].status.generation.active == null
+              and .results["capture-legacy-stop"].matchingBoot.capture.probe == 0
+              and .results["capture-legacy-stop"].status.stop.installed
+              and .results["capture-legacy-stop"].status.generation.active == 1
+              and .results["capture-execution-legacy"].matchingBoot.capture.probe == 1
+              and .results["capture-execution-legacy"].matchingBoot.probe.proven == 0
+              and .results["capture-execution-legacy"].status.generation.active == 1
+              and .results["capture-execution-legacy-empty"].matchingBoot.capture.probe == 1
+              and .results["capture-execution-legacy-empty"].matchingBoot.execution == []
+              and .results["capture-execution-legacy-empty"].status.generation.active == 1
+              and ($refused.finalJournal.execution | map(.bucket_attempted) == [1, 1, 1])
+              and $refused.status.generation.active == null
+              and $stop.finalJournal.execution[2].bucket_attempted == 0
+              and $stop.status.publication.fenced == false
+              and $stop.status.generation.active == 1
+              and $lost.beforeRestart.execution[2].state == "dispatched"
+              and $lost.finalJournal.execution[2].state == "settled"
+              and $lost.status.generation.active == null
               and (.results | has("default") and has("create-timeout") and has("refusals"))' \
             "$AXON_COUNT_ADMISSION_RECEIPT"
+          jq -e '
+            .results["capture-joined-leaf"] as $leaf
+            | .results["capture-joined-stage-stop"] as $stop
+            | .results["capture-joined-attempt-lost"] as $lost
+            | ($leaf.leafCalls | length) == 1 and $leaf.events[2].path == "/wasm"
+              and $leaf.claimInterleave.duplicateStatus == 403 and $leaf.claimInterleave.tableReads == 0
+              and ([$leaf, $stop, $lost] | all(.disabledReplay.reason == "execution_profile_changed"))
+              and ([$leaf.events[0], $leaf.events[1]] | all(.status == "complete" and .returned > 0 and .returned <= .requested))
+              and ([$leaf.events[0].requested, $leaf.events[1].requested] | add) == 16932
+              and ($leaf.outputKeys | length) == 1
+              and ($leaf.finalJournal.dispatch.refused_key | endswith(".aggstate"))
+              and $stop.finalJournal.execution[1].state == "refused"
+              and $stop.finalJournal.execution[1].bucket_attempted == 0
+              and $lost.finalJournal.execution[7].state == "dispatched"
+              and $lost.finalJournal.execution[7].bucket_attempted == 1
+              and ([$leaf, $stop, $lost] | all(.short == [413,"read_limit_exceeded"]
+                and .nativeArrivals == 0 and .status.generation.active == 1
+                and (.status.publication.fenced | not) and .externalArrivals == {s3:0, leaf:0, native:0, table:0}))
+              and .leafInputs["build/index_bg.wasm"] != null
+            ' "$AXON_COUNT_ADMISSION_RECEIPT"
+          while read -r hash file; do
+            name="build/${file##*/}"
+            test "$hash" = "$(jq -er --arg name "$name" '.leafInputs[$name]' "$AXON_COUNT_ADMISSION_RECEIPT")"
+          done < "$RUNNER_TEMP/count-admission/leaf-sha256.txt"
+          cd "$RUNNER_TEMP/count-admission"
+          sha256sum provenance.json parent-blobs.tsv child-blobs.tsv joined.json test.tap pristine-rust-checks.txt leaf-{build-command.txt,build.log,sha256.txt} > receipts.sha256
       - name: Retain the source-bound qualification receipts
         if: always()
         uses: actions/upload-artifact@v4

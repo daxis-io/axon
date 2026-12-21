@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::stream::BoxStream;
+use axon_object_commit::clock::{Clock, SystemClock};
+use futures::{stream::BoxStream, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
@@ -49,6 +50,7 @@ pub struct CountingObjectStore {
     inner: Arc<dyn ObjectStore>,
     ops: Arc<TableOps>,
     read_limit: Option<u64>,
+    capture_deadline_at_ms: Option<u64>,
 }
 
 impl CountingObjectStore {
@@ -57,6 +59,7 @@ impl CountingObjectStore {
             inner,
             ops,
             read_limit: None,
+            capture_deadline_at_ms: None,
         }
     }
 
@@ -70,11 +73,53 @@ impl CountingObjectStore {
             inner,
             ops,
             read_limit: Some(read_limit),
+            capture_deadline_at_ms: None,
         }
+    }
+
+    /// Capture only writes its private memory store before reading it. Size the read from
+    /// metadata and reserve the bytes before asking InMemory for a body.
+    pub fn bounded_capture(
+        inner: Arc<object_store::memory::InMemory>,
+        ops: Arc<TableOps>,
+        read_limit: u64,
+        deadline_at_ms: u64,
+    ) -> Self {
+        Self {
+            capture_deadline_at_ms: Some(deadline_at_ms),
+            ..Self::bounded_memory(inner, ops, read_limit)
+        }
+    }
+
+    fn check_capture_deadline(&self) -> Result<()> {
+        if self
+            .capture_deadline_at_ms
+            .is_some_and(|deadline| SystemClock.now_ms() >= deadline)
+        {
+            return Err(object_store::Error::Generic {
+                store: "bounded capture",
+                source: "capture deadline elapsed".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn capture_metadata(&self, location: &Path) -> Result<ObjectMeta> {
+        let mut entries = self.inner.list(None);
+        while let Some(meta) = entries.try_next().await? {
+            if &meta.location == location {
+                return Ok(meta);
+            }
+        }
+        Err(object_store::Error::NotFound {
+            path: location.to_string(),
+            source: "object is absent from the frozen snapshot".into(),
+        })
     }
 
     /// Charge source bodies copied into this snapshot against the same meter as later table reads.
     pub fn reserve_read(&self, bytes: u64) -> Result<()> {
+        self.check_capture_deadline()?;
         if let Some(limit) = self.read_limit {
             if self
                 .ops
@@ -125,6 +170,32 @@ impl ObjectStore for CountingObjectStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        if self.capture_deadline_at_ms.is_some() {
+            self.check_capture_deadline()?;
+            let meta = self.capture_metadata(location).await?;
+            options.check_preconditions(&meta)?;
+            if options.head {
+                self.ops.head.fetch_add(1, Ordering::Relaxed);
+                return Ok(GetResult {
+                    payload: GetResultPayload::Stream(Box::pin(futures::stream::empty())),
+                    meta,
+                    range: 0..0,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                });
+            }
+            let range = options
+                .range
+                .as_ref()
+                .map_or(Ok(0..meta.size), |r| r.as_range(meta.size))
+                .map_err(|source| object_store::Error::Generic {
+                    store: "bounded capture",
+                    source: Box::new(source),
+                })?;
+            self.reserve_read(range.end - range.start)?;
+            self.ops.get.fetch_add(1, Ordering::Relaxed);
+            return self.inner.get_opts(location, options).await;
+        }
         let head = options.head;
         let mut result = self.inner.get_opts(location, options).await;
         if head {
@@ -198,6 +269,35 @@ mod tests {
         store.reserve_read(1).unwrap();
         assert!(store.get_range(&path, 4..5).await.is_err());
         assert_eq!(ops.snapshot().bytes_read, 4);
+    }
+
+    #[tokio::test]
+    async fn bounded_capture_refuses_before_underlying_body_read() {
+        let underlying_ops = Arc::new(TableOps::default());
+        let ops = Arc::new(TableOps::default());
+        let path = Path::from("sample.parquet");
+        let mut store = CountingObjectStore::bounded_capture(
+            Arc::new(InMemory::new()),
+            ops.clone(),
+            4,
+            SystemClock.now_ms() + 60_000,
+        );
+        store.inner = Arc::new(CountingObjectStore::new(
+            store.inner,
+            underlying_ops.clone(),
+        ));
+        store
+            .put(&path, PutPayload::from_static(b"123456"))
+            .await
+            .unwrap();
+        assert_eq!(store.get_range(&path, 0..3).await.unwrap().as_ref(), b"123");
+        assert!(store.get_range(&path, 3..5).await.is_err());
+        assert_eq!(underlying_ops.snapshot().get, 1);
+        assert_eq!(ops.snapshot().bytes_read, 3);
+        assert!(ops.read_limit_exceeded.load(Ordering::Relaxed));
+        store.capture_deadline_at_ms = Some(0);
+        assert!(store.get_range(&path, 3..4).await.is_err());
+        assert_eq!(underlying_ops.snapshot().get, 1);
     }
 
     #[tokio::test]

@@ -1,0 +1,785 @@
+import contextlib
+import fcntl
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+from unittest.mock import Mock, call, patch
+
+import launch  # pyright: ignore[reportImplicitRelativeImport]
+
+
+def configuration(path) -> dict[str, Any]:
+    return {
+        "id": "offline-export",
+        "account": "a" * 32,
+        "port": 38888,
+        "tool_path": "/usr/bin:/bin",
+        "deadline_ms": launch.now_ms() + 800_000,
+        "handoff_seconds": 50,
+        "fixture_bucket": "fixtures-test",
+        "exchange_bucket": "exchange-test",
+        "control_bucket": "control-test",
+        "prefix": "offline/export/",
+        "owner": "offline operator",
+        "budget": {"application_cap_usd": 1, "provider_reserve_usd": 10,
+                   "decision": "offline decision", "billing_owner": "offline billing owner"},
+        "files": {name: {"path": str(path / name), "sha256": char * 64}
+                  for name, char in (("benchmark", "b"), ("dataset", "d"), ("pricing", "a"))},
+    }
+
+
+def result_record(cfg, state=None):
+    return {"contract_version": 3, "execution_id": cfg["id"],
+            "deadline_at_ms": cfg["deadline_ms"] - 60_000,
+            "state": state if state is not None else {"Published": {"seal": {"key": "mock-seal"}}}}
+
+
+def score(cfg) -> tuple[dict[str, Any], dict[str, Any]]:
+    digest = {"rows": 1, "value": "offline", "types": ["Int64"]}
+    receipt = {"execution_id": cfg["id"], "mode": launch.MODE, "state": "may_have_submitted",
+               "execution_root": f"r2://{cfg['exchange_bucket']}/{cfg['prefix']}x/{cfg['id']}/"}
+    return {
+        "mode": launch.MODE, "target": "cloudflare",
+        "fixture_sha256": cfg["files"]["dataset"]["sha256"],
+        "source": {"revision": launch.REVISION, "tracked_tree": "clean",
+                   "binary_sha256": cfg["files"]["benchmark"]["sha256"]},
+        "settings": {"pinned_w2_execution_id": cfg["id"], "workloads": ["W2"], "concurrency": [1],
+                     "reps": 0, "deadline_ms": 600_000, "fixture_prefix": "1g/",
+                     "catalog": f"fact=r2://{cfg['fixture_bucket']}/1g/fact/,dim=r2://{cfg['fixture_bucket']}/1g/dim/",
+                     "control_bucket": cfg["control_bucket"], "stop_owner": cfg["owner"],
+                     "spend_cap_usd": cfg["budget"]["application_cap_usd"],
+                     "pinned_versions": [{"table": "fact", "version": 0}, {"table": "dim", "version": 0}]},
+        "runs": [{"execution_id": cfg["id"], "status": 200, "workload": "W2",
+                  "oracle": "identical", "native_invocations": 0, "actual_digest": digest,
+                  "expected_digest": digest, "publication_seal": {"key": "mock-seal"}}],
+        "verdict": {"all_identical": True},
+    }, receipt
+
+
+def profile(cfg, confirmed):
+    return {"launch": {"execution_id": cfg["id"], "deadline": cfg["deadline_ms"],
+                       "label": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "reserved_at": launch.now_ms()},
+            "stop": {"confirmed": confirmed, "receipt": {"execution_id": cfg["id"],
+                     "publication_fenced": confirmed, "fence": {"failed": []}}}}
+
+
+@contextlib.contextmanager
+def loopback(directory, cfg, ambiguous=False):
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            calls.append((self.path, self.headers.get("x-axon-coordinator-secret")))
+            if self.path == "/v1/queries":
+                receipt = launch.get_json(directory / "score.json.submission.json")
+                if receipt["execution_id"] != cfg["id"]:
+                    self.send_error(409)
+                    return
+                if ambiguous:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+            if self.path == launch.PROFILE + "stop" and ambiguous:
+                self.reply({"error": "private_export_unavailable"}, 503)
+                return
+            self.reply({"status": "offline"})
+
+        def do_GET(self):
+            calls.append((self.path, self.headers.get("x-axon-coordinator-secret")))
+            self.reply(profile(cfg, ambiguous is False))
+
+        def reply(self, data, status=200):
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(launch.encode(data))
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, calls
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class FakeOperator(launch.Operator):
+    def __init__(self, cfg, directory, failure=None):
+        super().__init__(cfg, {"management": "offline", "coordinator": "offline"},
+                         directory, time.monotonic() + 800, directory / "interlock")
+        self.calls = []
+        self.failure = failure
+
+    def stage(self, name, result=None) -> Any:
+        self.calls.append(name)
+        if self.failure == name:
+            raise launch.Refused(name)
+        return result
+
+    def verify_leases(self):
+        return self.stage("leases", {})
+
+    def version(self, role, *, check_serving=True):
+        if role == "closed" and "rollback" in self.calls:
+            if self.failure == "rollback":
+                raise launch.Refused("still serving active")
+            return self.stage("verify-closed-after-drain", role)
+        return self.stage("verify-" + role, role)
+
+    def apps(self, verify_images=False):
+        return self.stage("apps", {"coordinator": [], "native": []})
+
+    def w1(self, phase):
+        return self.stage("w1-" + phase, True)
+
+    def bridge_start(self):
+        return self.stage("bridge")
+
+    def local_drain(self):
+        return self.stage("listeners", True)
+
+    def aws_exclusion(self):
+        return self.stage("aws-preflight", {"state": "stopped"})
+
+    def seed_stop(self):
+        self.retain("seed", {})
+        return self.stage("seed", "mock-etag")
+
+    def fetch(self, scope, bucket, key, name):
+        return b"{}", {"ETag": "mock-etag"}
+
+    def aws(self, scope, *args):
+        return self.stage("resume")
+
+    def listing(self, scope, bucket, prefix, keys):
+        return self.stage("listing")
+
+    def deploy(self, role):
+        self.stage("deploy-" + role)
+
+    def serving_active(self):
+        return self.stage("verify-serving", True)
+
+    def wait_fresh(self):
+        return self.stage("claim-fresh", {"launch": None})
+
+    def benchmark(self):
+        card, receipt = score(self.cfg)
+        self.retain("score.json.submission", receipt)
+        # Exercise the same pre-POST artifact name as #301.
+        self.retain("score", card)
+        self.stage("benchmark")
+
+    def stop_profile(self):
+        return self.stage("profile-stop", profile(self.cfg, self.failure != "benchmark"))
+
+    def rollback(self):
+        return self.stage("rollback", "closed")
+
+    def retired_stop(self):
+        return self.stage("retired", True)
+
+    def fence(self):
+        if self.failure == "unknown-fence":
+            raise launch.Refused("unknown fence")
+        return self.stage("fence", result_record(self.cfg))
+
+    def ledger(self):
+        return self.stage("ledger", {"executions": 1})
+
+    def drain(self, initial):
+        return self.stage("drain", {"zero_native": self.failure != "native"})
+
+    def revoke(self):
+        return self.stage("revoke", {role: self.failure != "revocation" for role in launch.SCOPES})
+
+    def fallback_fence(self):
+        return self.stage("fallback", {"publication_fenced": True})
+
+    def meter(self, profile, drain):
+        return self.stage("meter", {})
+
+
+class Lifecycle(unittest.TestCase):
+    def run_fake(self, scenario):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = configuration(Path(root))
+            op = FakeOperator(cfg, Path(root), scenario)
+            rc = op.run()
+            return rc, op.calls, launch.get_json(op.dir / "closeout.json"), op.interlock.exists()
+
+    def test_closed_verified_export_keeps_billing_pending(self):
+        rc, calls, result, held = self.run_fake(None)
+        self.assertEqual(rc, 0)
+        self.assertFalse(held)
+        self.assertTrue(result["closure_verified"])
+        self.assertEqual(result["result"], "verified_with_billing_pending")
+        self.assertTrue(result["billing_reconciliation"]["reserve_held"])
+        for before, after in (("aws-preflight", "seed"), ("seed", "deploy-active"), ("claim-fresh", "resume"),
+                              ("resume", "benchmark"), ("profile-stop", "rollback"),
+                              ("rollback", "drain"), ("drain", "fence"), ("fence", "revoke"),
+                              ("drain", "meter")):
+            self.assertLess(calls.index(before), calls.index(after))
+
+    def test_ambiguous_benchmark_closes_without_replay_or_parity(self):
+        rc, calls, result, held = self.run_fake("benchmark")
+        self.assertEqual(rc, 2)
+        self.assertEqual(calls.count("benchmark"), 1)
+        self.assertIn("fallback", calls)
+        self.assertTrue(result["closure_verified"])
+        self.assertFalse(result["verified_parity"])
+        self.assertTrue(held)
+
+    def test_preflight_errors_never_activate(self):
+        for scenario in ("leases", "verify-closed", "apps", "w1-before", "seed", "aws-preflight"):
+            with self.subTest(scenario=scenario):
+                rc, calls, _, held = self.run_fake(scenario)
+                self.assertEqual(rc, 2)
+                self.assertNotIn("deploy-active", calls)
+                self.assertNotIn("benchmark", calls)
+                self.assertIn("listeners", calls)
+                self.assertIn("revoke", calls)
+                if scenario == "aws-preflight":
+                    self.assertNotIn("seed", calls)
+                self.assertFalse(held)
+
+    def test_mutation_errors_still_restore(self):
+        for scenario in ("deploy-active", "verify-serving", "claim-fresh", "resume", "profile-stop"):
+            with self.subTest(scenario=scenario):
+                rc, calls, _, _ = self.run_fake(scenario)
+                self.assertIn("rollback", calls)
+                self.assertIn("drain", calls)
+                self.assertEqual(calls.count("deploy-active"), 1)
+                if scenario != "profile-stop":
+                    self.assertEqual(rc, 2)
+                    self.assertNotIn("benchmark", calls)
+
+    def test_drain_failure_preserves_emergency_and_revocation_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            op = FakeOperator(configuration(path), path)
+
+            phase_ends = []
+
+            def fail_drain(_):
+                phase_ends.append(op.phase_end)
+                raise launch.Refused("offline drain timed out")
+
+            def revoke():
+                phase_ends.append(op.phase_end)
+                return dict.fromkeys(launch.SCOPES, True)
+
+            with patch.object(op, "drain", side_effect=fail_drain), patch.object(
+                op, "revoke", side_effect=revoke,
+            ) as revocation:
+                self.assertEqual(op.run(), 2)
+            revocation.assert_called_once()
+            self.assertEqual(phase_ends, [
+                op.closeout_end - launch.REVOCATION_RESERVE - launch.EMERGENCY_ROLLBACK_RESERVE,
+                op.closeout_end,
+            ])
+            self.assertTrue(op.interlock.exists())
+
+    def test_unverified_closure_never_succeeds_or_unlocks_campaign(self):
+        for scenario in ("rollback", "verify-closed-after-drain", "listeners", "unknown-fence",
+                         "native", "drain", "w1-after", "revocation"):
+            with self.subTest(scenario=scenario):
+                rc, calls, result, held = self.run_fake(scenario)
+                self.assertEqual(rc, 2)
+                self.assertEqual(calls.count("benchmark"), 1)
+                self.assertFalse(result["closure_verified"])
+                self.assertTrue(held)
+                self.assertLess(calls.index("drain"), calls.index("revoke"))
+                self.assertLess(calls.index("w1-after"), calls.index("revoke"))
+                if scenario in ("rollback", "verify-closed-after-drain"):
+                    self.assertEqual(calls.count("rollback"), 2)
+                if scenario == "revocation":
+                    self.assertEqual(result["unconfirmed_revocations"], list(launch.SCOPES))
+
+
+class Closeout(unittest.TestCase):
+    def operator(self, path, admission_bindings=()):
+        cfg = configuration(path)
+        cfg.update(door="private-door", namespace="b" * 32)
+        version = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        bindings = [{"name": "COORDINATOR", "namespace_id": cfg["namespace"]}, *admission_bindings]
+        bindings.sort(key=lambda row: row["name"])
+        digest = hashlib.sha256(launch.encode(bindings)).hexdigest()
+        cfg["versions"] = {"closed": {"id": version, "bindings_sha256": digest, "script_etag": "a" * 64}}
+        op = launch.Operator(cfg, {"management": "offline"}, path, time.monotonic() + 800, path / "lock")
+        provider = [
+            {"id": version, "resources": {"bindings": bindings, "script": {"etag": "a" * 64}}},
+            {"enabled": False, "previews_enabled": False}, [], [],
+        ]
+        return op, version, provider
+
+    def deployment(self, version, sequence):
+        return {"id": f"{sequence:08x}-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "created_on": f"2026-01-01T00:00:{sequence:02d}Z", "strategy": "percentage",
+                "versions": [{"version_id": version, "percentage": 100}]}
+
+    @contextlib.contextmanager
+    def rollback_provider(self, op, provider, reads, deploy):
+        now = time.monotonic()
+        events = []
+        closed_pin = op.cfg["versions"]["closed"]["id"]
+        versions_path = f"/workers/scripts/private-door/versions/{closed_pin}"
+        paths = dict(zip((versions_path, "/workers/scripts/private-door/subdomain",
+                          "/workers/services/private-door/environments/production/routes",
+                          "/workers/domains/records?service=private-door&environment=production"), provider))
+        history = Mock(side_effect=reads)
+
+        def cf(path):
+            if path == "/workers/scripts/private-door/deployments?page=1":
+                events.append("read")
+                return {"deployments": history()}
+            return paths[path]
+
+        def write(role):
+            events.append("deploy")
+            deploy(role)
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch.object(op, "cf", side_effect=cf), patch.object(op, "deploy", side_effect=write), \
+                patch.object(launch.time, "monotonic", side_effect=lambda: now), \
+                patch.object(launch.time, "sleep", side_effect=sleep):
+            yield events
+
+    def test_rollback_observes_stale_readback_after_acknowledgement(self):
+        op, closed, provider = self.operator(Path("/"))
+        active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
+        restored = [self.deployment(closed, 2), *active]
+        writes = Mock()
+        with self.rollback_provider(op, provider, [active, active, restored, restored], writes) as trace:
+            self.assertEqual(op.rollback(), closed)
+        self.assertEqual(trace, ["read", "deploy", "read", "read", "read"])
+        writes.assert_called_once_with("closed")
+
+    def test_rollback_confirms_ambiguous_committed_write_without_retry(self):
+        op, closed, provider = self.operator(Path("/"))
+        active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
+        restored = [self.deployment(closed, 2), *active]
+        writes = Mock(side_effect=OSError("response lost"))
+        reads = [active, OSError("read lost"), active, restored, restored]
+        with self.rollback_provider(op, provider, reads, writes) as trace:
+            self.assertEqual(op.rollback(), closed)
+        self.assertEqual(trace, ["read", "deploy", "read", "read", "read", "read"])
+        writes.assert_called_once_with("closed")
+
+    def test_rollback_recovers_after_failed_writes_and_unavailable_reads(self):
+        op, closed, provider = self.operator(Path("/"))
+        active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
+        restored = [self.deployment(closed, 2), *active]
+        writes_at = []
+
+        def write(_):
+            writes_at.append(time.monotonic())
+            if len(writes_at) < 4:
+                raise launch.Refused("known unsuccessful write")
+
+        def read():
+            if len(writes_at) == 1 and time.monotonic() - writes_at[0] < 2:
+                raise OSError("read unavailable")
+            return restored if len(writes_at) == 4 else active
+
+        writes = Mock(side_effect=write)
+        with self.rollback_provider(op, provider, read, writes) as trace:
+            self.assertEqual(op.rollback(), closed)
+        self.assertEqual(writes.call_args_list, [call("closed")] * 4)
+        self.assertTrue(all(later - earlier >= launch.ROLLBACK_OBSERVATION
+                            for earlier, later in zip(writes_at, writes_at[1:])))
+        self.assertTrue(all(trace[index - 1] == "read" for index, item in enumerate(trace) if item == "deploy"))
+
+    def test_repeated_rollback_failures_end_at_the_phase_deadline(self):
+        op, _, provider = self.operator(Path("/"))
+        op.phase_end = time.monotonic() + 4.5
+        unavailable = Mock(side_effect=OSError("read unavailable"))
+        writes = Mock(side_effect=OSError("write failed"))
+        with self.rollback_provider(op, provider, unavailable, writes) as trace:
+            with self.assertRaisesRegex(launch.Refused, "rollback deadline"):
+                op.rollback()
+        self.assertEqual(trace, ["read", "deploy", "read", "read", "read", "read"])
+        writes.assert_called_once_with("closed")
+
+    def test_closed_version_rejects_present_admission_flags_including_zero(self):
+        for flag in launch.ADMISSION_FLAGS:
+            for value in ("0", "1"):
+                with self.subTest(flag=flag, value=value):
+                    flags = [{"name": flag, "type": "plain_text", "text": value}]
+                    op, _, provider = self.operator(Path("/"), flags)
+                    with patch.object(op, "cf", side_effect=provider), self.assertRaisesRegex(
+                        launch.Refused, "closed version has admission flags",
+                    ):
+                        op.version("closed", check_serving=False)
+
+    def test_exhausted_rollback_deadline_prevents_another_write(self):
+        op, _, _ = self.operator(Path("/"))
+        op.phase_end = time.monotonic() - 1
+        with patch.object(op, "deploy") as deploy, self.assertRaises(launch.Refused):
+            op.rollback()
+        deploy.assert_not_called()
+
+    def test_serving_uses_first_api_row_and_ignores_historical_allocation(self):
+        op, closed, _ = self.operator(Path("/"))
+        active = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        for current, older in ((active, closed), (closed, active)):
+            for same_timestamp in (False, True):
+                current_row = self.deployment(current, 2)
+                older_row = self.deployment(older, 1)
+                if same_timestamp:
+                    older_row["created_on"] = current_row["created_on"]
+                with self.subTest(current=current, same_timestamp=same_timestamp), patch.object(
+                    op, "cf", return_value={"deployments": [current_row, older_row]},
+                ) as cf:
+                    self.assertEqual(op.serves("private-door", closed), current == closed)
+                cf.assert_called_once_with("/workers/scripts/private-door/deployments?page=1")
+
+    def test_serving_rejects_inconsistent_history_malformed_identity_and_split(self):
+        op, closed, _ = self.operator(Path("/"))
+        active = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        older = self.deployment(closed, 1)
+        latest = self.deployment(active, 2)
+        for broken in (latest, {**latest, "id": "bad"}, {**latest, "id": older["id"]},
+                       {**latest, "created_on": "2026-01-01T00:00:02"}):
+            with self.subTest(broken=broken), patch.object(
+                op, "cf", return_value={"deployments": [older, broken]},
+            ), self.assertRaises(launch.Refused):
+                op.serves("private-door", closed)
+        latest["versions"] = [{"version_id": closed, "percentage": 50},
+                              {"version_id": active, "percentage": 50}]
+        with patch.object(op, "cf", return_value={"deployments": [latest, older]}):
+            self.assertFalse(op.serves("private-door", closed))
+
+    def token_scope(self, op):
+        tokens = {role: f"{i:032x}" for i, role in enumerate(launch.SCOPES)}
+        op.creds["scopes"] = {role: {"id": i} for role, i in tokens.items()}
+        return tokens
+
+    def token_page(self, ids, page, total):
+        return {"success": True, "errors": [], "result": [{"id": i} for i in ids],
+                "result_info": {"count": len(ids), "page": page, "per_page": 50, "total_count": total}}
+
+    def test_revocation_checks_paginated_absence_after_all_seven_deletes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            op, _, _ = self.operator(Path(directory))
+            tokens = self.token_scope(op)
+            ids = list(tokens.values())
+            op.verified_leases.add(launch.SCOPES[0])
+            now = time.monotonic()
+            op.phase_end = now + launch.REVOCATION_RESERVE
+            token_path = f"/client/v4/accounts/{op.cfg['account']}/tokens"
+            events = []
+
+            def http(host, path, headers, *, method, timeout):
+                nonlocal now
+                self.assertEqual(headers["Authorization"], "Bearer offline")
+                events.append((method, path, timeout))
+                now += timeout
+                if method == "DELETE":
+                    index = ids.index(path.removeprefix(token_path + "/"))
+                    if index < 2:
+                        raise OSError("DELETE reply lost")
+                    return {"success": True, "result": {"id": ids[index]}}
+                if path.endswith("page=1"):
+                    return self.token_page([f"{i:032x}" for i in range(10, 60)], 1, 51)
+                return self.token_page([ids[2]], 2, 51)
+
+            with patch.object(launch, "http_json", side_effect=http), \
+                    patch.object(launch.time, "monotonic", side_effect=lambda: now):
+                result = op.revoke()
+            self.assertEqual(events[:7], [("DELETE", f"{token_path}/{i}", launch.TOKEN_DELETE_TIMEOUT)
+                                          for i in ids])
+            self.assertEqual([method for method, _, _ in events[7:]], ["GET", "GET"])
+            self.assertEqual(list(result.values()), [True, False, False, True, True, True, True])
+
+    def test_revocation_leaves_auth_failure_or_incomplete_inventory_unconfirmed(self):
+        failures = [
+            launch.Refused("HTTP 401"),
+            {"success": False, "errors": [{"code": 10000}], "result": None},
+            self.token_page([], 1, 1),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for index, failed_read in enumerate(failures):
+                with self.subTest(index=index):
+                    path = Path(directory) / str(index)
+                    path.mkdir()
+                    op, _, _ = self.operator(path)
+                    ids = list(self.token_scope(op).values())
+                    replies = [{"success": True, "result": {"id": i}} for i in ids] + [failed_read]
+                    with patch.object(launch, "http_json", side_effect=replies) as http:
+                        result = op.revoke()
+                    self.assertEqual(http.call_count, 8)
+                    self.assertFalse(any(result.values()))
+
+
+class Protocol(unittest.TestCase):
+    def test_loopback_response_and_drop_after_receipt(self):
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous), tempfile.TemporaryDirectory() as root:
+                directory = Path(root)
+                cfg = configuration(directory)
+                _, receipt = score(cfg)
+                with loopback(directory, cfg, ambiguous) as (port, calls):
+                    hdr = {"x-axon-coordinator-secret": "offline-secret"}
+
+                    def request(path, method):
+                        return launch.http_json("127.0.0.1", path, hdr, port=port, method=method, timeout=2)
+
+                    self.assertEqual(request("/v1/estimates", "POST")["status"], "offline")
+                    launch.write_receipt(directory / "score.json.submission.json", launch.encode(receipt))
+                    if ambiguous:
+                        with self.assertRaises(launch.http.client.RemoteDisconnected):
+                            request("/v1/queries", "POST")
+                    else:
+                        self.assertEqual(request("/v1/queries", "POST")["status"], "offline")
+                    stop_delivery = launch.http_json("127.0.0.1", launch.PROFILE + "stop", hdr,
+                                                     port=port, method="POST", timeout=2, keep_status=True)
+                    self.assertEqual(stop_delivery["status"], 503 if ambiguous else 200)
+                    if ambiguous:
+                        self.assertEqual(stop_delivery["body"]["error"], "private_export_unavailable")
+                    stop = request(launch.PROFILE + "receipt", "GET")
+                    self.assertEqual(launch.stop_confirmed(stop, cfg), not ambiguous)
+                    self.assertEqual(calls.count(("/v1/queries", "offline-secret")), 1)
+
+    def test_exact_score_and_terminal_record_required(self):
+        cfg = configuration(Path("/"))
+        doc, receipt = score(cfg)
+        launch.verify_score(doc, receipt, cfg, result_record(cfg))
+        for changes in ({"actual_digest": None}, {"native_invocations": 1}, {"oracle": "failed"},
+                        {"publication_seal": {"key": "other"}}):
+            card, receipt = score(cfg)
+            card["runs"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(launch.Refused):
+                launch.verify_score(card, receipt, cfg, result_record(cfg))
+        for state in ("Running", {"Cancelled": {"fenced": False}}, {"DeadlineExceeded": {"fenced": False}}):
+            with self.subTest(state=state), self.assertRaises(launch.Refused):
+                launch.execution_state(result_record(cfg, state), cfg)
+        for state in ("Cancelled", "DeadlineExceeded"):
+            self.assertEqual(launch.execution_state(result_record(cfg, {state: {"fenced": True}}), cfg),
+                             state)
+        wrong_id = {**result_record(cfg), "execution_id": "_wrong"}
+        with self.assertRaises(launch.Refused):
+            launch.execution_state(wrong_id, cfg)
+
+    def test_out_of_window_deadlines(self):
+        cfg = configuration(Path("/"))
+        with patch.object(launch, "now_ms", return_value=1_000_000):
+            for delta in (659_999, 709_999, 900_001):
+                with self.subTest(delta=delta), self.assertRaises(launch.Refused):
+                    launch.deadline_window({**cfg, "deadline_ms": 1_000_000 + delta}, True)
+            launch.deadline_window({**cfg, "deadline_ms": 1_710_000}, True)
+            launch.deadline_window({**cfg, "deadline_ms": 1_660_000}, False)
+        with patch.object(launch, "now_ms", return_value=1_000), patch.object(
+                launch.time, "monotonic", return_value=9):
+            self.assertEqual(launch.remaining(101_000, 10), 1)
+
+    def test_seed_is_conditional_create_and_exact_readback(self):
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as root:
+                cfg = configuration(Path(root))
+                op = FakeOperator(cfg, Path(root))
+                with patch.object(op, "listing") as listing, patch.object(op, "aws") as aws, patch.object(
+                    op, "fetch", side_effect=lambda *_: (
+                        b"wrong" if mismatch else (op.dir / "seed.json").read_bytes(),
+                        {"ETag": '"' + "a" * 32 + '"'},
+                    ),
+                ):
+                    if mismatch:
+                        with self.assertRaises(launch.Refused):
+                            launch.Operator.seed_stop(op)
+                    else:
+                        launch.Operator.seed_stop(op)
+                    aws.assert_called_once()
+                    self.assertIn(("--if-none-match", "*"), list(zip(
+                        aws.call_args.args, aws.call_args.args[1:])))
+                    self.assertEqual(listing.call_count, 2 if mismatch else 3)
+
+    def test_fresh_listing_rejects_unknown_keys_or_truncation(self):
+        cfg = configuration(Path("/"))
+        op = FakeOperator(cfg, Path("/"))
+        raw = {"Prefix": cfg["prefix"], "KeyCount": 0, "IsTruncated": False}
+        for changes in ({"IsTruncated": True}, {"Contents": [{"Key": op.stop_key}]}, {"Prefix": "other/"},
+                        {"CommonPrefixes": ["unexpected"]}):
+            with self.subTest(changes=changes), patch.object(op, "aws", return_value={**raw, **changes}):
+                with self.assertRaises(launch.Refused):
+                    launch.Operator.listing(op, "control_operator", cfg["control_bucket"], cfg["prefix"], [])
+
+    def test_aws_exclusion_matches_account_instance_and_purpose(self):
+        cfg = configuration(Path("/"))
+        cfg.update(aws_cli="/offline/aws", aws={"profile": "mock", "region": "us-test-1",
+                   "account": "1" * 12, "instance": "i-11111111"})
+        aws = cfg["aws"]
+        op = FakeOperator(cfg, Path("/"))
+        row = {"InstanceId": aws["instance"], "State": {"Name": "stopped"},
+               "Tags": [{"Key": "Purpose", "Value": "temporary-native-baseline"}]}
+        for change in ({}, {"State": {"Name": "running"}}, {"InstanceId": "i-22222222"}, {"Tags": []}):
+            with self.subTest(change=change), patch.object(launch, "run_command", side_effect=[
+                {"Account": aws["account"]}, {"Reservations": [
+                    {"OwnerId": aws["account"], "Instances": [{**row, **change}]}]}]):
+                if change:
+                    with self.assertRaises(launch.Refused):
+                        launch.Operator.aws_exclusion(op)
+                else:
+                    self.assertEqual(launch.Operator.aws_exclusion(op)["state"], "stopped")
+
+    def test_lock_contention_and_unresolved_marker_refuse_before_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root).resolve()
+            cfg = configuration(parent)
+            lock = parent / "lock"
+            lock.touch(mode=0o600)
+            cfg.update(campaign_lock=str(lock), evidence_dir=str(parent / "run"))
+            with patch.object(launch, "config", return_value=cfg), patch.object(launch, "read_credentials"):
+                with lock.open("rb") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with self.assertRaises(BlockingIOError):
+                        launch.execute(parent / "plan", parent / "creds")
+                (parent / "lock.unresolved").touch()
+                with self.assertRaises(launch.Refused):
+                    launch.execute(parent / "plan", parent / "creds")
+            self.assertFalse((parent / "run").exists())
+
+    def test_mismatched_lease_policies_prevent_activation(self):
+        cfg = configuration(Path("/"))
+        creds: dict[str, Any] = {"management": "mock", "registry": "mock", "coordinator": "mock", "leaf": "mock"}
+        expires = launch.iso(cfg["deadline_ms"] + 1_000_000)
+        creds["scopes"] = {
+            role: {"id": f"{i:032x}", "key": "mock", "expires_on": expires, "policies_sha256": "a" * 64}
+            for i, role in enumerate(launch.SCOPES)
+        }
+        cfg["lease_policies"] = {role: {k: lease[k] for k in ("id", "policies_sha256")}
+                                 for role, lease in creds["scopes"].items()}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root).resolve() / "creds"
+            path.touch(mode=0o600)
+            path.write_bytes(launch.encode(creds))
+            self.assertEqual(launch.read_credentials(path, cfg), creds)
+            creds["scopes"]["door_control"]["policies_sha256"] = "b" * 64
+            path.write_bytes(launch.encode(creds))
+            with self.assertRaises(launch.Refused):
+                launch.read_credentials(path, cfg)
+
+    def test_profile_receipt_rejects_wrong_deadline_identity_and_fence(self):
+        cfg = configuration(Path("/"))
+        good = profile(cfg, True)
+        self.assertTrue(launch.stop_confirmed(good, cfg))
+        variants = [
+            {"launch": None},
+            {"launch": {**good["launch"], "deadline": cfg["deadline_ms"] - 1}},
+            {"launch": {**good["launch"], "execution_id": "different"}},
+            {"stop": {"confirmed": True, "receipt": {"execution_id": cfg["id"],
+                      "publication_fenced": True, "fence": {"failed": ["unsettled"]}}}},
+        ]
+        for change in variants:
+            with self.subTest(change=change):
+                self.assertFalse(launch.stop_confirmed({**good, **change}, cfg))
+
+    def test_delivery_loss_waits_for_durable_profile_receipt_without_manual_retry(self):
+        cfg = configuration(Path("/"))
+        op = FakeOperator(cfg, Path("/"))
+        op.bridge = Mock()
+        with patch.object(op, "receipt", side_effect=[
+            OSError("ambiguous STOP"), profile(cfg, False), profile(cfg, True),
+        ]) as receipt, patch.object(op, "retain"), patch.object(launch.time, "sleep"):
+            doc = launch.Operator.stop_profile(op)
+        self.assertTrue(launch.stop_confirmed(doc, cfg))
+        self.assertEqual(sum(call.args == ("POST",) for call in receipt.call_args_list), 1)
+        self.assertEqual(receipt.call_count, 3)
+
+    def test_expired_profile_does_not_dispatch_stop(self):
+        cfg = configuration(Path("/"))
+        op = FakeOperator(cfg, Path("/"))
+        op.bridge = Mock()
+        with patch.object(op, "receipt") as receipt, patch.object(launch, "remaining", return_value=0):
+            self.assertIsNone(launch.Operator.stop_profile(op))
+        receipt.assert_not_called()
+
+    def test_fallback_fence_uses_separate_control_writer(self):
+        cfg = configuration(Path("/"))
+        cfg["files"]["front_door"] = {"path": "/mock/axon-front-door"}
+        op = FakeOperator(cfg, Path("/"))
+        op.creds["scopes"] = {
+            "result_reader": {"id": "read-id", "key": "read-key"},
+            "control_operator": {"id": "control-id", "key": "control-key"},
+        }
+        with patch.object(op, "bench_command", return_value={
+            "publication_fenced": True, "fence": {"failed": []},
+        }) as command:
+            launch.Operator.fallback_fence(op)
+        role, args, env, timeout = command.call_args.args
+        self.assertEqual((role, args[1:3], timeout), ("front_door", ["stop", "--json"], 45))
+        self.assertEqual(env["AWS_ACCESS_KEY_ID"], "read-id")
+        self.assertEqual(env["CONTROL_AWS_ACCESS_KEY_ID"], "control-id")
+        self.assertEqual(env["CONTROL_BUCKET"], cfg["control_bucket"])
+
+    def test_guest_bootstrap_validates_the_bytes_it_executes(self):
+        with tempfile.TemporaryDirectory() as root:
+            guest = Path(root) / "guest.py"
+            guest.write_text("import sys\nprint(sys.argv[1], sys.stdin.read())\n")
+            digest = launch.sha(guest)
+            args = [sys.executable, "-I", "-B", "-c", launch.GUEST_BOOTSTRAP, str(guest), digest, "--guest-exec"]
+            proof = subprocess.run(args, input="offline", capture_output=True, text=True, check=True)
+            self.assertEqual(proof.stdout, "--guest-exec offline\n")
+            guest.write_text("raise SystemExit(99)\n")
+            refused = subprocess.run(args, input="offline", capture_output=True, text=True, check=False)
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, "")
+
+    def test_guest_benchmark_payload_contains_only_required_credentials(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = configuration(Path(root))
+            cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
+                            "python": "/test/python", "launcher": "/test/launcher"}
+            creds = {"management": "management-token", "registry": "registry-secret",
+                     "coordinator": "coordinator-secret", "leaf": "leaf-secret",
+                     "scopes": {r: {"id": f"{r}-id", "key": f"{r}-key"} for r in launch.SCOPES}}
+            op = launch.Operator(cfg, creds, Path(root), time.monotonic() + 800, Path(root) / "lock")
+            with patch.object(launch, "run_command") as command:
+                op.benchmark()
+            argv, env, _ = command.call_args.args
+            self.assertEqual(shlex.split(argv[-1])[-2], launch.sha(Path(launch.__file__)))
+            self.assertNotIn("CLOUDFLARE_API_TOKEN", env)
+            payload = launch.decode(command.call_args.kwargs["payload"])
+            self.assertEqual(payload["digest"], cfg["files"]["benchmark"]["sha256"])
+            self.assertEqual(payload["env"]["AWS_SECRET_ACCESS_KEY"], "fixture_reader-key")
+            self.assertEqual(payload["env"]["BENCH_OUTPUT_SECRET_ACCESS_KEY"], "result_reader-key")
+            self.assertEqual(payload["env"]["COORDINATOR_SECRET"], "coordinator-secret")
+            self.assertEqual(payload["env"]["LEAF_SHARED_SECRET"], "unused-pinned-w2")
+            for secret in ("management-token", "registry-secret", "leaf-secret", "w1_reader-key",
+                           "control_operator-key", "door_control-key", "door_fixture-key", "door_exchange-key"):
+                self.assertNotIn(secret.encode(), command.call_args.kwargs["payload"])
+
+    def test_benchmark_argv_pinned_schedule_and_private_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = configuration(Path(root))
+            creds = {"management": "offline", "coordinator": "offline", "leaf": "offline",
+                     "scopes": {role: {"id": "offline", "key": "offline"} for role in launch.SCOPES}}
+            op = launch.Operator(cfg, creds, Path(root), time.monotonic() + 800, Path(root) / "lock")
+            with patch.object(op, "bench_command") as command:
+                op.benchmark()
+            role, argv, _, deadline = command.call_args.args
+            self.assertEqual(role, "benchmark")
+            for name, val in (("--concurrency", "1"), ("--reps", "0"), ("--workloads", "W2"),
+                              ("--fixture-sha256", "d" * 64), ("--pinned-w2-execution-id", cfg["id"]),
+                              ("--json", str(Path(root) / "score.json"))):
+                self.assertEqual(argv[argv.index(name) + 1], val)
+            self.assertGreater(deadline, 0)
+            self.assertNotIn("--metrics", argv)
+
+
+if __name__ == "__main__":
+    unittest.main()
