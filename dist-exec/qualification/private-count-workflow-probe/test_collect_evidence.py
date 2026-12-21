@@ -1,23 +1,23 @@
 """Loopback-only tests of the post-create COUNT evidence readers."""
 
-from copy import deepcopy
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 import collect_evidence
-from collect_evidence import EvidenceCollector
+import run_operator
+from collect_evidence import EvidenceCollector, ReadFailure
 from operator_evidence import ProbeReadScope
-
 
 ACCOUNT = "example-account"
 SCOPE = ProbeReadScope("example-id", "example-workflow", "example-instance", "example-version")
@@ -301,6 +301,7 @@ class CollectorTest(unittest.TestCase):
         self.collect()
         receipt = self.collector.recheck_versions()
         self.assertEqual(receipt["active_version_rechecks"]["workflow"]["status"], "read_failed")
+        self.assertEqual(receipt["active_version_rechecks"]["workflow"]["source"]["active_pointer"], "omitted")
         self.assertFalse(receipt["output_and_versions_match"])
         self.assertNotIn(f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}", self.targets())
 
@@ -440,6 +441,260 @@ class CollectorTest(unittest.TestCase):
                     cleanup.append(self.targets())
         self.assertEqual(cleanup, [[SCOPE.instance_target]])
         self.assertEqual(self.read_receipt()["verdict"], "not_hosted_qualified")
+
+
+    def run_operator(self, *, fault=None, omitted=False):
+        """Exercise the real collector with loopback reads and a scripted management identity."""
+        test = self
+        self.setup_version_observation()
+        if not omitted:
+            self.routes[WORKFLOW] = [
+                envelope({**snapshot_bodies()[WORKFLOW]["result"], "version_id": SCOPE.workflow_version_id})
+            ] * 3
+            self.routes[VERSION_DETAIL] *= 2
+        names = {role: worker["name"] for role, worker in WORKERS.items()}
+        names.update(workflow=SCOPE.workflow_name, instance=SCOPE.instance_id)
+        created = {}
+        self.mutations = []
+        self.deadlines = {}
+        self.operator_root = self.scratch / "operator"
+        self.operator_root.mkdir(mode=0o700)
+        self.directory = self.operator_root / f"run-{SCOPE.workflow_name}" / "evidence"
+
+        class Management:
+            def assert_exclusive(self, deadline):
+                if deadline <= time.monotonic():
+                    raise TimeoutError
+
+            def preflight(self, proposed, deadline):
+                test.deadlines["provision"] = deadline
+                test.assertEqual(proposed, names)
+                if fault == "collision":
+                    raise ReadFailure("collision_inventory_incomplete")
+
+            def request(self, method, target, payload, deadline):
+                self.assert_exclusive(deadline)
+                test.assertEqual(os.environ.get(AUTH_ENV), BEARER)
+                if method in ("POST", "DELETE", "PATCH"):
+                    test.mutations.append((method, target))
+                if method == "POST" and target == "/workers/workers":
+                    test.assertEqual(payload, {"name": payload["name"], "subdomain": {
+                        "enabled": False, "previews_enabled": False,
+                    }})
+                    role = next(role for role, name in names.items() if name == payload["name"])
+                    if fault == "provision" and role == "dispatch":
+                        raise ReadFailure("create_refused")
+                    created[role] = WORKERS[role]["id"]
+                    return envelope(WORKERS[role])
+                if method == "POST" and target == f"{WORKFLOW}/instances":
+                    test.assertEqual(payload, {"instance_id": SCOPE.instance_id})
+                    if fault != "ambiguous_absent":
+                        created["instance"] = SCOPE.instance_id
+                    if fault in ("ambiguous", "ambiguous_absent"):
+                        raise TimeoutError
+                    if fault == "stop":
+                        test.stop = True
+                    return test.create_raw
+                if method == "GET" and target == SCOPE.instance_target:
+                    return envelope(terminal() if fault != "stop" else {"status": "running"})
+                if method == "PATCH" and target == f"{SCOPE.instance_path}/status":
+                    test.assertEqual(payload, {"status": "terminate", "rollback": False})
+                    raise TimeoutError
+                if method == "DELETE":
+                    test.deadlines["cleanup"] = deadline
+                    role = next(role for role, expected in {
+                        "instance": SCOPE.instance_path, "workflow": WORKFLOW,
+                        **{role: f"/workers/workers/{worker['id']}" for role, worker in WORKERS.items()},
+                    }.items() if target == expected)
+                    if fault == "teardown" and role == "dispatch":
+                        raise ReadFailure("authorization_denied")
+                    del created[role]
+                    return envelope({"instanceId": SCOPE.instance_id} if role == "instance" else {})
+                raise AssertionError("unexpected management operation")
+
+            def install(self, role, _name, worker_id, _deadline):
+                test.assertEqual(created[role], worker_id)
+                return WORKERS[role]["version_id"]
+
+            def create_workflow(self, _names, workers, _deadline):
+                test.assertEqual(workers, WORKERS)
+                created["workflow"] = SCOPE.workflow_id
+                return SCOPE.workflow_id, SCOPE.workflow_version_id
+
+            def verify_before_create(self, scope, workers, _deadline):
+                test.assertEqual(scope, SCOPE)
+                test.assertEqual(workers, WORKERS)
+                test.assertNotIn("instance", created)
+                if fault == "version_inventory":
+                    test.routes[VERSION_LIST] = [envelope([])]
+                if fault == "redeploy":
+                    replacement = {**test.deployment("caller"), "id": "replacement-deployment"}
+                    test.routes[test.deployment_target("caller")] = [envelope({"deployments": [replacement]})]
+                return {role: test.deployment(role)["id"] for role in WORKERS}
+
+            def verify_revenue_stop(self, _deadline):
+                if fault == "revenue_stop":
+                    raise ReadFailure("revenue_stop_changed")
+
+            def verify_instance(self, scope, _deadline):
+                test.assertEqual(created.get("instance"), scope.instance_id)
+
+            def collect_trace(self, scope, workers, start, end, deadline):
+                test.assertEqual(scope, SCOPE)
+                test.assertEqual(workers, WORKERS)
+                test.assertLessEqual(start, end)
+                test.assertGreater(deadline, time.monotonic())
+                if fault == "trace":
+                    raise ReadFailure("trace_linkage_unresolved")
+                return {"status": "exact", "dispatch_roots": 1, "stand_in_operations": 0}
+
+            def verify_owned(self, role, name, resource_id, _deadline):
+                test.assertEqual((name, resource_id), (names[role], created[role]))
+
+            def verify_absent(self, role, name, _resource_id, _deadline):
+                test.assertEqual(name, names[role])
+                if role in created:
+                    raise ReadFailure("absence_unverified")
+
+        original_save = collect_evidence._save
+
+        def save(path, data):
+            if fault == "receipt" and path.name == "receipt.json":
+                # The collector already exists and owns the instance at this boundary.
+                value = json.loads(data)
+                if "instance_terminal" in value:
+                    raise OSError("fixture checkpoint failure")
+            original_save(path, data)
+
+        original_persist = run_operator._persist
+
+        def persist(path, receipt):
+            if fault == "operator_receipt" and path.name == "operator.json" and any(
+                row["role"] == "instance" for row in receipt["owned"]
+            ):
+                raise OSError("fixture operator checkpoint failure")
+            original_persist(path, receipt)
+
+        with patch.object(collect_evidence, "_save", save), patch.object(run_operator, "_persist", persist):
+            return run_operator.run_unsigned_count(
+                Management(), names=names, account_id=ACCOUNT, bearer_env=AUTH_ENV,
+                state_root=self.operator_root, stopped=lambda: self.stop,
+                collector_factory=type(self.collector), cleanup_seconds=180,
+            )
+
+    def test_operator_runs_once_and_tears_down_in_reverse_order(self):
+        receipt = self.run_operator()
+        self.assertTrue(receipt["accepted"])
+        self.assertEqual(receipt["observed_instance_version"], SCOPE.workflow_version_id)
+        self.assertEqual(self.mutations[-5:], [
+            ("DELETE", SCOPE.instance_path), ("DELETE", WORKFLOW),
+            *(("DELETE", f"/workers/workers/{WORKERS[role]['id']}")
+              for role in ("caller", "dispatch", "stand_in")),
+        ])
+        self.assertGreater(self.deadlines["cleanup"], self.deadlines["provision"])
+        self.assertEqual(self.mutations.count(("POST", f"{WORKFLOW}/instances")), 1)
+        directory = self.operator_root / f"run-{SCOPE.workflow_name}"
+        self.assertEqual(receipt, json.loads((directory / "operator.json").read_bytes()))
+        self.assertTrue(all((self.operator_root / f"reserved-{name}").is_dir()
+                            for name in receipt["names"].values()))
+
+    def test_operator_uses_singleton_observation_without_promoting_missing_pointer(self):
+        receipt = self.run_operator(omitted=True)
+        self.assertTrue(receipt["accepted"])
+        evidence = json.loads((self.operator_root / f"run-{SCOPE.workflow_name}" / "evidence/receipt.json").read_bytes())
+        self.assertFalse(evidence["output_and_versions_match"])
+        self.assertEqual(evidence["active_version_rechecks"]["workflow"]["status"], "read_failed")
+        self.assertEqual(evidence["active_version_rechecks"]["workflow"]["source"]["active_pointer"], "omitted")
+
+    def test_operator_collision_prevents_any_mutation(self):
+        receipt = self.run_operator(fault="collision")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(self.mutations, [])
+
+    def test_operator_failed_singleton_observation_prevents_instance_create(self):
+        receipt = self.run_operator(fault="version_inventory")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["failure"], "invalid_response")
+        self.assertNotIn(("POST", f"{WORKFLOW}/instances"), self.mutations)
+        self.assertEqual(len(receipt["cleanup"]), 4)
+
+    def test_operator_provision_failure_only_cleans_acknowledged_worker(self):
+        receipt = self.run_operator(fault="provision")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["pending"], "dispatch")
+        self.assertEqual(self.mutations[-1], ("DELETE", f"/workers/workers/{WORKERS['stand_in']['id']}"))
+        self.assertEqual(list(receipt["cleanup"]), ["stand_in"])
+
+    def test_operator_ambiguous_create_never_retries_or_deletes_unverified_instance(self):
+        receipt = self.run_operator(fault="ambiguous")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["pending"], "instance")
+        self.assertEqual(receipt["cleanup"]["instance"]["reason"], "absence_unverified")
+        self.assertEqual(self.mutations.count(("POST", f"{WORKFLOW}/instances")), 1)
+        self.assertFalse(any(method == "DELETE" for method, _target in self.mutations))
+
+    def test_operator_ambiguous_create_with_absent_readback_keeps_ancestors(self):
+        receipt = self.run_operator(fault="ambiguous_absent")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["cleanup"]["instance"]["status"], "unresolved")
+        self.assertTrue(receipt["cleanup"]["instance"]["absence_at_readback"])
+        self.assertEqual(self.mutations.count(("POST", f"{WORKFLOW}/instances")), 1)
+        self.assertFalse(any(method == "DELETE" for method, _target in self.mutations))
+
+    def test_operator_stop_and_termination_timeout_retain_open_cleanup(self):
+        receipt = self.run_operator(fault="stop")
+        self.assertFalse(receipt["accepted"])
+        self.assertFalse(self.requests and SCOPE.step_target(STEP) in self.targets())
+        self.assertEqual(self.mutations[-1], ("PATCH", f"{SCOPE.instance_path}/status"))
+        self.assertEqual(receipt["cleanup"]["instance"]["reason"], "timed_out")
+
+    def test_operator_receipt_write_failure_still_cleans(self):
+        receipt = self.run_operator(fault="receipt")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["failure"], "io_failed")
+        self.assertEqual(len(receipt["cleanup"]), 5)
+        self.assertNotIn(SCOPE.step_target(STEP), self.targets())
+
+    def test_operator_ownership_checkpoint_failure_retains_separate_cleanup_receipt(self):
+        receipt = self.run_operator(fault="operator_receipt")
+        self.assertFalse(receipt["accepted"])
+        self.assertTrue(receipt["receipt_write_failed"])
+        self.assertEqual(len(receipt["cleanup"]), 5)
+        cleanup = self.operator_root / f"run-{SCOPE.workflow_name}" / "cleanup.json"
+        self.assertEqual(receipt["cleanup"], json.loads(cleanup.read_bytes()))
+
+    def test_operator_changed_separate_revenue_stop_blocks_acceptance(self):
+        receipt = self.run_operator(fault="revenue_stop")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["failure"], "revenue_stop_changed")
+        self.assertEqual(len(receipt["cleanup"]), 5)
+
+    def test_operator_same_version_redeploy_stays_unresolved(self):
+        receipt = self.run_operator(fault="redeploy")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(len(receipt["cleanup"]), 5)
+        self.assertNotIn("observed_instance_version", receipt)
+
+    def test_operator_reservation_rejects_overlap_before_any_adapter_call(self):
+        receipt = self.run_operator()
+        names = {**receipt["names"], "workflow": "second-workflow"}
+        with self.assertRaises(FileExistsError):
+            run_operator.run_unsigned_count(
+                None, names=names, account_id=ACCOUNT, bearer_env=AUTH_ENV,
+                state_root=self.operator_root, stopped=lambda: False,
+            )
+
+    def test_operator_teardown_denial_keeps_remaining_dependent_resources(self):
+        receipt = self.run_operator(fault="teardown")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["cleanup"]["dispatch"]["reason"], "authorization_denied")
+        self.assertNotIn("stand_in", receipt["cleanup"])
+
+    def test_operator_unresolved_trace_still_reads_final_versions(self):
+        receipt = self.run_operator(fault="trace")
+        self.assertFalse(receipt["accepted"])
+        self.assertEqual(receipt["trace"]["reason"], "trace_linkage_unresolved")
+        self.assertIn(self.deployment_target("stand_in"), self.targets())
 
 
 class WorkflowVersionSnapshotTest(unittest.TestCase):
