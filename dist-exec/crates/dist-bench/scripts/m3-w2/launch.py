@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""One guarded #301 run against a pre-uploaded, privately approved #289 version."""
+
+import base64
+import datetime as dt
+import errno
+import fcntl
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+REVISION = "31210aabe5212545f852b2a07b7ba4d149bab59f"
+WORK = 600
+TAIL = 60
+LIFETIME = 900
+DRAIN = 180
+CLOSEOUT = 540
+MAX_JSON = 4 << 20
+MODE = "pinned-w2-export"
+PROFILE = "/v1/private-export/"
+HEX32 = r"[a-f0-9]{32}"
+SHA = r"[a-f0-9]{64}"
+UUID = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+NAME = r"[a-z0-9][a-z0-9-]{0,62}"
+TOKEN = r"[!-~]{1,512}"
+SCOPES = ("fixture_reader", "result_reader", "control_operator", "w1_reader",
+          "door_fixture", "door_exchange", "door_control")
+RETIRE_REASON = "private export launch retired"
+
+
+class Refused(Exception):
+    pass
+
+
+def require(ok, step):
+    if not ok:
+        raise Refused(step)
+
+
+def matches(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def unique(pairs):
+    doc = dict(pairs)
+    require(len(doc) == len(pairs), "duplicate JSON key")
+    return doc
+
+
+def decode(data) -> Any:
+    require(len(data) <= MAX_JSON, "oversized JSON")
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def encode(doc):
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def iso(ms):
+    return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def expiry(value):
+    require(isinstance(value, str) and value.endswith("Z"), "invalid lease expiry")
+    return dt.datetime.fromisoformat(value).timestamp() * 1000
+
+
+def private_file(path):
+    require(path.is_absolute() and path.resolve() == path and path.is_file()
+            and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077 == 0,
+            "expected an owned private regular file")
+    return path
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_receipt(path, data):
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)
+
+
+def config(path):
+    cfg = get_json(private_file(path))
+    for value in (cfg["account"], cfg["namespace"], cfg["prior_w1"]["namespace"]):
+        require(matches(value, HEX32), "invalid account or namespace pin")
+    require(cfg["namespace"] != cfg["prior_w1"]["namespace"], "W1 namespace reused")
+    require(matches(cfg["aws"]["account"], r"[0-9]{12}")
+            and matches(cfg["aws"]["instance"], r"i-[a-f0-9]{8,17}")
+            and matches(cfg["aws"]["region"], r"[a-z0-9-]+")
+            and matches(cfg["aws"]["profile"], r"[a-zA-Z0-9_-]+"), "invalid EC2 pin")
+    require(matches(cfg["id"], r"[A-Za-z0-9-][A-Za-z0-9_-]{0,63}"), "invalid execution ID")
+    for name in ("door", "leaf", "fixture_bucket", "exchange_bucket", "control_bucket"):
+        require(matches(cfg[name], NAME), "invalid Worker or bucket name")
+    require(cfg["door"] != cfg["leaf"] and
+            len({cfg[name] for name in ("fixture_bucket", "exchange_bucket", "control_bucket")}) == 3,
+            "Worker or bucket identity collision")
+    prefix = cfg["prefix"]
+    require(matches(prefix, r"(?:[A-Za-z0-9._=-]+/)+")
+            and not {".", ".."}.intersection(prefix.split("/")), "invalid export prefix")
+    previous = cfg["prior_w1"]
+    old_root = previous["key"].removesuffix("_ops/stop.json")
+    if (previous["bucket"] == cfg["control_bucket"]
+            or previous["exchange_bucket"] == cfg["exchange_bucket"]):
+        require(not (prefix.startswith(old_root) or old_root.startswith(prefix)), "W1 scope overlaps launch")
+    require(matches(previous["bucket"], NAME) and matches(previous["exchange_bucket"], NAME)
+            and matches(previous["sha256"], SHA)
+            and matches(previous["key"], r"[^/].*/_ops/stop\.json"), "invalid W1 STOP pin")
+    require(matches(cfg["owner"], r"[A-Za-z0-9][A-Za-z0-9._ -]{0,127}"), "invalid STOP owner")
+
+    versions = cfg["versions"]
+    require(set(versions) == {"closed", "active", "leaf"}
+            and len({row["id"] for row in versions.values()}) == 3, "invalid Worker version set")
+    for row in versions.values():
+        require(matches(row["id"], UUID) and matches(row["bindings_sha256"], SHA)
+                and matches(row["script_etag"], SHA),
+                "invalid Worker version pin")
+    require(set(cfg["apps"]) == {"coordinator", "native"}, "exact app inventory required")
+    require(cfg["apps"]["coordinator"]["id"] != cfg["apps"]["native"]["id"]
+            and matches(cfg["apps"]["native"]["namespace"], HEX32)
+            and cfg["apps"]["native"]["namespace"] != cfg["namespace"], "app namespace collision")
+    for row in cfg["apps"].values():
+        require(matches(row["id"], UUID) and matches(row["image"], NAME)
+                and matches(row["digest"], SHA) and matches(row["instance_type"], NAME)
+                and type(row["max_instances"]) is int and 1 <= row["max_instances"] <= 16,
+                "invalid app/image pin")
+
+    require(cfg["source"] == REVISION, "wrong runtime candidate")
+    # These hashes come from the separately approved candidate artifacts and fixture manifest.
+    require(set(cfg["files"]) == {"benchmark", "front_door", "worker_bundle", "bridge", "dataset", "pricing"},
+            "incomplete artifact pins")
+    for row in cfg["files"].values():
+        file = Path(row["path"])
+        require(file.is_absolute() and file.resolve() == file and file.is_file()
+                and matches(row["sha256"], SHA) and sha(file) == row["sha256"],
+                "candidate artifact hash mismatch")
+    require(all(Path(part).is_absolute() for part in cfg["tool_path"].split(os.pathsep)),
+            "tool search path must be explicit and absolute")
+    for tool in ("aws_cli", "wrangler"):
+        require(Path(cfg[tool]).is_absolute() and os.access(cfg[tool], os.X_OK), "invalid tool path")
+    if guest := cfg.get("guest"):
+        require(all(Path(guest[key]).is_absolute() for key in ("ssh", "config", "python", "launcher"))
+                and matches(guest["host"], r"[A-Za-z0-9][A-Za-z0-9._-]*"),
+                "invalid private Linux guest route")
+    require(type(cfg["port"]) is int and 1024 <= cfg["port"] <= 65535, "invalid loopback port")
+    require(type(cfg["deadline_ms"]) is int and len(str(cfg["deadline_ms"])) == 13,
+            "invalid profile deadline")
+    require(type(cfg["handoff_seconds"]) is int and 1 <= cfg["handoff_seconds"] <= LIFETIME - WORK - TAIL,
+            "invalid handoff margin")
+    budget = cfg["budget"]
+    for key in ("application_cap_usd", "provider_reserve_usd"):
+        require(type(budget[key]) in (int, float) and math.isfinite(budget[key])
+                and budget[key] > 0, "missing independent budget approvals")
+    require(budget["application_cap_usd"] <= 50 and isinstance(budget["decision"], str)
+            and budget["decision"].strip() and isinstance(budget["billing_owner"], str)
+            and budget["billing_owner"].strip(), "missing budget decision or billing owner")
+    require(set(cfg["identities"]) == {"benchmark", "workers", "guarded_native"},
+            "missing candidate provenance")
+    for row in cfg["identities"].values():
+        file = private_file(Path(row["path"]))
+        require(matches(row["sha256"], SHA) and sha(file) == row["sha256"]
+                and {"source_sha=" + REVISION, "tracked_tree=clean"}.issubset(
+                    file.read_text().splitlines()), "retained artifact source mismatch")
+    for key in ("campaign_lock", "evidence_dir"):
+        require(Path(cfg[key]).is_absolute() and Path(cfg[key]).resolve() == Path(cfg[key]),
+                "noncanonical private path")
+        require(not Path(cfg[key]).is_relative_to(Path(__file__).resolve().parents[5]),
+                "runtime paths must be outside this checkout")
+    return cfg
+
+
+def credential_env(pair):
+    return {"AWS_ACCESS_KEY_ID": pair["id"], "AWS_SECRET_ACCESS_KEY": pair["key"],
+            "AWS_REGION": "auto", "AWS_EC2_METADATA_DISABLED": "true", "AWS_MAX_ATTEMPTS": "1"}
+
+
+def read_credentials(path, cfg):
+    deadline = cfg["deadline_ms"]
+    creds = get_json(private_file(path))
+    for key in ("management", "registry", "coordinator", "leaf"):
+        require(matches(creds[key], TOKEN), "invalid runtime secret")
+    require(set(creds["scopes"]) == set(SCOPES), "wrong scoped R2 credentials")
+    require(len({p["id"] for p in creds["scopes"].values()}) == len(SCOPES), "reused R2 credentials")
+    require(set(cfg["lease_policies"]) == set(SCOPES), "missing approved R2 lease scopes")
+    for role, pair in creds["scopes"].items():
+        require(matches(pair["id"], HEX32) and matches(pair["key"], TOKEN)
+                and {"id": pair["id"], "policies_sha256": pair["policies_sha256"]} == cfg["lease_policies"][role]
+                and matches(pair["policies_sha256"], SHA)
+                and deadline + (CLOSEOUT + 60) * 1000 < expiry(pair["expires_on"])
+                <= deadline + 3_600_000, "R2 lease outside cleanup or short-lived window")
+    return creds
+
+
+def remaining(wall_ms, monotonic_end):
+    return min((wall_ms - now_ms()) / 1000, monotonic_end - time.monotonic())
+
+
+def deadline_window(cfg, handoff):
+    left = (cfg["deadline_ms"] - now_ms()) / 1000
+    minimum = WORK + TAIL + (cfg["handoff_seconds"] if handoff else 0)
+    require(minimum <= left <= LIFETIME, "profile work, reserve or handoff window unavailable")
+    return time.monotonic() + left
+
+
+def get_json(path):
+    with path.open("rb") as stream:
+        return decode(stream.read(MAX_JSON + 1))
+
+
+def run_command(args, env, timeout, capture=True, payload=None) -> Any:
+    require(timeout > 0, "command deadline exhausted")
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+        try:
+            out, _ = proc.communicate(input=payload, timeout=timeout)
+            require(proc.returncode == 0, "command failed")
+            return decode(out) if capture else None
+        except BaseException:
+            if proc.poll() is None:
+                stop_process(proc)
+            raise
+
+
+def stop_process(proc):
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=2)
+
+
+def http_json(host, path, headers, *, port=None, method="GET", data=None,
+              timeout=8, header=None, keep_status=False) -> Any:
+    require(timeout > 0, "HTTP deadline exhausted")
+    conn = (http.client.HTTPConnection(host, port, timeout=timeout) if port
+            else http.client.HTTPSConnection(host, timeout=timeout))
+    timer = None
+    try:
+        started = time.monotonic()
+        conn.connect()
+        def interrupt(sock):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(max(0, timeout - (time.monotonic() - started)), interrupt, (conn.sock,))
+        timer.daemon = True
+        timer.start()
+        conn.request(method, path, body=encode(data) if data is not None else None,
+                     headers={**headers, "Content-Type": "application/json", "Connection": "close"})
+        response = conn.getresponse()
+        require(response.status == 200 or (keep_status and response.status == 503), "unexpected HTTP status")
+        if header is not None:
+            return response.getheader(header)
+        chunks = bytearray()
+        while len(chunks) <= MAX_JSON:
+            require(time.monotonic() - started < timeout, "HTTP body deadline")
+            chunk = response.read1(min(65536, MAX_JSON + 1 - len(chunks)))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        doc = decode(bytes(chunks)) if chunks else None
+        return {"status": response.status, "body": doc} if keep_status else doc
+    finally:
+        if timer is not None:
+            timer.cancel()
+        conn.close()
+
+
+def profile_identity(doc, cfg):
+    launch = doc.get("launch") if isinstance(doc, dict) else None
+    return (isinstance(launch, dict) and launch.get("execution_id") == cfg["id"]
+            and launch.get("deadline") == cfg["deadline_ms"] and matches(launch.get("label"), UUID)
+            and type(launch.get("reserved_at")) is int
+            and cfg["deadline_ms"] - LIFETIME * 1000 <= launch["reserved_at"]
+            < cfg["deadline_ms"] - TAIL * 1000)
+
+
+def stop_confirmed(doc, cfg):
+    if not profile_identity(doc, cfg):
+        return False
+    stop = doc.get("stop") or {}
+    if not isinstance(stop, dict):
+        return False
+    receipt = stop.get("receipt") or {}
+    if not isinstance(receipt, dict):
+        return False
+    return (stop.get("confirmed") is True and receipt.get("execution_id") == cfg["id"]
+            and receipt.get("publication_fenced") is True
+            and (receipt.get("fence") or {}).get("failed") == [])
+
+
+def execution_state(doc, cfg):
+    require(doc["contract_version"] == 3 and doc["execution_id"] == cfg["id"]
+            and type(doc["deadline_at_ms"]) is int
+            and 0 < doc["deadline_at_ms"] <= cfg["deadline_ms"] - TAIL * 1000,
+            "execution record identity or deadline mismatch")
+    state = doc["state"]
+    require(isinstance(state, dict) and len(state) == 1, "execution fence unsettled")
+    kind, detail = next(iter(state.items()))
+    require(kind == "Published" or (kind in {"Cancelled", "DeadlineExceeded"}
+            and detail.get("fenced") is True), "execution fence unsettled")
+    return kind
+
+
+def verify_score(card, submission, cfg, record):
+    settings = card["settings"]
+    require(card["mode"] == MODE and card["target"] == "cloudflare" and
+            card["fixture_sha256"] == cfg["files"]["dataset"]["sha256"] and card["source"] == {
+                "revision": REVISION, "tracked_tree": "clean",
+                "binary_sha256": cfg["files"]["benchmark"]["sha256"]},
+            "scorecard candidate identity mismatch")
+    root = f"r2://{cfg['exchange_bucket']}/{cfg['prefix']}x/{cfg['id']}/"
+    catalog = ",".join(f"{t}=r2://{cfg['fixture_bucket']}/1g/{t}/" for t in ("fact", "dim"))
+    require(submission == {"mode": MODE, "state": "may_have_submitted",
+                           "execution_id": cfg["id"], "execution_root": root},
+            "submission receipt identity mismatch")
+    require(settings["pinned_w2_execution_id"] == cfg["id"] and settings["workloads"] == ["W2"]
+            and settings["concurrency"] == [1] and settings["reps"] == 0
+            and settings["deadline_ms"] == WORK * 1000 and settings["fixture_prefix"] == "1g/"
+            and settings["catalog"] == catalog and settings["control_bucket"] == cfg["control_bucket"]
+            and settings["stop_owner"] == cfg["owner"]
+            and settings["spend_cap_usd"] == cfg["budget"]["application_cap_usd"]
+            and settings["pinned_versions"] == [{"table": "fact", "version": 0},
+                                                {"table": "dim", "version": 0}]
+            and card["verdict"]["all_identical"] is True and len(card["runs"]) == 1,
+            "scorecard schedule or parity mismatch")
+    row = card["runs"][0]
+    require(row["status"] == 200 and row["execution_id"] == cfg["id"] and row["workload"] == "W2"
+            and row["native_invocations"] == 0 and row["oracle"] == "identical"
+            and row["actual_digest"] == row["expected_digest"] and row["actual_digest"]["types"]
+            and row["publication_seal"] == record["state"]["Published"]["seal"],
+            "missing independent Parquet parity or matching seal")
+
+
+class Operator:
+    def __init__(self, cfg, creds, evidence, end, interlock):
+        self.cfg = cfg
+        self.creds = creds
+        self.dir = evidence
+        self.end = end
+        self.closeout_end = end + CLOSEOUT
+        self.interlock = interlock
+        self.deadline = cfg["deadline_ms"]
+        self.account_path = f"/accounts/{cfg['account']}"
+        self.endpoint = f"https://{cfg['account']}.r2.cloudflarestorage.com"
+        self.catalog = ",".join(f"{t}=r2://{cfg['fixture_bucket']}/1g/{t}/" for t in ("fact", "dim"))
+        self.root = f"r2://{cfg['exchange_bucket']}/{cfg['prefix']}"
+        self.stop_key = cfg["prefix"] + "_ops/stop.json"
+        self.record_key = f"{cfg['prefix']}x/{cfg['id']}/_control/{cfg['id']}/_execution.json"
+        self.port = cfg["port"]
+        self.base_env = {"PATH": cfg["tool_path"], "HOME": str(Path.home()), "LC_ALL": "C"}
+        self.cf_env = {**self.base_env, "CLOUDFLARE_ACCOUNT_ID": cfg["account"],
+                       "CLOUDFLARE_API_TOKEN": creds["management"], "WRANGLER_SEND_METRICS": "false",
+                       "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV": "false"}
+        self.bridge = None
+        self.forward = None
+        self.may_activate = False
+        self.may_submit = False
+        self.seeded = False
+        self.may_resume = False
+        self.fresh_profile_verified = False
+        self.started = now_ms()
+
+    def retain(self, name, data):
+        write_receipt(self.dir / f"{name}.json", encode(data))
+
+    def attempt(self, name, fn, *args) -> Any:
+        try:
+            result = fn(*args)
+            self.retain(name, result)
+            return result
+        except Exception:
+            try:
+                self.retain(name, {"unverified": True})
+            except OSError:
+                pass
+            return None
+
+    def operation_timeout(self, seconds):
+        left = min(seconds, remaining(self.deadline + CLOSEOUT * 1000, self.closeout_end))
+        require(left > 0, "operator closeout deadline exhausted")
+        return left
+
+    def cf(self, path, method="GET"):
+        doc = http_json("api.cloudflare.com", "/client/v4" + self.account_path + path,
+                        {"Authorization": f"Bearer {self.creds['management']}"},
+                        method=method, timeout=self.operation_timeout(8))
+        require(doc["success"] is True, "management API refused")
+        return doc["result"]
+
+    def wr(self, *args, timeout=12):
+        return run_command([self.cfg["wrangler"], *args, "--config", str(self.dir / "bridge.json")],
+                           self.cf_env, self.operation_timeout(timeout))
+
+    def aws(self, scope, *args):
+        return run_command([self.cfg["aws_cli"], "--endpoint-url", self.endpoint,
+                            "--no-cli-pager", "--output", "json", "s3api", *args],
+                           {**self.base_env, **credential_env(self.creds["scopes"][scope])},
+                           self.operation_timeout(12), capture=args[0] != "delete-object")
+
+    def aws_exclusion(self):
+        pin = self.cfg["aws"]
+        env = {**self.base_env, "AWS_EC2_METADATA_DISABLED": "true", "AWS_MAX_ATTEMPTS": "1"}
+        cmd = [self.cfg["aws_cli"], "--profile", pin["profile"], "--region", pin["region"],
+               "--no-cli-pager", "--output", "json"]
+        caller = run_command([*cmd, "sts", "get-caller-identity"], env, 12)
+        require(caller["Account"] == pin["account"], "EC2 principal mismatch")
+        doc = run_command([*cmd, "ec2", "describe-instances", "--instance-ids", pin["instance"]],
+                          env, 12)
+        reservation, = doc["Reservations"]
+        row, = reservation["Instances"]
+        require(reservation["OwnerId"] == pin["account"] and row["InstanceId"] == pin["instance"]
+                and row["State"]["Name"] == "stopped"
+                and {"Key": "Purpose", "Value": "temporary-native-baseline"} in row["Tags"],
+                "authorized EC2 baseline not confirmed stopped")
+        return {"observed_at_ms": now_ms(), "account": pin["account"], "instance": pin["instance"],
+                "region": pin["region"], "state": "stopped"}
+
+    def version(self, role):
+        cfg = self.cfg
+        worker = cfg["leaf" if role == "leaf" else "door"]
+        pin = cfg["versions"][role]
+        path = f"/workers/scripts/{worker}"
+        if role != "active":
+            deployment = self.wr("deployments", "list", "--name", worker, "--json")[-1]
+            require(deployment["versions"] == [{"version_id": pin["id"], "percentage": 100}],
+                    "serving Worker version drift")
+        doc = self.cf(f"{path}/versions/{pin['id']}")
+        bindings = sorted(doc["resources"]["bindings"], key=lambda b: b["name"])
+        require(doc["id"] == pin["id"] and len({b["name"] for b in bindings}) == len(bindings)
+                and hashlib.sha256(encode(bindings)).hexdigest() == pin["bindings_sha256"]
+                and doc["resources"]["script"]["etag"] == pin["script_etag"],
+                "Worker binding pin mismatch")
+        sub = self.cf(path + "/subdomain")
+        require(sub["enabled"] is False and sub["previews_enabled"] is False
+                and self.cf(f"/workers/services/{worker}/environments/production/routes") == []
+                and self.cf(f"/workers/domains/records?service={worker}&environment=production") == [],
+                "Worker must have only private routes")
+        by_name = {b["name"]: b for b in bindings}
+        if role == "leaf":
+            require(by_name["TABLES"]["bucket_name"] == cfg["fixture_bucket"]
+                    and by_name["OUTPUT"]["bucket_name"] == cfg["exchange_bucket"]
+                    and by_name["STOP_STATUS"]["service"] == cfg["door"]
+                    and by_name["STOP_STATUS"]["entrypoint"] == "StopStatus", "Leaf binding scope mismatch")
+        if role == "closed":
+            require(by_name["COORDINATOR"]["namespace_id"] == cfg["namespace"],
+                    "closed version must use the same coordinator namespace")
+            require(not {"ALLOW_HOSTED", "PRIVATE_M3", "PRIVATE_EXPORT_BOUND"}.intersection(by_name),
+                    "rollback version permits admission")
+        if role == "active":
+            expected = {
+                "ALLOW_HOSTED": "1", "PRIVATE_M3": "1", "PRIVATE_EXPORT_BOUND": "1",
+                "PRIVATE_EXPORT_EXECUTION_ID": cfg["id"], "PRIVATE_EXPORT_DEADLINE_MS": str(self.deadline),
+                "TABLE_URI_PREFIX": f"r2://{cfg['fixture_bucket']}/1g/",
+                "TABLES_CATALOG": self.catalog, "OUTPUT_URI_PREFIX": self.root,
+                "CONTROL_BUCKET": cfg["control_bucket"], "TABLES_S3_ENDPOINT": self.endpoint,
+                "OUTPUT_S3_ENDPOINT": self.endpoint, "STOP_OWNER": cfg["owner"],
+                "SPEND_CAP_USD": str(cfg["budget"]["application_cap_usd"]),
+                "BUCKET_ALLOWLIST": ",".join(cfg[k] for k in ("fixture_bucket", "exchange_bucket", "control_bucket")),
+            }
+            require(all(by_name[k]["type"] == "plain_text" and by_name[k]["text"] == val
+                        for k, val in expected.items()), "bound profile readback mismatch")
+            require((by_name["CLOUDFLARE_ACCOUNT_ID"]["type"] == "secret_text"
+                     or by_name["CLOUDFLARE_ACCOUNT_ID"].get("text") == cfg["account"])
+                    and all(by_name[key]["type"] == "secret_text" for key in (
+                        "COORDINATOR_SECRET", "LEAF_SHARED_SECRET", "TABLES_READ_ACCESS_KEY_ID",
+                        "TABLES_READ_SECRET_ACCESS_KEY", "OUTPUT_ACCESS_KEY_ID", "OUTPUT_SECRET_ACCESS_KEY",
+                        "CONTROL_ACCESS_KEY_ID", "CONTROL_SECRET_ACCESS_KEY")), "profile secret binding drift")
+            require(by_name["COORDINATOR"]["namespace_id"] == cfg["namespace"]
+                    and by_name["NATIVE_EXECUTOR"]["namespace_id"] == cfg["apps"]["native"]["namespace"]
+                    and by_name["LEAF"]["service"] == cfg["leaf"]
+                    and by_name["CONTROL"]["bucket_name"] == cfg["control_bucket"],
+                    "profile namespace or service binding mismatch")
+        return pin["id"]
+
+    def deploy(self, role):
+        worker = self.cfg["door"]
+        version = self.cfg["versions"][role]["id"]
+        # CLI deployment output is informational. Independently verify serving state afterwards.
+        run_command([self.cfg["wrangler"], "versions", "deploy", version + "@100%", "--yes",
+                     "--durable-objects-code-update-mode", "immediate",
+                     "--name", worker, "--config", str(self.dir / "bridge.json")],
+                    self.cf_env, self.operation_timeout(25), capture=False)
+
+    def serving_active(self):
+        worker = self.cfg["door"]
+        version = self.version("active")
+        require(self.wr("deployments", "list", "--name", worker, "--json")[-1]["versions"] ==
+                [{"version_id": version, "percentage": 100}], "bound version did not activate")
+        return version
+
+    def apps(self, verify_images=False):
+        rows = {}
+        for role, pin in self.cfg["apps"].items():
+            info = self.wr("containers", "info", pin["id"], "--json")
+            image = f"registry.cloudflare.com/{self.cfg['account']}/{pin['image']}"
+            tag = info["configuration"]["image"]
+            namespace = self.cfg["namespace"] if role == "coordinator" else pin["namespace"]
+            require(info["id"] == pin["id"] and info["account_id"] == self.cfg["account"]
+                    and info["durable_objects"]["namespace_id"] == namespace
+                    and info["scheduling_policy"] == "default"
+                    and info["max_instances"] == pin["max_instances"]
+                    and info["configuration"]["instance_type"] == pin["instance_type"]
+                    and tag in (f"{image}:{REVISION}", f"{image}@sha256:{pin['digest']}"),
+                    "container image config drift")
+            if verify_images:
+                auth = base64.b64encode(("v1:" + self.creds["registry"]).encode()).decode()
+                ref = tag.removeprefix(image)[1:]
+                digest = http_json("registry.cloudflare.com",
+                                   f"/v2/{self.cfg['account']}/{pin['image']}/manifests/{ref}",
+                                   {"Authorization": f"Basic {auth}", "Accept":
+                                    "application/vnd.oci.image.manifest.v1+json, "
+                                    "application/vnd.docker.distribution.manifest.v2+json"},
+                                   method="HEAD", header="Docker-Content-Digest")
+                require(digest == "sha256:" + pin["digest"], "registry manifest digest drift")
+            rows[role] = self.wr("containers", "instances", pin["id"], "--json", "--search", "")
+            require(isinstance(rows[role], list)
+                    and all(matches(row["id"], SHA) and isinstance(row["state"], str) for row in rows[role]),
+                    "incomplete placement inventory")
+        return rows
+
+    def fetch(self, scope, bucket, key, name):
+        path = self.dir / name
+        meta = self.aws(scope, "get-object", "--bucket", bucket, "--key", key, str(path))
+        require(path.stat().st_size <= MAX_JSON, "oversized object readback")
+        return path.read_bytes(), meta
+
+    def listing(self, scope, bucket, prefix, keys):
+        doc = self.aws(scope, "list-objects-v2", "--bucket", bucket, "--prefix", prefix,
+                       "--max-keys", "2", "--no-paginate")
+        found = [row["Key"] for row in doc.get("Contents", [])]
+        require(doc["IsTruncated"] is False and doc["Prefix"] == prefix and
+                not doc.get("CommonPrefixes") and doc["KeyCount"] == len(found) and found == keys,
+                "unexpected objects in scoped prefix")
+
+    def w1(self, phase):
+        pin = self.cfg["prior_w1"]
+        body, _ = self.fetch("w1_reader", pin["bucket"], pin["key"], f"w1-{phase}.bin")
+        require(hashlib.sha256(body).hexdigest() == pin["sha256"], "original W1 STOP drift")
+        return True
+
+    def seed_stop(self):
+        ctl = self.cfg["control_bucket"]
+        self.listing("control_operator", ctl, self.cfg["prefix"], [])
+        self.listing("result_reader", self.cfg["exchange_bucket"], self.cfg["prefix"], [])
+        seed = {"version": 1, "stopped_by": self.cfg["owner"], "reason": "private export preflight",
+                "at_ms": now_ms()}
+        path = self.dir / "seed.json"
+        write_receipt(path, encode(seed))
+        self.aws("control_operator", "put-object", "--bucket", ctl, "--key", self.stop_key,
+                 "--if-none-match", "*", "--body", str(path))
+        self.seeded = True
+        body, meta = self.fetch("control_operator", ctl, self.stop_key, "seed-readback.bin")
+        require(body == path.read_bytes() and matches(meta["ETag"], r'"[a-f0-9]{32}"'),
+                "STOP seed readback differs")
+        self.listing("control_operator", ctl, self.cfg["prefix"], [self.stop_key])
+        return meta["ETag"]
+
+    def receipt(self, method="GET", timeout=6):
+        return http_json("127.0.0.1", PROFILE + ("stop" if method == "POST" else "receipt"),
+                         {"x-axon-coordinator-secret": self.creds["coordinator"]}, port=self.port,
+                         method=method, timeout=timeout, keep_status=method == "POST")
+
+    def bridge_start(self):
+        pin = self.cfg["files"]["bridge"]
+        require(sha(Path(pin["path"])) == pin["sha256"], "bridge source hash drift")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", self.port))
+        self.bridge = subprocess.Popen(
+            [self.cfg["wrangler"], "dev", "--ip", "127.0.0.1", "--port", str(self.port),
+             "--config", str(self.dir / "bridge.json"), "--persist-to", str(self.dir / "bridge-state")],
+            env=self.cf_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def ssh(self):
+        guest = self.cfg["guest"]
+        return [guest["ssh"], "-F", guest["config"], "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes", "-o", "ExitOnForwardFailure=yes",
+                "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=5"]
+
+    def guest_command(self, mode):
+        guest = self.cfg["guest"]
+        return [*self.ssh(), guest["host"],
+                shlex.join([guest["python"], "-I", "-B", guest["launcher"], mode])]
+
+    def start_guest_forward(self):
+        if self.cfg.get("guest"):
+            self.forward = subprocess.Popen([
+                *self.ssh(), "-N", "-R", f"127.0.0.1:{self.port}:127.0.0.1:{self.port}",
+                self.cfg["guest"]["host"]], env=self.base_env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def verify_guest_listener(self, present):
+        if not self.cfg.get("guest"):
+            return
+        result = run_command(self.guest_command("--guest-listeners"), self.base_env, 8)
+        listeners = [x for x in result if x.endswith(f":{self.port}")]
+        require(listeners == ([f"127.0.0.1:{self.port}"] if present else []),
+                "guest forwarding listener drift")
+
+    def bench_command(self, role, argv, env, timeout, capture=False):
+        timeout = self.operation_timeout(timeout)
+        if not self.cfg.get("guest"):
+            require(sha(Path(argv[0])) == self.cfg["files"][role]["sha256"], "local executable hash drift")
+            return run_command(argv, env, timeout, capture=capture)
+        payload = encode({"argv": argv, "env": env, "timeout": max(0, timeout - 2),
+                          "digest": self.cfg["files"][role]["sha256"], "capture": capture})
+        return run_command(self.guest_command("--guest-exec"), self.base_env, timeout,
+                           capture=capture, payload=payload)
+
+    def wait_fresh(self):
+        require(self.bridge is not None, "private bridge not started")
+        until = time.monotonic() + self.cfg["handoff_seconds"]
+        while time.monotonic() < until:
+            if self.bridge is None or self.bridge.poll() is not None:
+                raise Refused("private bridge exited")
+            try:
+                doc = self.receipt(timeout=2)
+                self.verify_guest_listener(True)
+            except (OSError, http.client.HTTPException, Refused):
+                time.sleep(0.25)
+                continue
+            require(doc["launch"] is None and doc["stop"] is None and doc["inactivity"] is None
+                    and doc["running"] is False, "namespace already used")
+            return doc
+        raise Refused("private bridge not ready")
+
+    def benchmark(self):
+        cfg = self.cfg
+        base = f"http://127.0.0.1:{self.port}"
+        args = [cfg["files"]["benchmark"]["path"], "run",
+                "--target", "cloudflare", "--allow-hosted", "--front-door", base,
+                "--catalog", self.catalog, "--dataset", cfg["files"]["dataset"]["path"],
+                "--fixture-sha256", cfg["files"]["dataset"]["sha256"], "--fixture-prefix", "1g/",
+                "--pricing", cfg["files"]["pricing"]["path"], "--tables-s3-endpoint", self.endpoint,
+                "--output-root", self.root, "--output-s3-endpoint", self.endpoint,
+                "--control-bucket", cfg["control_bucket"], "--bucket-allowlist",
+                ",".join(cfg[k] for k in ("fixture_bucket", "exchange_bucket", "control_bucket")),
+                "--stop-owner", cfg["owner"], "--spend-cap-usd", str(cfg["budget"]["application_cap_usd"]),
+                "--pinned-w2-execution-id", cfg["id"], "--workloads", "W2", "--concurrency", "1",
+                "--reps", "0", "--deadline-ms", str(WORK * 1000), "--keep-results",
+                "--json", str(self.dir / "score.json"), "--markdown", str(self.dir / "score.md")]
+        scopes = self.creds["scopes"]
+        env = {**self.base_env, **credential_env(scopes["fixture_reader"]),
+               "BENCH_OUTPUT_ACCESS_KEY_ID": scopes["result_reader"]["id"],
+               "BENCH_OUTPUT_SECRET_ACCESS_KEY": scopes["result_reader"]["key"],
+               "COORDINATOR_SECRET": self.creds["coordinator"], "LEAF_SHARED_SECRET": self.creds["leaf"],
+               "CLOUDFLARE_ACCOUNT_ID": cfg["account"], "TMPDIR": str(self.dir)}
+        self.bench_command("benchmark", args, env, remaining(self.deadline - TAIL * 1000, self.end - TAIL))
+
+    def drain(self, initial):
+        end = time.monotonic() + DRAIN
+        seen = {"coordinator": set(), "native": set()}
+        native = True
+        while time.monotonic() < end:
+            self.operation_timeout(2)
+            try:
+                rows = self.apps()
+            except (OSError, ValueError, KeyError, http.client.HTTPException, Refused):
+                time.sleep(2)
+                continue
+            for role in rows:
+                seen[role].update(row["id"] for row in rows[role])
+            native &= not rows["native"]
+            if all(row["state"] == "inactive" for values in rows.values() for row in values):
+                return {"rows": rows, "observed_at_ms": now_ms(), "zero_native": native,
+                        "coordinator_ids": sorted(seen["coordinator"] - initial["coordinator"])}
+            time.sleep(2)
+        raise Refused("Cloudflare placements still active")
+
+    def local_drain(self):
+        try:
+            stop_process(self.forward)
+        finally:
+            stop_process(self.bridge)
+        self.verify_guest_listener(False)
+        with socket.socket() as probe:
+            probe.settimeout(2)
+            require(probe.connect_ex(("127.0.0.1", self.port)) == errno.ECONNREFUSED,
+                    "loopback bridge listener remains")
+        return True
+
+    def rollback(self):
+        try:
+            self.deploy("closed")
+        except Exception:
+            # A deployment reply can be lost after it commits.
+            pass
+        return self.version("closed")
+
+    def stop_profile(self):
+        last = None
+        if self.bridge is None:
+            return None
+        # One manual delivery leaves the second manual slot and the alarm capacity available.
+        left = remaining(self.deadline, self.end)
+        if left > 20:
+            self.attempt("profile-stop", lambda: self.receipt("POST", timeout=19))
+        while (left := remaining(self.deadline, self.end)) > 0:
+            try:
+                last = self.receipt(timeout=min(4, left))
+                if last["launch"] is None or stop_confirmed(last, self.cfg):
+                    return last
+            except (OSError, ValueError, KeyError, http.client.HTTPException, Refused):
+                pass
+            time.sleep(min(1, left))
+        return last
+
+    def retired_stop(self):
+        cfg = self.cfg
+        scope = "control_operator"
+        raw, _ = self.fetch(scope, cfg["control_bucket"], self.stop_key, "retired-stop.bin")
+        stop = decode(raw)
+        require(stop["version"] == 1 and stop["stopped_by"] == cfg["owner"]
+                and stop["reason"] == RETIRE_REASON and self.started <= stop["at_ms"] <= now_ms(),
+                "retired STOP identity unconfirmed")
+        return stop
+
+    def fence(self):
+        cfg = self.cfg
+        raw, _ = self.fetch("control_operator", cfg["control_bucket"], self.record_key, "execution-record.bin")
+        record = decode(raw)
+        execution_state(record, cfg)
+        return record
+
+    def ledger(self):
+        cfg = self.cfg
+        body, _ = self.fetch("control_operator", cfg["control_bucket"],
+                             cfg["prefix"] + "_ops/ledger.json", "ledger.bin")
+        doc = decode(body)
+        require(doc["version"] == 1 and doc["executions"] == 1 and doc["open"] == {}
+                and type(doc["usd"]) in (int, float)
+                and 0 <= doc["usd"] <= cfg["budget"]["application_cap_usd"],
+                "application ledger did not settle one execution under cap")
+        return doc
+
+    def verify_leases(self):
+        rows = {}
+        for role, pair in self.creds["scopes"].items():
+            row = self.cf("/tokens/" + pair["id"])
+            require(row["id"] == pair["id"] and row["status"] == "active"
+                    and expiry(row["expires_on"]) == expiry(pair["expires_on"])
+                    and hashlib.sha256(encode(row["policies"])).hexdigest() == pair["policies_sha256"],
+                    "provider R2 lease differs from approved scope")
+            rows[role] = {"expires_on": row["expires_on"], "policies_sha256": pair["policies_sha256"]}
+        return rows
+
+    def fallback_fence(self):
+        # The profile and its alarm had their entire STOP reserve. Use only the separately
+        # scoped control credentials and the retained coordinator's programmatic fence.
+        scope = self.creds["scopes"]["control_operator"]
+        exchange = self.creds["scopes"]["result_reader"]
+        env = {**self.base_env, **credential_env(exchange), "OUTPUT_URI_PREFIX": self.root,
+               "CONTROL_AWS_ACCESS_KEY_ID": scope["id"], "CONTROL_AWS_SECRET_ACCESS_KEY": scope["key"],
+               "CONTROL_BUCKET": self.cfg["control_bucket"], "AWS_ENDPOINT": self.endpoint,
+               "CLOUDFLARE_ACCOUNT_ID": self.cfg["account"]}
+        args = [self.cfg["files"]["front_door"]["path"], "stop", "--json",
+                "--reason", RETIRE_REASON, "--owner", self.cfg["owner"], "--allow-hosted",
+                "--hosted-target", "cloudflare", "--stop-owner", self.cfg["owner"],
+                "--bucket-allowlist", self.cfg["exchange_bucket"] + "," + self.cfg["control_bucket"],
+                "--spend-cap-usd", str(self.cfg["budget"]["application_cap_usd"])]
+        # The independent command's external transport does not debit the profile's STOP pool.
+        reply = self.bench_command("front_door", args, env, 45, capture=True)
+        require(reply["publication_fenced"] is True and reply["fence"]["failed"] == [],
+                "independent STOP fence refused")
+        return reply
+
+    def revoke(self):
+        result = {}
+        for role, pair in self.creds["scopes"].items():
+            try:
+                row = self.cf("/tokens/" + pair["id"], "DELETE")
+                result[role] = row["id"] == pair["id"]
+            except Exception:
+                result[role] = False
+        return result
+
+    def meter(self, profile, drain):
+        cfg = self.cfg
+        require(profile_identity(profile, cfg), "no launch attribution")
+        label = "axon_w2_launch=" + profile["launch"]["label"]
+        window = {"start": iso(profile["launch"]["reserved_at"]), "end": iso(drain["observed_at_ms"] + 1000)}
+        # Adaptive analytics can arrive after this first read. Retain the raw observation and
+        # leave the provider reserve pending until the named owner verifies placement coverage.
+        query = """query($account:String,$start:Time,$end:Time,$label:String) {
+          viewer { accounts(filter:{accountTag:$account}) {
+            containersUsageAdaptiveGroups(limit:1000, filter:{
+              datetime_geq:$start, datetime_leq:$end, labels_has:$label
+            }) { dimensions { applicationId instanceId placementId }
+                 sum { txBytes cpuTimeSec allocatedMemory allocatedDisk } }
+          } }
+        }"""
+        result = http_json("api.cloudflare.com", "/client/v4/graphql",
+                           {"Authorization": f"Bearer {self.creds['management']}"},
+                           method="POST", data={"query": query, "variables":
+                               {"account": cfg["account"], "label": label, **window}}, timeout=self.operation_timeout(12))
+        return {"label": label, "window": window, "response": result,
+                "application": cfg["apps"]["coordinator"]["id"],
+                "observed_instances": drain["coordinator_ids"]}
+
+    def run(self):
+        cfg = self.cfg
+        initial = {}
+        client_ok = False
+        phase = "preflight"
+        try:
+            self.retain("budget", cfg["budget"])
+            self.retain("leases-before", self.verify_leases())
+            self.retain("closed-before", self.version("closed"))
+            self.retain("leaf-before", self.version("leaf"))
+            self.retain("active-before", self.version("active"))
+            rows = self.apps(verify_images=True)
+            require(not rows["native"] and all(row["state"] == "inactive" for row in rows["coordinator"]),
+                    "applications already active")
+            initial = {role: {row["id"] for row in values} for role, values in rows.items()}
+            self.retain("apps-before", rows)
+            self.retain("w1-before", self.w1("before"))
+            self.verify_guest_listener(False)
+            self.bridge_start()
+            self.start_guest_forward()
+            deadline_window(cfg, True)
+            phase = "seed"
+            etag = self.seed_stop()
+            self.retain("aws-exclusion", self.aws_exclusion())
+            deadline_window(cfg, True)
+            require(remaining(self.deadline, self.end) >= WORK + TAIL + cfg["handoff_seconds"],
+                    "monotonic handoff budget exhausted")
+            phase = "activate"
+            self.retain("activation-intent", {"execution_id": cfg["id"], "deadline_ms": self.deadline})
+            write_receipt(self.interlock, encode({"execution_id": cfg["id"], "evidence": str(self.dir)}))
+            self.may_activate = True
+            self.deploy("active")
+            self.retain("active-serving", self.serving_active())
+            self.retain("fresh-profile", self.wait_fresh())
+            self.fresh_profile_verified = True
+            require(remaining(self.deadline, self.end) >= WORK + TAIL, "work budget consumed during handoff")
+            phase = "resume"
+            body, meta = self.fetch("control_operator", cfg["control_bucket"], self.stop_key, "pre-resume-stop.bin")
+            require(body == (self.dir / "seed.json").read_bytes() and meta["ETag"] == etag,
+                    "STOP changed before resume")
+            # R2 does not document conditional DeleteObject. This fresh prefix has one
+            # campaign writer, and no workload or control route has opened it yet.
+            self.retain("resume-intent", {"execution_id": cfg["id"]})
+            self.may_resume = True
+            self.aws("control_operator", "delete-object", "--bucket", cfg["control_bucket"], "--key", self.stop_key)
+            self.listing("control_operator", cfg["control_bucket"], cfg["prefix"], [])
+            require(remaining(self.deadline, self.end) >= WORK + TAIL, "work budget consumed before benchmark")
+            phase = "benchmark"
+            self.retain("benchmark-intent", {"execution_id": cfg["id"], "root": self.root})
+            self.may_submit = True
+            self.benchmark()
+            client_ok = True
+        except Exception:
+            self.attempt("interrupted-phase", lambda: phase)
+        finally:
+            profile = closed = retired = record = drain = revoked = ledger = None
+            if self.may_activate:
+                try:
+                    profile = self.attempt("profile-receipt", self.stop_profile)
+                finally:
+                    closed = self.attempt("closed-serving", self.rollback)
+            listeners = self.attempt("listeners-drained", self.local_drain)
+            if self.may_activate:
+                drain = self.attempt("placements-drained", self.drain, initial)
+                closed = self.attempt("closed-after-drain", self.version, "closed") if closed else None
+                if self.may_resume:
+                    if closed and drain and not stop_confirmed(profile, cfg):
+                        self.attempt("independent-stop", self.fallback_fence)
+                    retired = self.attempt("exact-stop", self.retired_stop)
+                if self.may_submit:
+                    record = self.attempt("exact-fence", self.fence)
+                    ledger = self.attempt("settled-ledger", self.ledger) if client_ok else None
+                w1 = self.attempt("w1-after", self.w1, "after")
+                if closed and drain and listeners and w1:
+                    revoked = self.attempt("revocation", self.revoke)
+
+                if drain and profile:
+                    self.attempt("provider-usage", self.meter, profile, drain)
+        parity = False
+        if client_ok and isinstance(record, dict) and "state" in record:
+            try:
+                verify_score(get_json(self.dir / "score.json"), get_json(self.dir / "score.json.submission.json"),
+                             cfg, record)
+                parity = True
+            except Exception:
+                pass
+        settled = bool(self.fresh_profile_verified and closed and drain and drain["zero_native"] and listeners
+                       and (not self.may_resume or retired) and (not self.may_submit or record)
+                       and revoked and all(revoked.get(role) is True for role in SCOPES))
+        success = bool(settled and parity and ledger)
+        self.retain("closeout", {
+            "result": "verified_with_billing_pending" if success else "unresolved_or_failed",
+            "execution_id": cfg["id"], "may_submit": self.may_submit, "seeded": self.seeded,
+            "closure_verified": settled, "verified_parity": parity,
+            "billing_reconciliation": {"owner": cfg["budget"]["billing_owner"], "reserve_held": True},
+        })
+        if success or (settled and not self.may_submit):
+            self.interlock.unlink()
+            sync_directory(self.interlock.parent)
+        return 0 if success else 2
+
+
+def guest_mode(mode):
+    if mode == "--guest-listeners":
+        output = subprocess.run(["ss", "-H", "-ltn"], env={"PATH": os.defpath},
+                                timeout=4, check=True, capture_output=True, text=True)
+        print(json.dumps([row.split()[3] for row in output.stdout.splitlines()]))
+        return 0
+    if mode == "--guest-exec":
+        request = decode(sys.stdin.buffer.read(MAX_JSON + 1))
+        exe = Path(request["argv"][0])
+        require(exe.is_absolute() and sha(exe) == request["digest"], "guest executable hash drift")
+        result = run_command(request["argv"], request["env"], request["timeout"], request["capture"])
+        if request["capture"]:
+            print(json.dumps(result))
+        return 0
+    raise Refused("invalid guest helper mode")
+
+
+def execute(config_path, credentials_path):
+    checkout = Path(__file__).resolve().parents[5]
+    require(not any(path.is_relative_to(checkout) for path in (config_path, credentials_path)),
+            "private operator inputs must be outside this checkout")
+    cfg = config(config_path)
+    creds = read_credentials(credentials_path, cfg)
+    lock_path = Path(cfg["campaign_lock"])
+    interlock = lock_path.with_name(lock_path.name + ".unresolved")
+    with private_file(lock_path).open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not os.path.lexists(interlock), "campaign has an unresolved launch")
+        end = deadline_window(cfg, True)
+        evidence = Path(cfg["evidence_dir"])
+        require(evidence.parent.stat().st_uid == os.getuid() and evidence.parent.stat().st_mode & 0o077 == 0,
+                "evidence parent must be private")
+        evidence.mkdir(mode=0o700)
+        sync_directory(evidence.parent)
+        # Preserve the one-use evidence directory across every outcome.
+        write_receipt(evidence / "bridge.json", encode({
+            "name": "private-w2-operator-bridge", "account_id": cfg["account"],
+            "main": cfg["files"]["bridge"]["path"], "compatibility_date": "2026-11-01",
+            "workers_dev": False, "preview_urls": False,
+            "vars": {"PRIVATE_EXPORT_BOUND": "1"},
+            "services": [{"binding": "DOOR", "service": cfg["door"], "remote": True}],
+        }))
+        # The detached owner keeps this same lock and performs teardown if its caller disappears.
+        # The provider mutation cutoff is independent of the locked STOP tail.
+        pid = os.fork()
+        if pid == 0:
+            os.setsid()
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, signal.SIG_IGN)
+            code = 2
+
+            def hard_deadline(_signum, _frame):
+                raise Refused("detached closeout watchdog expired")
+
+            signal.signal(signal.SIGALRM, hard_deadline)
+            signal.setitimer(signal.ITIMER_REAL, max(1, end + CLOSEOUT - time.monotonic()))
+            try:
+                code = Operator(cfg, creds, evidence, end, interlock).run()
+            except BaseException:
+                pass
+            os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        return os.waitstatus_to_exitcode(status)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) == 2:
+        try:
+            sys.exit(guest_mode(sys.argv[1]))
+        except Exception:
+            sys.exit(2)
+    try:
+        require(len(sys.argv) == 3, "expected private config and credential files")
+        result = execute(Path(sys.argv[1]), Path(sys.argv[2]))
+    except Exception:
+        result = 2
+    print("M3 W2 verified; billing reconciliation pending" if result == 0
+          else "M3 W2 refused or unresolved; inspect private evidence", flush=True)
+    sys.exit(result)
