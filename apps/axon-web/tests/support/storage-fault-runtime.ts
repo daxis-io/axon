@@ -113,11 +113,8 @@ export function assertStorageFaultRuntimeIdentity(runtime: StorageFaultRuntimeId
     assert.match(runtime.github_event_pr_head ?? '', sha, 'PR event head is required');
     const parents = runtime.checkout_parents;
     assert(parents?.length === 2, 'expected two synthetic merge parents');
-    assert.equal(
-      parents[0],
-      runtime.github_event_pr_base,
-      'first merge parent must match PR event base',
-    );
+    // GitHub can synthesize the merge on a newer base than the PR event snapshot.
+    assert.match(parents[0], sha, 'first merge parent must identify the checkout base');
     assert.equal(
       parents[1],
       runtime.github_event_pr_head,

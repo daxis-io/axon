@@ -49,6 +49,12 @@ describe('storage fault replay runtime identity', () => {
     ).not.toThrow();
   });
 
+  it('accepts a synthetic merge based on a newer base than the PR event snapshot', () => {
+    expect(() =>
+      assertStorageFaultRuntimeIdentity({ ...valid, checkout_parents: ['e'.repeat(40), prHead] }),
+    ).not.toThrow();
+  });
+
   it('rejects a different second parent even when the event SHA and build match the checkout', () => {
     expect(() =>
       assertStorageFaultRuntimeIdentity({ ...valid, checkout_parents: [base, 'e'.repeat(40)] }),
@@ -64,7 +70,7 @@ describe('storage fault replay runtime identity', () => {
     ['missing PR head', { github_event_pr_head: null }],
     ['incorrect PR merge ref', { github_event_ref: 'refs/pull/327/merge' }],
     ['missing PR base', { github_event_pr_base: null }],
-    ['wrong first parent', { checkout_parents: ['e'.repeat(40), prHead] }],
+    ['invalid first parent', { checkout_parents: ['invalid', prHead] }],
     ['single parent checkout', { checkout_parents: [prHead] }],
     ['missing event SHA', { github_event_sha: null }],
     ['build from PR head', { build: { ...valid.build, source_commit: prHead } }],
