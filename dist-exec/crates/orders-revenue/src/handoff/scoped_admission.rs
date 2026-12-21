@@ -158,112 +158,146 @@ impl ScopedAdmission {
                 &ingress.profile_sha, deadline_at_ms, self.bytes, self.planning_cap,
             )?),
         });
-        tokio::time::timeout_at(deadline, async {
+        let begun = tokio::time::timeout_at(deadline, async {
             self.mark(&store, owner).await?;
-            self.capture_phase("capture_begin", &identity).await?;
-
-            let result = async {
-                let ops = Arc::new(TableOps::default());
-                let memory = Arc::new(CountingObjectStore::bounded_memory(
-                    Arc::new(InMemory::new()),
-                    ops.clone(),
-                    self.planning_cap,
-                ));
-                let frozen = Arc::new(object_store::prefix::PrefixStore::new(
-                    memory.clone(),
-                    prefix,
-                ));
-                let snapshot = capture_count(
-                    profile,
-                    &ingress.manifest,
-                    deadline_at_ms,
-                    &memory,
-                    &ops,
-                    frozen,
-                    self.planning_cap,
-                )
-                .await?;
-                let store: Arc<dyn object_store::ObjectStore> = memory;
-                let catalog = Catalog::parse(&format!("orders={}", binding.table_uri))
-                    .map_err(|_| Rejection::ScopeMismatch)?;
-                let root = axon_front_door::run::execution_root(&self.root, &binding.execution_id)
-                    .map_err(|_| Rejection::ScopeMismatch)?;
-                let execution = binding.execution_id.clone();
-                let query = count_query(binding.delta_version);
-                let runtime = tokio::runtime::Handle::current();
-                // The planner's future has the same Send limitation as in the front door.
-                let (_, plan) = tokio::task::spawn_blocking(move || {
-                    runtime.block_on(axon_front_door::plan::plan(
-                        &query,
-                        &execution,
-                        &catalog,
-                        &store,
-                        &root.url(),
-                        &PlanDefaults::default(),
-                        deadline_at_ms.saturating_sub(now_ms()),
-                    ))
-                })
-                .await
-                .map_err(|_| Rejection::ExecutionFailed)?
-                .map_err(|_| {
-                    if ops
-                        .read_limit_exceeded
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        Rejection::ReadLimitExceeded
-                    } else {
-                        Rejection::ExecutionFailed
-                    }
-                })?;
-                if plan.snapshot_versions != [binding.delta_version]
-                    || plan.run_tasks != 1
-                    || plan.scans.len() != 1
-                    || plan.scans[0].leaf_tasks != 1
-                    || plan.scans[0].native_tasks != 0
-                {
-                    return Err(Rejection::SnapshotMismatch);
-                }
-                Ok(json!({
-                    "snapshot": snapshot,
-                    "planning_read_bytes": ops.snapshot().bytes_read,
-                    "reserved_table_read_bytes": self.bytes,
-                    "planned_leaf_tasks": plan.scans[0].leaf_tasks,
-                    "planned_reducers": plan.run_tasks,
-                }))
-            }
-            .await;
-
-            // On cancellation the pending grant stays recorded. Only a completed capture future
-            // can close it, and only the authority can release the marker and generation.
-            self.capture_phase("capture_finish", &identity).await?;
-            match axon_object_commit::unmark_running(
-                &store,
-                &self.root,
-                self.scope.execution_id(),
-                owner,
-            )
-            .await
-            {
-                Ok(true) => {}
-                _ => return Err(Rejection::OutcomeUnknown),
-            }
-            let status = Rejection::QualificationCaptureSettled;
-            Ok((
-                status.into_response().status(),
-                [(super::header::CACHE_CONTROL, "no-store")],
-                Json(json!({"error": status, "capture": result?})),
-            )
-                .into_response())
+            self.capture_phase("capture_begin", &identity).await
         })
         .await
-        .map_err(|_| Rejection::OutcomeUnknown)?
+        .map_err(|_| Rejection::OutcomeUnknown)??;
+        if !begun {
+            self.reconcile("capture_release", &identity).await?;
+            return Err(Rejection::ScopedAdmissionRefused);
+        }
+
+        // The request can time out while this actor owns the grant. Join every read and planning
+        // future before closing it, so a dropped HTTP future cannot release active work.
+        let result = async {
+            if !tokio::time::timeout_at(deadline, self.capture_phase("capture_check", &identity))
+                .await
+                .map_err(|_| Rejection::DeadlineExceeded)??
+                || now_ms() >= deadline_at_ms
+            {
+                return Err(Rejection::DeadlineExceeded);
+            }
+
+            let ops = Arc::new(TableOps::default());
+            let memory = Arc::new(CountingObjectStore::bounded_capture(
+                Arc::new(InMemory::new()),
+                ops.clone(),
+                self.planning_cap,
+                deadline_at_ms,
+            ));
+            let frozen = Arc::new(object_store::prefix::PrefixStore::new(
+                memory.clone(),
+                prefix,
+            ));
+            let snapshot = capture_count(
+                profile,
+                &ingress.manifest,
+                deadline_at_ms,
+                &memory,
+                &ops,
+                frozen,
+                self.planning_cap,
+            )
+            .await?;
+            if !tokio::time::timeout_at(deadline, self.capture_phase("capture_check", &identity))
+                .await
+                .map_err(|_| Rejection::DeadlineExceeded)??
+                || now_ms() >= deadline_at_ms
+            {
+                return Err(Rejection::DeadlineExceeded);
+            }
+            let store: Arc<dyn object_store::ObjectStore> = memory;
+            let catalog = Catalog::parse(&format!("orders={}", binding.table_uri))
+                .map_err(|_| Rejection::ScopeMismatch)?;
+            let root = axon_front_door::run::execution_root(&self.root, &binding.execution_id)
+                .map_err(|_| Rejection::ScopeMismatch)?;
+            let execution = binding.execution_id.clone();
+            let query = count_query(binding.delta_version);
+            let runtime = tokio::runtime::Handle::current();
+            // The planner's future has the same Send limitation as in the front door.
+            let (_, plan) = tokio::task::spawn_blocking(move || {
+                runtime.block_on(axon_front_door::plan::plan(
+                    &query,
+                    &execution,
+                    &catalog,
+                    &store,
+                    &root.url(),
+                    &PlanDefaults::default(),
+                    deadline_at_ms.saturating_sub(now_ms()),
+                ))
+            })
+            .await
+            .map_err(|_| Rejection::ExecutionFailed)?
+            .map_err(|_| {
+                if now_ms() >= deadline_at_ms {
+                    Rejection::DeadlineExceeded
+                } else if ops
+                    .read_limit_exceeded
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    Rejection::ReadLimitExceeded
+                } else {
+                    Rejection::ExecutionFailed
+                }
+            })?;
+            if plan.snapshot_versions != [binding.delta_version]
+                || plan.run_tasks != 1
+                || plan.scans.len() != 1
+                || plan.scans[0].leaf_tasks != 1
+                || plan.scans[0].native_tasks != 0
+            {
+                return Err(Rejection::SnapshotMismatch);
+            }
+            Ok(json!({
+                "snapshot": snapshot,
+                "planning_read_bytes": ops.snapshot().bytes_read,
+                "reserved_table_read_bytes": self.bytes,
+                "planned_leaf_tasks": plan.scans[0].leaf_tasks,
+                "planned_reducer_tasks": plan.run_tasks,
+            }))
+        }
+        .await;
+
+        // Even if both finish replies are lost, release can prove closure from the durable
+        // row. A pending row, foreign marker, STOP or ambiguous write still refuses release.
+        let _ = self.reconcile("capture_finish", &identity).await;
+        self.reconcile("capture_release", &identity).await?;
+        let status = Rejection::QualificationCaptureSettled;
+        Ok((
+            status.into_response().status(),
+            [(super::header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error": status, "capture": result?})),
+        )
+            .into_response())
+    }
+
+    async fn reconcile(
+        &self,
+        op: &str,
+        identity: &serde_json::Value,
+    ) -> std::result::Result<(), Rejection> {
+        for _ in 0..2 {
+            if matches!(
+                tokio::time::timeout(
+                    super::Duration::from_secs(1),
+                    self.capture_phase(op, identity)
+                )
+                .await,
+                Ok(Ok(true))
+            ) {
+                return Ok(());
+            }
+        }
+        Err(Rejection::OutcomeUnknown)
     }
 
     async fn capture_phase(
         &self,
         op: &str,
         args: &serde_json::Value,
-    ) -> std::result::Result<(), Rejection> {
+    ) -> std::result::Result<bool, Rejection> {
         let body = serde_json::to_vec(&json!({"op": op, "args": args}))
             .map_err(|_| Rejection::ExecutionFailed)?;
         let reply = self
@@ -273,7 +307,11 @@ impl ScopedAdmission {
         let reply: serde_json::Value =
             serde_json::from_slice(&reply).map_err(|_| Rejection::OutcomeUnknown)?;
         if reply == json!({"status": "ok", "phase": op, "identity": args}) {
-            Ok(())
+            Ok(true)
+        } else if op == "capture_begin"
+            && reply == json!({"status": "refused", "phase": op, "identity": args})
+        {
+            Ok(false)
         } else {
             Err(Rejection::OutcomeUnknown)
         }
@@ -365,6 +403,9 @@ impl ScopedAdmission {
             .header("x-axon-count-execution", self.scope.execution_id())
             .header("x-axon-count-owner", &self.owner)
             .body(body);
+        if self.capture_enabled() {
+            request = request.header("x-axon-count-capture", "1");
+        }
         if let Some(owner) = &self.marker_owner {
             request = request
                 .header("x-axon-count-marker-owner", owner)

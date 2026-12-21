@@ -535,9 +535,19 @@ async fn receive(
     #[cfg(feature = "count-admission-qualification")]
     if let Some(scoped) = &state.scoped {
         if scoped.capture_enabled() {
-            return scoped
-                .capture(&state, deadline_at_ms, request_deadline)
-                .await;
+            let actor = tokio::spawn(async move {
+                let scoped = state
+                    .scoped
+                    .as_ref()
+                    .ok_or(Rejection::ScopedAdmissionRefused)?;
+                scoped
+                    .capture(&state, deadline_at_ms, request_deadline)
+                    .await
+            });
+            return tokio::time::timeout_at(request_deadline, actor)
+                .await
+                .map_err(|_| Rejection::OutcomeUnknown)?
+                .map_err(|_| Rejection::OutcomeUnknown)?;
         }
         scoped
             .qualify(&state.profile_sha, deadline_at_ms, request_deadline)
@@ -1038,6 +1048,9 @@ pub(super) async fn read_scoped_object(
     let directory = directory.to_path_buf();
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || -> Result<_> {
+        if deadline_at_ms.is_some_and(|deadline| now_ms() >= deadline) {
+            return Err(Refusal("DEADLINE_EXCEEDED").into());
+        }
         let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let dir_flags = file_flags | OFlags::DIRECTORY;
         let root = open(directory, dir_flags, Mode::empty())?;

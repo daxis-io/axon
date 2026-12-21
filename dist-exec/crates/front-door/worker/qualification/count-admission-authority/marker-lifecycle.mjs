@@ -44,7 +44,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       )`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS capture_grant (
         id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL, nonce TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('pending', 'closed'))
+        state TEXT NOT NULL CHECK (state IN ('pending', 'closed', 'refused'))
       )`);
     });
   }
@@ -78,53 +78,102 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return super.registerOperation(args);
   }
 
+  async #heldMarker() {
+    const { prefix, marker, slot, owner } = markerScope(this.env);
+    const first = this.#step(1);
+    const create = this.#step(2);
+    if (first?.state !== "settled" || create?.state !== "settled") return false;
+    const observed = await bounded(this.env.CONTROL, prefix + marker, maxMarker);
+    const held = await bounded(this.env.CONTROL, prefix + slot, maxMarker);
+    return observed?.etag === create.etag && observed && hex(observed.bytes) === create.observed_hex &&
+      held?.etag === first.etag && held && hex(held.bytes) === hex(encoder.encode(owner));
+  }
+
   async capturePhase(op, args) {
     const env = this.env;
     if (!env.COUNT_CAPTURE_IDENTITY) return rejected("capture_disabled");
     const pin = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
-    const identity = JSON.stringify(pin);
     const { nonce, ...requested } = args ?? {};
     const keys = Object.keys(pin);
     if (typeof nonce !== "string" || !/^[0-9a-f]{32}$/.test(nonce) ||
         Object.keys(requested).length !== keys.length || !keys.every(key => requested[key] === pin[key])) {
       return rejected("capture_identity");
     }
-    const { scope, prefix } = markerScope(env);
+    const { scope, prefix, owner, execution } = markerScope(env);
     if (this.ctx.id.name !== scope || scope !== env.COUNT_LIFECYCLE_SCOPE) return rejected("scope_mismatch");
-    if (await env.CONTROL.head(prefix + "_ops/stop.json") !== null) return { status: "stopped" };
+    if (await env.CONTROL.head(prefix + "_ops/stop.json") !== null || this.status().stop.installed) {
+      return { status: "stopped" };
+    }
+    const sql = this.ctx.storage.sql;
+    const reservation = sql.exec(
+      "SELECT operation_id FROM operations WHERE action = 'publish' AND object_key = ? AND epoch = ? AND generation = ? AND state = 'settled' AND record_sha256 = ?",
+      prefix + reservationKey(env), epoch, generation, pin.receipt_sha256).toArray()[0];
+    const create = this.#step(2);
+    if (!reservation || create?.state !== "settled") return rejected("admission_required");
+    const identity = JSON.stringify({ ...pin, scope, epoch, generation, execution, owner,
+      reservation: reservation.operation_id, marker: create.operation_id, slot_etag: this.#step(1).etag });
+    const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
+    const ok = { status: "ok", phase: op, identity: { ...pin, nonce } };
+    if (op !== "capture_begin" && (grant?.identity !== identity || grant.nonce !== nonce)) {
+      return rejected("capture_grant_mismatch");
+    }
+    if (op === "capture_release") {
+      return ["closed", "refused"].includes(grant.state) && await this.#releaseCapture() ? ok : unknown;
+    }
+    if (!await this.#heldMarker()) return rejected("marker_snapshot_changed");
 
-    // Lifecycle STOP and the single-use grant are ordered by this same SQLite object.
+    // The grant and lifecycle STOP are ordered by the same SQLite object.
     const result = this.ctx.storage.transactionSync(() => {
       const lifecycle = this.status();
       if (lifecycle.stop.installed) return { status: "stopped" };
       if (!lifecycle.scope_bound || lifecycle.epoch !== epoch || lifecycle.generation.active !== generation ||
-          Date.now() >= pin.deadline_at_ms || this.#step(2)?.state !== "settled" ||
           this.#step(3)) return rejected("capture_unavailable");
-      const sql = this.ctx.storage.sql;
-      const grant = this.#capture();
+      const current = this.#capture();
+      const expired = Date.now() >= pin.deadline_at_ms;
       if (op === "capture_begin") {
-        if (grant) return rejected("capture_already_granted");
-        const reservation = sql.exec(
-          "SELECT 1 FROM operations WHERE action = 'publish' AND object_key = ? AND epoch = ? AND generation = ? AND state = 'settled' AND record_sha256 = ?",
-          prefix + reservationKey(env), epoch, generation, pin.receipt_sha256).toArray()[0];
-        if (!reservation) return rejected("admission_required");
-        sql.exec("INSERT INTO capture_grant VALUES (1, ?, ?, 'pending')", identity, nonce);
-      } else if (op === "capture_finish" && grant?.identity === identity && grant.state === "pending") {
-        const updated = sql.exec(
-          "UPDATE capture_grant SET state = 'closed' WHERE id = 1 AND nonce = ? RETURNING id", nonce).toArray();
-        if (!updated.length) return rejected("capture_grant_mismatch");
-      } else {
-        return rejected("capture_not_pending");
+        if (current) return rejected("capture_already_granted");
+        const refused = expired || env.COUNT_QUALIFICATION_FAULT === "refuse-capture-begin";
+        sql.exec("INSERT INTO capture_grant VALUES (1, ?, ?, ?)", identity, nonce, refused ? "refused" : "pending");
+        return refused ? { ...ok, status: "refused" } : ok;
       }
-      return { status: "ok", phase: op, identity: { ...pin, nonce } };
+      if (op === "capture_check" && current?.state === "pending" && !expired) return ok;
+      if (op === "capture_finish" && ["pending", "closed"].includes(current?.state)) {
+        if (current.state === "pending") sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
+        return ok;
+      }
+      return rejected("capture_unavailable");
     });
     await this.ctx.storage.sync();
     return result;
   }
 
+  async #releaseCapture() {
+    const { prefix, marker, slot, owner } = markerScope(this.env);
+    // Resume only settled steps. A pending DELETE or CAS could still land.
+    for (const [seq, request] of [[3, { op: "remove", key: marker }], [4, {
+      op: "cas", key: slot, etag: this.#step(1).etag, body_hex: hex(encoder.encode(`released:${owner}`)),
+    }]]) {
+      const effect = this.#step(seq);
+      if (effect?.state === "settled") continue;
+      if (effect || !["removed", "swapped"].includes((await this.#markerEffect(request, true)).status)) return false;
+    }
+    const observed = await bounded(this.env.CONTROL, prefix + marker, maxMarker);
+    const released = await bounded(this.env.CONTROL, prefix + slot, maxMarker);
+    const state = this.status();
+    if (observed || !released || released.etag !== this.#step(4).etag ||
+        hex(released.bytes) !== this.#step(4).body_hex || state.stop.installed ||
+        state.epoch !== epoch || !state.scope_bound ||
+        await this.env.CONTROL.head(prefix + "_ops/stop.json") !== null) return false;
+    // Recheck lifecycle STOP after the last bucket await.
+    if (this.status().stop.installed) return false;
+    if (state.generation.active === null) return true;
+    const result = super.releaseGeneration({ epoch, generation });
+    await this.ctx.storage.sync();
+    return result.ok;
+  }
+
   releaseGeneration(args) {
-    if ((this.env.COUNT_CAPTURE_IDENTITY || this.#capture()) &&
-        (this.#capture()?.state !== "closed" || this.status().stop.installed)) {
+    if (this.env.COUNT_CAPTURE_IDENTITY || this.#capture()) {
       return { ok: false, error: "capture_release_unsettled" };
     }
     if (this.#step(4)?.state !== "settled") return { ok: false, error: "marker_release_unsettled" };
@@ -154,7 +203,11 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     };
   }
 
-  async markerEffect({ op, key, body_hex, etag }) {
+  markerEffect(request) {
+    return this.#markerEffect(request, false);
+  }
+
+  async #markerEffect({ op, key, body_hex, etag }, captureRelease) {
     const env = this.env;
     const { scope, execution, owner, root, prefix, marker, slot } = markerScope(env);
     if (scope !== env.COUNT_LIFECYCLE_SCOPE || this.ctx.id.name !== scope) return rejected("scope_mismatch");
@@ -182,14 +235,14 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (seq > 1 && previous?.state !== "settled") return rejected("prior_effect_unsettled");
 
     if (seq >= 3 && (env.COUNT_CAPTURE_IDENTITY || this.#capture()) &&
-        this.#capture()?.state !== "closed") return rejected("capture_release_unsettled");
+        !captureRelease) return rejected("capture_release_unsettled");
 
     // Confirm the trusted pre-delete pin, or deletion and the unchanged slot before the release CAS.
     if (seq >= 3) {
       const observed = await bounded(env.CONTROL, prefix + marker, maxMarker);
       const held = await bounded(env.CONTROL, prefix + slot, maxMarker);
       if (!held || held.etag !== this.#step(1).etag || hex(held.bytes) !== hex(encoder.encode(owner)) ||
-          (seq === 3 ? !observed || hex(observed.bytes) !== create.observed_hex : observed !== null)) {
+          (seq === 3 ? !observed || observed.etag !== create.etag || hex(observed.bytes) !== create.observed_hex : observed !== null)) {
         return rejected("marker_snapshot_changed");
       }
     }
@@ -249,8 +302,6 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       if (settlement.state !== "settled") return unknown;
     }
     this.ctx.storage.sql.exec("UPDATE marker_effects SET state = 'settled' WHERE seq = ?", seq);
-    if (seq === 4 && env.COUNT_CAPTURE_IDENTITY &&
-        !this.releaseGeneration({ epoch, generation }).ok) return unknown;
     return result;
   }
 }

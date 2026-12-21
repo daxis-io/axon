@@ -78,6 +78,7 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          REVIEWED_HEAD: 9247aa58387b6a3e6c3d4bf1a51f3c306ead279e
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
@@ -93,6 +94,7 @@ jobs:
           mkdir -p "$receipts" "$bins"
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=no)"
+          git merge-base --is-ancestor "$REVIEWED_HEAD" HEAD
           git merge-base --is-ancestor "$AUTHORITY" HEAD
           git merge-base --is-ancestor "$MAIN_PIN" HEAD
           ops=crates/object-commit/src/ops.rs
@@ -142,13 +144,21 @@ jobs:
           }
           {
             printf 'head=%s\nclient_sha256=%s\n' "$EXPECTED_HEAD" "$checkout_client_hash"
-            stock_check cargo fmt -p axon-orders-revenue --check
+            stock_check cargo fmt -p axon-orders-revenue -p axon-front-door --check
             stock_check cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
             stock_check cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::tests
             stock_check cargo test --locked -p axon-object-commit --test ops
+            stock_check cargo test --locked -p axon-front-door --lib ops::tests::bounded_capture_refuses_before_underlying_body_read
             stock_check cargo test --locked -p axon-front-door --test front_door a_stop_set_after_sealing_is_read_at_the_publication_gate
             stock_check cargo test --locked -p axon-front-door --test front_door an_unknown_outcome_keeps_the_running_marker_until_stop_closes_it
           } 2>&1 | tee "$receipts/pristine-rust-checks.txt"
+          for case_name in stop_requires_completed_fencing_for_interrupted_closures \
+            stop_acknowledges_only_the_installation_that_started_the_sweep \
+            a_stop_set_after_sealing_is_read_at_the_publication_gate \
+            an_unknown_outcome_keeps_the_running_marker_until_stop_closes_it \
+            ops::tests::bounded_capture_refuses_before_underlying_body_read; do
+            grep -F "test $case_name ... ok" "$receipts/pristine-rust-checks.txt"
+          done
           for variant in default scoped; do
             command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics)
             if [[ "$variant" == scoped ]]; then
@@ -173,7 +183,7 @@ jobs:
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
-            --arg captureBase "$CAPTURE_BASE" --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg reviewedHead "$REVIEWED_HEAD" --arg captureBase "$CAPTURE_BASE" --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
             --arg store "$STORE" --arg storeAncestor "$STORE_ANCESTOR" \
             --arg markerOwner "$MARKER_OWNER" --arg scopedSource checkout \
             --arg checkoutClient "$checkout_client_hash" --arg restoredClient "$restored_client_hash" \
@@ -181,7 +191,7 @@ jobs:
             --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
             '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
-              captureBase:$captureBase, settlementBase:$settlementBase, mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
+              reviewedHead:$reviewedHead, captureBase:$captureBase, settlementBase:$settlementBase, mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
               storeCommit:$store, storeAncestor:$storeAncestor, markerOwner:$markerOwner,
               pristineRustChecks:true, checkoutClientSha256:$checkoutClient, restoredClientSha256:$restoredClient,
               scopedSource:$scopedSource, defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
@@ -198,6 +208,7 @@ jobs:
           sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE \
             unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
             bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/count-admission/test.tap"
           jq -e --slurpfile source "$AXON_COUNT_ADMISSION_PROVENANCE" \
             '.provenance == $source[0] and .provenance.pristineRustChecks
               and .markerOwner == .provenance.markerOwner and .markerOwner != .owner
@@ -209,6 +220,14 @@ jobs:
               and .results["capture-release"].result[1].capture.planned_leaf_tasks == 1
               and .results["capture-release"].status.generation.active == null
               and .results["capture-tampered"].result[1].error == "snapshot_mismatch"
+              and .results["capture-begin-refused"].audited.capture.state == "refused"
+              and .results["capture-finish-ack-lost"].status.generation.active == null
+              and .results["capture-finish-unresolved"].audited.capture.state == "pending"
+              and .results["capture-deadline-close"].status.generation.active == null
+              and .results["capture-marker-replaced"].audited.capture.state == "pending"
+              and .results["capture-plan-cap"].result[1].error == "read_limit_exceeded"
+              and .results["capture-plan-rejected"].result[1].error == "execution_failed"
+              and .results["capture-unpinned"].result[1] == "scoped_admission_refused"
               and .results["capture-stop-restart"].audited.capture.state == "pending"
               and .results["capture-stop-restart"].status.generation.active == 1
               and .results["capture-stop-restart"].status.publication.fenced == false

@@ -109,32 +109,47 @@ before marking #298 ready. An overlay run can validate the integration while #24
 ## Scoped capture and planning
 
 The capture profile adds `AXON_COUNT_QUALIFICATION_CAPTURE=1` to the qualification-feature
-receiver and requires the numeric loopback Store endpoint and marker owner. The Workerd case
-pins one reservation digest, manifest digest and absolute deadline. The native receiver validates
-the bearer, execution, owner, resource, policy, query, snapshot and cap before admission. At
-33,315 bytes the test uses an absent source and asserts no Store arrival or write, external table
-call, S3 fallback or task dispatch. At 33,316 bytes the existing reservation spends 16,384 on
-bounded capture and planning and sets aside 16,932 for the planned leaf.
+receiver. The loopback Workerd profile must have a pin for the reservation digest, manifest
+digest and absolute deadline. An opt-in without that pin fails at binding before admission
+or marker creation. The stock binary ignores the opt-in. At 33,315 bytes the retained fixture
+refuses before Store access, capture, external table calls or task dispatch. Its 33,316-byte
+reservation sets aside 16,384 bytes for capture and planning and 16,932 for the leaf.
 
-The SQLite object records one capture grant only after it has observed the exact admission
-receipt and running marker. The native receiver opens the approved bundle only after the grant
-acknowledgement. It runs the existing Delta freeze and aggregate planner against bounded
-memory, checks that the v0 plan places one scan on the leaf and one reducer on native, then
-closes the grant with the same request nonce. The authority verifies marker absence and the
-released owner slot before releasing the generation. The response is HTTP 503
-`qualification_capture_settled` with captured snapshot and plan metadata. A same-size modified
-Parquet file fails the manifest check and returns `snapshot_mismatch` after verified cleanup.
+Once the admission and marker have settled, the SQLite authority binds the single capture
+nonce to the exact reservation operation, marker-create operation, owner slot ETag, physical
+scope, execution, epoch and generation. It reads back the marker and slot before the grant,
+before bundle reads, at the boundary between capture and planning, and before closing.
+Replacing the marker between those stages refuses planning and release. The planner runs on
+the private frozen snapshot. A capture-only meter checks object size and range from metadata
+and charges the original budget before issuing a body read. The focused Rust test instruments
+the underlying store to verify that an over-cap request issues no body read. The Workerd
+integration also exercises the planner with a lower budget and a projection rejected by Delta.
 
-The fault case holds the grant reply after SQLite sync, installs lifecycle STOP while the
-receiver is waiting, lets the deadline expire, then restarts Workerd on the same SQLite and
-R2 storage. A second grant, a foreign close, marker cleanup and generation release cannot
-advance the pending capture. The receipt records STOP installation, the pending grant and
-the held owner. Publication fencing and drain remain unacknowledged. The capture profile
-has no task or result writer. The admission receipt is the sole allowed publication intent.
-An unresolved grant deliberately retains ownership. Only the SQLite lifecycle installs STOP
-in this profile. The receiver has no route that writes the physical STOP object. Its inherited
-CONTROL read can refuse an already-present object, and supplies no ordering guarantee for an
-out-of-band writer.
+A definitive begin refusal writes a durable `refused` row and permits cleanup of that unstarted
+capture. A lost grant reply leaves an unresolved capture and retained owner. An acknowledged
+grant runs in a native actor that joins each capture and planning future, including blocking
+work, before sending finish. A request timeout leaves that actor responsible for cleanup.
+Source and planning reads use the original absolute deadline. Finish and release each have
+two bounded attempts and can proceed after the deadline without reopening the source.
+An exact finish replay recognizes the closed row. If both finish replies are lost, release
+still requires that exact durable closed row. If neither finish reaches SQLite, the pending
+row refuses release. A pending marker DELETE or CAS also refuses release instead of
+redispatching. A process loss before a durable finish, a foreign marker or an unresolved
+physical effect requires operator investigation. The harness has no recovery authority for
+those cases.
+
+Release verifies physical marker absence and the exact released slot before clearing the
+generation. The scoped response is HTTP 503 `qualification_capture_settled` with snapshot and
+plan metadata. It verifies placement of one leaf scan and a plan with one reducer task. It
+does not run either task or produce a COUNT result. The authority journal records the
+reservation PUT and marker effects. These writes do not represent task dispatch.
+
+The STOP fault holds the begin reply past timeout and restarts Workerd on the same SQLite and
+R2 storage. Lifecycle STOP, the pending grant and the held owner survive. Cleanup stays closed
+and publication fencing and provider drain remain unacknowledged. Only the SQLite lifecycle
+installs STOP in this profile. The physical CONTROL read can refuse an already-present STOP
+object and provides no ordering guarantee for an out-of-band writer. The separate Rust cases
+exercise the merged #241 execution-record and STOP fencing behavior on local commit stores.
 
 ### Fixture and source identity
 
@@ -155,9 +170,9 @@ The capture test uses the v0 log, Parquet and reproduced v1 append from #233's r
 the v1 log digest `78ce06f1405434cd892950baefa6c913123a8600863d94c5b7f8671c2dcd6ee0`
 and the original synthetic table URI. The appended Parquet duplicates the original bytes.
 The execution ID, receiver profile, deadline and exchange scope are isolated #298 test inputs.
-The earlier run's independently verified Arrow (10 rows counted at v0, 20 at v1) has SHA-256
+Only the historical #233 run verified Arrow COUNT 10 at v0 and independently counted 20 at v1. Its Arrow has SHA-256
 `82db6865204309f5e22c7c4881791e3e20b7675d72128a28b514ebf925637024`.
-That Arrow receipt predates the scoped authority composition.
+The scoped capture receipt contains no observed row count or Arrow output.
 
 ### Dispatch boundary
 

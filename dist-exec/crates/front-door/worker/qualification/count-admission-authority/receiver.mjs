@@ -12,6 +12,7 @@ const arrivals = [];
 const storeCalls = [];
 const admissions = [];
 let dispatches = 0;
+const captureCalls = [];
 const admin = new Set(["/lc/status", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
 const digest = /^[0-9a-f]{64}$/;
 const reply = value => Response.json(value, { headers: { "cache-control": "no-store" } });
@@ -125,6 +126,7 @@ export default {
     if (url.pathname !== "/v1/count-store") {
       if (env.COUNT_MARKER_OWNER && request.method === "POST" && !url.search) {
         const stub = lifecycleStub(env);
+        if (url.pathname === "/capture-evidence") return reply(captureCalls);
         if (url.pathname === "/marker-journal") return reply(await stub.markerJournal());
         if (url.pathname === "/lc/releaseGeneration") return reply(await stub.releaseGeneration(await request.json()));
       }
@@ -133,6 +135,9 @@ export default {
     }
     arrivals.push(request.method);
     if (request.method !== "POST" || url.search) return new Response(null, { status: 404 });
+    if ((request.headers.get("x-axon-count-capture") === "1") !== Boolean(env.COUNT_CAPTURE_IDENTITY)) {
+      return reply({ status: "rejected", reason: "capture_pin_required" });
+    }
     const store = Object.fromEntries(["binding", "head", "get"].map(op => [op, (...args) => {
       storeCalls.push({ op, key: args[0]?.key ?? null });
       return env.STORE_COORDINATOR[op](...args);
@@ -169,13 +174,25 @@ export default {
         }
         return response;
       }
-      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_finish"].includes(wire?.op) &&
+      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_check", "capture_finish", "capture_release"].includes(wire?.op) &&
           Object.keys(wire).sort().join() === "args,op") {
         const effect = (async () => {
+          const fault = env.COUNT_QUALIFICATION_FAULT;
+          if (wire.op === "capture_check" && fault === "hold-capture-check" &&
+              captureCalls.some(call => call.op === "capture_check")) {
+            await (await env.HOLD.fetch("http://hold/capture-check")).arrayBuffer();
+          }
+          if (wire.op === "capture_finish" && fault === "lose-finish-before-do") {
+            captureCalls.push({ op: wire.op, status: "lost_before_authority", at_ms: Date.now() });
+            return new Response("{");
+          }
           const result = await lifecycleStub(env).capturePhase(wire.op, wire.args);
-          if (result.status === "ok" && wire.op === "capture_begin" &&
-              env.COUNT_QUALIFICATION_FAULT === "hold-capture-ack") {
+          captureCalls.push({ op: wire.op, status: result.status, reason: result.reason, at_ms: Date.now() });
+          if (result.status === "ok" && wire.op === "capture_begin" && fault === "hold-capture-ack") {
             await (await env.HOLD.fetch("http://hold/capture-ack")).arrayBuffer();
+          }
+          if (result.status === "ok" && wire.op === "capture_finish" && fault === "lose-finish-ack") {
+            return new Response("{");
           }
           return reply(result);
         })();

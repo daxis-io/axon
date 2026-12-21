@@ -123,7 +123,7 @@ test("the preflight bridge is the exact reviewed #290 file", async () => {
 
 test("native authorized COUNT uses one scoped reservation and an opt-in capture grant", {
   skip: !bin && "set AXON_COUNT_ADMISSION_RECEIVER_BIN to the qualification-feature build",
-  timeout: 90_000,
+  timeout: 120_000,
 }, async t => {
   const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
     new URL("../../../scan-leaf-worker/package.json", import.meta.url));
@@ -183,7 +183,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
 
   const results = {};
   const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart", "marker-collision",
-    "capture-release", "capture-tampered", "capture-stop-restart"];
+    "capture-release", "capture-tampered", "capture-stop-restart", "capture-begin-refused",
+    "capture-finish-ack-lost", "capture-finish-unresolved", "capture-deadline-close", "capture-marker-replaced", "capture-plan-cap",
+    "capture-plan-rejected", "capture-unpinned"];
   if (defaultBin) modes.push("default");
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -195,26 +197,37 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       st.after(release);
       const captureMode = mode.startsWith("capture-");
       const markerMode = captureMode || mode.startsWith("marker-");
-      const requestBinding = captureMode ? joinedBinding : binding;
+      const planRejected = mode === "capture-plan-rejected";
+      const caseLog = planRejected
+        ? Buffer.from(sourceBytes[0].toString().replaceAll("value", "other"))
+        : sourceBytes[0];
+      const caseManifest = planRejected
+        ? JSON.stringify([{ byte_size: caseLog.length, path: log0, sha256: sha(caseLog) }, manifest[1]])
+        : manifestJson;
+      const caseManifestSha = sha(caseManifest);
+      const requestBinding = captureMode ? { ...joinedBinding, manifest_sha256: caseManifestSha,
+        table_uri: joinedBinding.table_uri.replace(manifestSha, caseManifestSha) } : binding;
+      const planningCap = mode === "capture-plan-cap" ? 5000 : 16384;
+      const caseCap = planningCap + 16932;
       const markerOwner = markerMode ? markerOwnerPin : "";
       const scope = markerMode ? `${controlBucket}|${outputRoot}|${execution}|${markerOwner}` : "qualification/receiver-admission";
       const profile = {
         port: 0, bearer_sha256: sha(bearer), source_directory: join(dir, "absent-source"),
-        manifest_json: manifestJson, binding: requestBinding, deadline_at_ms: Date.now() + 60_000,
-        max_scan_bytes: cap, max_arrow_ipc_bytes: 4096,
-        hosted: { plan: "one_wasm_scan_one_native_count_reducer", planning_read_bytes: 16384,
+        manifest_json: caseManifest, binding: requestBinding, deadline_at_ms: Date.now() + 60_000,
+        max_scan_bytes: caseCap, max_arrow_ipc_bytes: 4096,
+        hosted: { plan: "one_wasm_scan_one_native_count_reducer", planning_read_bytes: planningCap,
           output_root: outputRoot, control_bucket: controlBucket },
       };
       const bytes = JSON.stringify(profile);
       const profileSha = sha(bytes);
       await writeFile(profileDir, bytes, { mode: 0o600 });
-      const captureDeadline = Date.now() + 8000;
+      const captureDeadline = Date.now() + (mode === "capture-deadline-close" ? 5000 : 8000);
       const captureIdentity = {
-        manifest_sha256: manifestSha,
+        manifest_sha256: caseManifestSha,
         deadline_at_ms: captureDeadline,
         receipt_sha256: sha(JSON.stringify({
-          deadline_at_ms: captureDeadline, leaf_read_bytes: cap - 16384, planning_read_bytes: 16384,
-          profile_sha256: profileSha, reserved_table_read_bytes: cap,
+          deadline_at_ms: captureDeadline, leaf_read_bytes: 16932, planning_read_bytes: planningCap,
+          profile_sha256: profileSha, reserved_table_read_bytes: caseCap,
         })),
       };
       const boot = (port, fault) => new Miniflare(convertV4MiniflareOptions({
@@ -227,7 +240,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
             ...(markerMode && { COUNT_MARKER_OWNER: markerOwner }), COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
             COUNT_QUALIFICATION_FAULT: fault,
-            ...(captureMode && { COUNT_CAPTURE_IDENTITY: JSON.stringify(captureIdentity) }),
+            ...(captureMode && mode !== "capture-unpinned" && { COUNT_CAPTURE_IDENTITY: JSON.stringify(captureIdentity) }),
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
           durableObjects: { COUNT_LIFECYCLE: { className: markerMode ? "MarkerAdmissionLifecycle" : "AdmissionLifecycle", useSQLite: true } },
@@ -247,6 +260,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "create-timeout": "hold-before-put",
         "marker-stop-restart": "hold-marker-ack",
         "capture-stop-restart": "hold-capture-ack",
+        "capture-begin-refused": "refuse-capture-begin",
+        "capture-finish-ack-lost": "lose-finish-ack",
+        "capture-finish-unresolved": "lose-finish-before-do",
+        "capture-deadline-close": "hold-capture-check",
+        "capture-marker-replaced": "hold-capture-check",
       }[mode] ?? "");
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
@@ -302,7 +320,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         return line;
       });
       const deadline = Date.now() + 8000;
-      const requestCount = async (scanCap = cap, deadlineAtMs = captureMode ? captureDeadline : deadline,
+      const requestCount = async (scanCap = caseCap, deadlineAtMs = captureMode ? captureDeadline : deadline,
         asked = requestBinding, token = bearer) => {
         const response = await fetch(`http://${address}/private/v1/authorized-count`, {
           method: "POST", headers: { authorization: `Bearer ${token}` },
@@ -347,6 +365,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           "x-axon-count-root": root, "x-axon-count-execution": execution, "x-axon-count-owner": owner,
           "x-axon-count-marker-owner": markerOwner, "x-axon-count-output-root": outputRoot,
           "x-axon-count-control": controlBucket,
+          ...(captureMode && { "x-axon-count-capture": "1" }),
         };
         const wire = async (op, args, changed = {}) => {
           const response = await mf.dispatchFetch(endpoint, { method: "POST", headers: { ...headers, ...changed },
@@ -371,30 +390,39 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             [scope, execution, 1, 1]);
           return bytes.toString();
         };
-        const short = await query(cap - 1);
+        const short = await query(caseCap - 1);
         assert.deepEqual(short, [413, "read_limit_exceeded"]);
         assert.deepEqual(await evidence(), empty);
         if (captureMode) {
-          assert.deepEqual(await query(cap, captureDeadline, requestBinding, "d".repeat(64)), [403, "access_denied"]);
-          assert.deepEqual(await query(cap, captureDeadline, { ...requestBinding, scope_id: "foreign" }),
+          const phases = () => admin("/capture-evidence", {});
+          assert.deepEqual(await query(caseCap, captureDeadline, requestBinding, "d".repeat(64)), [403, "access_denied"]);
+          assert.deepEqual(await query(caseCap, captureDeadline, { ...requestBinding, scope_id: "foreign" }),
             [403, "scope_mismatch"]);
-          assert.deepEqual(await query(cap, captureDeadline, { ...requestBinding, delta_version: 1 }),
+          assert.deepEqual(await query(caseCap, captureDeadline, { ...requestBinding, delta_version: 1 }),
             [409, "snapshot_mismatch"]);
-          assert.deepEqual(await query(cap, captureDeadline, { ...requestBinding, manifest_sha256: "d".repeat(64) }),
+          assert.deepEqual(await query(caseCap, captureDeadline, { ...requestBinding, manifest_sha256: "d".repeat(64) }),
             [409, "snapshot_mismatch"]);
           assert.deepEqual(await evidence(), empty);
           assert.deepEqual((await readdir(dir)).sort(), ["profile.json", "runtime"]);
           assert.deepEqual((await control.list()).objects, []);
+          if (mode === "capture-unpinned") {
+            const result = await query();
+            assert.deepEqual(result, refused);
+            assert.deepEqual(await evidence(), { ...empty, arrivals: ["POST"] });
+            assert.deepEqual((await journal()).effects, []);
+            await finish({ short, result });
+            return;
+          }
           assert.equal((await journal()).capture, null);
-          assert.deepEqual(await query(cap, captureDeadline - 1), refused);
+          assert.deepEqual(await query(caseCap, captureDeadline - 1), refused);
           assert.deepEqual((await control.list()).objects, []);
           assert.equal((await journal()).capture, null);
 
-          const staged = mode !== "capture-stop-restart";
+          const staged = !["capture-stop-restart", "capture-begin-refused"].includes(mode);
           if (staged) {
             await mkdir(join(profile.source_directory, "_delta_log"), { recursive: true });
             await Promise.all([
-              writeFile(join(profile.source_directory, log0), sourceBytes[0]),
+              writeFile(join(profile.source_directory, log0), caseLog),
               writeFile(join(profile.source_directory, parquet), mode === "capture-tampered"
                 ? Buffer.alloc(sourceBytes[1].length) : sourceBytes[1]),
               writeFile(join(profile.source_directory, log1), v1),
@@ -402,77 +430,156 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ]);
           }
           const pending = requestCount();
-          if (staged) {
-            const result = await pending;
-            if (mode === "capture-tampered") {
-              assert.deepEqual(result, [409, { error: "snapshot_mismatch" }]);
-            } else {
-              assert.equal(result[0], 503);
-              assert.equal(result[1].error, "qualification_capture_settled");
-              const capture = result[1].capture;
-              assert.deepEqual(capture.snapshot, { delta_version: 0, file_count: 1,
-                sha256: binding.active_snapshot_sha256, manifest_sha256: manifestSha });
-              assert.deepEqual([capture.reserved_table_read_bytes, capture.planned_leaf_tasks, capture.planned_reducers],
-                [cap, 1, 1]);
-              assert.ok(capture.planning_read_bytes >= sourceBytes[0].length + sourceBytes[1].length);
-              assert.ok(capture.planning_read_bytes <= 16384);
-            }
+          if (mode === "capture-stop-restart") {
+            await waitUntil(() => held.length === 1);
+            assert.deepEqual(held, ["/capture-ack"]);
             const audited = await journal();
-            assert.deepEqual(audited.capture, { identity: JSON.stringify(captureIdentity), state: "closed" });
-            assert.deepEqual(audited.effects.map(row => row.state), Array(4).fill("settled"));
+            assert.equal(audited.capture.state, "pending");
+            assert.deepEqual(audited.effects.map(row => row.state), ["settled", "settled"]);
+            const markerBefore = await read(marker);
+            const slotBefore = await read(slot);
+            assert.equal(markerBefore.observed, "present");
+            assert.equal(slotBefore.text, markerOwner);
+            const foreignGrant = { ...captureIdentity, nonce: "a".repeat(32) };
+            assert.deepEqual(await wire("capture_begin", foreignGrant), { status: "rejected", reason: "capture_already_granted" });
+            assert.deepEqual(await wire("capture_finish", foreignGrant), { status: "rejected", reason: "capture_grant_mismatch" });
+            const installed = await lc("installStop", { epoch: 1, request_id: sha("capture ack stop") });
+            assert.equal(installed.ok, true);
+            const timedOut = await pending;
+            assert.deepEqual(timedOut, [502, { error: "outcome_unknown" }]);
             const status = await lc("status");
-            assert.equal(status.generation.active, null);
-            assert.deepEqual(await read(marker), { observed: "absent" });
-            const slotAfter = await read(slot);
-            assert.equal(slotAfter.text, `released:${markerOwner}`);
-            const replay = await query();
-            assert.deepEqual(replay, [409, "execution_used"]);
+            assert.equal(status.stop.installed, true);
+            assert.deepEqual(status.publication, { fenced: false });
+            assert.deepEqual(status.provider, { drained: false });
+            assert.equal(status.generation.active, 1);
+            const transport = await evidence();
+            assert.equal(transport.dispatches, 1);
+            const beforeRestart = await phases();
+            assert.equal(beforeRestart.some(call => call.op === "capture_check"), false);
+            await dispose();
+            release();
+            disposal = undefined;
+            mf = boot(Number(new URL(base).port), "");
+            assert.equal(new URL(await mf.ready).href, new URL(base).href);
+            control = await mf.getR2Bucket("CONTROL", "receiver");
+            output = await mf.getR2Bucket("OUTPUT", "receiver");
             assert.deepEqual(await journal(), audited);
-            assert.equal((await evidence()).dispatches, 1); // Admission PUT only.
-            await finish({ short, result, replay, audited, status, slotAfter, transport: await evidence() }, true);
+            assert.deepEqual(await lc("status"), status);
+            assert.deepEqual(await wire("capture_begin", foreignGrant), { status: "stopped" });
+            assert.deepEqual(await wire("capture_finish", foreignGrant), { status: "stopped" });
+            assert.deepEqual(await wire("capture_release", foreignGrant), { status: "stopped" });
+            assert.deepEqual(await wire("remove", { key: marker }), { status: "rejected", reason: "capture_release_unsettled" });
+            assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+            assert.deepEqual(await read(marker), markerBefore);
+            assert.deepEqual(await read(slot), slotBefore);
+            assert.equal((await evidence()).dispatches, 0);
+            await finish({ short, timedOut, audited, status, transport, installed, markerBefore, slotBefore });
             return;
           }
 
-          await waitUntil(() => held.length === 1);
-          assert.deepEqual(held, ["/capture-ack"]);
+          if (mode === "capture-marker-replaced" || mode === "capture-deadline-close") {
+            await waitUntil(() => held.length === 1);
+            assert.deepEqual(held, ["/capture-check"]);
+            assert.equal((await journal()).capture.state, "pending");
+            assert.equal((await read(slot)).text, markerOwner);
+            if (mode === "capture-marker-replaced") {
+              await control.put(root + marker, "foreign marker");
+              release();
+              const result = await pending;
+              assert.deepEqual(result, [502, { error: "outcome_unknown" }]);
+              assert.equal((await read(marker)).text, "foreign marker");
+              assert.equal((await read(slot)).text, markerOwner);
+              const audited = await journal();
+              assert.equal(audited.capture.state, "pending");
+              assert.deepEqual(audited.effects.map(row => row.state), ["settled", "settled"]);
+              const trace = await phases();
+              assert.ok(trace.some(call => call.op === "capture_check" && call.reason === "marker_snapshot_changed"));
+              assert.equal((await lc("status")).generation.active, 1);
+              await finish({ short, result, audited, trace, transport: await evidence() }, true);
+              return;
+            }
+          }
+
+          const result = await pending;
+          if (mode === "capture-finish-unresolved") {
+            assert.deepEqual(result, [502, { error: "outcome_unknown" }]);
+            const audited = await journal();
+            assert.equal(audited.capture.state, "pending");
+            assert.deepEqual(audited.effects.map(row => row.state), ["settled", "settled"]);
+            assert.equal((await read(marker)).observed, "present");
+            assert.equal((await read(slot)).text, markerOwner);
+            const status = await lc("status");
+            assert.equal(status.generation.active, 1);
+            const trace = await phases();
+            assert.deepEqual(trace.filter(call => call.op === "capture_finish").map(call => call.status),
+              ["lost_before_authority", "lost_before_authority"]);
+            assert.deepEqual(trace.filter(call => call.op === "capture_release").map(call => call.status),
+              ["unknown", "unknown"]);
+            await finish({ short, result, audited, status, trace, transport: await evidence() }, true);
+            return;
+          }
+          const expected = {
+            "capture-tampered": [409, "snapshot_mismatch"],
+            "capture-begin-refused": refused,
+            "capture-deadline-close": [502, "outcome_unknown"],
+            "capture-plan-cap": [413, "read_limit_exceeded"],
+            "capture-plan-rejected": [502, "execution_failed"],
+          }[mode] ?? [503, "qualification_capture_settled"];
+          assert.deepEqual([result[0], result[1].error], expected);
+          if (result[1].capture) {
+            const capture = result[1].capture;
+            assert.deepEqual(capture.snapshot, { delta_version: 0, file_count: 1,
+              sha256: binding.active_snapshot_sha256, manifest_sha256: manifestSha });
+            assert.deepEqual([capture.reserved_table_read_bytes, capture.planned_leaf_tasks, capture.planned_reducer_tasks],
+              [cap, 1, 1]);
+            assert.ok(capture.planning_read_bytes >= sourceBytes[0].length + sourceBytes[1].length);
+            assert.ok(capture.planning_read_bytes <= 16384);
+          }
+          if (mode === "capture-deadline-close") {
+            // The handler timed out while the post-freeze marker observation was held.
+            // The actor must still finish and release, without waiting for that late check.
+            const settleBy = performance.now() + 3000;
+            while ((await lc("status")).generation.active !== null) {
+              assert.ok(performance.now() < settleBy, "cleanup did not release the generation after deadline");
+              await delay(10);
+            }
+            release();
+          }
           const audited = await journal();
-          assert.deepEqual(audited.capture, { identity: JSON.stringify(captureIdentity), state: "pending" });
-          assert.deepEqual(audited.effects.map(row => row.state), ["settled", "settled"]);
-          const markerBefore = await read(marker);
-          const slotBefore = await read(slot);
-          assert.equal(markerBefore.observed, "present");
-          assert.equal(slotBefore.text, markerOwner);
-          const foreignGrant = { ...captureIdentity, nonce: "a".repeat(32) };
-          assert.deepEqual(await wire("capture_begin", foreignGrant), { status: "rejected", reason: "capture_already_granted" });
-          assert.deepEqual(await wire("capture_finish", foreignGrant), { status: "rejected", reason: "capture_grant_mismatch" });
-          const installed = await lc("installStop", { epoch: 1, request_id: sha("capture ack stop") });
-          assert.equal(installed.ok, true);
-          const timedOut = await pending;
-          assert.deepEqual(timedOut, [502, { error: "outcome_unknown" }]);
+          const beginRefused = mode === "capture-begin-refused";
+          assert.equal(audited.capture.state, beginRefused ? "refused" : "closed");
+          const { scope: grantScope, epoch, generation: grantGeneration, execution: grantExecution,
+            owner: grantOwner, reservation, marker: markerOperation, slot_etag: slotEtag, ...pin } =
+            JSON.parse(audited.capture.identity);
+          assert.deepEqual(pin, captureIdentity);
+          assert.deepEqual([grantScope, epoch, grantGeneration, grantExecution, grantOwner],
+            [scope, 1, 1, execution, markerOwner]);
+          assert.match(reservation, /^[0-9a-f]{64}$/);
+          assert.equal(markerOperation, audited.effects[1].operation_id);
+          assert.equal(slotEtag, audited.effects[0].etag);
+          assert.deepEqual(audited.effects.map(row => row.state), Array(4).fill("settled"));
           const status = await lc("status");
-          assert.equal(status.stop.installed, true);
-          assert.deepEqual(status.publication, { fenced: false });
-          assert.deepEqual(status.provider, { drained: false });
-          assert.equal(status.generation.active, 1);
-          const transport = await evidence();
-          assert.equal(transport.dispatches, 1);
-          await dispose();
-          release();
-          disposal = undefined;
-          mf = boot(Number(new URL(base).port), "");
-          assert.equal(new URL(await mf.ready).href, new URL(base).href);
-          control = await mf.getR2Bucket("CONTROL", "receiver");
-          output = await mf.getR2Bucket("OUTPUT", "receiver");
+          assert.equal(status.generation.active, null);
+          assert.deepEqual(await read(marker), { observed: "absent" });
+          const slotAfter = await read(slot);
+          assert.equal(slotAfter.text, `released:${markerOwner}`);
+          const trace = await phases();
+          if (beginRefused) assert.deepEqual(trace.map(call => call.op), ["capture_begin", "capture_release"]);
+          if (mode === "capture-finish-ack-lost") {
+            assert.deepEqual(trace.filter(call => call.op === "capture_finish").map(call => call.status), ["ok", "ok"]);
+          }
+          if (mode === "capture-plan-cap" || planRejected) {
+            assert.equal(trace.filter(call => call.op === "capture_check" && call.status === "ok").length, 2);
+          }
+          if (mode === "capture-deadline-close") {
+            assert.ok(trace.some(call => call.op === "capture_finish" && call.at_ms >= captureDeadline));
+            assert.equal(trace.filter(call => call.op === "capture_check" && call.status === "ok").length, 1);
+          }
+          const replay = mode === "capture-deadline-close" ? null : await query();
+          if (replay) assert.deepEqual(replay, [409, "execution_used"]);
           assert.deepEqual(await journal(), audited);
-          assert.deepEqual(await lc("status"), status);
-          assert.deepEqual(await wire("capture_begin", foreignGrant), { status: "stopped" });
-          assert.deepEqual(await wire("capture_finish", foreignGrant), { status: "stopped" });
-          assert.deepEqual(await wire("remove", { key: marker }), { status: "rejected", reason: "capture_release_unsettled" });
-          assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
-          assert.deepEqual(await read(marker), markerBefore);
-          assert.deepEqual(await read(slot), slotBefore);
-          assert.equal((await evidence()).dispatches, 0);
-          await finish({ short, timedOut, audited, status, transport, installed, markerBefore, slotBefore });
+          assert.equal((await evidence()).dispatches, 1); // Single authority reservation PUT, no task dispatch.
+          await finish({ short, result, replay, audited, status, slotAfter, trace, transport: await evidence() }, staged);
           return;
         }
         await checkReleaseClosed();
