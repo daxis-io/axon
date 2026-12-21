@@ -1,14 +1,28 @@
 import { parseReadAccessPlan } from '../axon-browser-sdk.ts';
+import { assertFacadeMode } from './connector-features.ts';
+import type { FacadeOpen } from './facade-client.ts';
 
 export async function readGrant(
-  fullName: string,
-  version: number,
-  requestId: string,
+  { fullName, version, requestId, mode }: FacadeOpen,
   send: typeof fetch,
 ) {
+  assertFacadeMode(mode);
+  const turntable = mode === 'turntable_preview';
+  if (
+    turntable &&
+    (typeof fullName !== 'string' ||
+      !/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName) ||
+      !Number.isSafeInteger(version) ||
+      version < 0 ||
+      typeof requestId !== 'string' ||
+      !/^[\w-]+$/.test(requestId))
+  ) {
+    throw new Error('Select one Turntable table and exact snapshot version.');
+  }
   const response = await send('/v1/catalog/read-access-plan', {
     method: 'POST',
     credentials: 'same-origin',
+    ...(turntable && { mode: 'same-origin' }),
     redirect: 'error',
     cache: 'no-store',
     headers: { 'content-type': 'application/json', 'x-daxis-request-id': requestId },
@@ -22,7 +36,12 @@ export async function readGrant(
     plan.plan_type !== 'brokered_delta' ||
     plan.fullName !== fullName ||
     plan.deltaAccessMode !== 'delta_log' ||
-    plan.policyAuthority.directExternalEngineRead !== 'confirmed' ||
+    (turntable
+      ? plan.policyAuthority.authority !== 'turntable' ||
+        plan.policyAuthority.directExternalEngineRead !== 'not_confirmed' ||
+        plan.objectAccess.batchSign
+      : plan.policyAuthority.authority === 'turntable' ||
+        plan.policyAuthority.directExternalEngineRead !== 'confirmed') ||
     !plan.objectAccess.list ||
     !plan.objectAccess.head ||
     !plan.objectAccess.get ||

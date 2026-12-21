@@ -36,6 +36,14 @@ async function fixture(t) {
       {
         ...common, name: "intercept",
         script: `export default { fetch(req, env) {
+          if (req.headers.get("test-oversize") === "1") {
+            // Build the oversized body inside workerd: a Node-side upload races the early 413 reply.
+            const headers = new Headers(req.headers);
+            for (const name of ["content-length", "test-oversize", "test-target"]) headers.delete(name);
+            return env.egress.fetch(new Request(req.url, {
+              method: req.method, headers, body: new Uint8Array(1024 * 1024 + 1), redirect: "manual",
+            }));
+          }
           return env[req.headers.get("test-target") ?? "egress"].fetch(req);
         } }`,
         serviceBindings: {
@@ -168,19 +176,10 @@ test("pinned workerd uses only the named COUNT binding and preserves signed byte
   assert.equal((await sendWorker(target)).status, 404);
   assert.equal((await send(sendWorker, target, body, {})).status, 401);
   assert.equal((await send(sendWorker, target, Buffer.from("{"))).status, 400);
-  // Exercise the streaming limit without a declared length that can reject before the upload.
+  // The oversized body is built inside workerd (see the intercept worker), so no Node-side upload can race the 413.
   const oversized = Buffer.alloc(1024 * 1024 + 1);
-  const oversizedReply = await sendWorker(target, {
-    method: "POST",
-    headers: sign(oversized),
-    body: new ReadableStream({
-      start(controller) {
-        controller.enqueue(oversized);
-        controller.close();
-      },
-    }),
-    duplex: "half",
-  });
+  const oversizedReply = await send(sendWorker, target, task(), { ...sign(oversized),
+    "test-target": "egress", "test-oversize": "1" });
   assert.equal(oversizedReply.status, 413);
   assert.deepEqual(await oversizedReply.json(), { error: "body_too_large" });
   assert.equal((await send(sendWorker, target, task("success", 1))).status, 408);

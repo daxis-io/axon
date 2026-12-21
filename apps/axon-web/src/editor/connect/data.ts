@@ -1,10 +1,18 @@
 // Connect-Catalog workflow data.
 // Models the source picker and browser-local discovery payload.
 
-import type { ConnectorFeatureFlags } from '../../services/connector-features.ts';
+import {
+  isTurntablePreviewOrigin,
+  type ConnectorFeatureFlags,
+} from '../../services/connector-features.ts';
 import type { PublicObjectStorageDescriptorResolutionMetrics } from '../../services/object-storage.ts';
 
-export type SourceId = 'local' | 'object_store' | 'unity_catalog' | 'delta_share';
+export type SourceId =
+  | 'local'
+  | 'object_store'
+  | 'unity_catalog'
+  | 'delta_share'
+  | 'turntable_preview';
 
 export type SourceCard = {
   id: SourceId;
@@ -67,6 +75,16 @@ export const SOURCES: SourceCard[] = [
     requiresBffAuthService: true,
   },
   {
+    id: 'turntable_preview',
+    title: 'Turntable Preview',
+    blurb: 'Read the pinned orders snapshot with your Turntable session.',
+    examples: 'preview.analytics.orders · snapshot v0',
+    owners: { access: 'Turntable', snapshot: 'Browser', query: 'Browser' },
+    glyph: 'TT',
+    glyphTone: 'violet',
+    tags: ['read-only'],
+  },
+  {
     id: 'delta_share',
     title: 'Delta Sharing',
     blurb: 'Open-protocol shares through a trusted profile broker.',
@@ -95,6 +113,10 @@ export function availabilityForSource(
 ): SourceAvailability {
   const card =
     typeof source === 'string' ? SOURCES.find((candidate) => candidate.id === source) : source;
+
+  if (card?.id === 'turntable_preview') {
+    return { enabled: isTurntablePreviewOrigin(connectorFeatures) };
+  }
 
   if (card?.requiresBffAuthService && !connectorFeatures.bffAuthServiceConnectors) {
     return {

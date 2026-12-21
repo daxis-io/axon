@@ -1,5 +1,6 @@
 import {
   ARROW_IPC_STREAM_CONTENT_TYPE,
+  MAX_LOCAL_ARROW_IPC_INPUT_BYTES,
   type BrowserWorkerCancelCommand,
   type BrowserWorkerCommand,
   type BrowserWorkerDataFusionMemoryMetrics,
@@ -99,6 +100,8 @@ type ActiveCoordinatorQuery = {
 };
 
 type PendingForwardedCommand = {
+  arrowIpcBytes?: number;
+  deadline?: ReturnType<typeof setTimeout>;
   context: BrowserWorkerEventContext;
   cancellableCheckpointOpen: boolean;
 };
@@ -211,16 +214,72 @@ function forwardCommand(command: BrowserWorkerCommand): void {
     );
     return;
   }
-  pendingForwardedCommands.set(requestId, {
+  let buffer: ArrayBuffer | undefined;
+  if ('register_arrow_ipc_table' in command) {
+    const { bytes } = command.register_arrow_ipc_table;
+    if (
+      !(bytes instanceof Uint8Array) ||
+      !(bytes.buffer instanceof ArrayBuffer) ||
+      bytes.byteLength === 0 ||
+      bytes.byteLength !== bytes.buffer.byteLength ||
+      bytes.byteLength > MAX_LOCAL_ARROW_IPC_INPUT_BYTES
+    ) {
+      postQueryError(
+        requestId,
+        context,
+        queryError(
+          'invalid_request',
+          'local Arrow IPC input must use an exact-sized buffer of at most 8 MiB',
+        ),
+      );
+      return;
+    }
+    let inFlight = bytes.byteLength;
+    for (const pending of pendingForwardedCommands.values()) {
+      inFlight += pending.arrowIpcBytes ?? 0;
+    }
+    if (inFlight > MAX_LOCAL_ARROW_IPC_INPUT_BYTES) {
+      postQueryError(
+        requestId,
+        context,
+        queryError('resource_exhausted', 'pending local Arrow IPC input exceeds 8 MiB', undefined, {
+          resource: 'operator_memory',
+          reason: 'quota_exceeded',
+        }),
+      );
+      return;
+    }
+    buffer = bytes.buffer;
+  }
+  const pending: PendingForwardedCommand = {
     context,
     cancellableCheckpointOpen:
       'open_delta_table' in command && 'snapshot_selection' in command.open_delta_table.snapshot,
-  });
-  postToChild({
-    kind: 'command',
-    version: PRIVATE_STREAM_PROTOCOL_VERSION,
-    command,
-  });
+    arrowIpcBytes: buffer?.byteLength,
+  };
+  if (buffer) {
+    // A timed-out import may already have committed, so recycle its session before allowing retry.
+    pending.deadline = setTimeout(() => {
+      handleChildCrash(
+        `sandbox query child did not settle Arrow IPC registration '${requestId}' within ${runtimeConfig.deadlineMs}ms`,
+      );
+    }, runtimeConfig.deadlineMs);
+  }
+  pendingForwardedCommands.set(requestId, pending);
+  try {
+    postToChild(
+      { kind: 'command', version: PRIVATE_STREAM_PROTOCOL_VERSION, command },
+      buffer ? [buffer] : [],
+    );
+  } catch (error) {
+    finishForwardedCommand(requestId);
+    postQueryError(requestId, context, normalizeQueryError(error));
+  }
+}
+
+function finishForwardedCommand(requestId: string): void {
+  clearTimeout(pendingForwardedCommands.get(requestId)?.deadline);
+  pendingForwardedCommands.delete(requestId);
 }
 
 function createChild(): Worker {
@@ -527,7 +586,7 @@ function handleChildMessage(message: PrivateChildMessage): void {
     if (message.kind === 'public') {
       workerScope.postMessage(message.envelope);
       const requestId = responseRequestId(message.envelope);
-      if (requestId) pendingForwardedCommands.delete(requestId);
+      if (requestId) finishForwardedCommand(requestId);
       return;
     }
     if (message.kind === 'child_fault') {
@@ -855,9 +914,9 @@ function recycleChild(invalidationReason: string): void {
   }
   activeQueries.clear();
   for (const [requestId, pending] of pendingForwardedCommands) {
+    finishForwardedCommand(requestId);
     postQueryError(requestId, pending.context, invalidationError);
   }
-  pendingForwardedCommands.clear();
   // A child that dies with nothing in flight — the common shape of a boot failure — reports through
   // neither loop above, so surface the reason on its own channel too.
   if (!hadInFlightWork) {
@@ -1073,8 +1132,8 @@ function postQueryError(
   postResponse({ error: { request_id: requestId, error: normalized } });
 }
 
-function postToChild(message: PrivateCoordinatorMessage): void {
-  child.postMessage(message);
+function postToChild(message: PrivateCoordinatorMessage, transfer: Transferable[] = []): void {
+  child.postMessage(message, transfer);
   if (message.kind === 'command') {
     childReceivedCommands = true;
     coordinatorCommandCount += 1;
@@ -1224,6 +1283,10 @@ function commandContext(command: BrowserWorkerCommand): BrowserWorkerEventContex
       query_id: command.cancel.query_id ?? command.cancel.request_id,
     };
   }
+  if ('register_arrow_ipc_table' in command) {
+    const { request_id, name } = command.register_arrow_ipc_table;
+    return { phase: 'open', request_id, table_name: name };
+  }
   if ('open_delta_table' in command) {
     return {
       phase: 'open',
@@ -1260,6 +1323,7 @@ function commandContext(command: BrowserWorkerCommand): BrowserWorkerEventContex
 }
 
 function commandRequestId(command: BrowserWorkerCommand): string {
+  if ('register_arrow_ipc_table' in command) return command.register_arrow_ipc_table.request_id;
   if ('open_delta_table' in command) return command.open_delta_table.request_id;
   if ('open_parquet_dataset' in command) return command.open_parquet_dataset.request_id;
   if ('inspect_parquet' in command) return command.inspect_parquet.request_id;

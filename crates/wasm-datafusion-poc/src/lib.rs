@@ -36,7 +36,7 @@ pub use arrow_schema::DataType as DeltaTableFieldDataType;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::ScalarValue;
+use datafusion::common::{ScalarValue, TableReference};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -2739,6 +2739,14 @@ impl WasmDataFusionEngine {
             .map_err(map_datafusion_error)?;
 
         Ok(())
+    }
+
+    /// Resolves aliases with the same parser and defaults used for catalog registration.
+    pub fn table_names_match(first: &str, second: &str) -> bool {
+        let resolve = |name: &str| {
+            TableReference::from(name).resolve(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME)
+        };
+        resolve(first) == resolve(second)
     }
 
     pub fn table_names(&self) -> Vec<String> {

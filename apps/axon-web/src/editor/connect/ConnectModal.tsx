@@ -36,7 +36,10 @@ import {
   createPublicObjectStorageCatalogProvider,
   discoverFlatCatalog,
 } from '../../services/catalog-provider.ts';
-import type { ConnectorFeatureFlags } from '../../services/connector-features.ts';
+import {
+  TURNTABLE_PREVIEW_TABLE,
+  type ConnectorFeatureFlags,
+} from '../../services/connector-features.ts';
 import type {
   LocalDeltaRuntime,
   LocalFileSystemDirectoryHandle,
@@ -106,6 +109,8 @@ export function ConnectModal({
   const [alias, setAlias] = useState('');
   const [useRecommendedCatalog, setUseRecommendedCatalog] = useState(true);
   const [selection, setSelection] = useState<Record<string, SchemaSelection>>({});
+  const turntablePreview = source === 'turntable_preview';
+  const brokeredSource = source === 'unity_catalog' || turntablePreview;
   const currentDiscovery = useMemo(() => {
     if (source === 'local' && form.localCatalogDiscovery) {
       return discoveryPayloadFromCatalogDiscovery(form.localCatalogDiscovery);
@@ -113,10 +118,16 @@ export function ConnectModal({
     if (source === 'object_store' && form.objectStorage) {
       return discoveryPayloadFromCatalogDiscovery(form.objectStorage.catalogDiscovery);
     }
-    if (source === 'unity_catalog' && form.ucDiscovery)
-      return discoveryPayloadFromCatalogDiscovery(form.ucDiscovery);
+    if (brokeredSource && form.brokeredDiscovery)
+      return discoveryPayloadFromCatalogDiscovery(form.brokeredDiscovery);
     return source ? discoveryForSource(source) : null;
-  }, [form.localCatalogDiscovery, form.objectStorage, form.ucDiscovery, source]);
+  }, [
+    form.localCatalogDiscovery,
+    form.objectStorage,
+    form.brokeredDiscovery,
+    source,
+    brokeredSource,
+  ]);
 
   // ─── ESC closes the modal ─────────────────────────
   useEffect(() => {
@@ -173,16 +184,17 @@ export function ConnectModal({
       setTestState('ok');
       return;
     }
-    if (source === 'unity_catalog') {
+    if (brokeredSource) {
       try {
         const { discoverBrokeredTable } = await import('../../services/brokered-delta.ts');
-        const ucDiscovery = await discoverBrokeredTable(
-          form.uc_full_name,
-          Number(form.uc_version),
+        const brokeredDiscovery = await discoverBrokeredTable(
+          turntablePreview ? TURNTABLE_PREVIEW_TABLE.fullName : form.uc_full_name,
+          turntablePreview ? TURNTABLE_PREVIEW_TABLE.version : Number(form.uc_version),
           controller.signal,
+          turntablePreview ? 'turntable_preview' : undefined,
         );
         if (!controller.signal.aborted) {
-          setForm({ ...form, ucDiscovery });
+          setForm({ ...form, brokeredDiscovery });
           setTestState('ok');
         }
       } catch (error) {
@@ -290,7 +302,7 @@ export function ConnectModal({
       return;
     }
     setTestState('err');
-  }, [form, source]);
+  }, [form, source, brokeredSource, turntablePreview]);
 
   const next = () => {
     if (step === 1 && source && availabilityForSource(source, connectorFeatures).enabled) {
@@ -316,8 +328,8 @@ export function ConnectModal({
             ? (form.localCatalogDiscovery ?? undefined)
             : source === 'object_store'
               ? form.objectStorage?.catalogDiscovery
-              : source === 'unity_catalog'
-                ? form.ucDiscovery
+              : brokeredSource
+                ? form.brokeredDiscovery
                 : undefined,
       });
     }
@@ -335,8 +347,8 @@ export function ConnectModal({
           ? !!form.localDelta && !!form.localCatalogDiscovery
           : source === 'object_store'
             ? form.uri.length > 8 && (form.provider !== 'r2' || form.endpoint.trim().length > 0)
-            : source === 'unity_catalog'
-              ? form.uc_full_name.length > 0 && /^\d+$/.test(form.uc_version)
+            : brokeredSource
+              ? turntablePreview || (form.uc_full_name.length > 0 && /^\d+$/.test(form.uc_version))
               : source === 'delta_share'
                 ? form.ds_mode === 'profile'
                   ? !!form.ds_profile_name
@@ -405,6 +417,21 @@ export function ConnectModal({
               error={objectStorageError}
             />
           )}
+          {step === 2 && turntablePreview && (
+            <div>
+              <p>
+                <code>{TURNTABLE_PREVIEW_TABLE.fullName}</code> · snapshot v
+                {TURNTABLE_PREVIEW_TABLE.version}
+              </p>
+              <TestResult
+                state={testState}
+                okText="Opened private Delta snapshot"
+                okDetail="Snapshot is ready to connect."
+                errText="Could not open Turntable Preview"
+                errDetail={objectStorageError ?? 'A signed-in Turntable session is required.'}
+              />
+            </div>
+          )}
           {step === 2 && source === 'unity_catalog' && (
             <ConfigUnityCatalog
               form={form}
@@ -412,7 +439,7 @@ export function ConnectModal({
                 connectionTestController.current?.abort();
                 setTestState(null);
                 setObjectStorageError(null);
-                setForm({ ...next, ucDiscovery: undefined });
+                setForm({ ...next, brokeredDiscovery: undefined });
               }}
               testState={testState}
               error={objectStorageError}
@@ -520,6 +547,7 @@ function SourcePicker({
         {SOURCES.map((s) => {
           const availability = availabilityForSource(s, connectorFeatures);
           const disabled = !availability.enabled;
+          if (s.id === 'turntable_preview' && disabled) return null;
           const selected = value === s.id;
 
           return (
@@ -1727,6 +1755,7 @@ function labelForSource(s: SourceId) {
     local: 'Local files',
     object_store: 'Object storage',
     unity_catalog: 'Unity Catalog (brokered)',
+    turntable_preview: 'Turntable Preview',
     delta_share: 'Delta Sharing',
   }[s];
 }
@@ -1735,6 +1764,7 @@ function endpointFor(s: SourceId) {
     local: 'Selected browser-local folder',
     object_store: 'gs://acme-lake/silver',
     unity_catalog: 'acme-prod.cloud.databricks.com',
+    turntable_preview: TURNTABLE_PREVIEW_TABLE.fullName,
     delta_share: 'https://sharing.acme.io/delta-sharing',
   }[s];
 }
@@ -1748,6 +1778,7 @@ function titleForConfig(s: SourceId | null) {
     local: 'Connect a local Delta folder',
     object_store: 'Connect to object storage',
     unity_catalog: 'Connect to Unity Catalog',
+    turntable_preview: 'Connect to Turntable Preview',
     delta_share: 'Connect a Delta Sharing provider',
   }[s];
 }
@@ -1757,6 +1788,7 @@ function subtitleForConfig(s: SourceId | null) {
     local: 'Read a Delta table directly from this machine — nothing leaves disk.',
     object_store: 'Bring up a public GCS or S3 Delta table root as a queryable catalog.',
     unity_catalog: 'Use a session-backed broker that returns ReadAccessPlan responses.',
+    turntable_preview: 'Use your signed-in Turntable session to open the pinned Delta snapshot.',
     delta_share: 'Read tables shared by another organisation through the open protocol.',
   }[s];
 }

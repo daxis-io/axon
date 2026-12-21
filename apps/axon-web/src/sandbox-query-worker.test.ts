@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { QueryError } from './axon-browser-sdk.ts';
+import { createAxonBrowserClient, type QueryError } from './axon-browser-sdk.ts';
 import { isQuerySessionInvalidation } from './services/query-session-invalidation.ts';
 
 type Listener = (event: unknown) => void;
@@ -55,11 +55,12 @@ class FakeChild {
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function bootCoordinator(config: { watchdogMs?: number } = {}) {
+async function bootCoordinator(config: { watchdogMs?: number; deadlineMs?: number } = {}) {
   vi.resetModules();
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   FakeChild.all = [];
   const toPage: CoordinatorPageMessage[] = [];
+  const transport = new EventTarget();
   let coordinatorListener: Listener | undefined;
   vi.stubGlobal('self', {
     name: '',
@@ -70,6 +71,7 @@ async function bootCoordinator(config: { watchdogMs?: number } = {}) {
     },
     postMessage(message: CoordinatorPageMessage) {
       toPage.push(message);
+      transport.dispatchEvent(new MessageEvent('message', { data: message }));
     },
   });
   vi.stubGlobal('location', { href: 'http://localhost/' });
@@ -77,6 +79,10 @@ async function bootCoordinator(config: { watchdogMs?: number } = {}) {
   await import('./sandbox-query-worker.ts');
   FakeChild.all[0]!.deliver({ kind: 'ready', version: 1 });
   return {
+    worker: Object.assign(transport, {
+      postMessage: (command: unknown) => coordinatorListener!({ data: command }),
+      terminate() {},
+    }) as unknown as Worker,
     send: (command: unknown) => coordinatorListener!({ data: command }),
     errorsFor: (requestId: string) =>
       toPage.flatMap((message) =>
@@ -84,6 +90,71 @@ async function bootCoordinator(config: { watchdogMs?: number } = {}) {
       ),
   };
 }
+
+it('bounds forwarded local Arrow IPC bytes and releases admission on child responses', async () => {
+  const coordinator = await bootCoordinator();
+  const child = FakeChild.all[0]!;
+  const send = (request_id: string, bytes: Uint8Array) =>
+    coordinator.send({
+      register_arrow_ipc_table: { request_id, name: 'events', bytes },
+    });
+  send('view', new Uint8Array(16).subarray(1));
+  send('first', new Uint8Array(8 * 1024 * 1024));
+  send('blocked', Uint8Array.of(1));
+  expect(coordinator.errorsFor('view')[0]?.code).toBe('invalid_request');
+  expect(coordinator.errorsFor('blocked')[0]?.code).toBe('resource_exhausted');
+  expect(child.commandIds('register_arrow_ipc_table')).toEqual(['first']);
+
+  child.deliver({
+    kind: 'public',
+    version: 1,
+    envelope: { opened: { request_id: 'first', name: 'events' } },
+  });
+  send('next', Uint8Array.of(1));
+  expect(child.commandIds('register_arrow_ipc_table')).toEqual(['first', 'next']);
+  opened(child, 'next');
+});
+
+it.each(['deadline', 'crash'])(
+  'settles an interrupted IPC import after a child %s',
+  async (cause) => {
+    const coordinator = await bootCoordinator({ deadlineMs: 20 });
+    const first = FakeChild.all[0]!;
+    const client = createAxonBrowserClient({ worker: coordinator.worker });
+    const bytes = new Uint8Array(8 * 1024 * 1024);
+    const failed = client.registerArrowIpcTable('events', bytes, { requestId: 'interrupted' });
+    const rejected = expect(failed).rejects.toMatchObject({
+      queryError: { code: 'execution_failed' },
+    });
+    if (cause === 'crash') first.crash('interrupted registration');
+    await rejected;
+
+    const [error] = coordinator.errorsFor('interrupted');
+    expect(isQuerySessionInvalidation(error!)).toBe(true);
+    if (cause === 'deadline')
+      expect(error!.message).toContain('did not settle Arrow IPC registration');
+    expect(first.terminated).toBe(true);
+    const replacement = FakeChild.all[1]!;
+    replacement.deliver({ kind: 'ready', version: 1 });
+
+    const retried = client.registerArrowIpcTable('events', bytes, { requestId: 'retry' });
+    expect(replacement.commandIds('register_arrow_ipc_table')).toEqual(['retry']);
+    const summary = {
+      name: 'events',
+      input_bytes: bytes.byteLength,
+      retained_bytes: 1024,
+      row_count: 1,
+      batch_count: 1,
+    };
+    replacement.deliver({
+      kind: 'public',
+      version: 1,
+      envelope: { opened: { request_id: 'retry', name: 'events', arrow_ipc: summary } },
+    });
+    await expect(retried).resolves.toEqual(summary);
+    client.terminate();
+  },
+);
 
 function openTable(requestId: string) {
   return {

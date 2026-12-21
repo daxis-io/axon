@@ -1060,8 +1060,9 @@ impl BrokeredDeltaReadPlan {
         resolved_snapshot: ResolvedSnapshotDescriptor,
         object_urls_by_path: &BTreeMap<String, String>,
     ) -> Result<BrowserHttpSnapshotDescriptor, QueryError> {
-        if self.policy_authority.direct_external_engine_read
-            != DirectExternalEngineReadSupport::Confirmed
+        if self.policy_authority.authority == PolicyAuthorityKind::Turntable
+            || self.policy_authority.direct_external_engine_read
+                != DirectExternalEngineReadSupport::Confirmed
         {
             return Err(QueryError::new(
                 QueryErrorCode::FallbackRequired,
@@ -1209,6 +1210,7 @@ pub enum PolicyAuthorityKind {
     UnityCatalog,
     DeltaSharing,
     MockBroker,
+    Turntable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]

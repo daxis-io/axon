@@ -19,7 +19,11 @@ export function bridge(request, env) {
     return new Response("loopback only", { status: 403 });
   }
   if (typeof env.DOOR?.fetch !== "function") return new Response("binding missing", { status: 503 });
-  if (!ROUTES.some(([method, path]) => method === request.method && path.test(url.pathname))) {
+  const exportControl = env.PRIVATE_EXPORT_BOUND === "1" && !url.search && (
+    (request.method === "GET" && url.pathname === "/v1/private-export/receipt") ||
+    (request.method === "POST" && url.pathname === "/v1/private-export/stop")
+  );
+  if (!exportControl && !ROUTES.some(([method, path]) => method === request.method && path.test(url.pathname))) {
     return new Response("not found", { status: 404 });
   }
   return env.DOOR.fetch(new Request(`https://door.internal${url.pathname}${url.search}`, request));

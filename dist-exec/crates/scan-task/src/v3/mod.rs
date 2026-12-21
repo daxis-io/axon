@@ -1800,6 +1800,11 @@ impl ExecutionStateV3 {
         !matches!(self, ExecutionStateV3::Running)
     }
 
+    /// A published result or a cancellation or expiry whose fencing is complete.
+    pub fn is_settled(&self) -> bool {
+        matches!(self, ExecutionStateV3::Published { .. }) || self.is_closed()
+    }
+
     /// The closure this state imposes on open tasks and undecided stages (`None` while running).
     pub fn closure(&self) -> Option<ClosureV3> {
         match self {

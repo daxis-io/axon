@@ -11,6 +11,10 @@ on:
         description: Retain an opt-in editor bundle for protected private-reader staging
         type: boolean
         default: false
+      turntable_preview_origin:
+        description: Exact HTTPS Turntable origin (used only with private_reader_candidate)
+        type: string
+        required: false
 
 jobs:
   rust:
@@ -331,18 +335,10 @@ jobs:
           AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
           AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
           VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS: enabled
+          VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: ${{ inputs.turntable_preview_origin }}
         run: |
           node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
             "$RUNNER_TEMP/axon-web-private-reader-candidate"
-
-      - name: Upload the opt-in private-reader staging candidate
-        if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
-        uses: actions/upload-artifact@v4
-        with:
-          name: axon-web-private-reader-staging-candidate
-          path: ${{ runner.temp }}/axon-web-private-reader-candidate
-          if-no-files-found: error
-          retention-days: 30
 
       - name: Enforce the shipped WASM name-section and Brotli budget gate
         run: |
@@ -367,6 +363,47 @@ jobs:
         if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npx playwright install --with-deps chromium firefox webkit
+
+      - name: Set up Python for the Turntable Arrow oracle
+        if: github.event_name == 'pull_request'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Test the Turntable Preview editor against a loopback candidate
+        if: github.event_name == 'pull_request'
+        working-directory: apps/axon-web
+        env:
+          AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
+          AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
+          AXON_TURNTABLE_EDITOR_CANDIDATE_DIR: ${{ runner.temp }}/axon-web-turntable-editor-loopback
+        run: |
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==22.0.0
+          VITE_AXON_TURNTABLE_PREVIEW_ORIGIN=https://127.0.0.1:4189 \
+            node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
+              "$AXON_TURNTABLE_EDITOR_CANDIDATE_DIR"
+          node --experimental-strip-types --test tests/private-delta/turntable-editor.test.mjs
+
+      - name: Test the opt-in private reader
+        if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
+        working-directory: apps/axon-web
+        env:
+          AXON_PRIVATE_READER_CANDIDATE_DIR: ${{ runner.temp }}/axon-web-private-reader-candidate
+          AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
+          AXON_EXPECTED_TURNTABLE_PREVIEW_ORIGIN: ${{ inputs.turntable_preview_origin }}
+        run: |
+          node --experimental-strip-types --test \
+            tests/private-delta/turntable-preview.test.mjs \
+            tests/private-delta/package-contract.test.mjs
+
+      - name: Upload the opt-in private-reader staging candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.turntable_preview_origin != '' && 'axon-web-turntable-staging-candidate' || 'axon-web-private-reader-staging-candidate' }}
+          path: ${{ runner.temp }}/axon-web-private-reader-candidate
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Verify the installed preview package against this commit's browser build
         id: installed_sdk

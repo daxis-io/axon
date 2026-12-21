@@ -120,6 +120,22 @@ suffix). Never act on a resource whose name is not in the reserved list recorded
    separate, explicitly authorized step. UNVERIFIED: whether a Worker referenced by a service binding, or a
    container application with a stale image, deletes cleanly; the order above is chosen to avoid both.
 
+## Offline COUNT marker settlement
+
+The unregistered lifecycle Durable Object has a read-only marker adapter seam. Its trusted binding pins
+the coordinator role, physical scope, R2 root, execution and non-reused owner. Create reconciliation
+requires the exact `RunningMarkerV1` bytes and active slot. Remove reconciliation requires a prior
+trusted pin of those bytes under the active owner, a matching `released:<owner>` slot, and definitive
+absence at the same owner-specific marker key. Both current observations must be coherent. Reconciliation
+records the observed state for the named intent. It cannot identify which dispatch caused the state.
+
+The Workerd test adapter uses local R2 with fixture-only writers and checks a revision guard spanning
+the pair of reads. A separate fixture bucket holds the prior pin copied from the live marker while its
+slot is held. This model covers owner-specific markers for one pinned execution without external or
+legacy writers. A live adapter needs to establish equivalent coherence and pin provenance across every
+writer before it can be used. Plain per-key reads are insufficient. The production marker adapter stays
+unset.
+
 ## Gates
 
 Local (this PR): `node --test` in `front-door/worker` (mocks plus pinned workerd via Miniflare for the
@@ -217,3 +233,140 @@ serves routing and warm recovery. COUNT lifecycle authority serves STOP and
 write admission. This claim serves startup only. Replacement requires a
 separately verified retirement contract. The local test restarts pinned
 Workerd against the same SQLite storage and uses a simulated Container API.
+
+## Bounded private W2 export profile
+
+The private Door has a separate one-shot profile for a snapshot-0, single-partition
+Parquet export. It is off by default. The profile uses the existing private Worker,
+coordinator image and Leaf binding. It routes through a dedicated `private-export`
+coordinator Durable Object name and requires a fresh namespace and an exclusive
+output prefix for each independently approved launch. Reusing the namespace
+retains the spent launch. The Door requires `PRIVATE_EXPORT_BOUND = "1"`,
+`PRIVATE_EXPORT_EXECUTION_ID`, and a 13-digit `PRIVATE_EXPORT_DEADLINE_MS` no more than
+900 seconds ahead. The local bridge accepts the authenticated receipt and STOP
+routes only when its own `PRIVATE_EXPORT_BOUND` is set. This profile does not arm
+the retained W2 packet.
+
+The coordinator DO commits its one launch reservation before registering either
+intercept or calling start, including for an estimate or metrics. It permits at
+most one estimate, one submit, eight metrics requests, eight status requests, and
+one cancel. The submit slot is charged before readiness. A request whose
+deadline expires during readiness can use that slot without forwarding to the
+coordinator. A forwarded submit reaches the same coordinator and persisted
+execution record directly so the Worker can refuse warm submissions even if
+it could serve a cached reply. The coordinator rejects native placement in the
+estimate and before query admission. Its W2 process has no native client or
+native outbound route.
+
+The private Door freezes an absolute work deadline before readiness. It takes
+the earliest of the Worker arrival time plus the requested duration, any caller
+absolute deadline, and 60 seconds before the launch deadline. A valid absolute
+deadline can stand in for the duration, subject to the profile's 600-second
+maximum. A request with neither deadline is refused. The Door checks the
+endpoint again immediately before forwarding. The coordinator independently
+caps the endpoint at the launch's work cutoff and carries it through queueing,
+planning and the execution record. The commit protocol checks that record's
+deadline before starting a stage-seal create and before each new publication
+CAS. Its 1,000 ms clock-skew margin closes both gates early. The seal create
+runs under the export deadline guard, and its immutable-create helper retries
+ambiguous writes without a new clock check per retry. A conditional write
+already dispatched can settle late.
+
+The two outbound intercepts are the exact Leaf POST and the configured R2 S3
+HTTPS origin. The fixture prefix admits reads, and exchange and control paths
+are scoped to the launch's execution and exclusive output root. The Worker checks
+the R2 URL derived from Host and forwards the signed request with redirects
+disabled and cache bypassed. The Rust HTTP/1 client requires the runtime's CA
+file, trusts that CA with hostname checking, disables proxies and redirects, and
+keeps the original HTTPS request and conditional inputs. An older image refuses
+the profile's serve flag. The [Cloudflare outbound contract](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+documents the CA and intercept behavior. The Worker tests exercise the HTTP
+request seen by the handler. Live TLS and R2 interoperability still need a
+separately authorized qualification.
+
+### Allowances and receipts
+
+- **Work**. Up to 4,096 admitted HTTP requests and 256 MiB of charged HTTP/1
+  request bytes across coordinator Leaf and S3 calls. This includes planning,
+  estimate, background STOP polling, and the query’s verification and publication writes. The debit covers
+  the request body, target, all headers and a 1 KiB HTTP/1 serialization
+  allowance. Nonempty S3 bodies must be fixed-length. Debits occur atomically
+  before send and are kept on ambiguous outcomes. Private export disables Leaf
+  resends, export task retries, object_store retries and reqwest policy retries.
+- **STOP and publication fence**. The first STOP closes the work allowance. The
+  separate hard S3 transport budget of 128 request attempts and 8 MiB of
+  charged HTTP/1 request bytes is shared across at most three STOP deliveries,
+  with at most two manual deliveries. The alarm can reconcile an unconfirmed
+  delivery before teardown and keeps a delivery slot even if both manual slots
+  were used. The Durable Object waits for the
+  durable delivery lease to expire before redelivering an ambiguous STOP.
+  A timed-out delivery can still be live, so the coordinator serializes
+  operations even across overlapping HTTP deliveries. It keeps the fence
+  running if its caller disconnects, verifies the STOP and running markers,
+  and caches only a confirmed receipt. A failed read or ambiguous outcome keeps its debit.
+  A fence acknowledgement governs future publication. Already dispatched Leaf
+  work can continue until it observes STOP or reaches its own deadline.
+
+  The 30-task test shape measures 102 commit-store operations using
+  `CountingStore` over `MemoryCommitStore` (67 GET, 34 PUT, one LIST). It
+  exercises one running marker, a fresh STOP, one export stage and 30 existing
+  open tasks without contention. The nominal count for `N` such tasks is
+  `12 + 3N` commit-store operations. The transport debits admitted S3 request
+  attempts and charged bytes before sending. Contention, ambiguous writes,
+  rejected creates that require a HEAD, and additional LIST pages can add
+  transport requests. Available capacity depends on the actual transport
+  debits. The fence can remain unconfirmed when a transport limit or the
+  cleanup deadline is reached.
+- **Coordinator responses and lifetime**. The coordinator caps each profile
+  app response body at 1 MiB before forwarding. The 19 ordinary requests and
+  at most three STOP deliveries have a combined response body ceiling of 22 MiB. Readiness
+  returns a fixed short body, uses the existing 10-second setup deadline and
+  250-ms probe spacing, with at most one probing sequence per forwarded
+  admission round. The DO stops accepting work 60 seconds before the deadline
+  and schedules STOP reconciliation then. The process exits at the fixed
+  deadline and the DO uses `destroy()` independently of the fence outcome. The configured inactivity timer
+  also applies. Alarm delivery, teardown and billing finalization are
+  provider-controlled.
+- **Attribution**. `GET /v1/private-export/receipt` returns the durable launch
+  claim and `axon_w2_launch` label, STOP delivery metadata, and the final
+  Cloudflare running-state observation. Only a confirmed STOP receipt retains
+  the work and fence allowance readbacks durably. If no STOP reaches the
+  coordinator, the absolute execution deadline still gates publication, the
+  process exits at the launch deadline, and the DO attempts destruction. The
+  STOP record and publication fence remain unconfirmed, including when
+  inactivity is observed. An independent provider receipt must match the label to the deployed app and
+  all placements, reconcile `containersUsageAdaptiveGroups.sum.txBytes` and
+  allocated resources across launch through drain, and wait for billing lag.
+  A missing receipt or uncertain drain keeps the provider reserve held.
+  [Cloudflare usage metrics](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-container-metrics/)
+
+The coordinator charges its own Leaf task POSTs, S3 planning reads, exchange
+verification and readback, publication and control calls, including STOP
+polling and fencing. The Leaf Worker reads table metadata and Parquet ranges
+through `TABLES` and writes Parquet parts, manifest pages and receipts directly
+through its `OUTPUT` R2 binding. The binding grants exchange bucket access.
+Leaf code scopes staging to the authorized sink. The coordinator owns the
+create-only seal and competing closure tombstone in the separate control
+bucket, which the Leaf has no direct binding to. The Leaf's output-binding reads
+and conditional writes stay on the Leaf side. Its hosted `STOP_STATUS` service
+checks the STOP object via a control-bucket HEAD in the Door Worker. Those binding
+operations, the Leaf response body and reads by an independent export verifier
+do not debit the coordinator's outbound request allowance.
+
+The charged application HTTP inputs have a 264 MiB ceiling, plus the bounded
+coordinator responses and readiness replies above. Cloudflare does not specify a
+conversion bound from these inputs to billed `txBytes` that includes TLS and
+TCP framing, retransmissions, acknowledgements of incoming data, platform
+transport or teardown traffic. Its lifecycle API also supplies no billing-stop
+deadline. The application envelope therefore cannot certify a provider dollar
+cap. The spend ledger is an admission model and continues to apply separately
+from the HTTP allowance and the provider meter.
+[Cloudflare Container lifecycle API](https://developers.cloudflare.com/containers/api/durable-object-container/)
+[Cloudflare Container pricing](https://developers.cloudflare.com/containers/platform/pricing/)
+
+The profile preserves the successful export plan, Parquet, seal and typed
+readback. It changes the allowed retries, startup and estimate envelope,
+transport, and drain. Record startup, estimate, submit through publication,
+independent readback and drain separately in any later benchmark. A native SQL
+stream timing measures a different output contract. The existing offline W2
+receipt remains an offline result for its original artifacts and settings.

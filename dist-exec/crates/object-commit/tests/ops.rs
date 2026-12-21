@@ -22,7 +22,16 @@ async fn the_stop_record_is_set_replaced_read_and_cleared_under_the_reserved_ops
     assert_eq!(stop_record_key(&root), "q/_ops/stop.json");
     assert_eq!(read_stop(&store, &root).await.unwrap(), None);
     let first = StopRecordV1::new("ops-oncall", "spend spike", 10);
-    set_stop(&store, &root, &first).await.unwrap();
+    store
+        .put_if_absent(
+            &stop_record_key(&root),
+            Bytes::from_static(
+                br#"{"version":1,"stopped_by":"ops-oncall","reason":"spend spike","at_ms":10}"#,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_current_install(&store, &root).await.unwrap());
     assert_eq!(read_stop(&store, &root).await.unwrap(), Some(first));
     let second = StopRecordV1::new("ops-oncall", "still investigating", 20);
     set_stop(&store, &root, &second).await.unwrap();
@@ -44,6 +53,12 @@ async fn an_unreadable_or_invalid_stop_record_fails_closed() {
         Bytes::from_static(b"\xff\xfe not utf-8"),
         Bytes::from_static(b"{\"version\":2,\"stopped_by\":\"x\",\"reason\":\"\",\"at_ms\":0}"),
         Bytes::from_static(b"{\"version\":1,\"stopped_by\":\"\",\"reason\":\"\",\"at_ms\":0}"),
+        Bytes::from_static(
+            br#"{"version":1,"stopped_by":"x","reason":"","at_ms":0,"unexpected":true}"#,
+        ),
+        Bytes::from_static(
+            br#"{"version":1,"stopped_by":"x","reason":"","at_ms":0,"generation":"invalid"}"#,
+        ),
         Bytes::from(vec![b' '; 8192]),
     ] {
         store.delete(&key).await.unwrap();
@@ -63,6 +78,41 @@ async fn an_unreadable_or_invalid_stop_record_fails_closed() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("owner"), "{error}");
+}
+
+#[tokio::test]
+async fn stop_acknowledges_only_the_installation_that_started_the_sweep() {
+    use support::{Pause, T0};
+
+    let clock = ManualClock::new(T0);
+    let root = OutputRootV3::parse("s3://exports/q/").unwrap();
+    for recreate in [false, true] {
+        let store = store();
+        let marker = marker(&root, "query");
+        mark_running(&store, &root, &marker).await.unwrap();
+        let stop = StopRecordV1::new_install("ops", "stop", T0);
+        set_stop(&store, &root, &stop).await.unwrap();
+
+        let key = running_marker_key(&root, &marker.execution_id);
+        let paused = Pause::new(&store, "get", &key, 0);
+        let mut sweep = Box::pin(fence_running(&paused, &root, &clock, "stop"));
+        assert!(futures::poll!(&mut sweep).is_pending());
+        assert!(paused.gate.is_reached());
+        if recreate {
+            clear_stop(&store, &root).await.unwrap();
+            let replacement = StopRecordV1::new_install("ops", "stop", T0);
+            set_stop(&store, &root, &replacement).await.unwrap();
+        }
+        paused.gate.release();
+
+        let report = sweep.await.unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.tombstoned, ["query"]);
+        assert_eq!(
+            stop.is_current_install(&store, &root).await.unwrap(),
+            !recreate
+        );
+    }
 }
 
 #[tokio::test]
@@ -171,6 +221,82 @@ fn owned_marker(root: &OutputRootV3, id: &str, owner: &str) -> RunningMarkerV1 {
         owner: owner.into(),
         at_ms: 1,
     }
+}
+
+#[tokio::test]
+async fn running_marker_storage_matches_the_shared_workerd_golden() {
+    let mut golden = include_str!("support/running-marker-v1.txt").lines();
+    let bucket = "r2://axon-dist-bench-exchange/";
+    let marker_key = golden.next().unwrap().strip_prefix(bucket).unwrap();
+    let slot_key = golden.next().unwrap().strip_prefix(bucket).unwrap();
+    let body = golden.next().unwrap();
+    let root = OutputRootV3::parse("r2://axon-dist-bench-exchange/bench/").unwrap();
+    let id = "c".repeat(64);
+    let owner = format!("r{}", "a".repeat(32));
+    let marker = RunningMarkerV1 {
+        at_ms: 123,
+        ..owned_marker(&root, &id, &owner)
+    };
+    let store = store();
+    mark_running(&store, &root, &marker).await.unwrap();
+    let stored_marker = store.get(marker_key, 4096).await.unwrap().unwrap();
+    assert_eq!(stored_marker.bytes.as_ref(), body.as_bytes());
+    let slot = store.get(slot_key, 4096).await.unwrap().unwrap();
+    assert_eq!(slot.bytes.as_ref(), owner.as_bytes());
+
+    assert!(unmark_running(&store, &root, &id, &owner).await.unwrap());
+    assert!(store.get(marker_key, 4096).await.unwrap().is_none());
+    let released = store.get(slot_key, 4096).await.unwrap().unwrap();
+    assert_eq!(
+        released.bytes.as_ref(),
+        format!("released:{owner}").as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn nominal_stop_fence_counts_the_w2_thirty_task_shape() {
+    use axon_scan_task::v3::{OutputKindV3, PartitionSchemeV3};
+
+    let counts = Arc::new(OpCounts::default());
+    let store = CountingStore::new(store(), counts.clone());
+    let clock = ManualClock::new(1);
+    let root = OutputRootV3::parse("r2://exports/bench/").unwrap();
+    let running = marker(&root, "w2");
+    let execution = OutputRootV3::parse(&running.execution_root).unwrap();
+    let coordinator = support::coord(&store, &execution, &clock, "coordinator");
+    coordinator
+        .start_execution("w2", axon_object_commit::conformance::PLAN, 660_000)
+        .await
+        .unwrap();
+    let task_ids: Vec<_> = (0..30).map(|i| format!("task-{i:02}")).collect();
+    let tasks: Vec<_> = task_ids.iter().map(|id| (id.as_str(), None)).collect();
+    let mut plan = support::plan(&execution, "w2", "export", &tasks);
+    plan.output = OutputKindV3::ParquetExport;
+    plan.partitioning.scheme = PartitionSchemeV3::Single;
+    coordinator.register_stage(&plan).await.unwrap();
+    mark_running(&store, &root, &running).await.unwrap();
+
+    let before = counts.snapshot();
+    assert!(read_stop(&store, &root).await.unwrap().is_none());
+    let stop = StopRecordV1::new("ops", "nominal full cancellation", 2);
+    set_stop(&store, &root, &stop).await.unwrap();
+    let report = fence_running(&store, &root, &clock, &stop.describe())
+        .await
+        .unwrap();
+    assert_eq!(report.cancelled, ["w2"]);
+    assert!(report.is_complete());
+    assert_eq!(read_stop(&store, &root).await.unwrap(), Some(stop));
+    let spent = counts.snapshot().since(&before);
+    assert_eq!(
+        (
+            spent.get,
+            spent.put,
+            spent.list,
+            spent.delete,
+            spent.put_rejected
+        ),
+        (7 + 2 * 30, 4 + 30, 1, 0, 0)
+    );
 }
 
 #[tokio::test]
@@ -350,6 +476,56 @@ async fn stop_fences_an_admitted_start_on_either_side_of_the_create_race() {
                 .state,
             ExecutionStateV3::Running
         );
+    }
+}
+
+#[tokio::test]
+async fn stop_requires_completed_fencing_for_interrupted_closures() {
+    use axon_object_commit::faults::{Fault, FaultRule, FaultyStore, Op};
+    use support::{coord, mem, DEADLINE};
+
+    for expires in [false, true] {
+        let (clock, store) = mem();
+        let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+        let marker = marker(&root, "q");
+        let execution_root = OutputRootV3::parse(&marker.execution_root).unwrap();
+        mark_running(&store, &root, &marker).await.unwrap();
+        let broken = FaultyStore::new(&store).with_rule(
+            FaultRule::new(Op::PutIfMatch, "_execution.json", Fault::FailBefore)
+                .skip(1)
+                .times(u32::MAX),
+        );
+        let c = coord(&broken, &execution_root, &clock, "query");
+        c.start_execution("q", axon_object_commit::conformance::PLAN, DEADLINE)
+            .await
+            .unwrap();
+        clock.set(DEADLINE);
+        let close = if expires {
+            c.expire_deadline("q").await
+        } else {
+            c.cancel("q", "query cancelled").await
+        };
+        assert!(close.is_err());
+        let closing = c.execution("q").await.unwrap().state;
+        assert!(closing.is_closing(), "{closing:?}");
+
+        set_stop(&store, &root, &StopRecordV1::new("ops", "stop", DEADLINE))
+            .await
+            .unwrap();
+        let report = fence_running(&broken, &root, clock.as_ref(), "stop")
+            .await
+            .unwrap();
+        assert!(!report.is_complete(), "{report:?}");
+        assert_eq!(report.failed[0].0, "q");
+        assert!(report.terminal.is_empty() && report.cancelled.is_empty());
+
+        let retry = fence_running(&store, &root, clock.as_ref(), "stop")
+            .await
+            .unwrap();
+        assert!(retry.is_complete(), "{retry:?}");
+        let closed = c.execution("q").await.unwrap().state;
+        assert!(closed.is_closed(), "{closed:?}");
+        assert_eq!(closed.closure(), closing.closure());
     }
 }
 

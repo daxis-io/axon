@@ -1,0 +1,138 @@
+{
+  "root": "r2://axon-dist-bench-fixtures/engine-smoke-20261210/paid-revenue/",
+  "snapshot_version": 0,
+  "input_archive_sha256": "2afa1999be2f560a0442f30da4a813fb38cb02273158b4d81c029182f8857cc5",
+  "objects": [
+    {
+      "path": "_delta_log/00000000000000000000.json",
+      "r2_uri": "r2://axon-dist-bench-fixtures/engine-smoke-20261210/paid-revenue/_delta_log/00000000000000000000.json",
+      "sha256": "91dc768f38f6ce07aa22e200b78adb33571aef0c71f68628c46299c0bdb389eb",
+      "size": 1316
+    },
+    {
+      "path": "sales.parquet",
+      "r2_uri": "r2://axon-dist-bench-fixtures/engine-smoke-20261210/paid-revenue/sales.parquet",
+      "sha256": "c786eee3be0fd8589670ce3a6cba51a854076ab8ffd2a9bf3b838cc15a49ffe8",
+      "size": 2136
+    },
+    {
+      "path": "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin",
+      "r2_uri": "r2://axon-dist-bench-fixtures/engine-smoke-20261210/paid-revenue/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin",
+      "sha256": "097fa6352232b0ec51e171fa6626421a7b37e8d1566bbf6a42777ff65cc11f7b",
+      "size": 45
+    }
+  ],
+  "width": 1,
+  "output": {
+    "rows": [
+      [
+        null,
+        1000,
+        1,
+        1
+      ],
+      [
+        "north",
+        20000,
+        2,
+        2
+      ],
+      [
+        "west",
+        null,
+        1,
+        0
+      ]
+    ],
+    "schema": [
+      [
+        "region",
+        "Utf8",
+        true
+      ],
+      [
+        "revenue_cents",
+        "Int64",
+        true
+      ],
+      [
+        "row_count",
+        "Int64",
+        false
+      ],
+      [
+        "amount_count",
+        "Int64",
+        false
+      ]
+    ]
+  },
+  "partitions": [
+    {
+      "partition": 0,
+      "template_sha256": "7d68e4d487da411728a765c0518c99c86628da19f6d7dda0ba2ac3019dce3a10",
+      "reads": [
+        {
+          "name": "sales.parquet",
+          "offset": 0,
+          "length": 2136
+        },
+        {
+          "name": "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin",
+          "offset": 0,
+          "length": 45
+        },
+        {
+          "name": "sales.parquet",
+          "offset": 4,
+          "length": 234
+        }
+      ],
+      "verified_ipc_sha256": "25e42140c17e176022d314d3f60178f61eb570cf3ce344a93b0b649aa487e31d",
+      "projected_rows": [
+        [
+          "north",
+          12000
+        ],
+        [
+          "west",
+          null
+        ]
+      ],
+      "writer_rows": 2
+    },
+    {
+      "partition": 1,
+      "template_sha256": "6a7f0f83f00fb5624dc67892b8c9c8957655bf4a086bcb0e154079dea92dcb89",
+      "reads": [
+        {
+          "name": "sales.parquet",
+          "offset": 0,
+          "length": 2136
+        },
+        {
+          "name": "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin",
+          "offset": 0,
+          "length": 45
+        },
+        {
+          "name": "sales.parquet",
+          "offset": 238,
+          "length": 225
+        }
+      ],
+      "verified_ipc_sha256": "52e900a35b358b8d6570c318101628cf343759a1b4862776fa23459b9877d0b9",
+      "projected_rows": [
+        [
+          null,
+          1000
+        ],
+        [
+          "north",
+          8000
+        ]
+      ],
+      "writer_rows": 2
+    }
+  ]
+}

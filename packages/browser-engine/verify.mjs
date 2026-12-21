@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:https';
+import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -28,7 +29,7 @@ for (const name of browsers) {
 assert.equal(new Set(browsers).size, browsers.length, 'duplicate browser');
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const work = mkdtempSync(join(realpathSync('/tmp'), 'axon-sdk-consumer-'));
+const work = mkdtempSync(join(realpathSync(tmpdir()), 'axon-sdk-consumer-'));
 console.log(`Clean consumer: ${work}`);
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const publicTable = 'r2://axon-sdk-fixture/kernel-table';

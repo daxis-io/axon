@@ -171,8 +171,8 @@ pub enum ExportError {
     /// touched it.
     #[error("execution conflict: {0}")]
     Conflict(String),
-    /// Publication was attempted but storage prevented establishing whether it took effect: the
-    /// execution record (read later) settles whether the export is visible.
+    /// Publication was attempted, and neither a published result nor completed fencing could
+    /// be confirmed.
     #[error("publication outcome unknown: {0}")]
     OutcomeUnknown(String),
     #[error(transparent)]
@@ -708,8 +708,7 @@ pub async fn run_export(
             });
         }
     };
-    // Publication settles its own outcome (reconciling, and cancelling only while the result is
-    // not visible); nothing after it can fail.
+    // Publication reconciles its own outcome and finishes fencing if needed.
     commit
         .publish(&plan.execution_id, &plan.stage_id, &seal)
         .await?;
