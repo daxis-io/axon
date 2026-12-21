@@ -61,15 +61,26 @@ ENGINE_SPILL_BYTES = 4 << 30
 GUEST_OTHER_WRITE_RESERVE = 1 << 30
 GUEST_MIN_FREE = ENGINE_SPILL_BYTES + GUEST_OTHER_WRITE_RESERVE
 GUEST_PRODUCER = "guest-producer.json"
-GUEST_FINALITY = "guest-finality.json"
-# Producer-side records are written by the helper, never by the benchmark. Order is publication priority.
-GUEST_RECEIPTS = {"score.json.submission.json": 64 << 10, GUEST_FINALITY: 64 << 10,
-                  "score.json": MAX_JSON, "score.md": 1 << 20}
+GUEST_FINALITY = "guest-finality.json"   # helper-owned record, reported only inside the meta frame
+GUEST_SUBMISSION = "score.json.submission.json"
+GUEST_SCORE_JSON = "score.json"
+GUEST_SCORE_MD = "score.md"
+GUEST_META = "guest-meta"                 # protocol metadata frame, never a stored receipt
+# Caller-visible receipts, in transmission and publication order. The submission precedes everything else.
+GUEST_RECEIPTS = {GUEST_SUBMISSION: 64 << 10, GUEST_SCORE_JSON: MAX_JSON, GUEST_SCORE_MD: 1 << 20}
+# Expected first usage line of each retained binary's help, checked at preflight through the same descriptor.
+GUEST_HELP = {"benchmark": ("run", "Usage: axon-dist-bench run"), "front_door": ("stop", "Usage: axon-front-door stop")}
+HELP_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent", "AWS_EC2_METADATA_DISABLED": "true",
+            "AWS_CONFIG_FILE": "/dev/null", "AWS_SHARED_CREDENTIALS_FILE": "/dev/null"}
+# Mount table and block-device sysfs locations; overridable so the backing checks are tested off-host.
+MOUNTINFO = "/proc/self/mountinfo"
+SYS_BLOCK = "/sys/dev/block"
+# Stable and independent of the operator budget so a slow or dead transfer cannot consume closeout time.
 # Stable and independent of the operator budget so a slow or dead transfer cannot consume closeout time.
 RECEIPT_PULL_TIMEOUT = 30
 # Own post-closeout phase, armed only after STOP, rollback, drain, and revocation have completed.
 RECEIPT_PHASE_TIMEOUT = 60
-RECEIPT_STREAM_LIMIT = sum(GUEST_RECEIPTS.values()) + 4096
+RECEIPT_STREAM_LIMIT = sum(GUEST_RECEIPTS.values()) + (64 << 10) + 4 * 4096
 DIR_READ = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 GUEST_BOOTSTRAP = """import hashlib, sys
 path, digest, mode = sys.argv[1:]
@@ -185,23 +196,70 @@ def validate_guest_local(guest):
             "guest scratch floor must cover the engine spill cap plus the non-engine reserve")
 
 
-def mount_of(path, mountinfo="/proc/self/mountinfo"):
-    # Longest mount-point prefix wins; returns (mount point, filesystem type).
-    target = os.path.realpath(path)
-    best = None
-    with open(mountinfo, encoding="utf-8") as stream:
+def mount_entries(mountinfo=None):
+    rows = []
+    with open(mountinfo or MOUNTINFO, encoding="utf-8") as stream:
         for line in stream:
             left, _, right = line.partition(" - ")
-            mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), left.split()[4])
-            if target == mount or target.startswith(mount.rstrip("/") + "/"):
-                if best is None or len(mount) > len(best[0]):
-                    best = (mount, right.split()[0])
+            fields, tail = left.split(), right.split()
+            rows.append({
+                "devid": fields[2], "root": fields[3],
+                "mount": re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]),
+                "options": set(fields[5].split(",")) | set(tail[2].split(",") if len(tail) > 2 else []),
+                "fstype": tail[0],
+            })
+    return rows
+
+
+def mount_row(path, mountinfo=None):
+    # Longest mount-point prefix wins.
+    target = os.path.realpath(path)
+    best = None
+    for row in mount_entries(mountinfo):
+        if target == row["mount"] or target.startswith(row["mount"].rstrip("/") + "/"):
+            if best is None or len(row["mount"]) > len(best["mount"]):
+                best = row
     require(best is not None, "mount table has no matching filesystem")
     return best
 
 
-def fs_type(path, mountinfo="/proc/self/mountinfo"):
+def mount_of(path, mountinfo=None):
+    row = mount_row(path, mountinfo)
+    return row["mount"], row["fstype"]
+
+
+def fs_type(path, mountinfo=None):
     return mount_of(path, mountinfo)[1]
+
+
+def disk_of(devid):
+    # Partition sysfs entries sit under their parent disk, which names the physical backing.
+    real = os.path.realpath(os.path.join(SYS_BLOCK, devid))
+    if os.path.exists(os.path.join(real, "partition")):
+        return os.path.basename(os.path.dirname(real))
+    return os.path.basename(real)
+
+
+def verify_dedicated_backing(path, mountinfo=None):
+    # The run parent must sit on a whole ext4 volume of its own: no bind of a subtree, no second mount of the same
+    # device, and no backing disk shared with the root filesystem.
+    row = mount_row(path, mountinfo)
+    root = mount_row("/", mountinfo)
+    require(row["root"] == "/", "run parent is a bind of a subtree, not a whole volume")
+    require(row["fstype"] == "ext4", "run parent backing is not ext4")
+    require(not [other for other in mount_entries(mountinfo)
+                 if other["devid"] == row["devid"] and other["mount"] != row["mount"]],
+            "backing device is also mounted elsewhere")
+    require(row["devid"] != root["devid"] and disk_of(row["devid"]) != disk_of(root["devid"]),
+            "backing shares the root disk")
+    return {"mount": row["mount"], "devid": row["devid"], "disk": disk_of(row["devid"]),
+            "root_disk": disk_of(root["devid"]), "fstype": row["fstype"]}
+
+
+def verify_exec_mount(path, mountinfo=None):
+    row = mount_row(path, mountinfo)
+    require("noexec" not in row["options"], "mount forbids execution")
+    return row["mount"]
 
 
 def identity(st):
@@ -264,6 +322,24 @@ def open_verified_file(path, digest, *, executable):
         os.close(fd)
         raise
     return fd
+
+
+def probe_help(fd, role, argv0):
+    # Runs the retained binary's own help through the same descriptor the benchmark will use. Offline and harmless.
+    # argv[0] keeps the retained file name (clap derives the program name from it); only the executable is the fd.
+    subcommand, prefix = GUEST_HELP[role]
+    proc = subprocess.Popen([argv0, subcommand, "--help"], executable=f"/proc/self/fd/{fd}", env=HELP_ENV, cwd="/",
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            start_new_session=True, pass_fds=(fd,))
+    try:
+        out, _ = proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired as error:
+        quiesce_group(proc)
+        raise Refused("executable help probe timed out") from error
+    lines = out.decode("utf-8", "replace").splitlines()
+    require(proc.returncode == 0 and any(line.startswith(prefix) for line in lines),
+            "executable help probe drift")
+    return hashlib.sha256(out).hexdigest()
 
 
 def open_run(anchor):
@@ -381,16 +457,23 @@ def prepare_guest(request):
             "guest scratch floor below contract")
     pfd = trusted_parent(parent)
     try:
-        # A dedicated mount means the parent's own mount point is the parent: spill and scratch cannot share it.
-        require(mount_of(parent)[0] == parent, "run parent must be a dedicated mount")
+        backing = verify_dedicated_backing(parent)
         space = os.statvfs(pfd)
         require(space.f_bavail * space.f_frsize >= request["min_free_bytes"], "scratch below floor")
-        digests = {}
+        digests, probes = {}, {}
         for role in GUEST_INPUT_ROLES:
             row = request["inputs"][role]
-            os.close(open_verified_file(row["path"], row["sha256"], executable=role in GUEST_EXECUTABLE_ROLES))
+            executable = role in GUEST_EXECUTABLE_ROLES
+            if executable:
+                verify_exec_mount(row["path"])
+            fd = open_verified_file(row["path"], row["sha256"], executable=executable)
+            try:
+                if executable:
+                    probes[role] = probe_help(fd, role, posixpath.basename(row["path"]))
+            finally:
+                os.close(fd)
             digests[role] = row["sha256"]
-        # Inputs are verified before the fresh directory exists, so a refused preflight consumes nothing.
+        # Inputs and probes are verified before the fresh directory exists, so a refused preflight consumes nothing.
         try:
             os.mkdir(name, 0o700, dir_fd=pfd)
         except FileExistsError as error:
@@ -405,29 +488,43 @@ def prepare_guest(request):
             os.close(rfd)
     finally:
         os.close(pfd)
-    return {"anchor": anchor, "filesystem": "ext4", "inputs": digests}
+    return {"anchor": anchor, "filesystem": "ext4", "inputs": digests, "backing": backing, "probes": probes}
 
 
-def read_guest(request):
-    # One JSON header line, then the present files' bytes in header order. Producer quiescence is part of the header.
+def write_frame(out, name, state, value, meta=None):
+    # One JSON header line per frame, then the bytes for present frames. Refused frames carry only a reason.
+    header = {"name": name, "state": state}
+    if state == "present":
+        header.update(size=len(value), sha256=hashlib.sha256(value).hexdigest())
+    elif state == "refused":
+        header["reason"] = value
+    if meta is not None:
+        header["meta"] = meta
+    out.write(encode(header) + b"\n")
+    if state == "present" and value:
+        out.write(value)
+    out.flush()
+
+
+def read_guest_stream(request, out):
+    # Submission first. Producer finality is verified before any score file is read or transmitted.
     require(request["files"] == GUEST_RECEIPTS, "receipt allowlist drift")
     rfd = open_run(request["anchor"])
     try:
-        rows, chunks = [], []
-        for name, limit in GUEST_RECEIPTS.items():
-            state, value = read_at(rfd, name, limit)
-            if state == "present":
-                rows.append({"name": name, "state": state, "size": len(value),
-                             "sha256": hashlib.sha256(value).hexdigest()})
-                chunks.append(value)
-            elif state == "refused":
-                rows.append({"name": name, "state": state, "reason": value})
-            else:
-                rows.append({"name": name, "state": state})
+        state, value = read_at(rfd, GUEST_SUBMISSION, GUEST_RECEIPTS[GUEST_SUBMISSION])
+        write_frame(out, GUEST_SUBMISSION, state, value)
+        finality_state, finality_bytes = read_at(rfd, GUEST_FINALITY, 64 << 10)
+        finality = decode(finality_bytes) if finality_state == "present" else None
         quiesce = producer_state(rfd)
+        final = finality_state == "present" and guest_finality_final(finality, quiesce, request["execution_id"])
+        write_frame(out, GUEST_META, "present", b"", meta={
+            "final": final, "finality_state": finality_state, "finality": finality, "quiesce": quiesce})
+        if final:
+            for name in (GUEST_SCORE_JSON, GUEST_SCORE_MD):
+                state, value = read_at(rfd, name, GUEST_RECEIPTS[name])
+                write_frame(out, name, state, value)
     finally:
         os.close(rfd)
-    return encode({"files": rows, "quiesce": quiesce}) + b"\n" + b"".join(chunks)
 
 
 def quiesce_group(proc):
@@ -443,13 +540,13 @@ def quiesce_group(proc):
     return not group_alive(proc.pid)
 
 
-def run_guest_command(argv, env, timeout, capture, pass_fds, run_fd, role, execution_id):
+def run_guest_command(argv, env, timeout, capture, pass_fds, run_fd, role, execution_id, cwd=None, executable=None):
     require(timeout > 0, "command deadline exhausted")
-    proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen(argv, executable=executable, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=pass_fds)
+                            stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=pass_fds, cwd=cwd)
     if run_fd is None:
-        # Unanchored invocations (the STOP helper in shared or guest-local mode) keep the original process semantics.
+        # Unanchored invocations keep the original process semantics.
         try:
             out, _ = proc.communicate(timeout=timeout)
         except BaseException:
@@ -460,8 +557,7 @@ def run_guest_command(argv, env, timeout, capture, pass_fds, run_fd, role, execu
     record: dict[str, Any] = {"role": role, "execution_id": execution_id, "timed_out": False}
     captured: bytes | None = None
     try:
-        if run_fd is not None:
-            write_at(run_fd, GUEST_PRODUCER, encode({"pgid": proc.pid, "execution_id": execution_id}))
+        write_at(run_fd, GUEST_PRODUCER, encode({"pgid": proc.pid, "execution_id": execution_id}))
         try:
             captured, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -469,31 +565,44 @@ def run_guest_command(argv, env, timeout, capture, pass_fds, run_fd, role, execu
     finally:
         record["quiesced"] = quiesce_group(proc)
         record["returncode"] = proc.returncode
-        if run_fd is not None:
-            write_at(run_fd, GUEST_FINALITY, encode(record))
+        write_at(run_fd, GUEST_FINALITY, encode(record))
     require(not record["timed_out"] and proc.returncode == 0, "command failed")
     return decode(captured) if capture else None
 
 
 def exec_guest(request):
     argv = list(request["argv"])
-    run_fd = open_run(request["anchor"]) if request.get("anchor") is not None else None
-    fds = []
+    env = dict(request["env"])
+    anchor = request.get("anchor")
+    run_fd = open_run(anchor) if anchor is not None else None
+    fds, pass_fds, cwd, executable = [], [], None, None
     try:
+        if run_fd is not None:
+            # The child works through the open run directory itself, so outputs land in the inode the finality and
+            # the pull both check, even if the pathname is later replaced.
+            run, root = anchor["run_dir"], f"/proc/self/fd/{run_fd}"
+            require(env.get("TMPDIR") == run, "run-bound TMPDIR drift")
+            argv = [root + arg[len(run):] if arg == run or arg.startswith(run + "/") else arg for arg in argv]
+            env["TMPDIR"], cwd = root, root
+            pass_fds.append(run_fd)
         bindings = request.get("bind")
         if bindings is None:
             exe = Path(argv[0])
             require(exe.is_absolute() and sha(exe) == request["digest"], "guest executable hash drift")
         else:
-            # Every bound input is re-verified now and invoked through its own descriptor, never by path.
             for key, spec in bindings.items():
                 index = int(key)
                 require(argv[index] == spec["path"], "bound argument drift")
                 fd = open_verified_file(spec["path"], spec["sha256"], executable=index == 0)
                 fds.append(fd)
-                argv[index] = f"/proc/self/fd/{fd}"
-        return run_guest_command(argv, request["env"], request["timeout"], request["capture"],
-                                 fds, run_fd, request.get("role"), request.get("execution_id"))
+                pass_fds.append(fd)
+                if index == 0:
+                    # The executable is the verified descriptor; argv[0] stays the retained path.
+                    executable = f"/proc/self/fd/{fd}"
+                else:
+                    argv[index] = f"/proc/self/fd/{fd}"
+        return run_guest_command(argv, env, request["timeout"], request["capture"], pass_fds, run_fd,
+                                 request.get("role"), request.get("execution_id"), cwd=cwd, executable=executable)
     finally:
         for fd in fds:
             os.close(fd)
@@ -501,8 +610,42 @@ def exec_guest(request):
             os.close(run_fd)
 
 
-def run_stream(args, env, timeout, payload, limit):
-    # Bounded stdout: the timer kills a stalled transfer, and output past the limit is refused.
+class FrameReader:
+    # Incremental parser for the helper's frames. Each completed frame is usable before later bytes arrive.
+    def __init__(self, read):
+        self.read = read
+        self.buffer = bytearray()
+
+    def _fill(self):
+        chunk = self.read(65536)
+        if chunk:
+            self.buffer.extend(chunk)
+        return bool(chunk)
+
+    def frame(self):
+        while b"\n" not in self.buffer:
+            require(len(self.buffer) <= 4096, "receipt header too long")
+            require(self._fill(), "receipt stream ended early")
+        line, _, rest = bytes(self.buffer).partition(b"\n")
+        self.buffer = bytearray(rest)
+        header = decode(line)
+        require(isinstance(header, dict) and isinstance(header.get("name"), str), "receipt frame malformed")
+        if header.get("state") != "present":
+            return header, b""
+        size = header.get("size")
+        require(type(size) is int and 0 <= size <= MAX_JSON, "receipt size drift")
+        while len(self.buffer) < size:
+            require(self._fill(), "receipt body truncated")
+        data = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return header, data
+
+    def expect_eof(self):
+        require(not self.buffer and not self.read(1), "unexpected trailing receipt bytes")
+
+
+@contextlib.contextmanager
+def guest_frames(args, env, timeout, payload, limit):
     require(timeout > 0, "receipt deadline exhausted")
     proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True)
@@ -513,14 +656,21 @@ def run_stream(args, env, timeout, payload, limit):
     timer = threading.Timer(timeout, stop_process, (proc,))
     timer.daemon = True
     timer.start()
+    fd = stdout.fileno()
+    seen = [0]
+
+    def read(size):
+        chunk = os.read(fd, size)
+        seen[0] += len(chunk)
+        require(seen[0] <= limit, "oversized receipt stream")
+        return chunk
+
     try:
         stdin.write(payload)
         stdin.close()
-        chunks = bytearray()
-        while chunk := stdout.read(65536):
-            chunks.extend(chunk)
-            require(len(chunks) <= limit, "oversized receipt stream")
-        stdout.close()
+        frames = FrameReader(read)
+        yield frames
+        frames.expect_eof()
         require(proc.wait() == 0, "receipt command failed")
     except BaseException:
         stop_process(proc)
@@ -528,13 +678,8 @@ def run_stream(args, env, timeout, payload, limit):
     finally:
         timer.cancel()
         for stream in (stdin, stdout):
-            try:
+            with contextlib.suppress(OSError):
                 stream.close()
-            except OSError:
-                pass
-    head, separator, body = bytes(chunks).partition(b"\n")
-    require(separator == b"\n", "receipt header missing")
-    return head, body
 
 
 def guest_finality_final(finality, quiesce, execution_id):
@@ -1186,59 +1331,49 @@ class Operator:
                               for role in GUEST_INPUT_ROLES}}
         result = run_command(self.guest_command("--guest-prepare"), self.base_env,
                              self.operation_timeout(GUEST_PREPARE_TIMEOUT), payload=encode(request))
-        require(isinstance(result, dict) and set(result) == {"anchor", "filesystem", "inputs"}
+        require(isinstance(result, dict) and set(result) == {"anchor", "filesystem", "inputs", "backing", "probes"}
                 and result["filesystem"] == "ext4" and result["inputs"] == digests
                 and isinstance(result["anchor"], dict) and result["anchor"].get("run_dir") == guest["run_dir"],
                 "guest run directory or input drift")
         return result
 
+    def receive_frame(self, frames, name):
+        header, data = frames.frame()
+        require(header.get("name") == name, "receipt frame order drift")
+        state = header.get("state")
+        if state == "present":
+            size = header.get("size")
+            require(type(size) is int and size == len(data) and size <= GUEST_RECEIPTS[name], "receipt size drift")
+            require(hashlib.sha256(data).hexdigest() == header.get("sha256"), "receipt digest drift")
+            publish_no_clobber(self.dir / name, data)
+            return {"state": "present", "size": size, "sha256": header["sha256"]}
+        require(state in ("absent", "refused"), "receipt state drift")
+        return {"state": state, "reason": header.get("reason")}
+
     def pull_receipts(self):
-        # Publication priority: submission, finality, then score files, and only when the producer is final.
-        header, body = run_stream(self.guest_command("--guest-read"), self.base_env, RECEIPT_PULL_TIMEOUT,
-                                  encode({"anchor": self.anchor, "files": GUEST_RECEIPTS}), RECEIPT_STREAM_LIMIT)
-        manifest = decode(header)
-        require(isinstance(manifest, dict) and isinstance(manifest.get("files"), list)
-                and isinstance(manifest.get("quiesce"), dict), "receipt manifest mismatch")
-        rows = manifest["files"]
-        require([row.get("name") for row in rows] == list(GUEST_RECEIPTS), "receipt manifest mismatch")
-        offset = 0
-        parts = {}
-        for row in rows:
-            name, state = row["name"], row.get("state")
-            if state == "present":
-                size = row["size"]
-                require(type(size) is int and 0 <= size <= GUEST_RECEIPTS[name] and offset + size <= len(body),
-                        "receipt size drift")
-                data = body[offset:offset + size]
-                offset += size
-                require(hashlib.sha256(data).hexdigest() == row["sha256"], "receipt digest drift")
-                parts[name] = ("present", data)
-            elif state in ("absent", "refused"):
-                parts[name] = (state, row.get("reason"))
-            else:
-                raise Refused("receipt state drift")
-        require(offset == len(body), "receipt stream length drift")
-        finality_state, finality_bytes = parts[GUEST_FINALITY]
-        finality = decode(finality_bytes) if finality_state == "present" else None
-        final = guest_finality_final(finality, manifest["quiesce"], self.cfg["id"])
-        published = {}
+        # The submission is published as its frame completes, so a later malformed frame cannot take it back.
+        # Score files are transmitted only for a final producer, and the launch succeeds only with all three.
+        published, meta = {}, None
         try:
-            for name, (state, value) in parts.items():
-                if state != "present":
-                    published[name] = {"state": state, "reason": value}
-                    continue
-                if name not in (GUEST_FINALITY, "score.json.submission.json") and not final:
-                    published[name] = {"state": "withheld", "reason": "producer not final"}
-                    continue
-                publish_no_clobber(self.dir / name, value)
-                published[name] = {"state": "present", "size": len(value),
-                                   "sha256": hashlib.sha256(value).hexdigest()}
+            with guest_frames(self.guest_command("--guest-read"), self.base_env, RECEIPT_PULL_TIMEOUT,
+                              encode({"anchor": self.anchor, "files": GUEST_RECEIPTS, "execution_id": self.cfg["id"]}),
+                              RECEIPT_STREAM_LIMIT) as frames:
+                published[GUEST_SUBMISSION] = self.receive_frame(frames, GUEST_SUBMISSION)
+                meta_header, _ = frames.frame()
+                require(meta_header.get("name") == GUEST_META and meta_header.get("state") == "present"
+                        and isinstance(meta_header.get("meta"), dict), "receipt meta frame drift")
+                meta = meta_header["meta"]
+                if meta.get("final") is True:
+                    for name in (GUEST_SCORE_JSON, GUEST_SCORE_MD):
+                        published[name] = self.receive_frame(frames, name)
+                frames.expect_eof()
         finally:
-            self.retain("guest-receipt-manifest", {"final": final, "quiesce": manifest["quiesce"],
-                                                   "files": published})
-        refused = [name for name, (state, _) in parts.items() if state == "refused"]
+            self.retain("guest-receipt-manifest", {"meta": meta, "files": published})
+        final = bool(meta and meta.get("final") is True)
+        complete = final and all(published.get(name, {}).get("state") == "present" for name in GUEST_RECEIPTS)
+        refused = [name for name, row in published.items() if row["state"] == "refused"]
         require(not refused, "guest receipt refused")
-        return {"final": final, "files": published}
+        return {"final": final, "complete": complete, "files": published}
 
     def start_guest_forward(self):
         if self.cfg.get("guest"):
@@ -1648,7 +1783,7 @@ class Operator:
             finally:
                 self.arm(0)
         # Score files count only from a final producer. A failed or partial pull can never supply that.
-        ready = client_ok and (not guest_local(cfg) or (receipts is not None and receipts["final"] is True))
+        ready = client_ok and (not guest_local(cfg) or (receipts is not None and receipts["complete"] is True))
         parity = False
         if ready and isinstance(record, dict) and "state" in record:
             try:
@@ -1674,6 +1809,7 @@ class Operator:
             # Added only for guest-local launches, so the shared-path closeout schema is unchanged.
             closeout["guest_receipts_pulled"] = receipts is not None
             closeout["guest_final"] = bool(receipts and receipts["final"])
+            closeout["guest_receipts_complete"] = bool(receipts and receipts["complete"])
         self.retain("closeout", closeout)
         if success or (settled and not self.may_submit):
             self.interlock.unlink()
@@ -1697,8 +1833,7 @@ def guest_mode(mode):
         print(encode(prepare_guest(decode(sys.stdin.buffer.read(MAX_JSON + 1)))).decode())
         return 0
     if mode == "--guest-read":
-        sys.stdout.buffer.write(read_guest(decode(sys.stdin.buffer.read(MAX_JSON + 1))))
-        sys.stdout.buffer.flush()
+        read_guest_stream(decode(sys.stdin.buffer.read(MAX_JSON + 1)), sys.stdout.buffer)
         return 0
     raise Refused("invalid guest helper mode")
 
