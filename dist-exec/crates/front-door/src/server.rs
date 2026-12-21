@@ -48,7 +48,7 @@ use crate::budget::{
     check, estimate_with_native_resends, Ledger, PricingV1, SpendGuardV1, StartError,
 };
 use crate::ops::TableOps;
-use crate::plan::{plan, Catalog, PlanDefaults, PlanFailure};
+use crate::plan::{plan, Catalog, PlanDefaults, PlanFailure, Planned};
 use crate::run::{run, RunContext, RunError};
 
 /// How many finished executions' answers are kept for replay.
@@ -77,6 +77,36 @@ pub struct FrontDoorConfig {
     pub stop_owner: Option<String>,
 }
 
+pub struct PrivateExport {
+    pub(crate) execution_id: String,
+    pub(crate) work_deadline_at_ms: u64,
+    pub(crate) work: Arc<axon_leaf_client::SendBudget>,
+    pub(crate) cleanup: Arc<dyn axon_object_commit::CommitStore>,
+    pub(crate) fence: Arc<axon_leaf_client::SendBudget>,
+    pub(crate) stop_requested: std::sync::atomic::AtomicBool,
+    pub(crate) stop: tokio::sync::Mutex<PrivateExportStop>,
+}
+
+#[derive(Default)]
+pub(crate) struct PrivateExportStop {
+    work_before_stop: Option<(u64, u64)>,
+    confirmed: Option<serde_json::Value>,
+}
+
+fn query_deadline_at_ms(query: &QueryRequestV1, received_ms: u64, work_cutoff: Option<u64>) -> u64 {
+    received_ms
+        .saturating_add(query.deadline_ms)
+        .min(query.deadline_at_ms.unwrap_or(u64::MAX))
+        .min(work_cutoff.unwrap_or(u64::MAX))
+}
+
+fn export_leaf_only(plan: &Planned, shape: &crate::budget::PlanShape) -> bool {
+    matches!(plan, Planned::Export { .. })
+        && shape.snapshot_versions == [0]
+        && shape.run_tasks == 0
+        && shape.scans.iter().all(|scan| scan.native_tasks == 0)
+}
+
 enum Entry {
     Planning,
     Running(RunControl),
@@ -98,6 +128,7 @@ struct Counters {
 
 /// The front door's state.
 pub struct FrontDoor {
+    private_export: Option<PrivateExport>,
     config: FrontDoorConfig,
     admission: Admission,
     planning: Semaphore,
@@ -152,7 +183,15 @@ impl FrontDoor {
     }
 
     pub fn new(config: FrontDoorConfig) -> Arc<Self> {
+        Self::with_private_export(config, None)
+    }
+
+    pub fn with_private_export(
+        config: FrontDoorConfig,
+        private_export: Option<PrivateExport>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            private_export,
             admission: Admission::new(config.max_running, config.max_queued, config.queue_wait),
             planning: Semaphore::new(config.max_planning.max(1)),
             ledger: Ledger::new(
@@ -322,6 +361,103 @@ impl FrontDoor {
         }
     }
 
+    fn private_export_request(&self, query: &QueryRequestV1) -> bool {
+        self.private_export.as_ref().is_none_or(|profile| {
+            query.execution_id == profile.execution_id
+                && query.expected_fixture_root.is_some()
+                && matches!(&query.query, crate::api::QuerySpecV1::Export(export)
+                    if export.input.snapshot_version == Some(0)
+                        && matches!(export.partitioning, crate::api::PartitioningV1::Single))
+                && query.deadline_ms <= 600_000
+                && query.deadline_at_ms.is_some()
+                && !profile.stop_requested.load(Ordering::Acquire)
+        })
+    }
+
+    async fn private_export_stop(self: Arc<Self>, headers: HeaderMap) -> Response {
+        if !self.authenticated(&headers) {
+            return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+        }
+        // A disconnected Door delivery must not cancel an in-flight fence. A redelivery
+        // joins through the same mutex and receives the cached receipt if it completed.
+        match tokio::spawn(async move { self.reconcile_private_export_stop().await }).await {
+            Ok(response) => response,
+            Err(_) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_export_stop_unconfirmed",
+                None,
+            ),
+        }
+    }
+
+    async fn reconcile_private_export_stop(&self) -> Response {
+        let Some(profile) = &self.private_export else {
+            return error(StatusCode::NOT_FOUND, "not_found", None);
+        };
+        let mut attempt = profile.stop.lock().await;
+        if let Some(receipt) = &attempt.confirmed {
+            return reply(StatusCode::OK, receipt.clone(), None);
+        }
+        profile.stop_requested.store(true, Ordering::Release);
+        let work_before_stop = *attempt
+            .work_before_stop
+            .get_or_insert_with(|| profile.work.close());
+        self.cancel_all("stopped: private export launch retired");
+        let root = &self.config.run.authorized;
+        let store = profile.cleanup.as_ref();
+        let fence = async {
+            // A prior attempt may have landed STOP or closed an execution without delivering
+            // its response. Re-read the record and let the existing fence classify each marker.
+            let record = match axon_object_commit::read_stop(store, root).await? {
+                Some(record) => record,
+                None => {
+                    let record = StopRecordV1::new(
+                        self.config.stop_owner.clone().unwrap_or_default(),
+                        "private export launch retired",
+                        now_ms(),
+                    );
+                    axon_object_commit::set_stop(store, root, &record).await?;
+                    record
+                }
+            };
+            let report = axon_object_commit::fence_running(
+                store,
+                root,
+                &axon_object_commit::clock::SystemClock,
+                &record.describe(),
+            )
+            .await?;
+            let confirmed = report.is_complete()
+                && axon_object_commit::read_stop(store, root).await?.as_ref() == Some(&record);
+            Ok::<_, axon_object_commit::StoreError>((confirmed, report))
+        };
+        // Bound each reconciliation independently of the Worker delivery and process deadlines.
+        let outcome = tokio::time::timeout(Duration::from_secs(15), fence).await;
+        let (confirmed, report) = match outcome {
+            Ok(Ok((confirmed, report))) => (confirmed, serde_json::to_value(report).ok()),
+            _ => (false, None),
+        };
+        let receipt = serde_json::json!({
+            "publication_fenced": confirmed,
+            "execution_id": profile.execution_id,
+            "fence": report,
+            "work_remaining_before_stop": work_before_stop,
+            "fence_remaining": profile.fence.remaining(),
+        });
+        if confirmed {
+            attempt.confirmed = Some(receipt.clone());
+        }
+        reply(
+            if confirmed {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            receipt,
+            None,
+        )
+    }
+
     /// `POST /v1/queries` (authenticated by the route).
     async fn query(self: Arc<Self>, headers: HeaderMap, request: Request) -> Response {
         let received = Instant::now();
@@ -359,6 +495,9 @@ impl FrontDoor {
                 )
             }
         };
+        if !self.private_export_request(&query) {
+            return error(StatusCode::CONFLICT, "private_export_request_refused", None);
+        }
         if !self.fixture_matches(&query) {
             return error(StatusCode::CONFLICT, "fixture_binding_mismatch", None);
         }
@@ -369,11 +508,14 @@ impl FrontDoor {
                 Some("1-64 bytes of [A-Za-z0-9_-], not starting with '_'".into()),
             );
         }
-        let limits = self
+        let mut limits = self
             .config
             .guard
             .per_execution
             .lowered_by(query.budget.as_ref());
+        if self.private_export.is_some() {
+            limits.max_retries = 0;
+        }
         let max_deadline_ms = (limits.max_wall_seconds * 1000.0) as u64;
         if query.deadline_ms == 0 {
             return error(StatusCode::BAD_REQUEST, "invalid_deadline", None);
@@ -396,9 +538,13 @@ impl FrontDoor {
                 None,
             );
         }
-        let deadline_at_ms = received_ms
-            .saturating_add(query.deadline_ms)
-            .min(query.deadline_at_ms.unwrap_or(u64::MAX));
+        let deadline_at_ms = query_deadline_at_ms(
+            &query,
+            received_ms,
+            self.private_export
+                .as_ref()
+                .map(|profile| profile.work_deadline_at_ms),
+        );
         if deadline_at_ms <= now_ms() {
             return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
         }
@@ -525,6 +671,13 @@ impl FrontDoor {
                 return refuse(error(status, code, Some(e.to_string())));
             }
         };
+        if self.private_export.is_some() && !export_leaf_only(&planned, &shape) {
+            return refuse(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "private_export_placement_refused",
+                None,
+            ));
+        }
         // The budget, before admission.
         let estimate = estimate_with_native_resends(
             &shape,
@@ -880,6 +1033,7 @@ impl FrontDoor {
     /// per-execution check, without admitting or running anything. Clients (the scorecard's
     /// spend cap) use it to price a query before sending it.
     async fn estimate_only(self: Arc<Self>, request: Request) -> Response {
+        let received_ms = now_ms();
         let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
         };
@@ -896,8 +1050,17 @@ impl FrontDoor {
         if !valid_execution_id(&query.execution_id) || query.deadline_ms == 0 {
             return error(StatusCode::BAD_REQUEST, "invalid_request", None);
         }
+        if !self.private_export_request(&query) {
+            return error(StatusCode::CONFLICT, "private_export_request_refused", None);
+        }
         if !self.fixture_matches(&query) {
             return error(StatusCode::CONFLICT, "fixture_binding_mismatch", None);
+        }
+        let private_deadline = self.private_export.as_ref().map(|profile| {
+            query_deadline_at_ms(&query, received_ms, Some(profile.work_deadline_at_ms))
+        });
+        if private_deadline.is_some_and(|deadline| deadline <= now_ms()) {
+            return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
         }
         let fixture_root = query.expected_fixture_root.clone();
         let Ok(_planning) = self.planning.try_acquire() else {
@@ -917,7 +1080,7 @@ impl FrontDoor {
                     door.config.run.authorized.url(),
                     query.execution_id
                 );
-                let limits = door
+                let mut limits = door
                     .config
                     .guard
                     .per_execution
@@ -932,7 +1095,15 @@ impl FrontDoor {
                     query.deadline_ms,
                 )
                 .await
-                .map(|(_, shape)| {
+                .and_then(|(planned, shape)| {
+                    if door.private_export.is_some() {
+                        if !export_leaf_only(&planned, &shape) {
+                            return Err(PlanFailure::Invalid(
+                                "private export requires a leaf-only snapshot-0 plan".into(),
+                            ));
+                        }
+                        limits.max_retries = 0;
+                    }
                     let e = estimate_with_native_resends(
                         &shape,
                         &door.config.pricing,
@@ -941,11 +1112,14 @@ impl FrontDoor {
                         door.native_resends(),
                     );
                     let refusal = check(&e, &limits).err();
-                    (e, limits, refusal)
+                    Ok((e, limits, refusal))
                 })
             })
         })
         .await;
+        if private_deadline.is_some_and(|deadline| deadline <= now_ms()) {
+            return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
+        }
         match planned {
             Ok(Ok((estimate, limits, refusal))) => {
                 let mut answer = serde_json::json!({
@@ -1129,11 +1303,25 @@ fn method_not_allowed(allow: &'static str) -> Response {
 
 /// The router. Every route but `/healthz` needs the coordinator credential.
 pub fn app(door: Arc<FrontDoor>) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    if door.private_export.is_some() {
+        router = router.route(
+            "/v1/private-export/stop",
+            axum::routing::post(
+                |State(door): State<Arc<FrontDoor>>, headers: HeaderMap| async move {
+                    door.private_export_stop(headers).await
+                },
+            ),
+        );
+    }
+    let router = router
         .route(
             "/healthz",
-            any(|request: Request| async move {
+            any(|State(door): State<Arc<FrontDoor>>, request: Request| async move {
                 if request.method() == Method::GET {
+                    if door.private_export.is_some() {
+                        return "axon-private-export-v1".into_response();
+                    }
                     "ok".into_response()
                 } else {
                     method_not_allowed("GET")
@@ -1218,5 +1406,49 @@ pub fn app(door: Arc<FrontDoor>) -> Router {
             ),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found", None) })
-        .with_state(door)
+        .with_state(door.clone());
+    if door.private_export.is_some() {
+        router.layer(axum::middleware::map_response(
+            |response: Response| async move {
+                let (parts, body) = response.into_parts();
+                match axum::body::to_bytes(body, 1 << 20).await {
+                    Ok(bytes) => Response::from_parts(parts, bytes.into()),
+                    Err(_) => error(
+                        StatusCode::BAD_GATEWAY,
+                        "private_export_response_too_large",
+                        None,
+                    ),
+                }
+            },
+        ))
+    } else {
+        router
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_export_deadline_is_capped_at_the_launch_work_cutoff() {
+        let mut query: QueryRequestV1 = serde_json::from_value(serde_json::json!({
+            "execution_id": "w2",
+            "deadline_ms": 600_000,
+            "query": { "kind": "export", "spec": {
+                "input": { "table": "fact", "projection": ["a"], "snapshot_version": 0 },
+                "partitioning": { "scheme": "single" }
+            } }
+        }))
+        .unwrap();
+
+        // Ordinary routes still anchor a relative-only request at coordinator receipt.
+        assert_eq!(query_deadline_at_ms(&query, 15_000, None), 615_000);
+        // A late receipt or a later caller endpoint cannot move publication into the reserve.
+        assert_eq!(query_deadline_at_ms(&query, 15_000, Some(610_000)), 610_000);
+        query.deadline_at_ms = Some(620_000);
+        assert_eq!(query_deadline_at_ms(&query, 15_000, Some(610_000)), 610_000);
+        query.deadline_at_ms = Some(608_000);
+        assert_eq!(query_deadline_at_ms(&query, 15_000, Some(610_000)), 608_000);
+    }
 }

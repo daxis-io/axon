@@ -61,7 +61,7 @@ function until(promise, cutoff, signal) {
 // settings: { overallMs, attemptMs, intervalMs, stopPollMs, stopBoundMs }.
 // prepare(): intercept registration; resolves a refusal Response or null (rejects on failure).
 // startContainer(): the one start (synchronous; throws if the provider refuses it).
-export function createReadinessGate({ container, port, path, settings, prepare, startContainer, idleTimeoutMs, diagnose }) {
+export function createReadinessGate({ container, port, path, settings, prepare, startContainer, idleTimeoutMs, diagnose, expectedHealthBody }) {
   let phase = "idle";
   let gen = null;      // the current generation
   let setup = null;    // the promise of the current setup or re-probe (phase "setup")
@@ -115,8 +115,8 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
       }))
       .then(async (response) => {
         const ok = response.ok;
-        await response.text().catch(() => {});
-        return ok ? "ready" : "non_2xx";
+        const body = await response.text().catch(() => null);
+        return ok && (expectedHealthBody === undefined || body === expectedHealthBody) ? "ready" : "non_2xx";
       })
       .catch(() => "port_failed");
     return Promise.race([answered, aborted]).finally(() => {
@@ -150,10 +150,10 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
   const fail = () => ({ ok: false, refusal: notReady() });
 
   // The start, queued like every setup mutation. A generation aborted before its turn never starts.
-  const startOnce = (g, trace) => forGen(g, () => {
+  const startOnce = (g, trace) => forGen(g, async () => {
     record(g, trace, "start", "begin");
     try {
-      startContainer();
+      if ((await startContainer()) === false) throw new Error("container start refused");
       g.started = true;
       return "started";
     } catch {
