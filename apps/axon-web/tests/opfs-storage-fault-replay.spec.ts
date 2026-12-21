@@ -648,18 +648,38 @@ async function runReplay(
 
     // Fresh spill identity: bytes observed during the fresh query sit in namespaces that did not exist
     // before it started, and in none of the interrupted query's namespaces.
-    const freshWrites = freshProbes.flatMap((probe) =>
-      probe.identities.filter((identity) => identity.size > 0),
-    );
-    expect(freshWrites.length).toBeGreaterThan(0);
+    // Fresh writes are bytes observed during the fresh query in namespaces absent from the baseline.
+    // The interrupted namespace is not counted as a fresh write: its stale file was already on disk.
     const baselineNamespaces = new Set(baseline.identities.map((identity) => identity.namespace));
     const interruptedNamespaces = new Set(
       interruptedBaseline.identities.map((identity) => identity.namespace),
     );
+    const freshWrites = freshProbes.flatMap((probe) =>
+      probe.identities.filter(
+        (identity) => identity.size > 0 && !baselineNamespaces.has(identity.namespace),
+      ),
+    );
+    expect(freshWrites.length).toBeGreaterThan(0);
     const freshNamespaces = new Set(freshWrites.map((identity) => identity.namespace));
     for (const namespace of freshNamespaces) {
-      expect(baselineNamespaces.has(namespace)).toBe(false);
       expect(interruptedNamespaces.has(namespace)).toBe(false);
+    }
+    // Every fresh-phase observation inside the interrupted namespace is its stale file, byte for byte.
+    const observedInInterrupted = freshProbes.flatMap((probe) =>
+      probe.identities.filter((identity) => interruptedNamespaces.has(identity.namespace)),
+    );
+    for (const observed of observedInInterrupted) {
+      const stale = interruptedBaseline.identities.find(
+        (identity) => identity.namespace === observed.namespace && identity.file === observed.file,
+      );
+      expect(
+        stale,
+        `fresh observed unexpected file ${observed.file} in the interrupted namespace`,
+      ).toBeDefined();
+      expect({ size: observed.size, last_modified: observed.last_modified }).toEqual({
+        size: stale?.size,
+        last_modified: stale?.last_modified,
+      });
     }
     // The interrupted file is unchanged by the fresh run, or it is absent after a sweep.
     const interruptedScratch = interruptedBaseline.identities.map((before) => {
