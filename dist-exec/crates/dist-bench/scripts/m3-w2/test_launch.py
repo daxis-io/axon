@@ -1662,6 +1662,30 @@ class GuestLocalContract(unittest.TestCase):
             self.assertFalse(any(host in str(value) for value in [*argv, *env.values()]))
 
 
+    def test_mountinfo_rows_without_a_leading_ro_or_rw_option_refuse(self):
+        shifted = {
+            "missing options, optional tag in the options slot":
+                "286 29 253:17 / /mnt/scratch shared:353 - ext4 /dev/vdb1 rw",
+            "ambiguous ro and rw": "286 29 253:17 / /mnt/scratch rw,ro - ext4 /dev/vdb1 rw",
+            "options not leading with ro or rw": "286 29 253:17 / /mnt/scratch relatime,rw - ext4 /dev/vdb1 rw",
+        }
+        for name, line in shifted.items():
+            with self.subTest(case=name), self.assertRaises(launch.Refused):
+                launch.parse_mountinfo(line)
+
+    def test_retained_kernel_fixture_with_the_scratch_options_stripped_refuses(self):
+        # Mutates the exact retained scratch row by removing its ro/rw token, so the shared:353 tag would shift into
+        # the options slot. The unmodified fixture still parses (see the positive fixture test).
+        original = "286 29 253:17 / /mnt/lima-m3-1g-spill-140958b rw,relatime shared:353 - ext4 /dev/vdb1 rw"
+        self.assertEqual(KERNEL_MOUNTINFO.count(original), 1)
+        mutated = KERNEL_MOUNTINFO.replace(original, original.replace("rw,relatime ", "", 1))
+        with self.assertRaises(launch.Refused):
+            launch.parse_mountinfo(mutated)
+        scratch = next(row for row in launch.parse_mountinfo(KERNEL_MOUNTINFO)
+                       if row["mount"] == "/mnt/lima-m3-1g-spill-140958b")
+        self.assertEqual(scratch["id"], 286)
+
+
 @unittest.skipUnless(LINUX, "descriptor execution and help probes need /proc (Linux guest)")
 class GuestPreflight(unittest.TestCase):
     def setUp(self):
@@ -1778,6 +1802,18 @@ class GuestPreflight(unittest.TestCase):
                    "bind": {"0": {"path": str(binary), "sha256": launch.sha(binary)}}}
         with host_mounts(self.root):
             self.assertEqual(launch.exec_guest(request), {"argv0": str(binary)})
+
+    def test_second_view_of_the_scratch_device_added_after_admission_is_refused(self):
+        # A new mount of the same scratch device appears outside the parent's ancestor chain between the two reads.
+        # Topology comparison alone would pass; the device-uniqueness rule must refuse.
+        request = request_for(staged_guest(self.root))
+        with host_mounts(self.root):
+            full = launch.parse_mountinfo((self.root / "mountinfo").read_text(encoding="utf-8"))
+            second = launch.parse_mountinfo(
+                f"301 29 8:17 / {self.root / 'second-view'} rw,relatime - ext4 /dev/vdb1 rw")
+            with patch.object(launch, "mount_snapshot", side_effect=[full, full + second]), \
+                    self.assertRaises(launch.Refused):
+                launch.prepare_guest(request)
 
     def test_admission_reads_the_mount_table_once_then_revalidates_once(self):
         real_snapshot = launch.mount_snapshot

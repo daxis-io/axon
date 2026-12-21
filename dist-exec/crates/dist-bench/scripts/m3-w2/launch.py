@@ -210,8 +210,13 @@ def parse_mountinfo(text):
         require(separator == " - ", "mount table row lacks its superblock separator")
         fields, tail = left.split(), right.split()
         require(len(fields) >= 6 and fields[0].isdigit() and fields[1].isdigit()
-                and re.fullmatch(r"\d+:\d+", fields[2]) is not None and fields[3].startswith("/")
-                and fields[5] != "", "mount table row malformed")
+                and re.fullmatch(r"\d+:\d+", fields[2]) is not None and fields[3].startswith("/"),
+                "mount table row malformed")
+        # The per-mount options begin with the mandatory ro or rw token, exactly one of them. Without this check, a
+        # missing options field lets an optional tag:value field such as shared:353 shift into the options slot.
+        options = fields[5].split(",")
+        require(options[0] in ("ro", "rw") and sum(opt in ("ro", "rw") for opt in options) == 1
+                and all(":" not in opt for opt in options), "mount options must begin with ro or rw")
         mount = unescape_mount(fields[4])
         require(mount.startswith("/"), "mount table row has a relative mount point")
         require(len(tail) == 3 and tail[0] != "", "mount table row lacks mandatory superblock options")
@@ -281,8 +286,10 @@ def revalidate_admission(path, pfd, admitted, rows):
             "parent descriptor mount drift")
     later = mount_snapshot()
     require(topology(path, rows) == topology(path, later), "mount topology changed during admission")
-    require([row["id"] for row in later if row["id"] == admitted["id"]] == [admitted["id"]],
-            "admitted mount disappeared")
+    # The same uniqueness rule as admission, applied to the final snapshot: the scratch device must still be mounted
+    # exactly once, on the admitted mount, whether or not the new view lies on the path's ancestor chain.
+    require([row["id"] for row in later if row["devid"] == admitted["devid"]] == [admitted["id"]],
+            "scratch device is mounted elsewhere or the admitted mount disappeared")
 
 
 def direct_disk(devid):
