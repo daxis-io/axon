@@ -19,7 +19,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       REVIEWED_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
-      PINNED_SOURCE: 2f81932fb6bec14c3082deefa578a309d307d9d8
+      PINNED_SOURCE: 1aa28c7bb2139668229b0e1c72b99427ee93c341
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
     defaults:
@@ -72,7 +72,7 @@ jobs:
               .workflow_run.head_sha == $head and .workflow_run.id == $run and .digest == $digest
             ' <<< "$metadata" > /dev/null
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$reviewed/$role.zip"
-            printf '%s  %s\n' "$digest" "$reviewed/$role.zip" | sha256sum -c -
+            printf '%s  %s\n' "$digest" "$reviewed/$role.zip" | sha256sum -c - >&2
             jq -nc --arg role "$role" --arg commit "$REVIEWED_PARENT" --arg digest "$digest" \
               --argjson run "$run" --argjson artifact "$artifact" \
               '{role:$role,commit:$commit,archiveSha256:$digest,run:$run,artifact:$artifact,archiveVerified:true}'
