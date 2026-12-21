@@ -67,9 +67,10 @@ are refused in the focused tests. The real Linux case confirms the receipt and
 STOP survive restart, resume is blocked, and the slot, marker and generation
 stay held.
 
-Two additional Linux cases install STOP while the start response is
-held and while an authenticated readiness observation is held before its
-durable commit. The scope records the exact owned start, then grants at most
+Two additional Linux cases install STOP while the launcher's first inspection
+is held after its serialized Docker start and before either helper runs, and
+while an authenticated readiness observation is held before its durable
+commit. The scope records the exact owned start, then grants at most
 one containment attempt for that start and STOP. It keeps a separate
 containment receipt, with no admitted readiness or process-drain receipt on
 either refusal. An unverified result stays held. Both cases use a never-started
@@ -123,7 +124,7 @@ export CLOUDFLARE_CF_FETCH_ENABLED=false
 export AXON_COUNT_QUALIFICATION_HEAD="$(git rev-parse HEAD)"
 node dist-exec/qualification/count-owner-image/qualify.mjs \
   "$scratch/image" "$scratch/evidence/image.json" "$exporter" "$scratch" "$scratch/evidence"
-for boundary in start pin-ready; do
+for boundary in first-inspect pin-ready; do
   AXON_COUNT_STOP_DURING="$boundary" node dist-exec/qualification/count-owner-image/qualify.mjs \
     "$scratch/image" "$scratch/evidence/image.json" "$exporter" "$scratch" "$scratch/evidence/stop-during-$boundary"
 done

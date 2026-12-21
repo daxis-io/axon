@@ -52,7 +52,7 @@ const source = {
 };
 assert.equal(source.head, process.env.AXON_COUNT_QUALIFICATION_HEAD, "pin the exact invocation checkout");
 const race = process.env.AXON_COUNT_STOP_DURING ?? null;
-assert.ok([null, "start", "pin-ready"].includes(race), "unknown launch hold");
+assert.ok([null, "first-inspect", "pin-ready"].includes(race), "unknown launch hold");
 assert.equal(source.imageCommit, IMAGE_COMMIT);
 assert.equal(source.imageTree, IMAGE_TREE);
 await git("-C", imageSource, "diff", "--exit-code", "HEAD");
@@ -190,13 +190,15 @@ const onControl = async request => {
       await privileged("timeout", "5", "bash", "-c", 'until test -S "$1"; do sleep 0.05; done', "_", join(ctl, "control.sock"));
       ownedStart = await guest.startPin(containerId, startLabel, entrypoint);
       await record("linux-start.json", ownedStart);
-      await hold("start");
       return Response.json(ownedStart);
     }
     case "inspect": {
       const state = await guest.inspect(containerId);
       assert.equal(state.Image, receipt.image_id);
       assert.equal(state.State.Running, true);
+      // The real bootstrap holds the DO input gate through start. This inspection is the first
+      // in-flight launcher operation after that gate opens and precedes either helper delivery.
+      await hold("first-inspect");
       return Response.json({ image: imagePin, labels: state.Config.Labels });
     }
     case "exec": {
@@ -336,7 +338,7 @@ async function stopDuringLaunch(prepared) {
     beforeStop = await send();
     assert.equal(beforeStop.readyLaunch, null);
     assert.equal(beforeStop.containment, null);
-    assert.equal(beforeStop.startedLaunch === null, race === "start");
+    assert.deepEqual(beforeStop.startedLaunch.pin, ownedStart);
     assert.deepEqual(await send({ launch, raw }), { refused: true, claim: [] });
     const request_id = sha256("stop-during-launch:" + randomUUID());
     raceStop = { installed: true, epoch: 1, request_id, seq: 1 };
@@ -346,7 +348,7 @@ async function stopDuringLaunch(prepared) {
     assert.deepEqual(held.lifecycle.stop, raceStop);
     assert.equal(held.readyLaunch, null);
     assert.equal(held.processDrain, null);
-    assert.equal(held.containment?.state, race === "start" ? undefined : "contained");
+    assert.equal(held.containment?.state, "contained");
   } finally {
     release.resolve();
   }
@@ -381,12 +383,12 @@ async function stopDuringLaunch(prepared) {
   assert.deepEqual(operations, beforeReplay);
   assert.deepEqual(operations, [
     "register:axon-count-dispatch.invalid", "register:axon-count-store-coordinator.invalid", "start",
-    ...(race === "start" ? [] : [
+    ...(race === "first-inspect" ? ["inspect"] : [
       "inspect", "exec:profile", "inspect", "stdin/profile", "inspect",
       "exec:readiness", "inspect", "stdin/readiness", "inspect", "pin-ready",
     ]), "contain-start",
   ]);
-  assert.equal(helpers.length, race === "start" ? 0 : 2);
+  assert.equal(helpers.length, race === "first-inspect" ? 0 : 2);
   assert.equal(outboundDenials, 0);
   assert.ok(ownerSnapshots.every(owner => Object.values(owner.traffic).every(count => count === 0)));
   assert.equal(await privileged("sha256sum", stopFile), stopBefore);

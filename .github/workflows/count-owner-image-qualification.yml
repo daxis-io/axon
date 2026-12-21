@@ -105,7 +105,7 @@ jobs:
       - name: Qualify STOP during in-flight Linux launch and readiness pin
         run: |
           set -euo pipefail
-          for boundary in start pin-ready; do
+          for boundary in first-inspect pin-ready; do
             receipts="$RUNNER_TEMP/count-owner-image-evidence/stop-during-$boundary"
             mkdir -p "$receipts"
             AXON_COUNT_STOP_DURING="$boundary" node dist-exec/qualification/count-owner-image/qualify.mjs \
