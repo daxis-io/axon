@@ -28,6 +28,7 @@ jobs:
       sha: ${{ steps.validate.outputs.sha }}
       guarded_revenue: ${{ steps.validate.outputs.guarded_revenue }}
       private_workers: ${{ steps.validate.outputs.private_workers }}
+      private_export: ${{ steps.validate.outputs.private_export }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -59,6 +60,16 @@ jobs:
             dist-exec/crates/{front-door/worker,scan-leaf-worker}/wrangler.private.toml
             dist-exec/crates/front-door/worker/tools/private-bridge/{bridge.js,wrangler.toml}
           )
+          # #289 added the two private export entrypoints on main. Older pinned sources
+          # still have the exact legacy export set.
+          private_export=false
+          if git merge-base --is-ancestor c824bca87f8ed9b686fd0386a994c253b773836b "$SOURCE_SHA"; then
+            private_export=true
+            private_files+=(dist-exec/crates/front-door/worker/src/private-export.js)
+          else
+            test "$?" -eq 1
+          fi
+          printf 'private_export=%s\n' "$private_export" >> "$GITHUB_OUTPUT"
           missing=()
           for path in "${private_files[@]}"; do
             if ! git cat-file -e "$SOURCE_SHA:$path" 2>/dev/null; then
@@ -67,7 +78,7 @@ jobs:
           done
           if [[ "${#missing[@]}" == 0 ]]; then
             echo 'private_workers=true' >> "$GITHUB_OUTPUT"
-          elif [[ "${#missing[@]}" != "${#private_files[@]}" ]]; then
+          elif [[ "$private_export" == true || "${#missing[@]}" != "${#private_files[@]}" ]]; then
             printf '::error::Incomplete private Worker graph, missing %s\n' "${missing[@]}"
             exit 1
           fi
@@ -356,6 +367,7 @@ jobs:
         working-directory: dist-exec/crates/front-door/worker
         env:
           PRIVATE_WORKERS: ${{ needs.source.outputs.private_workers }}
+          PRIVATE_EXPORT: ${{ needs.source.outputs.private_export }}
         run: |
           out="$RUNNER_TEMP/payload/front-door"
           mkdir -p "$out/src"
@@ -390,6 +402,11 @@ jobs:
               assert.ok(Object.hasOwn(metafile.inputs, input), `${entry} is missing ${input}`);
             }
             expectedExports.push('LeafOutbound', 'NativeOutbound');
+            assert.equal(Object.hasOwn(metafile.inputs, 'src/private-export.js'),
+              process.env.PRIVATE_EXPORT === 'true', `${entry} private export input`);
+            if (process.env.PRIVATE_EXPORT === 'true') {
+              expectedExports.push('ExportLeafOutbound', 'ExportR2Outbound');
+            }
           }
           assert.deepEqual(output.exports.sort(), expectedExports.sort(), `${entry} exports`);
           JS
@@ -413,6 +430,7 @@ jobs:
         if: needs.source.outputs.private_workers == 'true'
         env:
           WRANGLER_SEND_METRICS: 'false'
+          PRIVATE_EXPORT: ${{ needs.source.outputs.private_export }}
         run: |
           out="$RUNNER_TEMP/payload"
           door=dist-exec/crates/front-door/worker
@@ -421,6 +439,9 @@ jobs:
           sha256sum "$door"/src/{index.private,private,private-core}.js \
             "$door/wrangler.private.toml" "$scan/wrangler.private.toml" \
             "$door/$bridge/bridge.js" "$door/$bridge/wrangler.toml" >> "$out/INPUTS.sha256"
+          if [[ "$PRIVATE_EXPORT" == true ]]; then
+            sha256sum "$door/src/private-export.js" >> "$out/INPUTS.sha256"
+          fi
           cp "$door/wrangler.private.toml" "$out/front-door/"
           cp "$scan/wrangler.private.toml" "$out/scan-leaf/"
           mkdir -p "$out/front-door/$bridge"
