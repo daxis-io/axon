@@ -414,26 +414,45 @@ describe('local Delta registry persistence', () => {
     expect(createObjectUrl).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['unusable JSON', 'invalid JSON'],
+    ['wrong root type', '{"type":"array","fields":[]}'],
+    ['invalid field', '{"type":"struct","fields":[{"name":"id","nullable":true}]}'],
+    ['null schema', null],
+  ])('rejects a present Kernel schema with %s', async (_case, kernelSchema) => {
+    mockKernelCatalogSchema(kernelSchema);
+    await expect(
+      openLocalDeltaTableFromFileList(deltaTableFiles(), { registryId: 'session-only' }),
+    ).rejects.toMatchObject({
+      code: 'invalid_delta_log',
+      message: 'Resolved Delta snapshot reported an invalid Kernel schema.',
+    });
+  });
+
+  it.each([
+    ['unavailable', undefined, [{ name: 'value', type: 'long', nullable: true }]],
+    ['empty', '{"type":"struct","fields":[]}', []],
+  ])('materializes the catalog when Kernel schema is %s', async (_case, schema, columns) => {
+    mockKernelCatalogSchema(schema);
+    const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(), {
+      registryId: 'session-only',
+    });
+    expect(runtime.catalogMetadata.columns).toMatchObject(columns);
+  });
+
   it('uses Kernel catalog columns and retains commit history through the pinned snapshot', async () => {
-    vi.mocked(resolve_delta_snapshot_from_manifest).mockImplementationOnce(
-      async (_manifestJson, tableUri, version) =>
-        JSON.stringify({
-          table_uri: tableUri,
-          snapshot_version: version,
-          snapshot_reader: 'delta_kernel',
-          kernel_schema: JSON.stringify({
-            type: 'struct',
-            fields: [
-              { name: 'id', type: 'long', nullable: false },
-              {
-                name: 'labels',
-                type: { type: 'array', elementType: 'string', containsNull: true },
-                nullable: true,
-              },
-            ],
-          }),
-          active_files: [],
-        }),
+    mockKernelCatalogSchema(
+      JSON.stringify({
+        type: 'struct',
+        fields: [
+          { name: 'id', type: 'long', nullable: false },
+          {
+            name: 'labels',
+            type: { type: 'array', elementType: 'string', containsNull: true },
+            nullable: true,
+          },
+        ],
+      }),
     );
     const runtime = await openLocalDeltaTableFromFileList(deltaHistoryTableFiles(), {
       registryId: 'session-only',
@@ -641,6 +660,19 @@ function mockResolvedCapabilities(capabilities: Record<string, string>): void {
             stats: JSON.stringify({ numRecords: 1 }),
           },
         ],
+      }),
+  );
+}
+
+function mockKernelCatalogSchema(kernelSchema: unknown): void {
+  vi.mocked(resolve_delta_snapshot_from_manifest).mockImplementationOnce(
+    async (_manifestJson, tableUri, version) =>
+      JSON.stringify({
+        table_uri: tableUri,
+        snapshot_version: version ?? 0,
+        snapshot_reader: 'delta_kernel',
+        kernel_schema: kernelSchema,
+        active_files: [],
       }),
   );
 }

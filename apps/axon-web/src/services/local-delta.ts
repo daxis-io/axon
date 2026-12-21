@@ -983,9 +983,20 @@ function catalogMetadataFromRuntimeFacts(
     throw new LocalDeltaError('invalid_delta_log', 'Resolved Delta row count was invalid.');
   }
 
+  const fromKernel = kernelSchema !== undefined;
+  const columns = catalogColumnsFromSchema(
+    fromKernel ? kernelSchema : facts.schemaString,
+    fromKernel,
+  );
+  if (fromKernel && columns === undefined) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Resolved Delta snapshot reported an invalid Kernel schema.',
+    );
+  }
+
   return create(TableMetadataSchema, {
-    columns:
-      catalogColumnsFromSchema(kernelSchema) ?? catalogColumnsFromSchema(facts.schemaString) ?? [],
+    columns: columns ?? [],
     partitionColumns: [...facts.partitionColumns],
     rowCount: BigInt(rows),
     sizeBytes,
@@ -997,11 +1008,25 @@ function catalogMetadataFromRuntimeFacts(
   });
 }
 
-function catalogColumnsFromSchema(schemaString: string | undefined) {
+function catalogColumnsFromSchema(schemaString: string | undefined, fromKernel: boolean) {
   if (typeof schemaString !== 'string') return undefined;
   try {
     const schema = JSON.parse(schemaString) as unknown;
     if (!isRecord(schema) || !Array.isArray(schema.fields)) return undefined;
+    if (
+      fromKernel &&
+      (schema.type !== 'struct' ||
+        !schema.fields.every(
+          (field: unknown) =>
+            isRecord(field) &&
+            typeof field.name === 'string' &&
+            typeof field.nullable === 'boolean' &&
+            (typeof field.type === 'string' ||
+              (isRecord(field.type) && typeof field.type.type === 'string')),
+        ))
+    ) {
+      return undefined;
+    }
     return schema.fields.filter(isRecord).map((field) =>
       create(ColumnNodeSchema, {
         name: stringField(field, 'name') ?? 'column',

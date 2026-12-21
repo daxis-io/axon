@@ -176,10 +176,11 @@ describe('local Delta folders with checkpoint-only capability evidence', () => {
 
 describe('local Delta folders with JSON-commit capability evidence', () => {
   it('uses the selected Kernel schema for latest and pinned local catalogs', async () => {
-    const metadata = tableMetadata({}, ['region']);
+    const metadata = tableMetadata({}, ['region', 'area']);
+    const area = { name: 'area', type: 'string', nullable: true, metadata: {} };
     const region = { name: 'region', type: 'string', nullable: false, metadata: {} };
     const value = { name: 'value', type: 'integer', nullable: true, metadata: {} };
-    metadata.metaData.schemaString = JSON.stringify({ type: 'struct', fields: [region] });
+    metadata.metaData.schemaString = JSON.stringify({ type: 'struct', fields: [area, region] });
     const files = [
       tableFile(
         '_delta_log/00000000000000000000.json',
@@ -190,7 +191,7 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
           {
             add: {
               path: 'part-00000.parquet',
-              partitionValues: { region: 'east' },
+              partitionValues: { area: '1', region: 'east' },
               size: 7,
               modificationTime: 1_690_885_056_000,
               dataChange: true,
@@ -203,7 +204,7 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
         jsonLines(commitInfo('ADD COLUMNS'), {
           metaData: {
             ...metadata.metaData,
-            schemaString: JSON.stringify({ type: 'struct', fields: [region, value] }),
+            schemaString: JSON.stringify({ type: 'struct', fields: [area, region, value] }),
           },
         }),
       ),
@@ -220,12 +221,14 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
       expect(latest.catalogMetadata).toMatchObject({
         latestSnapshotVersion: 1n,
         columns: [
+          { name: 'area', type: 'string', nullable: true },
           { name: 'region', type: 'string', nullable: false },
           { name: 'value', type: 'integer', nullable: true },
         ],
-        partitionColumns: ['region'],
+        partitionColumns: ['region', 'area'],
       });
       expect(latest.descriptor.partitionColumnTypes).toEqual({
+        area: PartitionColumnType.STRING,
         region: PartitionColumnType.STRING,
       });
       expect(latest.commits.map(({ v, current }) => [v, current])).toEqual([
@@ -234,8 +237,11 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
       ]);
       expect(pinned.catalogMetadata).toMatchObject({
         latestSnapshotVersion: 0n,
-        columns: [{ name: 'region', type: 'string', nullable: false }],
-        partitionColumns: ['region'],
+        columns: [
+          { name: 'area', type: 'string', nullable: true },
+          { name: 'region', type: 'string', nullable: false },
+        ],
+        partitionColumns: ['region', 'area'],
       });
       expect(pinned.commits.map(({ v, current }) => [v, current])).toEqual([[0, true]]);
     } finally {
