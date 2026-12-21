@@ -27,6 +27,10 @@ TAIL = 60
 LIFETIME = 900
 DRAIN = 180
 CLOSEOUT = 540
+ROLLBACK_WINDOW = 210
+EMERGENCY_ROLLBACK_RESERVE = 135
+REVOCATION_RESERVE = 75
+ADMISSION_FLAGS = ("ALLOW_HOSTED", "PRIVATE_M3", "PRIVATE_EXPORT_BOUND")
 MAX_JSON = 4 << 20
 MODE = "pinned-w2-export"
 PROFILE = "/v1/private-export/"
@@ -38,6 +42,15 @@ TOKEN = r"[!-~]{1,512}"
 SCOPES = ("fixture_reader", "result_reader", "control_operator", "w1_reader",
           "door_fixture", "door_exchange", "door_control")
 RETIRE_REASON = "private export launch retired"
+GUEST_BOOTSTRAP = """import hashlib, sys
+path, digest, mode = sys.argv[1:]
+with open(path, "rb") as stream:
+    source = stream.read(1 << 20)
+if hashlib.sha256(source).hexdigest() != digest:
+    sys.exit(2)
+sys.argv = [path, mode]
+exec(compile(source, path, "exec"), {"__name__": "__main__", "__file__": path})
+"""
 
 
 class Refused(Exception):
@@ -206,7 +219,7 @@ def credential_env(pair):
 def read_credentials(path, cfg):
     deadline = cfg["deadline_ms"]
     creds = get_json(private_file(path))
-    for key in ("management", "registry", "coordinator", "leaf"):
+    for key in ("management", "registry", "coordinator"):
         require(matches(creds[key], TOKEN), "invalid runtime secret")
     require(set(creds["scopes"]) == set(SCOPES), "wrong scoped R2 credentials")
     require(len({p["id"] for p in creds["scopes"].values()}) == len(SCOPES), "reused R2 credentials")
@@ -270,7 +283,7 @@ def stop_process(proc):
 
 
 def http_json(host, path, headers, *, port=None, method="GET", data=None,
-              timeout=8, header=None, keep_status=False) -> Any:
+              timeout: float = 8, header=None, keep_status=False) -> Any:
     require(timeout > 0, "HTTP deadline exhausted")
     conn = (http.client.HTTPConnection(host, port, timeout=timeout) if port
             else http.client.HTTPSConnection(host, timeout=timeout))
@@ -377,10 +390,12 @@ def verify_score(card, submission, cfg, record):
 class Operator:
     def __init__(self, cfg, creds, evidence, end, interlock):
         self.cfg = cfg
-        self.creds = creds
+        self.creds: dict[str, Any] = creds
         self.dir = evidence
         self.end = end
         self.closeout_end = end + CLOSEOUT
+        self.phase_end = end - TAIL
+        self.launcher_sha256 = sha(Path(__file__)) if cfg.get("guest") else None
         self.interlock = interlock
         self.deadline = cfg["deadline_ms"]
         self.account_path = f"/accounts/{cfg['account']}"
@@ -419,7 +434,7 @@ class Operator:
             return None
 
     def operation_timeout(self, seconds):
-        left = min(seconds, remaining(self.deadline + CLOSEOUT * 1000, self.closeout_end))
+        left = min(seconds, self.phase_end - time.monotonic())
         require(left > 0, "operator closeout deadline exhausted")
         return left
 
@@ -458,15 +473,17 @@ class Operator:
         return {"observed_at_ms": now_ms(), "account": pin["account"], "instance": pin["instance"],
                 "region": pin["region"], "state": "stopped"}
 
+    def serves(self, worker, version):
+        deployment = self.wr("deployments", "list", "--name", worker, "--json")[-1]
+        return deployment["versions"] == [{"version_id": version, "percentage": 100}]
+
     def version(self, role):
         cfg = self.cfg
         worker = cfg["leaf" if role == "leaf" else "door"]
         pin = cfg["versions"][role]
         path = f"/workers/scripts/{worker}"
         if role != "active":
-            deployment = self.wr("deployments", "list", "--name", worker, "--json")[-1]
-            require(deployment["versions"] == [{"version_id": pin["id"], "percentage": 100}],
-                    "serving Worker version drift")
+            require(self.serves(worker, pin["id"]), "serving Worker version drift")
         doc = self.cf(f"{path}/versions/{pin['id']}")
         bindings = sorted(doc["resources"]["bindings"], key=lambda b: b["name"])
         require(doc["id"] == pin["id"] and len({b["name"] for b in bindings}) == len(bindings)
@@ -487,8 +504,9 @@ class Operator:
         if role == "closed":
             require(by_name["COORDINATOR"]["namespace_id"] == cfg["namespace"],
                     "closed version must use the same coordinator namespace")
-            require(not {"ALLOW_HOSTED", "PRIVATE_M3", "PRIVATE_EXPORT_BOUND"}.intersection(by_name),
-                    "rollback version permits admission")
+            require(all(flag not in by_name or
+                        (by_name[flag]["type"] == "plain_text" and by_name[flag].get("text") == "0")
+                        for flag in ADMISSION_FLAGS), "rollback version permits admission")
         if role == "active":
             expected = {
                 "ALLOW_HOSTED": "1", "PRIVATE_M3": "1", "PRIVATE_EXPORT_BOUND": "1",
@@ -527,8 +545,7 @@ class Operator:
     def serving_active(self):
         worker = self.cfg["door"]
         version = self.version("active")
-        require(self.wr("deployments", "list", "--name", worker, "--json")[-1]["versions"] ==
-                [{"version_id": version, "percentage": 100}], "bound version did not activate")
+        require(self.serves(worker, version), "bound version did not activate")
         return version
 
     def apps(self, verify_images=False):
@@ -622,8 +639,11 @@ class Operator:
 
     def guest_command(self, mode):
         guest = self.cfg["guest"]
-        return [*self.ssh(), guest["host"],
-                shlex.join([guest["python"], "-I", "-B", guest["launcher"], mode])]
+        digest = self.launcher_sha256
+        if digest is None:
+            raise Refused("guest launcher pin missing")
+        return [*self.ssh(), guest["host"], shlex.join(
+            [guest["python"], "-I", "-B", "-c", GUEST_BOOTSTRAP, guest["launcher"], digest, mode])]
 
     def start_guest_forward(self):
         if self.cfg.get("guest"):
@@ -686,7 +706,9 @@ class Operator:
         env = {**self.base_env, **credential_env(scopes["fixture_reader"]),
                "BENCH_OUTPUT_ACCESS_KEY_ID": scopes["result_reader"]["id"],
                "BENCH_OUTPUT_SECRET_ACCESS_KEY": scopes["result_reader"]["key"],
-               "COORDINATOR_SECRET": self.creds["coordinator"], "LEAF_SHARED_SECRET": self.creds["leaf"],
+               "COORDINATOR_SECRET": self.creds["coordinator"],
+               # #301 requires a nonempty value at startup even with no metrics sources.
+               "LEAF_SHARED_SECRET": "unused-pinned-w2",
                "CLOUDFLARE_ACCOUNT_ID": cfg["account"], "TMPDIR": str(self.dir)}
         self.bench_command("benchmark", args, env, remaining(self.deadline - TAIL * 1000, self.end - TAIL))
 
@@ -723,12 +745,32 @@ class Operator:
         return True
 
     def rollback(self):
+        worker = self.cfg["door"]
+        closed = self.cfg["versions"]["closed"]["id"]
+        closeout_phase_end = self.phase_end
+        self.phase_end = min(closeout_phase_end, time.monotonic() + ROLLBACK_WINDOW)
         try:
-            self.deploy("closed")
-        except Exception:
-            # A deployment reply can be lost after it commits.
-            pass
-        return self.version("closed")
+            # Send the first rollback even if an ambiguous activation has not surfaced yet.
+            needs_deploy = True
+            for _ in range(3):
+                self.operation_timeout(1)
+                if needs_deploy:
+                    try:
+                        self.deploy("closed")
+                    except Exception:
+                        # A deploy failure can mean its response was lost after it committed.
+                        pass
+                needs_deploy = False
+                try:
+                    if self.serves(worker, closed):
+                        return self.version("closed")
+                    needs_deploy = True
+                except Exception:
+                    # Read again before deciding whether to issue another deployment.
+                    pass
+            raise Refused("pinned closed Worker version unconfirmed after rollback")
+        finally:
+            self.phase_end = closeout_phase_end
 
     def stop_profile(self):
         last = None
@@ -861,9 +903,11 @@ class Operator:
             self.bridge_start()
             self.start_guest_forward()
             deadline_window(cfg, True)
+            phase = "aws-exclusion"
+            self.retain("aws-exclusion", self.aws_exclusion())
+            deadline_window(cfg, True)
             phase = "seed"
             etag = self.seed_stop()
-            self.retain("aws-exclusion", self.aws_exclusion())
             deadline_window(cfg, True)
             require(remaining(self.deadline, self.end) >= WORK + TAIL + cfg["handoff_seconds"],
                     "monotonic handoff budget exhausted")
@@ -895,27 +939,40 @@ class Operator:
         except Exception:
             self.attempt("interrupted-phase", lambda: phase)
         finally:
-            profile = closed = retired = record = drain = revoked = ledger = None
-            if self.may_activate:
-                try:
-                    profile = self.attempt("profile-receipt", self.stop_profile)
-                finally:
-                    closed = self.attempt("closed-serving", self.rollback)
-            listeners = self.attempt("listeners-drained", self.local_drain)
-            if self.may_activate:
-                drain = self.attempt("placements-drained", self.drain, initial)
-                closed = self.attempt("closed-after-drain", self.version, "closed") if closed else None
-                if self.may_resume:
-                    if closed and drain and not stop_confirmed(profile, cfg):
-                        self.attempt("independent-stop", self.fallback_fence)
-                    retired = self.attempt("exact-stop", self.retired_stop)
-                if self.may_submit:
-                    record = self.attempt("exact-fence", self.fence)
-                    ledger = self.attempt("settled-ledger", self.ledger) if client_ok else None
-                w1 = self.attempt("w1-after", self.w1, "after")
-                if closed and drain and listeners and w1:
-                    revoked = self.attempt("revocation", self.revoke)
-
+            profile = closed = retired = record = drain = revoked = ledger = w1 = None
+            ordered_drain = False
+            self.phase_end = self.closeout_end - REVOCATION_RESERVE
+            try:
+                if self.may_activate:
+                    try:
+                        profile = self.attempt("profile-receipt", self.stop_profile)
+                    finally:
+                        closed = self.attempt("closed-serving", self.rollback)
+                listeners = self.attempt("listeners-drained", self.local_drain)
+                if self.may_activate:
+                    cleanup_end = self.phase_end
+                    self.phase_end -= EMERGENCY_ROLLBACK_RESERVE
+                    try:
+                        drain = self.attempt("placements-drained", self.drain, initial)
+                    finally:
+                        self.phase_end = cleanup_end
+                    closed_after_drain = self.attempt("closed-after-drain", self.version, "closed")
+                    ordered_drain = bool(closed and closed_after_drain and drain)
+                    closed = closed_after_drain
+                    if not closed:
+                        closed = self.attempt("emergency-rollback", self.rollback)
+                    if self.may_resume:
+                        if closed and drain and not stop_confirmed(profile, cfg):
+                            self.attempt("independent-stop", self.fallback_fence)
+                        retired = self.attempt("exact-stop", self.retired_stop)
+                    if self.may_submit:
+                        record = self.attempt("exact-fence", self.fence)
+                        ledger = self.attempt("settled-ledger", self.ledger) if client_ok else None
+                    w1 = self.attempt("w1-after", self.w1, "after")
+            finally:
+                # Verified or not, end the attempt-owned leases after the bounded recovery work.
+                self.phase_end = self.closeout_end
+                revoked = self.attempt("revocation", self.revoke)
                 if drain and profile:
                     self.attempt("provider-usage", self.meter, profile, drain)
         parity = False
@@ -926,14 +983,17 @@ class Operator:
                 parity = True
             except Exception:
                 pass
-        settled = bool(self.fresh_profile_verified and closed and drain and drain["zero_native"] and listeners
+        unconfirmed_revocations = [role for role in SCOPES if not revoked or revoked.get(role) is not True]
+        settled = bool(self.fresh_profile_verified and closed and ordered_drain and drain
+                       and drain["zero_native"] and listeners and w1
                        and (not self.may_resume or retired) and (not self.may_submit or record)
-                       and revoked and all(revoked.get(role) is True for role in SCOPES))
+                       and not unconfirmed_revocations)
         success = bool(settled and parity and ledger)
         self.retain("closeout", {
             "result": "verified_with_billing_pending" if success else "unresolved_or_failed",
             "execution_id": cfg["id"], "may_submit": self.may_submit, "seeded": self.seeded,
             "closure_verified": settled, "verified_parity": parity,
+            "unconfirmed_revocations": unconfirmed_revocations,
             "billing_reconciliation": {"owner": cfg["budget"]["billing_owner"], "reserve_held": True},
         })
         if success or (settled and not self.may_submit):

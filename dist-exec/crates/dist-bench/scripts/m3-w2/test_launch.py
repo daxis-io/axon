@@ -1,14 +1,18 @@
 import contextlib
 import fcntl
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import shlex
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import launch  # pyright: ignore[reportImplicitRelativeImport]
 
@@ -127,6 +131,10 @@ class FakeOperator(launch.Operator):
         return self.stage("leases", {})
 
     def version(self, role):
+        if role == "closed" and "rollback" in self.calls:
+            if self.failure == "rollback":
+                raise launch.Refused("still serving active")
+            return self.stage("verify-closed-after-drain", role)
         return self.stage("verify-" + role, role)
 
     def apps(self, verify_images=False):
@@ -218,7 +226,7 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(result["closure_verified"])
         self.assertEqual(result["result"], "verified_with_billing_pending")
         self.assertTrue(result["billing_reconciliation"]["reserve_held"])
-        for before, after in (("aws-preflight", "deploy-active"), ("claim-fresh", "resume"),
+        for before, after in (("aws-preflight", "seed"), ("seed", "deploy-active"), ("claim-fresh", "resume"),
                               ("resume", "benchmark"), ("profile-stop", "rollback"),
                               ("rollback", "drain"), ("drain", "fence"), ("fence", "revoke"),
                               ("drain", "meter")):
@@ -241,6 +249,9 @@ class Lifecycle(unittest.TestCase):
                 self.assertNotIn("deploy-active", calls)
                 self.assertNotIn("benchmark", calls)
                 self.assertIn("listeners", calls)
+                self.assertIn("revoke", calls)
+                if scenario == "aws-preflight":
+                    self.assertNotIn("seed", calls)
                 self.assertFalse(held)
 
     def test_mutation_errors_still_restore(self):
@@ -254,17 +265,119 @@ class Lifecycle(unittest.TestCase):
                     self.assertEqual(rc, 2)
                     self.assertNotIn("benchmark", calls)
 
+    def test_drain_failure_preserves_emergency_and_revocation_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            op = FakeOperator(configuration(path), path)
+
+            phase_ends = []
+
+            def fail_drain(_):
+                phase_ends.append(op.phase_end)
+                raise launch.Refused("offline drain timed out")
+
+            def revoke():
+                phase_ends.append(op.phase_end)
+                return dict.fromkeys(launch.SCOPES, True)
+
+            with patch.object(op, "drain", side_effect=fail_drain), patch.object(
+                op, "revoke", side_effect=revoke,
+            ) as revocation:
+                self.assertEqual(op.run(), 2)
+            revocation.assert_called_once()
+            self.assertEqual(phase_ends, [
+                op.closeout_end - launch.REVOCATION_RESERVE - launch.EMERGENCY_ROLLBACK_RESERVE,
+                op.closeout_end,
+            ])
+            self.assertTrue(op.interlock.exists())
+
     def test_unverified_closure_never_succeeds_or_unlocks_campaign(self):
-        for scenario in ("rollback", "listeners", "unknown-fence", "native", "drain",
-                         "w1-after", "revocation"):
+        for scenario in ("rollback", "verify-closed-after-drain", "listeners", "unknown-fence",
+                         "native", "drain", "w1-after", "revocation"):
             with self.subTest(scenario=scenario):
                 rc, calls, result, held = self.run_fake(scenario)
                 self.assertEqual(rc, 2)
                 self.assertEqual(calls.count("benchmark"), 1)
                 self.assertFalse(result["closure_verified"])
                 self.assertTrue(held)
-                if scenario in ("drain", "rollback", "listeners", "w1-after"):
-                    self.assertNotIn("revoke", calls)
+                self.assertLess(calls.index("drain"), calls.index("revoke"))
+                self.assertLess(calls.index("w1-after"), calls.index("revoke"))
+                if scenario in ("rollback", "verify-closed-after-drain"):
+                    self.assertEqual(calls.count("rollback"), 2)
+                if scenario == "revocation":
+                    self.assertEqual(result["unconfirmed_revocations"], list(launch.SCOPES))
+
+
+class Closeout(unittest.TestCase):
+    def operator(self, path, admission_bindings=()):
+        cfg = configuration(path)
+        cfg.update(door="private-door", namespace="b" * 32)
+        version = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        bindings = [{"name": "COORDINATOR", "namespace_id": cfg["namespace"]}, *admission_bindings]
+        bindings.sort(key=lambda row: row["name"])
+        digest = hashlib.sha256(launch.encode(bindings)).hexdigest()
+        cfg["versions"] = {"closed": {"id": version, "bindings_sha256": digest, "script_etag": "a" * 64}}
+        op = launch.Operator(cfg, {"management": "offline"}, path, time.monotonic() + 800, path / "lock")
+        provider = [
+            {"id": version, "resources": {"bindings": bindings, "script": {"etag": "a" * 64}}},
+            {"enabled": False, "previews_enabled": False}, [], [],
+        ]
+        return op, version, provider
+
+    def deployments(self, version):
+        return [{"versions": [{"version_id": version, "percentage": 100}]}]
+
+    def test_rollback_rereads_before_retrying_a_failed_write(self):
+        op, closed, provider = self.operator(Path("/"))
+        active = self.deployments("active")
+        restored = self.deployments(closed)
+        trace = Mock()
+        trace.deploy.side_effect = [OSError("first write failed"), None]
+        trace.wr.side_effect = [active, restored, restored]
+        with patch.object(op, "deploy", trace.deploy), patch.object(op, "wr", trace.wr), \
+                patch.object(op, "cf", side_effect=provider):
+            self.assertEqual(op.rollback(), closed)
+        read = call.wr("deployments", "list", "--name", "private-door", "--json")
+        self.assertEqual(trace.mock_calls, [call.deploy("closed"), read, call.deploy("closed"), read, read])
+
+    def test_rollback_confirms_ambiguous_committed_write_without_retry(self):
+        flags = [{"name": "PRIVATE_M3", "type": "plain_text", "text": "0"}]
+        op, closed, provider = self.operator(Path("/"), flags)
+        restored = self.deployments(closed)
+        with patch.object(op, "deploy", side_effect=OSError("response lost")) as deploy, \
+                patch.object(op, "wr", side_effect=[OSError("read lost"), restored, restored]), \
+                patch.object(op, "cf", side_effect=provider):
+            self.assertEqual(op.rollback(), closed)
+        deploy.assert_called_once_with("closed")
+
+    def test_rollback_exhaustion_or_enabled_flags_never_verify_closed(self):
+        flags = [{"name": "ALLOW_HOSTED", "type": "plain_text", "text": "1"}]
+        for active in (True, False):
+            with self.subTest(active=active):
+                op, closed, provider = self.operator(Path("/"), flags)
+                with patch.object(op, "deploy", side_effect=OSError("write failed")) as deploy, \
+                        patch.object(op, "wr", return_value=self.deployments("active" if active else closed)), \
+                        patch.object(op, "cf", side_effect=provider * 3):
+                    with self.assertRaises(launch.Refused):
+                        op.rollback()
+                self.assertEqual(deploy.call_count, 3 if active else 1)
+
+    def test_exhausted_rollback_deadline_prevents_another_write(self):
+        op, _, _ = self.operator(Path("/"))
+        op.phase_end = time.monotonic() - 1
+        with patch.object(op, "deploy") as deploy, self.assertRaises(launch.Refused):
+            op.rollback()
+        deploy.assert_not_called()
+
+    def test_revocation_attempts_all_roles_after_failures(self):
+        op, _, _ = self.operator(Path("/"))
+        op.creds["scopes"] = {role: {"id": f"{i:032x}"} for i, role in enumerate(launch.SCOPES)}
+        ids = [op.creds["scopes"][role]["id"] for role in launch.SCOPES]
+        replies = [OSError("lost response"), {"id": "wrong identity"}, *({"id": i} for i in ids[2:])]
+        with patch.object(op, "cf", side_effect=replies) as cf:
+            result = op.revoke()
+        self.assertEqual(cf.call_args_list, [call("/tokens/" + i, "DELETE") for i in ids])
+        self.assertEqual(list(result.values()), [False, False, *([True] * (len(ids) - 2))])
 
 
 class Protocol(unittest.TestCase):
@@ -466,6 +579,43 @@ class Protocol(unittest.TestCase):
         self.assertEqual(env["AWS_ACCESS_KEY_ID"], "read-id")
         self.assertEqual(env["CONTROL_AWS_ACCESS_KEY_ID"], "control-id")
         self.assertEqual(env["CONTROL_BUCKET"], cfg["control_bucket"])
+
+    def test_guest_bootstrap_validates_the_bytes_it_executes(self):
+        with tempfile.TemporaryDirectory() as root:
+            guest = Path(root) / "guest.py"
+            guest.write_text("import sys\nprint(sys.argv[1], sys.stdin.read())\n")
+            digest = launch.sha(guest)
+            args = [sys.executable, "-I", "-B", "-c", launch.GUEST_BOOTSTRAP, str(guest), digest, "--guest-exec"]
+            proof = subprocess.run(args, input="offline", capture_output=True, text=True, check=True)
+            self.assertEqual(proof.stdout, "--guest-exec offline\n")
+            guest.write_text("raise SystemExit(99)\n")
+            refused = subprocess.run(args, input="offline", capture_output=True, text=True, check=False)
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, "")
+
+    def test_guest_benchmark_payload_contains_only_required_credentials(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = configuration(Path(root))
+            cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
+                            "python": "/test/python", "launcher": "/test/launcher"}
+            creds = {"management": "management-token", "registry": "registry-secret",
+                     "coordinator": "coordinator-secret", "leaf": "leaf-secret",
+                     "scopes": {r: {"id": f"{r}-id", "key": f"{r}-key"} for r in launch.SCOPES}}
+            op = launch.Operator(cfg, creds, Path(root), time.monotonic() + 800, Path(root) / "lock")
+            with patch.object(launch, "run_command") as command:
+                op.benchmark()
+            argv, env, _ = command.call_args.args
+            self.assertEqual(shlex.split(argv[-1])[-2], launch.sha(Path(launch.__file__)))
+            self.assertNotIn("CLOUDFLARE_API_TOKEN", env)
+            payload = launch.decode(command.call_args.kwargs["payload"])
+            self.assertEqual(payload["digest"], cfg["files"]["benchmark"]["sha256"])
+            self.assertEqual(payload["env"]["AWS_SECRET_ACCESS_KEY"], "fixture_reader-key")
+            self.assertEqual(payload["env"]["BENCH_OUTPUT_SECRET_ACCESS_KEY"], "result_reader-key")
+            self.assertEqual(payload["env"]["COORDINATOR_SECRET"], "coordinator-secret")
+            self.assertEqual(payload["env"]["LEAF_SHARED_SECRET"], "unused-pinned-w2")
+            for secret in ("management-token", "registry-secret", "leaf-secret", "w1_reader-key",
+                           "control_operator-key", "door_control-key", "door_fixture-key", "door_exchange-key"):
+                self.assertNotIn(secret.encode(), command.call_args.kwargs["payload"])
 
     def test_benchmark_argv_pinned_schedule_and_private_paths(self):
         with tempfile.TemporaryDirectory() as root:

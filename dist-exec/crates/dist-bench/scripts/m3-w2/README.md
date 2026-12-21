@@ -27,7 +27,10 @@ Use Python 3.11+, a pinned Wrangler installation, and AWS CLI v2 with conditiona
 `PutObject` support. Run on Linux/amd64 or use the optional SSH route to a Linux
 guest. For SSH, mount the files and private evidence parent at identical paths,
 with the evidence parent writable and backed by storage that supports file and
-directory fsync. Put this script at the pinned guest launcher path. The guest
+directory fsync. Put this exact script at the guest launcher path. SSH starts
+a bootstrap that hashes the guest script and executes the verified bytes from
+memory. The worker binary digest is checked again inside the guest before
+execution. The guest
 uses `ss`, an IPv4 loopback-only reverse forward, and a process timeout. The
 launcher checks the port before it starts the forward and verifies the listener
 again at teardown. Keep the working directory clear of ambient Wrangler
@@ -61,13 +64,18 @@ The config uses the following fields.
 | `campaign_lock`, `evidence_dir` | Existing shared private lock file and a new directory under an existing 0700 private evidence parent |
 | `guest` | Optional SSH route with absolute `ssh`, `config`, `python`, `launcher` and an SSH config host alias `host` |
 
-The credential file has `management`, `registry`, `coordinator`, and `leaf`
-secrets and a `scopes` object. The scopes contain account-owned R2 API tokens
+The credential file has `management`, `registry`, and `coordinator` secrets
+and a `scopes` object. The scopes contain account-owned R2 API tokens
 with `id` (the S3 key ID), `key` (the S3 secret), `expires_on` (UTC ISO 8601)
 and `policies_sha256`. Use the approved exact bucket/scope and expiry for each
 role. Verify privately that the uploaded Door secret bindings hold the
 `door_*` pairs and coordinator/leaf secrets. Cloudflare readback cannot reveal
-the stored secret bytes.
+the stored secret bytes. The guest benchmark receives the fixture and result
+reader pairs and the coordinator secret. #301 requires a nonempty Leaf secret
+setting at startup, but pinned W2 disallows metrics and never uses that
+setting, so the runner supplies a literal placeholder. The independent fence
+command receives its separate result-reader and control-operator pairs. The
+provider management and registry secrets stay on the operator host.
 
 - `fixture_reader` reads the pinned fixture. `result_reader` reads exchange and
   control for benchmark verification. `w1_reader` reads the old STOP only.
@@ -75,7 +83,9 @@ the stored secret bytes.
 - `door_fixture`, `door_exchange`, and `door_control` are the separately
   scoped runtime credentials installed on the bound version.
 - `management` authorizes the exact private Workers' version transition and
-  readback, selected app inventory, token read/revoke and billing query.
+  readback, selected app inventory, token read/revoke and billing query. Keep
+  it separate from the expiring R2 tokens so emergency rollback and provider
+  reconciliation remain available after lease revocation.
   `registry` is the private registry pull credential for digest readback.
 
 ## Campaign and closeout
@@ -83,8 +93,8 @@ the stored secret bytes.
 The campaign operator is the sole writer and sequences AWS and Cloudflare
 launches. A future M3 AWS launch through this operator must acquire the **same
 lock** and check the adjacent `.unresolved` marker before starting AWS. W2
-takes the lock, verifies the exact EC2 principal and stopped instance, and
-keeps the lock through drain. This guarantee covers cooperating campaign
+takes the lock, verifies the exact EC2 principal and stopped instance before
+writing the STOP seed, and keeps the lock through drain. This guarantee covers cooperating campaign
 launchers. Manual and external AWS starts are outside its scope.
 
 The detached owner records activation and resume intent, seeds STOP once with
@@ -95,10 +105,21 @@ local monotonic timeout leave the separate STOP reserve intact. The controller
 makes one authenticated profile STOP delivery and checks the durable receipt,
 leaving alarm/fallback capacity available. The 60 seconds are reserved for
 the profile STOP and alarm. The detached owner bounds subsequent provider
-closeout independently to nine minutes after the absolute deadline. It restores verified closed
-admission and then independently checks the STOP and exact execution record.
+closeout independently to nine minutes after the absolute deadline. It
+attempts the pinned closed deployment and reads the serving version after each
+write, including a lost reply. It retries only when a read shows the closed
+version is still not serving. It also verifies the closed version's binding
+hash, public-off settings, and absent or explicitly disabled admission flags.
+Drain polling leaves time for emergency rollback if the final readback still
+cannot verify closure. A late rollback alone cannot certify that the prior
+drain was observed with closed admission.
+
 If needed after rollback and app drain, the pinned coordinator's guarded
 `stop --json` reconciles publication with the separate control-operator lease.
+Closeout reserves 75 seconds to attempt revocation of every approved R2 token,
+even if drain or other readbacks fail. The private closeout lists roles whose
+revocation could not be confirmed. Use the independent management credential
+and freshly authorized scoped R2 access to reconcile outstanding evidence.
 
 A lost query reply never triggers a second submission. The execution ID stays
 in the retained evidence. An ambiguous query or unknown fence, drain, native placement, or
@@ -112,6 +133,33 @@ uses the launch label, app and instances, and retains transmitted bytes and
 allocated resources. Billing lag, sampling, and missing placement data need
 independent reconciliation before releasing the provider reserve. The
 application cap does not establish a provider cost cap.
+
+## Pinned runtime evidence
+
+- #289 derives the work cutoff as the absolute profile deadline minus 60
+  seconds. The Worker clamps the request deadline before forwarding and the
+  Door clamps it again before admission. The authenticated STOP closes the
+  work budget. After resume has cleared the seed, it writes the configured
+  owner, reason `private export launch retired`, and millisecond timestamp if
+  STOP is absent. If STOP already exists, it fences against that record and
+  rereads it before confirming. The operator's independent record check uses
+  the pinned execution ID under `x/<id>/_control/<id>/_execution.json`.
+  [Worker deadline](../../../front-door/worker/src/private-export.js#L160-L215),
+  [Door cutoff](../../../front-door/src/deploy.rs#L414-L434),
+  [STOP write and fence](../../../front-door/src/server.rs#L393-L448).
+- #301 stages distinct JSON and Markdown scorecards, passes the estimate and
+  spend checks, and publishes `<json>.submission.json` with
+  `mode: pinned-w2-export`, `state: may_have_submitted`, execution ID and root
+  before sending the query. The launcher joins the final scorecard's typed
+  oracle result and seal to the independently read execution record.
+  [Submission code](https://github.com/daxis-io/axon/blob/31210aabe5212545f852b2a07b7ba4d149bab59f/dist-exec/crates/dist-bench/src/main.rs#L517-L534),
+  [POST order](https://github.com/daxis-io/axon/blob/31210aabe5212545f852b2a07b7ba4d149bab59f/dist-exec/crates/dist-bench/src/main.rs#L707-L716),
+  [Scorecard schema](https://github.com/daxis-io/axon/blob/31210aabe5212545f852b2a07b7ba4d149bab59f/dist-exec/crates/dist-bench/src/main.rs#L1120-L1176).
+
+The source trace and offline tests leave provider behavior and live setup
+unverified. A live run still requires the approved exact-candidate artifacts,
+pre-uploaded versions and token bindings, provider readbacks, and the private
+runtime manifests described above.
 
 Offline validation uses only Python's standard library. Run from the checkout root.
 
