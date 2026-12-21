@@ -232,17 +232,31 @@ def fs_type(path, mountinfo=None):
     return mount_of(path, mountinfo)[1]
 
 
-def disk_of(devid):
-    # Partition sysfs entries sit under their parent disk, which names the physical backing.
-    real = os.path.realpath(os.path.join(SYS_BLOCK, devid))
-    if os.path.exists(os.path.join(real, "partition")):
-        return os.path.basename(os.path.dirname(real))
-    return os.path.basename(real)
+def direct_disk(devid):
+    # Proves an independently exposed device: a virtio block disk or its partition, with no device-mapper name,
+    # no slaves, and no holders. Anything else (device-mapper or thin volumes, virtual devices, layered or
+    # unreadable backing) fails closed.
+    try:
+        real = os.path.realpath(os.path.join(SYS_BLOCK, devid), strict=True)
+    except OSError as error:
+        raise Refused("backing device unreadable") from error
+    require("/virtual/" not in real and "/virtio" in real, "backing is not a directly exposed virtio device")
+    disk = os.path.dirname(real) if os.path.exists(os.path.join(real, "partition")) else real
+    name = os.path.basename(disk)
+    require(not name.startswith("dm-") and not os.path.exists(os.path.join(disk, "dm")),
+            "backing is a device-mapper layer")
+    for entry in (os.path.join(disk, "slaves"), os.path.join(disk, "holders"), os.path.join(real, "holders")):
+        if os.path.isdir(entry):
+            try:
+                layered = os.listdir(entry)
+            except OSError as error:
+                raise Refused("backing layering unreadable") from error
+            require(not layered, "backing is layered over or held by another device")
+    return name
 
 
 def verify_dedicated_backing(path, mountinfo=None):
-    # The run parent must sit on a whole ext4 volume of its own: no bind of a subtree, no second mount of the same
-    # device, and no backing disk shared with the root filesystem.
+    # The run parent must sit on a whole ext4 volume on a directly exposed disk, separate from the root disk.
     row = mount_row(path, mountinfo)
     root = mount_row("/", mountinfo)
     require(row["root"] == "/", "run parent is a bind of a subtree, not a whole volume")
@@ -250,10 +264,10 @@ def verify_dedicated_backing(path, mountinfo=None):
     require(not [other for other in mount_entries(mountinfo)
                  if other["devid"] == row["devid"] and other["mount"] != row["mount"]],
             "backing device is also mounted elsewhere")
-    require(row["devid"] != root["devid"] and disk_of(row["devid"]) != disk_of(root["devid"]),
-            "backing shares the root disk")
-    return {"mount": row["mount"], "devid": row["devid"], "disk": disk_of(row["devid"]),
-            "root_disk": disk_of(root["devid"]), "fstype": row["fstype"]}
+    spill_disk, root_disk = direct_disk(row["devid"]), direct_disk(root["devid"])
+    require(row["devid"] != root["devid"] and spill_disk != root_disk, "backing shares the root disk")
+    return {"mount": row["mount"], "devid": row["devid"], "disk": spill_disk,
+            "root_disk": root_disk, "fstype": row["fstype"]}
 
 
 def verify_exec_mount(path, mountinfo=None):

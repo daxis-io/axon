@@ -1267,19 +1267,29 @@ def staged_guest(root: Path) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def host_mounts(root: Path, *, spill_devid="8:17", spill_fstype="ext4", spill_root="/", extra=(),
-                root_options="rw,relatime", free=1 << 40):
-    # Fake mount table and sysfs block layout: the spill volume is its own disk, and root is a different disk.
+                root_options="rw,relatime", free=1 << 40, links=None, root_devid="8:1"):
+    # Fake mount table and sysfs. Like the real Lima guest, vda and vdb are virtio disks with empty slaves and holders
+    # directories; their partitions are the mounted devices. Extra links map devids to test-specific sysfs targets.
     table = root / "mountinfo"
-    lines = [f"29 1 8:1 / / {root_options} shared:1 - ext4 /dev/vda1 rw",
+    lines = [f"29 1 {root_devid} / / {root_options} shared:1 - ext4 /dev/vda1 rw",
              f"286 29 {spill_devid} {spill_root} {root / 'spill'} rw,relatime - {spill_fstype} /dev/vdb1 rw", *extra]
     table.write_text("\n".join(lines) + "\n")
     sys_block = root / "sys"
-    for disk, devid in (("vda", "8:1"), ("vdb", "8:17")):
-        part = sys_block / "devices" / disk / f"{disk}1"
+    partitions = {}
+    for disk, devid, virtio in (("vda", "8:1", "virtio0"), ("vdb", "8:17", "virtio5")):
+        disk_dir = sys_block / "devices" / "pci0000:00" / "0000:00:02.0" / virtio / "block" / disk
+        part = disk_dir / f"{disk}1"
         part.mkdir(parents=True, exist_ok=True)
         (part / "partition").write_text("1\n")
-        if not (sys_block / devid).exists():
-            (sys_block / devid).symlink_to(part)
+        (disk_dir / "slaves").mkdir(exist_ok=True)
+        (disk_dir / "holders").mkdir(exist_ok=True)
+        (part / "holders").mkdir(exist_ok=True)
+        partitions[devid] = part
+    for devid, target in {**partitions, **(links or {})}.items():
+        link = sys_block / devid
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
     with patch.object(launch, "MOUNTINFO", str(table)), patch.object(launch, "SYS_BLOCK", str(sys_block)), \
             patch.object(launch.os, "statvfs", return_value=SimpleNamespace(f_bavail=free, f_frsize=1)):
         yield
@@ -1389,27 +1399,66 @@ class GuestLocalContract(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(launch.fs_type(path, mountinfo=str(table)), expected)
 
-    def test_backing_accepts_a_whole_dedicated_volume_and_rejects_shared_or_bound_backing(self):
+    def test_backing_accepts_exact_direct_virtio_disks(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
             (root_path / "spill").mkdir()
+            with host_mounts(root_path):
+                evidence = launch.verify_dedicated_backing(root_path / "spill")
+            self.assertEqual((evidence["disk"], evidence["root_disk"], evidence["devid"]), ("vdb", "vda", "8:17"))
+
+    def test_backing_rejects_each_shared_or_unprovable_condition(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            foreign = root_path / "other"
             cases = {
-                "dedicated whole volume": ({}, True),
-                "bind of a subtree": ({"spill_root": "/tmp"}, False),
-                "backing shares the root disk": ({"spill_devid": "8:1"}, False),
-                "device mounted elsewhere": ({"extra": [f"300 29 8:17 / {root_path / 'other'} rw - ext4 /dev/vdb1 rw"]},
-                                             False),
-                "not ext4": ({"spill_fstype": "vfat"}, False),
+                "bind of a subtree": {"spill_root": "/tmp"},
+                "same direct disk for root and scratch": {"spill_devid": "8:1"},
+                "device mounted elsewhere": {"extra": [f"300 29 8:17 / {foreign} rw - ext4 /dev/vdb1 rw"]},
+                "not ext4": {"spill_fstype": "vfat"},
+                "unreadable backing entry": {"spill_devid": "8:99"},
             }
-            for name, (kwargs, accepted) in cases.items():
+            for name, kwargs in cases.items():
                 with self.subTest(case=name), host_mounts(root_path, **kwargs):
-                    if accepted:
-                        evidence = launch.verify_dedicated_backing(root_path / "spill")
-                        self.assertEqual(evidence["disk"], "vdb")
-                        self.assertEqual(evidence["root_disk"], "vda")
-                    else:
-                        with self.assertRaises(launch.Refused):
-                            launch.verify_dedicated_backing(root_path / "spill")
+                    with self.assertRaises(launch.Refused):
+                        launch.verify_dedicated_backing(root_path / "spill")
+
+    def test_scratch_on_a_thin_volume_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            thin = root_path / "sys" / "devices" / "virtual" / "block" / "dm-1"
+            (thin / "dm").mkdir(parents=True)
+            with host_mounts(root_path, spill_devid="8:51", links={"8:51": thin}):
+                with self.assertRaises(launch.Refused):
+                    launch.verify_dedicated_backing(root_path / "spill")
+
+    def test_two_thin_volumes_sharing_one_pool_are_refused_even_though_names_differ(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            thin = root_path / "sys" / "devices" / "virtual" / "block" / "dm-1"
+            scratch = root_path / "sys" / "devices" / "virtual" / "block" / "dm-2"
+            pool = root_path / "sys" / "devices" / "virtual" / "block" / "dm-3"
+            for layer in (thin, scratch, pool):
+                (layer / "dm").mkdir(parents=True)
+            (thin / "slaves" / "dm-3").mkdir(parents=True)
+            (scratch / "slaves" / "dm-3").mkdir(parents=True)
+            with host_mounts(root_path, spill_devid="8:52", root_devid="8:50",
+                             links={"8:50": thin, "8:52": scratch}):
+                with self.assertRaises(launch.Refused):
+                    launch.verify_dedicated_backing(root_path / "spill")
+
+    def test_holders_on_a_direct_disk_refuse_the_backing(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            with host_mounts(root_path):
+                holder = root_path / "sys" / "devices" / "pci0000:00" / "0000:00:02.0" / "virtio5" / "block" / "vdb" / "holders" / "dm-9"
+                holder.mkdir(parents=True)
+                with self.assertRaises(launch.Refused):
+                    launch.verify_dedicated_backing(root_path / "spill")
 
     def test_noexec_mount_refuses_execution(self):
         with tempfile.TemporaryDirectory() as root:
