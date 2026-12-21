@@ -1,8 +1,8 @@
 // Loaded only by the qualification's Workerd. The named DO owns the real SQLite fence.
-import { DurableObject } from "cloudflare:workers";
+import { CLAIM_KEY, LaunchDrainLifecycle } from "./drain.mjs";
 import { createDurableCountReceiverSupervisorLauncher } from "./count-receiver-startup.js";
 
-export class Owner extends DurableObject {
+export class Owner extends LaunchDrainLifecycle {
   instance = crypto.randomUUID();
   traffic = { intercept: 0, dispatch: 0, coordinatorStore: 0, tcpPort: 0, destroy: 0, stop: 0 };
   deny = source => () => {
@@ -16,6 +16,10 @@ export class Owner extends DurableObject {
     const response = await this.env.DOCKER.fetch("http://adapter.invalid/" + path, { method: "POST", body });
     if (!response.ok) throw new Error("Docker control operation failed");
     return response;
+  }
+
+  async observe(operation, payload) {
+    return (await this.control(operation, JSON.stringify(payload))).json();
   }
 
   container = {
@@ -107,16 +111,28 @@ export class Owner extends DurableObject {
   }, { liveHandle: () => this.container });
 
   async fetch(request) {
+    const { pathname } = new URL(request.url);
     if (request.method === "GET") {
       return Response.json({
         instance: this.instance,
         ownerId: this.ctx.id.toString(),
         traffic: this.traffic,
         handle: { image: this.container.images.base, running: this.container.running },
-        rows: Object.fromEntries(await this.ctx.storage.list()),
+        rows: Object.fromEntries(await this.ctx.storage.list({ prefix: CLAIM_KEY })),
+        ...this.snapshot(),
       });
     }
-    const { launch, raw } = await request.json();
+    const body = await request.json();
+    if (pathname === "/prepare") return Response.json(await this.prepare());
+    if (pathname === "/stop") return Response.json(this.installStop(body));
+    if (pathname === "/drain") return Response.json(await this.drain(body));
+    if (pathname === "/resume") return Response.json(await this.resume(body));
+
+    const { launch, raw } = body;
+    const { lifecycle, heldMarker } = this.snapshot();
+    if (lifecycle.stop.installed || !lifecycle.scope_bound || !lifecycle.generation.active || !heldMarker) {
+      return Response.json({ refused: true, claim: [] });
+    }
     const offset = this.claimEvents.length;
     try {
       const bootId = await this.launcher.start({
@@ -124,12 +140,13 @@ export class Owner extends DurableObject {
         COUNT_STAGING_ENABLED: "1",
         COUNT_RECEIVER_IMAGE: this.env.IMAGE,
         COUNT_RECEIVER_PROFILE_SHA256: launch.profileSha256,
-        COUNT_COORDINATOR_CONTAINER_AUTHORITY: "coordinator",
+        COUNT_COORDINATOR_CONTAINER_AUTHORITY: this.ctx.id.name,
         COUNT_EXECUTOR_CONTAINER_AUTHORITY: "executor",
         COUNT_DISPATCH: { fetch: this.deny("dispatch") },
         COUNT_COORDINATOR_STORE: { binding: this.deny("coordinatorStore") },
       }, launch, new Blob([raw]));
-      return Response.json({ bootId, claim: this.claimEvents.slice(offset) });
+      const pin = await this.pinReady(launch, bootId, lifecycle, heldMarker);
+      return Response.json({ bootId, claim: this.claimEvents.slice(offset), pin });
     } catch (error) {
       if (error.message !== "COUNT receiver launch is unavailable") throw error;
       return Response.json({ refused: true, claim: this.claimEvents.slice(offset) });
@@ -139,6 +156,6 @@ export class Owner extends DurableObject {
 
 export default {
   fetch(request, env) {
-    return env.OWNER.getByName("coordinator").fetch(request);
+    return env.OWNER.getByName(env.COUNT_LIFECYCLE_SCOPE).fetch(request);
   },
 };

@@ -14,6 +14,7 @@ env:
   IMAGE_COMMIT: 2a4ed207e8dda9abfb7bd1baead4f845daf0e358
   IMAGE_TREE: 7f77af06551f5bf00ea91655c1d67ba8aaab3e17
   CLOUDFLARE_CF_FETCH_ENABLED: 'false'
+  AXON_COUNT_QUALIFICATION_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   offline-owner-image:
@@ -49,6 +50,23 @@ jobs:
       - name: Install pinned Workerd and Miniflare
         working-directory: dist-exec/crates/scan-leaf-worker
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify exact checkout and run the focused Workerd gate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$AXON_COUNT_QUALIFICATION_HEAD"
+          mkdir -p "$RUNNER_TEMP/count-owner-image-evidence"
+          for file in dist-exec/qualification/count-owner-image/*.mjs; do
+            node --check "$file"
+          done
+          {
+            set -x
+            node --test --test-reporter=tap \
+              dist-exec/qualification/count-owner-image/drain.test.mjs \
+              dist-exec/crates/front-door/worker/test/count-lifecycle.test.mjs \
+              dist-exec/crates/front-door/worker/test/count-receiver-supervisor.test.mjs
+          } | tee "$RUNNER_TEMP/count-owner-image-evidence/focused.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/count-owner-image-evidence/focused.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/count-owner-image-evidence/focused.tap"
       - name: Compile the pinned fixture exporter
         working-directory: .count-image-source/dist-exec
         env:
@@ -64,6 +82,8 @@ jobs:
           ' "$RUNNER_TEMP/count-image-export-build.jsonl")
           test -x "$exe"
           cp "$exe" "$RUNNER_TEMP/count-image-exporter"
+          sha256sum "$RUNNER_TEMP/count-image-exporter" "$RUNNER_TEMP/count-image-export-build.jsonl" \
+            > "$RUNNER_TEMP/count-owner-image-evidence/exporter.sha256"
           rm -rf "$CARGO_TARGET_DIR"
       - uses: docker/setup-buildx-action@v3
       - name: Build the exact image with its no-push gate
@@ -72,19 +92,29 @@ jobs:
           mkdir -p "$RUNNER_TEMP/count-owner-image-evidence"
           .count-image-source/dist-exec/crates/orders-revenue/scripts/image-gate.sh \
             --commit "$IMAGE_COMMIT" --min-free-gib 20 \
-            --receipt "$RUNNER_TEMP/count-owner-image-evidence/image.json"
+            --receipt "$RUNNER_TEMP/count-owner-image-evidence/image.json" 2>&1 |
+            tee "$RUNNER_TEMP/count-owner-image-evidence/image-gate.log"
           cat "$RUNNER_TEMP/count-owner-image-evidence/image.json"
-      - name: Launch once and verify the durable restart and guest shutdown
+      - name: Bind one Linux boot before STOP and qualify process drain
         run: |
           set -euo pipefail
           node dist-exec/qualification/count-owner-image/qualify.mjs \
             .count-image-source "$RUNNER_TEMP/count-owner-image-evidence/image.json" \
-            "$RUNNER_TEMP/count-image-exporter" "$RUNNER_TEMP" "$RUNNER_TEMP/count-owner-image-evidence"
+            "$RUNNER_TEMP/count-image-exporter" "$RUNNER_TEMP" "$RUNNER_TEMP/count-owner-image-evidence" 2>&1 |
+            tee "$RUNNER_TEMP/count-owner-image-evidence/linux-gate.log"
+      - name: Hash available evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/count-owner-image-evidence"
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/count-owner-image-receipts.sha256"
+          mv "$RUNNER_TEMP/count-owner-image-receipts.sha256" receipts.sha256
+          sha256sum -c receipts.sha256
       - name: Upload source, launch, restart and teardown evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: count-owner-image-evidence
+          name: count-owner-image-evidence-${{ env.AXON_COUNT_QUALIFICATION_HEAD }}
           path: ${{ runner.temp }}/count-owner-image-evidence
           if-no-files-found: error
           retention-days: 14

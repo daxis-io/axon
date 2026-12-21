@@ -8,10 +8,11 @@ import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { linuxGuest } from "./linux-guest.mjs";
 
 const IMAGE_COMMIT = "2a4ed207e8dda9abfb7bd1baead4f845daf0e358";
 const IMAGE_TREE = "7f77af06551f5bf00ea91655c1d67ba8aaab3e17";
-const WORKER_BASE = "5fe6578bf968dab3c9347a52228bcda043418b87";
+const WORKER_BASE = "559a23a9058732d27b52dea952ee80e0747c0be8";
 const RECEIVER_PORT = 18081;
 const FORWARDER_PORT = 18080;
 const CLAIM_KEY = "count-receiver-supervised-activation";
@@ -49,6 +50,7 @@ const source = {
   imageCommit: await git("-C", imageSource, "rev-parse", "HEAD"),
   imageTree: await git("-C", imageSource, "rev-parse", "HEAD^{tree}"),
 };
+assert.equal(source.head, process.env.AXON_COUNT_QUALIFICATION_HEAD ?? source.head);
 assert.equal(source.imageCommit, IMAGE_COMMIT);
 assert.equal(source.imageTree, IMAGE_TREE);
 await git("-C", imageSource, "diff", "--exit-code", "HEAD");
@@ -120,6 +122,7 @@ await privileged("chown", "-R", "10003:10003", fixture);
 const stopBefore = await privileged("sha256sum", stopFile);
 const remaining = profile.deadline_at_ms - Date.now();
 assert.ok(remaining >= 240_000 && remaining <= 600_000, "fixture must have 240..600 s of its original lifetime");
+await writeFile(join(evidence, "fixture-export.log"), exportLog);
 await record("fixture.json", {
   exportedSha, profileSha256: launch.profileSha256, launchId, deadlineAtMs: profile.deadline_at_ms,
   remainingMsAtSetup: remaining, receiverPort: RECEIVER_PORT, forwarderPort: FORWARDER_PORT,
@@ -133,8 +136,20 @@ const children = new Map();
 const ownerSnapshots = [];
 let outboundDenials = 0;
 let adapterError;
-let startAttempted = false;
-let guestStopped = false;
+let containerId;
+let decoyId;
+let readySample;
+let stopIdentity;
+let shutdownAttempted = false;
+const cases = [];
+const scope = "local-count:" + launchId;
+const markerBinding = { root: "r2://count-owner-local/qualification/", execution_id: sha256(launchId),
+  owner: "r" + launchId.replaceAll("-", "") };
+const guest = linuxGuest({ docker, privileged, imageId: image.Id, ports: [FORWARDER_PORT, RECEIVER_PORT],
+  record, async readLogs(id) {
+    const { stdout, stderr } = await run("docker", [...dockerArgs, "logs", id], { timeout: 10_000 });
+    return stdout + stderr;
+  } });
 let startLabel;
 const onControl = async request => {
   const action = new URL(request.url).pathname.slice(1);
@@ -151,21 +166,21 @@ const onControl = async request => {
       startLabel = options.labels["axon-launch"];
       assert.match(startLabel, UUID);
       assert.deepEqual(options.labels, { "axon-launch": startLabel });
-      startAttempted = true;
-      await docker("run", "-d", "--name", name, "--platform", "linux/amd64", "--pull", "never",
+      containerId = (await docker("run", "-d", "--name", name, "--platform", "linux/amd64", "--pull", "never",
         "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "128", "--memory", "1g", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
         "--mount", "type=bind,src=" + ctl + ",dst=/run/axon-count-receiver",
         "--mount", "type=bind,src=" + fixture + ",dst=/var/lib/axon-guest,readonly",
         "--label", "axon-launch=" + startLabel,
         ...Object.entries(env).flatMap(([key, value]) => ["--env", key + "=" + value]),
-        "--entrypoint", options.entrypoint[0], receipt.image_id, ...options.entrypoint.slice(1));
+        "--entrypoint", options.entrypoint[0], receipt.image_id, ...options.entrypoint.slice(1))).trim();
+      assert.match(containerId, /^[0-9a-f]{64}$/);
       // Wait for the private socket in the local Docker start transport.
       await privileged("timeout", "5", "bash", "-c", 'until test -S "$1"; do sleep 0.05; done', "_", join(ctl, "control.sock"));
       return new Response();
     }
     case "inspect": {
-      const [state] = JSON.parse(await docker("inspect", name));
+      const state = await guest.inspect(containerId);
       assert.equal(state.Image, receipt.image_id);
       assert.equal(state.State.Running, true);
       return Response.json({ image: imagePin, labels: state.Config.Labels });
@@ -179,7 +194,7 @@ const onControl = async request => {
       assert.deepEqual(options, { stdin: "pipe", stdout: "pipe", stderr: "ignore", pty: false });
       assert.equal(children.has(kind), false, "helper repeated");
       const exit = Promise.withResolvers();
-      const child = execFile("docker", [...dockerArgs, "exec", "-i", name, ...argv], {
+      const child = execFile("docker", [...dockerArgs, "exec", "-i", containerId, ...argv], {
         encoding: "buffer", timeout: 25_000, maxBuffer: 4096,
       }, (error, stdout) => exit.resolve({ code: error ? error.code : 0, stdout }));
       children.set(kind, { child, result: exit.promise });
@@ -197,14 +212,39 @@ const onControl = async request => {
       assert.ok(Number.isInteger(code) && code >= 0 && code <= 255, kind + " did not report an observed exit status");
       return new Response(stdout, { headers: { "x-exit-code": String(code) } });
     }
+    case "pin-ready": {
+      assert.equal(readySample, undefined);
+      const ready = await request.json();
+      const helper = helpers.find(item => item.kind === "readiness");
+      assert.equal(helper?.code, 0);
+      const value = JSON.parse(helper.stdout);
+      assert.deepEqual(ready, { launchId: value.launch_id, profileSha256: value.profile_sha256, bootId: value.boot_id });
+      readySample = await guest.sample(containerId, startLabel);
+      await writeFile(join(evidence, "processes.txt"), readySample.table);
+      await record("linux-ready.json", { ...readySample.pin, ready, netns: readySample.netns, listeners: readySample.listeners });
+      return Response.json({ ...readySample.pin, ready });
+    }
+    case "shutdown": {
+      const frozen = await request.json();
+      assert.deepEqual(frozen.identity, stopIdentity);
+      assert.equal(frozen.identity.launch.containerId, containerId);
+      assert.equal(frozen.identity.launch.imageId, image.Id);
+      assert.equal(shutdownAttempted, false);
+      shutdownAttempted = true;
+      const { logs, ...observation } = await guest.stop(frozen, readySample);
+      assert.ok(!logs.includes(readinessBearer) && !logs.includes('"bearer_sha256"'), "guest logs included input material");
+      await writeFile(join(evidence, "container.log"), logs);
+      return Response.json(observation);
+    }
     default:
       throw new Error("unexpected adapter operation " + action);
   }
 };
 
 const names = ["count-receiver-startup.js", "count-role-bootstrap.js", "count-receiver-readiness.js",
-  "count-receiver-supervisor.js", "lib.js"];
+  "count-receiver-supervisor.js", "lib.js", "count-lifecycle.js"];
 const modules = [{ type: "ESModule", path: "main.js", contents: await readFile(new URL("owner.mjs", import.meta.url), "utf8") }];
+modules.push({ type: "ESModule", path: "drain.mjs", contents: await readFile(new URL("drain.mjs", import.meta.url), "utf8") });
 for (const path of names) {
   const url = new URL("../../crates/front-door/worker/src/" + path, import.meta.url);
   modules.push({ type: "ESModule", path, contents: await readFile(url, "utf8") });
@@ -214,7 +254,7 @@ const runtime = () => new Miniflare(convertV4MiniflareOptions({
   host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
   resourcePersistencePath: join(work, "workerd"),
   workers: [{
-    name: "owner", compatibilityDate: "2026-11-01", modules, bindings: { IMAGE: imagePin },
+    name: "owner", compatibilityDate: "2026-11-01", modules, bindings: { IMAGE: imagePin, COUNT_LIFECYCLE_SCOPE: scope, MARKER: markerBinding },
     durableObjects: { OWNER: { className: "Owner", useSQLite: true } },
     outboundService: () => {
       outboundDenials++;
@@ -242,8 +282,8 @@ async function cleanup(label, fn) {
     console.error(label, error.message);
   }
 }
-const send = async (body) => {
-  const response = await mf.dispatchFetch("http://owner.test/", body === undefined ? {} : {
+const send = async (body, path = "/") => {
+  const response = await mf.dispatchFetch("http://owner.test" + path, body === undefined ? {} : {
     method: "POST", body: JSON.stringify(body),
   });
   if (adapterError) throw adapterError;
@@ -258,13 +298,21 @@ try {
   assert.deepEqual(initial.rows, {});
   const eligibleHandle = { image: imagePin, running: false };
   assert.deepEqual(initial.handle, eligibleHandle);
-  const { bootId, claim } = await send({ launch, raw });
+  assert.equal(initial.lifecycle.scope_bound, false);
+  assert.equal((await send({}, "/prepare")).state, "settled");
+  const prepared = await send();
+  assert.equal(prepared.lifecycle.generation.active, 1);
+  assert.equal(prepared.lifecycle.stop.installed, false);
+  const { bootId, claim, pin } = await send({ launch, raw });
+  assert.equal(pin?.ok, true);
+  assert.equal(pin.ready.scope, scope);
+  assert.deepEqual(pin.ready.heldMarker, prepared.heldMarker);
   assert.match(bootId ?? "", UUID, "Worker launcher did not return a boot ID");
   assert.ok(Date.now() < profile.deadline_at_ms, "original admission deadline expired");
   assert.deepEqual(operations, [
     "register:axon-count-dispatch.invalid", "register:axon-count-store-coordinator.invalid", "start",
     "inspect", "exec:profile", "inspect", "stdin/profile", "inspect",
-    "exec:readiness", "inspect", "stdin/readiness", "inspect",
+    "exec:readiness", "inspect", "stdin/readiness", "inspect", "pin-ready",
   ]);
   const ready = { boot_id: bootId, launch_id: launchId, ok: true, profile_sha256: launch.profileSha256,
     receiver: "127.0.0.1:" + RECEIVER_PORT, state: "ready" };
@@ -278,7 +326,7 @@ try {
   assert.equal(beforeRestart.instance, initial.instance);
   assert.equal(beforeRestart.handle.running, true);
   const row = {
-    ownerId: beforeRestart.ownerId, ownerName: "coordinator", role: "coordinator",
+    ownerId: beforeRestart.ownerId, ownerName: scope, role: "coordinator",
     image: imagePin, launchId, profileSha256: launch.profileSha256,
   };
   assert.deepEqual(beforeRestart.rows, { [CLAIM_KEY]: row });
@@ -295,6 +343,9 @@ try {
   assert.equal(afterRestart.ownerId, beforeRestart.ownerId);
   assert.deepEqual(afterRestart.rows, beforeRestart.rows);
   assert.deepEqual(afterRestart.handle, eligibleHandle);
+  assert.deepEqual(afterRestart.readyLaunch, pin.ready);
+  assert.deepEqual(afterRestart.lifecycle, prepared.lifecycle);
+  assert.deepEqual(afterRestart.heldMarker, prepared.heldMarker);
   const freshId = randomUUID();
   assert.notEqual(freshId, launchId);
   const freshRaw = raw.replace(launchId, freshId);
@@ -321,26 +372,7 @@ try {
   assert.ok(ownerSnapshots.every(owner => Object.values(owner.traffic).every(count => count === 0)));
   assert.equal(outboundDenials, 0, "unexpected Workerd global fetch");
 
-  // Measure the real guest after restart without invoking either helper a second time.
-  const table = await docker("exec", name, "sh", "-c", `
-    for d in /proc/[0-9]*; do
-      stat=$(cat "$d/stat" 2>/dev/null) || continue
-      set -- \${stat##*) }
-      exe=$(readlink "$d/exe" 2>/dev/null) || exe=-
-      printf '%s %s %s %s\\n' "\${d#/proc/}" "$2" "$1" "$exe"
-    done`);
-  await writeFile(join(evidence, "processes.txt"), table);
-  const rows = table.trim().split("\n").map(line => line.split(" "));
-  const supervisor = rows.filter(row => row[3] === SUPERVISOR);
-  assert.equal(supervisor.length, 1);
-  assert.equal(supervisor[0][0], "1");
-  assert.match(supervisor[0][2], /^[RSD]$/);
-  // The measurement shell is launched by Docker, outside PID 1's child tree.
-  const roles = rows.filter(row => row[1] === "1");
-  assert.deepEqual(roles.map(row => row[3]).sort(), [BIN + "axon-count-loopback", BIN + "axon-orders-revenue"]);
-  assert.ok(roles.every(row => /^[RSD]$/.test(row[2])));
-  const [state] = JSON.parse(await docker("inspect", name));
-  assert.equal(state.Image, receipt.image_id);
+  const state = await guest.inspect(containerId);
   assert.equal(state.HostConfig.NetworkMode, "none");
   assert.equal(state.HostConfig.ReadonlyRootfs, true);
   assert.deepEqual(state.HostConfig.PortBindings ?? {}, {});
@@ -349,28 +381,75 @@ try {
   assert.equal(fixtureMount.Type, "bind");
   assert.equal(fixtureMount.Source, fixture);
   assert.equal(fixtureMount.RW, false);
-  const net = await docker("exec", name, "cat", "/proc/net/dev");
-  assert.deepEqual(net.trim().split("\n").slice(2).map(line => line.split(":")[0].trim()), ["lo"]);
-  const listening = async file => (await docker("exec", name, "cat", file)).trim().split("\n").slice(1)
-    .map(line => line.trim().split(/\s+/)).filter(row => row[3] === "0A").map(row => row[1]).sort();
-  assert.deepEqual(await listening("/proc/net/tcp6"), []);
-  assert.deepEqual(await listening("/proc/net/tcp"),
-    [FORWARDER_PORT, RECEIVER_PORT].map(port => "0100007F:" + port.toString(16).toUpperCase()));
   const profileBefore = await privileged("stat", "-c", "%d:%i %s %a %u", controlProfile);
   assert.ok(profileBefore.endsWith(" " + Buffer.byteLength(raw) + " 600 10003\n"));
   assert.equal((await privileged("sha256sum", controlProfile)).split(" ")[0], launch.profileSha256);
 
-  await docker("stop", "-t", "60", name);
-  guestStopped = true;
-  const [stopped] = JSON.parse(await docker("inspect", name));
-  assert.equal(stopped.State.Running, false);
-  assert.equal(stopped.State.ExitCode, 0);
-  assert.equal(stopped.State.OOMKilled, false);
-  const { stdout, stderr } = await run("docker", [...dockerArgs, "logs", name], { timeout: 10_000 });
-  const logs = stdout + stderr;
-  assert.ok(!logs.includes(readinessBearer) && !logs.includes('"bearer_sha256"'), "guest logs included input material");
-  await writeFile(join(evidence, "container.log"), logs);
-  assert.match(logs, /children stopped: forwarder signal: 15[^\n]*; receiver signal: 15/);
+  async function refusedDrain(label, candidate) {
+    const before = operations.length;
+    const result = await send(candidate, "/drain");
+    assert.deepEqual(result, { ok: false, error: "drain_identity" });
+    assert.equal(operations.length, before);
+    cases.push({ label, result, adapterCalls: 0 });
+  }
+  const request_id = sha256("stop:" + randomUUID());
+  const startStop = { installed: true, epoch: 1, request_id, seq: 1 };
+  const candidate = { launch: pin.ready, stop: startStop };
+  await refusedDrain("before STOP", candidate);
+  const installed = await send({ epoch: 1, request_id }, "/stop");
+  assert.deepEqual(installed, { ok: true, replayed: false, stop_epoch: 1, request_id, seq: 1 });
+  const afterStop = await send();
+  assert.deepEqual(afterStop.lifecycle.stop, startStop);
+  await mf.dispose();
+  mf = runtime();
+  const afterStopRestart = await send();
+  assert.notEqual(afterStopRestart.instance, afterStop.instance);
+  assert.deepEqual(afterStopRestart.lifecycle, afterStop.lifecycle);
+  assert.deepEqual(afterStopRestart.readyLaunch, afterStop.readyLaunch);
+  assert.deepEqual(afterStopRestart.heldMarker, afterStop.heldMarker);
+  assert.deepEqual(afterStopRestart.rows, afterStop.rows);
+  assert.equal(afterStopRestart.processDrain, null);
+  stopIdentity = { launch: afterStopRestart.readyLaunch, stop: afterStopRestart.lifecycle.stop };
+  assert.deepEqual(stopIdentity, candidate);
+  await refusedDrain("wrong STOP epoch", { ...candidate, stop: { ...startStop, epoch: 2 } });
+  await refusedDrain("wrong STOP request", { ...candidate, stop: { ...startStop, request_id: sha256("foreign") } });
+  await refusedDrain("wrong STOP installation", { ...candidate, stop: { ...startStop, seq: 2 } });
+  await refusedDrain("wrong generation", { ...candidate, launch: { ...pin.ready, generation: 2 } });
+  for (const [key, value] of Object.entries({ ownerId: sha256("foreign"), scope: "foreign",
+    bootId: freshId, launchId: freshId, profileSha256: sha256(freshRaw) })) {
+    await refusedDrain("wrong " + key, { ...candidate, launch: { ...pin.ready, [key]: value } });
+  }
+  // Give the original name to a never-started decoy. The owned launch remains the only guest boot.
+  await docker("rename", containerId, name + "-owned");
+  decoyId = (await docker("create", "--name", name, "--network", "none", "--entrypoint", "/bin/false", image.Id)).trim();
+  const decoyBefore = (await guest.inspect(decoyId)).State;
+  assert.equal(decoyBefore.Status, "created");
+  await refusedDrain("foreign replacement at original name", {
+    ...candidate, launch: { ...pin.ready, containerId: decoyId },
+  });
+  assert.equal((await guest.inspect(containerId)).State.Running, true);
+  assert.equal((await send()).processDrain, null);
+
+  const drained = await send(candidate, "/drain");
+  assert.equal(drained.ok, true);
+  assert.deepEqual(drained.processDrain.identity, stopIdentity);
+  assert.deepEqual((await guest.inspect(decoyId)).State, decoyBefore);
+  assert.equal(operations.filter(op => op === "shutdown").length, 1);
+  await refusedDrain("same STOP and boot receipt replay", candidate);
+  const resume = await send({ epoch: 1, stop_request_id: request_id, evidence: {} }, "/resume");
+  assert.deepEqual(resume, { ok: false, error: "generation_active", generation: 1 });
+  cases.push({ label: "resume remains blocked", result: resume, adapterCalls: 0 });
+  await mf.dispose();
+  mf = runtime();
+  const final = await send();
+  assert.notEqual(final.instance, afterStopRestart.instance);
+  assert.deepEqual(final.lifecycle, afterStop.lifecycle);
+  assert.deepEqual(final.readyLaunch, afterStop.readyLaunch);
+  assert.deepEqual(final.heldMarker, afterStop.heldMarker);
+  assert.deepEqual(final.rows, afterStop.rows);
+  assert.deepEqual(final.processDrain, drained.processDrain);
+  await record("durable-stop-drain.json", { installed, beforeStop: afterRestart, afterStop, afterStopRestart, final,
+    cases, decoy: { id: decoyId, before: decoyBefore, after: (await guest.inspect(decoyId)).State } });
   await command("bash", ["-c", 'source "$1"; PRIV="sudo -n" profile_zeroed "$2" "$3"', "_",
     join(imageSource, "dist-exec/crates/orders-revenue/scripts/profile-zero-check.sh"),
     controlProfile, String(Buffer.byteLength(raw))]);
@@ -380,9 +459,9 @@ try {
 
   await record("result.json", {
     imageId: state.Image, containerId: state.Id, startLabel, ready,
-    fixtureMount: { destination: fixtureMount.Destination, writable: fixtureMount.RW },
+    processOnly: true, fixtureMount: { destination: fixtureMount.Destination, writable: fixtureMount.RW },
     network: "none", publishedPorts: [], stopRecordUnchanged: true, childrenReaped: true,
-    supervisorExitCode: 0, profileZeroedInPlace: true,
+    supervisorExitCode: drained.processDrain.exitCode, profileZeroedInPlace: true,
   });
 } catch (error) {
   failed = true;
@@ -398,15 +477,11 @@ try {
     try {
       await cleanup("dispose Workerd", () => mf?.dispose());
     } finally {
-      if (startAttempted) {
-        try {
-          if (!guestStopped) await cleanup("stop guest", () => docker("stop", "-t", "60", name));
-        } finally {
-          await cleanup("remove guest", () => docker("rm", "-f", name));
-        }
+      for (const id of [containerId, decoyId]) {
+        if (/^[0-9a-f]{64}$/.test(id ?? "")) await cleanup("remove owned test container", () => docker("rm", "-f", id));
       }
     }
   }
   if (!failed && cleanupError) throw cleanupError;
 }
-console.log("PASS: real Workerd SQLite owner, one image boot and two exact stdin deliveries, durable restart fenced, guest reaped");
+console.log("PASS: real Workerd SQLite owner, one image boot and two exact stdin deliveries, durable STOP and generation held, pinned guest process drain recorded");

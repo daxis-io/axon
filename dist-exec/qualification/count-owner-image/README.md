@@ -1,7 +1,7 @@
 # Offline COUNT owner and image qualification
 
-The hosted gate runs the merged COUNT launcher from Axon base
-`5fe6578bf968dab3c9347a52228bcda043418b87` in Workerd `1.20261127.1` with
+The hosted gate runs the merged COUNT launcher and STOP authority from Axon base
+`559a23a9058732d27b52dea952ee80e0747c0be8` in Workerd `1.20261127.1` with
 a named SQLite Durable Object. The independent [image PR #234][image-pr]
 supplies source commit `2a4ed207e8dda9abfb7bd1baead4f845daf0e358` and tree
 `7f77af06551f5bf00ea91655c1d67ba8aaab3e17`. The runner checks out that
@@ -38,15 +38,39 @@ and exec transport. The harness records simulated interceptor registrations
 separately from deny-stub traffic. Cloudflare Container placement, exec
 semantics, and continuity remain unqualified.
 
-The guest has exactly the two live child roles under PID 1. The supervisor's
-wait results and clean exit establish reaping after TERM. The pinned privileged
-byte check verifies the held profile was zeroed at the same inode and length.
-The unchanged STOP digest and read-only fixture mount are checked. The guest
-cannot write to that mount. The harness submits no query. The proof records
-calls at the adapter and deny stubs, which do not observe every potential
-guest write attempt. The separate `count-receiver-supervisor.test.mjs` suite
-exercises ambiguous and held exec operations without spending another guest
-launch from this fixture.
+The same named SQLite owner acquires a real lifecycle generation, settles a
+marker against a qualification-only SQLite slot and marker fixture, and
+durably pins the ready boot before installing STOP. The ready pin ties the
+activation claim, scope, active generation, held marker, immutable Docker
+container and image IDs, authenticated launch/profile/boot, and three Linux
+process identities together. After another Workerd restart, the owner reads
+back the exact STOP epoch, request ID and installation sequence before
+allowing one shutdown of the pinned container. A never-started decoy takes
+the original name to exercise replacement refusal while the owned guest
+continues to be addressed by ID.
+
+At shutdown, the observer rechecks the supervisor and both direct children
+using their host PIDs, start times, namespace PIDs and executable paths. It
+sends TERM through a Linux pidfd and pins the guest network namespace across shutdown and checks for empty TCP and
+TCP6 listener tables there. The supervisor's two wait results and clean exit,
+together with absence of all three original host proc paths, establish reaping
+for this observed boot. The pinned privileged byte check verifies that the
+held profile was zeroed at the same inode and length. The read-only guest
+fixture's original STOP object remains byte-for-byte unchanged.
+
+The process receipt commits only if the durable launch, marker, active
+generation, STOP installation and observation attempt still match after the
+observer returns. Missing, live, ambiguous, superseded and crossed observations
+are refused in the focused tests. The real Linux case confirms the receipt and
+STOP survive restart, resume is blocked, and the slot, marker and generation
+stay held.
+
+This is a local process drain. The guest's preseeded object-store STOP and the
+SQLite STOP are separate. No admitted query or publication record binds to
+this boot, and the guest never receives a query. The receipt does not qualify
+#307 execution drain, publication fencing, provider drain, or STOP-scoped
+release and resume. Cloudflare Container placement and exec transport also
+remain outside this qualification.
 
 ## Hosted qualification
 
@@ -59,7 +83,7 @@ workflow. This workflow does not establish a repository merge requirement.
 ## Reproduce on Linux/amd64
 
 Use a clean qualification worktree, Node 22, Rust 1.95.0, Docker Buildx with a
-local daemon at `/var/run/docker.sock`, `jq`, and noninteractive `sudo` for
+local daemon at `/var/run/docker.sock`, `jq`, and Python 3 with Linux pidfd support, and noninteractive `sudo` for
 the fixture's UID and privileged checks. Choose a scratch disk with at least
 20 GiB available after compiling the exporter. Run from the repository root.
 
@@ -88,10 +112,12 @@ CLOUDFLARE_CF_FETCH_ENABLED=false node dist-exec/qualification/count-owner-image
   "$scratch/image" "$scratch/evidence/image.json" "$exporter" "$scratch" "$scratch/evidence"
 ```
 
-The hosted artifact `count-owner-image-evidence` contains the image gate
-receipt, Git and runtime pins, fixture digests, control operation and helper
-exit records, per-source deny counters, SQLite transaction and restart
-observations, process table, guest shutdown log, and the result. It excludes
-the native fixture, raw input bytes, and SQLite files.
+The hosted artifact `count-owner-image-evidence-<exact-head>` includes the
+focused TAP stream, image gate and Linux gate logs, build and runtime pins,
+fixture digests, helper exit records, deny counters, SQLite restart and STOP
+observations, process and listener samples, the guest shutdown log and final
+result. Verify it using `sha256sum -c receipts.sha256` in the extracted
+directory. The artifact excludes the native fixture, raw input bytes and SQLite
+files.
 
 [image-pr]: https://github.com/daxis-io/axon/pull/234
