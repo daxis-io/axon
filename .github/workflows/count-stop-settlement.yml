@@ -70,7 +70,7 @@ jobs:
             metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact")
             jq -e --arg head "$REVIEWED_PARENT" --arg digest "sha256:$digest" --argjson run "$run" '
               .workflow_run.head_sha == $head and .workflow_run.id == $run and .digest == $digest
-            ' <<< "$metadata"
+            ' <<< "$metadata" > /dev/null
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$reviewed/$role.zip"
             printf '%s  %s\n' "$digest" "$reviewed/$role.zip" | sha256sum -c -
             jq -nc --arg role "$role" --arg commit "$REVIEWED_PARENT" --arg digest "$digest" \
