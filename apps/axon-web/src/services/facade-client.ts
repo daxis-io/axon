@@ -1,3 +1,5 @@
+import { assertFacadeMode } from './connector-features.ts';
+
 export type FacadeIdentity = {
   tableId: string;
   fullName: string;
@@ -14,9 +16,15 @@ export type FacadeResult = {
   refreshes: number;
 };
 export type FacadeQuery = { sql: string; maxBytes: number };
-export type FacadeOpen = { fullName: string; version: number; requestId: string };
+export type FacadeOpen = {
+  fullName: string;
+  version: number;
+  requestId: string;
+  mode?: 'turntable_preview';
+};
 
 export async function authorizeFacade(input: FacadeOpen, signal: AbortSignal, deadline: number) {
+  assertFacadeMode(input.mode);
   const remaining = Math.ceil(deadline - Date.now());
   if (remaining <= 0) throw new Error('Private Delta execution deadline expired.');
   const lifetime = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);

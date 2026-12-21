@@ -577,35 +577,57 @@ async fn hooked(
     (url, door, hook)
 }
 
-/// A STOP set after the stage sealed (the watcher has not seen it) is read at the publication
-/// gate, immediately before the publication CAS: the execution is cancelled, not published.
+/// STOP at the publication gate cancels the execution. The result and owner marker depend
+/// on whether the cancellation finished fencing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_set_after_sealing_is_read_at_the_publication_gate() {
-    let mut stack = Stack::new(4).await;
-    let (url, _door, hook) = hooked(&mut stack, |op, key, _| {
-        if op == "put_if_absent" && key.ends_with("_seal.json") {
-            Act::Stop
-        } else {
-            Act::Pass
+    use axon_scan_task::v3::ExecutionRecordV3;
+
+    for fenced in [false, true] {
+        let mut stack = Stack::new(4).await;
+        if !fenced {
+            // Stage registration and the cancellation decision must land.
+            stack.output = Arc::new(
+                FaultyStore::new(stack.output.clone()).with_rule(
+                    FaultRule::new(Op::PutIfMatch, "_execution.json", Fault::FailBefore)
+                        .skip(2)
+                        .times(u32::MAX),
+                ),
+            );
         }
-    })
-    .await;
-    let (status, _, body) = post_query(
-        &url,
-        Some(COORDINATOR_SECRET),
-        &export_query("gated", 60_000),
-    )
-    .await;
-    assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (503, Some("stopped")),
-        "{body}"
-    );
-    assert_eq!(
-        stack.execution_state("gated").await.as_deref(),
-        Some("Cancelled")
-    );
+        let (url, _door, hook) = hooked(&mut stack, |op, key, _| {
+            if op == "put_if_absent" && key.ends_with("_seal.json") {
+                Act::Stop
+            } else {
+                Act::Pass
+            }
+        })
+        .await;
+        let (status, _, body) = post_query(
+            &url,
+            Some(COORDINATOR_SECRET),
+            &export_query("gated", 60_000),
+        )
+        .await;
+        assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+        let expected = if fenced {
+            (503, "stopped")
+        } else {
+            (500, "outcome_unknown")
+        };
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (expected.0, Some(expected.1)),
+            "{body}"
+        );
+        let root = axon_front_door::run::execution_root(&stack.authorized, "gated").unwrap();
+        let key = root.execution_record("gated").unwrap().object_key;
+        let stored = stack.output.get(&key, 1 << 20).await.unwrap().unwrap();
+        let record: ExecutionRecordV3 = serde_json::from_slice(&stored.bytes).unwrap();
+        assert_eq!(record.state.is_closed(), fenced, "{record:?}");
+        assert_eq!(record.state.is_closing(), !fenced, "{record:?}");
+        assert_eq!(marker(&stack, "gated").await.is_some(), !fenced);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1109,7 +1131,7 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
     }
 }
 
-/// The running marker stays until the durable record reads terminal: after an unknown outcome
+/// The running marker stays until the durable record is settled: after an unknown outcome
 /// it is kept, so a STOP still lists the execution and drives it to closure. A published run
 /// removes its own marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

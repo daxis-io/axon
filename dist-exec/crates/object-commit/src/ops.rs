@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use axon_scan_task::v3::OutputRootV3;
+use axon_scan_task::v3::{ExecutionStateV3, OutputRootV3};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -284,8 +284,8 @@ pub async fn mark_running<S: CommitStore + ?Sized>(
     }
 }
 
-/// Release only this generation, after its execution reads terminal. Replaying either
-/// operation after a successor acquires the slot cannot affect the successor.
+/// Release only this generation. The caller must establish durable settlement or prove the
+/// run did not start. Replaying either operation cannot affect a successor.
 pub async fn unmark_running<S: CommitStore + ?Sized>(
     store: &S,
     root: &OutputRootV3,
@@ -318,8 +318,8 @@ pub async fn unmark_running<S: CommitStore + ?Sized>(
 pub struct FenceReport {
     /// Executions whose record this fence closed (`Cancelled`).
     pub cancelled: Vec<String>,
-    /// Executions already terminal (published, cancelled, expired). Their markers stay (only
-    /// their owner removes them).
+    /// Executions already settled or whose interrupted expiry was completed. Their markers
+    /// stay (only their owner removes them).
     pub terminal: Vec<String>,
     /// Executions fenced by creating a terminal record before they could start.
     pub tombstoned: Vec<String>,
@@ -348,7 +348,7 @@ impl crate::verify::PartInspector for NoInspection {
 
 /// Fences publication for every execution with a running marker under `root`. Run after
 /// the STOP record is written and before acknowledgement. Only the marker owner releases
-/// a terminal execution.
+/// a settled execution.
 pub async fn fence_running<S: CommitStore + ?Sized>(
     store: &S,
     root: &OutputRootV3,
@@ -418,7 +418,7 @@ pub async fn fence_running<S: CommitStore + ?Sized>(
                     .push((id, "execution record has a different identity".into()));
                 continue;
             }
-            Ok(record) if record.state.is_terminal() => {
+            Ok(record) if record.state.is_settled() => {
                 report.terminal.push(id);
                 continue;
             }
@@ -428,25 +428,30 @@ pub async fn fence_running<S: CommitStore + ?Sized>(
                 continue;
             }
         }
-        // Running: close it. Phase 1 of the cancellation is the CAS that makes
-        // publication impossible; a record read back terminal after a failed call is closed too.
-        match coordinator.cancel(&id, reason).await {
-            Ok(_) => report.cancelled.push(id),
+        // Finish fencing, including a closure another coordinator started. A failed call can
+        // still have completed, so reconcile it against the durable record.
+        let settled = match coordinator.cancel_or_finish_expiry(&id, reason).await {
+            Ok(record) => record,
             Err(e) => match coordinator.execution(&id).await {
-                Ok(record)
-                    if record.execution_id == id
-                        && matches!(
-                            record.state,
-                            axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
-                        ) =>
-                {
-                    report.cancelled.push(id)
+                Ok(record) if record.execution_id == id && record.state.is_settled() => record,
+                _ => {
+                    report.failed.push((id, e.to_string()));
+                    continue;
                 }
-                Ok(record) if record.execution_id == id && record.state.is_terminal() => {
-                    report.terminal.push(id)
-                }
-                _ => report.failed.push((id, e.to_string())),
             },
+        };
+        if settled.execution_id != id || !settled.state.is_settled() {
+            report.failed.push((
+                id,
+                format!(
+                    "execution {} reads {:?}",
+                    settled.execution_id, settled.state
+                ),
+            ));
+        } else if matches!(settled.state, ExecutionStateV3::Cancelled { .. }) {
+            report.cancelled.push(id);
+        } else {
+            report.terminal.push(id);
         }
     }
     Ok(report)
