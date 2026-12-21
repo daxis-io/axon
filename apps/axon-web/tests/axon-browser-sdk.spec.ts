@@ -350,6 +350,58 @@ test('createAxonBrowserClient with a worker factory does not call the factory at
   expect(calls).toBe(0);
 });
 
+test('local Arrow IPC registration sends an exact copy and wires the normal SQL request', async () => {
+  const worker = new FakeWorker();
+  const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
+  const backing = Uint8Array.of(99, 1, 2, 99);
+  const pending = client.registerArrowIpcTable('events', backing.subarray(1, 3), {
+    requestId: 'import',
+  });
+  const command = worker.commands[0];
+  expect(command).toEqual({
+    register_arrow_ipc_table: {
+      name: 'events',
+      request_id: 'import',
+      bytes: Uint8Array.of(1, 2),
+    },
+  });
+  if (!command || !('register_arrow_ipc_table' in command)) throw new Error('missing IPC command');
+  expect(command.register_arrow_ipc_table.bytes.buffer.byteLength).toBe(2);
+  expect(backing.byteLength).toBe(4);
+  const summary = {
+    name: 'events',
+    row_count: 1,
+    batch_count: 1,
+    input_bytes: 2,
+    retained_bytes: 256,
+  };
+  worker.emitMessage({ opened: { request_id: 'import', name: 'events', arrow_ipc: summary } });
+  await expect(pending).resolves.toEqual(summary);
+
+  const query = client.query('events', 'SELECT * FROM events', { requestId: 'local-query' });
+  expect(worker.commands[1]).toMatchObject({
+    sql: { name: 'events', query: { table_uri: 'axon-local:events' } },
+  });
+  worker.emitMessage({
+    error: {
+      request_id: 'local-query',
+      error: {
+        code: 'invalid_request',
+        target: 'browser_wasm',
+        message: 'scripted worker error',
+      },
+    },
+  });
+  await expect(query).rejects.toBeInstanceOf(AxonWorkerError);
+  const disposed = client.dispose('events', { requestId: 'dispose' });
+  worker.emitMessage({ disposed: { request_id: 'dispose', name: 'events' } });
+  await disposed;
+  await expect(client.query('events', 'SELECT * FROM events')).rejects.toThrow(
+    'requires an opened table',
+  );
+  client.terminate();
+});
+
 test('createAxonBrowserClient preserves concrete Worker eager behavior', () => {
   const worker = new FakeWorker();
   const client = createAxonBrowserClient({ worker: worker as unknown as Worker });

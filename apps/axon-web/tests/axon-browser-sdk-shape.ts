@@ -6,6 +6,7 @@ import {
   getPlatformFeatures,
   selectBundle,
   type AxonBrowserClient,
+  type AxonBrowserClientWithLocalArrowIpc,
   type BrowserDeltaSource,
   type BrowserBundleManifest,
   type BrowserHttpFileDescriptor,
@@ -209,6 +210,12 @@ async function sdkShapeCompiles(client: AxonBrowserClient): Promise<Uint8Array> 
   return result.result.bytes;
 }
 
+function baseClientShapeCompiles(
+  client: Omit<AxonBrowserClientWithLocalArrowIpc, 'registerArrowIpcTable'>,
+): AxonBrowserClient {
+  return client;
+}
+
 function workerUrlShapeCompiles(workerUrl: URL): AxonBrowserClient {
   return createAxonBrowserClient({ workerUrl });
 }
@@ -253,6 +260,7 @@ const missingBrowserUrl: BrowserHttpFileDescriptor = {
 };
 
 void sdkShapeCompiles;
+void baseClientShapeCompiles;
 void workerUrlShapeCompiles;
 void workerFactoryShapeCompiles;
 void bundleSelectionShapeCompiles;
