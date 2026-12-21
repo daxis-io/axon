@@ -9,16 +9,19 @@ compatible canonical releases are available.
 
 | Patch | Local Path | Owner | Upstream Disposition | Removal Condition | Tracking Issue |
 | --- | --- | --- | --- | --- | --- |
-| Arrow and Parquet browser-safe codec backends at `7fda638045973b2aee44eee78fd5146e2e3575ca` | Root [`Cargo.toml`](../../Cargo.toml) `[patch.crates-io]` | Runtime / engine team | `proposed` | Adopt an upstream Arrow release containing the required browser codec backends, pass the locked browser rehearsal, and remove the fork patch. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
-| `object_store` browser HTTP, retry, and range protocol at `73f659ffe91e0798527fc8eadcd36caedcbd6f84` | Root [`Cargo.toml`](../../Cargo.toml) `[patch.crates-io]` | Runtime / engine team | `proposed` | Adopt an upstream `object_store` release containing the browser transport slices, pass the locked browser rehearsal, and remove the fork patch. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
-| DataFusion browser runtime and path-free external-memory spill at `1634256cab2470eb4e6f966ebc5c4381c9799a7c` | Root [`Cargo.toml`](../../Cargo.toml) `[patch.crates-io]` | Runtime / engine team | `proposed` | Adopt upstream DataFusion releases containing the browser runtime and spill-storage boundary after the Arrow and `object_store` prerequisites, pass the locked browser rehearsal, and remove the fork patch. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
+| Arrow and Parquet browser-safe codec backends at `e95302d431a14e3980fb75f5bdd26eb02e4b7a85` | Root [`Cargo.toml`](../../Cargo.toml) `[patch.crates-io]` | Runtime / engine team | `proposed` | Adopt an upstream Arrow release containing the required browser codec backends, pass the locked browser rehearsal, and remove the fork patch. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
+| `object_store` browser HTTP, retry, and range protocol at `98d8d82931cee1861bd500f2a09058ff31123c8a` | Root [`Cargo.toml`](../../Cargo.toml) `[patch.crates-io]` | Runtime / engine team | `proposed` | Adopt an upstream `object_store` release containing the browser transport slices, pass the locked browser rehearsal, and remove the fork patch. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
+| DataFusion browser runtime and path-free external-memory spill at `71df45324629fa96a177f6f5cf1c24f725c45aa6` | Root [`Cargo.toml`](../../Cargo.toml) `[patch.crates-io]` | Runtime / engine team | `proposed` | Adopt upstream DataFusion releases containing the browser runtime and spill-storage boundary after the Arrow and `object_store` prerequisites, pass the locked browser rehearsal, and remove the fork patch. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
+| Delta Kernel and its DataFusion executor at `f08a97442b4a67c9d9252d776cacc6bce1e50227` | Root [`Cargo.toml`](../../Cargo.toml) `[patch.crates-io]` | Runtime / engine team | `proposed` | Adopt a compatible canonical release and pass the locked checkpoint replay suite. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
+| delta-rs browser engine at `8b31fdbb0d876b63d6aa0071ac44a653b2d51f8c` | [`crates/wasm-datafusion-poc/Cargo.toml`](../../crates/wasm-datafusion-poc/Cargo.toml) | Runtime / engine team | `proposed` | Adopt the canonical browser-engine boundary and pass the locked browser suite. | [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2) |
 
 The complete proof and CI classification are recorded in
 [`docs/release-gates/upstream-wasm-fork-poc-evidence.md`](../release-gates/upstream-wasm-fork-poc-evidence.md).
 All rows are owned by the runtime / engine team and tracked by
 [daxis-io/axon#2](https://github.com/daxis-io/axon/issues/2).
-The shipping revisions are published on protected `axon-wasm/v1` branches. Release verification
-requires annotated `axon-wasm-v1.0.1-rc.1` and `axon-wasm-v1.0.1` tags. Source provenance is recorded in
+The public candidate refs are recorded in [`.github/shipping-fork-pins.toml`](../../.github/shipping-fork-pins.toml).
+Protected release qualification requires approved candidate revisions and annotated
+`axon-wasm-v1.0.2-rc.1` and `axon-wasm-v1.0.2` tags. Source provenance is recorded in
 [`main-release-qualification.md`](../release-gates/main-release-qualification.md).
 
 ## Active dist-exec Patch

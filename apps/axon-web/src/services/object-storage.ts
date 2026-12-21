@@ -56,6 +56,13 @@ export type PublicDeltaLogManifestObject = {
   etag?: string;
 };
 
+export type BoundedPublicCheckpointObject = {
+  relative_path: string;
+  url: string;
+  size_bytes: number;
+  etag: string;
+};
+
 export type PublicDeltaLogManifest = {
   tableUri: string;
   objects: PublicDeltaLogManifestObject[];
@@ -126,8 +133,11 @@ const MAX_PUBLIC_DELTA_LOG_LIST_PAGES =
 const MAX_PUBLIC_DELTA_LOG_LIST_PAGE_BYTES = MAX_PUBLIC_R2_INDEX_BYTES;
 const DEFAULT_PUBLIC_DELTA_LOG_LIST_TIMEOUT_MS = DEFAULT_PUBLIC_R2_INDEX_TIMEOUT_MS;
 const publicObjectStorageRuntimeCache = new Map<string, PublicObjectStorageRuntimeCacheEntry>();
+export const publicKernelSchemas = new WeakMap<BrowserHttpSnapshotDescriptor, string>();
 
 type ResolvedPublicSnapshot = {
+  snapshot_reader?: string;
+  kernel_schema?: string;
   table_uri: string;
   snapshot_version: number;
   partition_column_types?: Partial<Record<string, ResolvedPartitionColumnType>>;
@@ -737,6 +747,69 @@ function publicDiscoveryDeadline(
   };
 }
 
+export async function listBoundedPublicCheckpointObjects(
+  root: PublicObjectStorageTableRoot,
+  options: PublicObjectStorageFetchOptions = {},
+): Promise<BoundedPublicCheckpointObject[]> {
+  if (root.provider === 'r2') {
+    throw accessFailed('public checkpoint listing requires an S3 or GCS table root');
+  }
+  const fetcher = options.fetch ?? globalThis.fetch;
+  const logPrefix = `${root.prefix}/_delta_log/`;
+  const listUrl = publicObjectStorageListUrl(root, undefined, logPrefix, 65);
+  const response = await fetcher(listUrl, {
+    credentials: 'omit',
+    redirect: 'error',
+    signal: options.signal,
+  });
+  throwIfPublicObjectStorageAborted(options.signal);
+  rejectRedirectedResponse(response, listUrl, 'public checkpoint listing');
+  if (!response.ok || !response.body) {
+    throw accessFailed(`public checkpoint listing failed (HTTP ${response.status})`);
+  }
+  const page = parseObjectStorageListResponse(
+    await readBoundedText(
+      response,
+      128 * 1024,
+      options.signal,
+      'public checkpoint listing exceeded byte limit',
+    ),
+  );
+  throwIfPublicObjectStorageAborted(options.signal);
+  if (page.truncated || page.nextContinuationToken || page.keys.length > 64 || !page.keys.length) {
+    throw accessFailed('public checkpoint root exceeds its single-page object limit');
+  }
+  let total = 0;
+  const seen = new Set<string>();
+  return page.keys.map((entry) => {
+    const prefix = `${root.prefix}/`;
+    if (!entry.key.startsWith(logPrefix) || entry.key === logPrefix)
+      throw accessFailed('public checkpoint object is outside the Delta log');
+    const relativePath = entry.key.slice(prefix.length);
+    if (
+      !relativePath ||
+      relativePath.split('/').some((part) => !part || part === '.' || part === '..') ||
+      /[?#\\]/.test(relativePath) ||
+      seen.has(relativePath) ||
+      entry.sizeBytes === undefined ||
+      !Number.isSafeInteger(entry.sizeBytes) ||
+      !entry.etag ||
+      !/^"[^"\r\n]+"$/.test(entry.etag)
+    ) {
+      throw accessFailed('public checkpoint object has no admitted path, size or strong ETag');
+    }
+    seen.add(relativePath);
+    total += entry.sizeBytes;
+    if (total > 8 * 1024 * 1024) throw accessFailed('public checkpoint root exceeds byte limit');
+    return {
+      relative_path: relativePath,
+      url: publicObjectUrl(root, relativePath),
+      size_bytes: entry.sizeBytes,
+      etag: entry.etag,
+    };
+  });
+}
+
 export async function resolvePublicObjectStorageDescriptor(input: {
   provider: PublicObjectStorageProvider;
   tableUri: string;
@@ -747,6 +820,7 @@ export async function resolvePublicObjectStorageDescriptor(input: {
     manifestJson: string,
     tableUri: string,
     snapshotVersion?: number,
+    signal?: AbortSignal,
   ) => Promise<string>;
   fetch?: PublicObjectStorageFetch;
   signal?: AbortSignal;
@@ -778,6 +852,7 @@ export async function resolvePublicObjectStorageDescriptor(input: {
         JSON.stringify({ objects: manifest.objects }),
         root.tableUri,
         input.snapshotVersion,
+        input.signal,
       ),
     ) as ResolvedPublicSnapshot;
   } catch (error) {
@@ -812,7 +887,7 @@ export async function resolvePublicObjectStorageDescriptor(input: {
     throw accessFailed('public object storage snapshot resolver returned an invalid version');
   }
 
-  return create(BrowserHttpSnapshotDescriptorSchema, {
+  const descriptor = create(BrowserHttpSnapshotDescriptorSchema, {
     tableUri: root.tableUri,
     snapshotVersion: BigInt(snapshot.snapshot_version),
     partitionColumnTypes: generatedPartitionColumnTypes(snapshot.partition_column_types ?? {}),
@@ -844,6 +919,10 @@ export async function resolvePublicObjectStorageDescriptor(input: {
       }),
     ),
   });
+  if (snapshot.snapshot_reader === 'delta_kernel' && typeof snapshot.kernel_schema === 'string') {
+    publicKernelSchemas.set(descriptor, snapshot.kernel_schema);
+  }
+  return descriptor;
 }
 
 function isPublicR2StaleIndexError(error: unknown): boolean {
@@ -1048,19 +1127,22 @@ type ObjectStorageListEntry = {
 type ObjectStorageListPage = {
   keys: ObjectStorageListEntry[];
   nextContinuationToken?: string;
+  truncated?: boolean;
 };
 
 function publicObjectStorageListUrl(
   root: PublicObjectStorageTableRoot,
   continuationToken: string | undefined,
+  prefix = `${root.prefix}/_delta_log/`,
+  maxKeys = PUBLIC_LIST_PAGE_MAX_KEYS,
 ) {
   const url =
     root.provider === 's3'
       ? new URL(`${s3BucketOrigin(root.bucket, root.region)}/`)
       : new URL(`https://storage.googleapis.com/${encodeObjectPath(root.bucket)}`);
   url.searchParams.set('list-type', '2');
-  url.searchParams.set('prefix', `${root.prefix}/_delta_log/`);
-  url.searchParams.set('max-keys', String(PUBLIC_LIST_PAGE_MAX_KEYS));
+  url.searchParams.set('prefix', prefix);
+  url.searchParams.set('max-keys', String(maxKeys));
   if (continuationToken) {
     url.searchParams.set('continuation-token', continuationToken);
   }
@@ -1112,6 +1194,7 @@ function parseObjectStorageListResponseWithDom(
   return {
     keys,
     nextContinuationToken: optionalXmlText(doc.documentElement, 'NextContinuationToken'),
+    truncated: optionalXmlText(doc.documentElement, 'IsTruncated') === 'true',
   };
 }
 
@@ -1127,6 +1210,7 @@ function parseObjectStorageListResponseWithRegex(xml: string): ObjectStorageList
   return {
     keys: contents,
     nextContinuationToken: optionalTagText(xml, 'NextContinuationToken'),
+    truncated: optionalTagText(xml, 'IsTruncated') === 'true',
   };
 }
 

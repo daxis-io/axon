@@ -51,6 +51,8 @@ jobs:
             fi
           done
   joined:
+    # This qualification is bound to #302's stacked parent and pinned candidate.
+    if: github.event.pull_request.number == 302 || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
