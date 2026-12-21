@@ -93,6 +93,127 @@ async function filtered(day: string, region: string, requestId: string, shorthan
   };
 }
 
+async function localKernelProof() {
+  const first = snapshot.active_files[0]!;
+  const response = await fetch(first.url, { credentials: 'omit' });
+  if (!response.ok) throw new Error('local Kernel fixture data could not be loaded');
+  const bytes = await response.arrayBuffer();
+  const file = (path: string, body: BlobPart) => {
+    const result = new File([body], path.split('/').at(-1)!);
+    Object.defineProperty(result, 'webkitRelativePath', { value: `kernel-fixture/${path}` });
+    return result;
+  };
+  const add = (path: string) => ({
+    add: { path, size: bytes.byteLength, modificationTime: 1, partitionValues: {}, dataChange: true },
+  });
+  const initial = [
+    { protocol: { minReaderVersion: 1, minWriterVersion: 2 } },
+    { metaData: {
+      id: 'e2a44521-c400-48f8-aa40-de20631571f9',
+      format: { provider: 'parquet', options: {} },
+      schemaString: JSON.stringify({ type: 'struct', fields: [
+        { name: 'event_id', type: 'long', nullable: false, metadata: {} },
+      ] }),
+      partitionColumns: [],
+      configuration: {},
+    } },
+    add('first.parquet'),
+  ].map((action) => JSON.stringify(action)).join('\n') + '\n';
+  const commit0 = '_delta_log/00000000000000000000.json';
+  const commit1 = '_delta_log/00000000000000000001.json';
+  const source = (last: string) => ({ kind: 'local_files' as const, files: [
+    file(commit0, initial), file(commit1, last), file('first.parquet', bytes),
+    file('second.parquet', bytes),
+  ] });
+  const local = createAxonBrowserClient({ workerUrl });
+  const count = async () => {
+    const result = await local.query('events', 'SELECT COUNT(event_id) AS n FROM events');
+    return Number(tableFromIPC(result.result.bytes).get(0)?.n);
+  };
+  try {
+    const valid = JSON.stringify(add('second.parquet')) + '\n';
+    const exact = await local.openDeltaLocation('events', { source: source(valid), snapshotVersion: 0 });
+    const exactRows = await count();
+    const latest = await local.openDeltaLocation('events', { source: source(valid) });
+    const latestRows = await count();
+    const malformed = await refusal(() =>
+      local.openDeltaLocation('events', { source: source('{"add":\n') }),
+    );
+    const afterFailureRows = await count();
+    const cancelled = await refusal(() => {
+      const pending = local.openDeltaLocation('events', {
+        source: source(valid), snapshotVersion: 0, requestId: 'cancel-kernel-open',
+      });
+      local.cancelQuery('cancel-kernel-open');
+      return pending;
+    });
+    const afterCancelRows = await count();
+    return { exact, exactRows, latest, latestRows, malformed, afterFailureRows, cancelled, afterCancelRows };
+  } finally {
+    local.terminate();
+  }
+}
+
+async function publicKernelProof(tableUri: string, endpoint: string) {
+  const publicClient = createAxonBrowserClient({ workerUrl });
+  const source = { kind: 'public_object_storage', provider: 'r2', tableUri, endpoint } as const;
+  const count = async () => {
+    const result = await publicClient.query('events', 'SELECT COUNT(event_id) AS n FROM events');
+    return Number(tableFromIPC(result.result.bytes).get(0)?.n);
+  };
+  try {
+    const exact = await publicClient.openDeltaLocation('events', { source, snapshotVersion: 0 });
+    const exactRows = await count();
+    const latest = await publicClient.openDeltaLocation('events', { source });
+    return { exact, exactRows, latest, latestRows: await count() };
+  } finally {
+    publicClient.terminate();
+  }
+}
+
+async function combinedKernelProof(endpoint: string, invalidCases: string[]) {
+  const sdk = createAxonBrowserClient({ workerUrl });
+  const open = (table: string, snapshotVersion?: number) => sdk.openDeltaLocation('events', {
+    source: {
+      kind: 'public_object_storage', provider: 'r2',
+      tableUri: `r2://axon-sdk-fixture/kernel-review/${table}`, endpoint,
+    },
+    snapshotVersion,
+  });
+  const rows = async (sql: string) => {
+    const { result } = await sdk.query('events', sql);
+    const table = tableFromIPC(result.bytes);
+    return Array.from({ length: table.numRows }, (_, row) => table.schema.fields.map((_, column) => {
+      const cell = table.getChildAt(column)?.get(row);
+      return cell == null ? null : String(cell);
+    }));
+  };
+  const count = () => rows('SELECT COUNT(*) AS n FROM events');
+  try {
+    const pinned = await open('large', 0);
+    const pinnedRows = await count();
+    const latest = await open('large');
+    const latestRows = await count();
+    const legacy = [];
+    for (const writer of [4, 5, 6]) {
+      const table = `writer-${writer}`;
+      const base = await open(table, 0);
+      const baseRows = await rows('SELECT id FROM events ORDER BY id');
+      const evolved = await open(table);
+      legacy.push({ writer, base, baseRows, evolved,
+        rows: await rows('SELECT id, added FROM events ORDER BY id') });
+    }
+    const refused = [];
+    for (const invalid of invalidCases) {
+      refused.push(await refusal(() => open(invalid)));
+    }
+    const after = await rows('SELECT id, added FROM events ORDER BY id');
+    return { pinned, pinnedRows, latest, latestRows, legacy, refused, after };
+  } finally {
+    sdk.terminate();
+  }
+}
+
 async function localIpc() {
   const projection =
     "SELECT CAST('9007199254740993.25' AS DECIMAL(38,2)) AS amount, DATE '2024-02-29' AS day FROM ipc_seed";
@@ -169,6 +290,9 @@ Object.assign(window, {
     open: () => client.openDeltaTable('table', snapshot, { requestId: 'open-v10' }),
     query,
     filtered,
+    localKernelProof,
+    publicKernelProof,
+    combinedKernelProof,
     invalidParameter: () =>
       refusal(() => filtered('2026-02-30', 'us-east', 'invalid-binding', true)),
     capability: async () => {

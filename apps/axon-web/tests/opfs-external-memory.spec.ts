@@ -193,73 +193,118 @@ test('persistent WebKit context supports the real OPFS lifecycle', async ({
   }
 });
 
-test('private WebKit reports OPFS unavailable while non-spilling queries still succeed', async ({
-  browserName,
-  page,
-}) => {
-  test.skip(browserName !== 'webkit', 'private-context qualification is WebKit-specific');
-  const probe = await runWorkerProbe(page);
-  expect(probe.available).toBe(false);
-  expect(probe.reason ?? probe.error).toBeTruthy();
-
-  const manifest = JSON.parse(
-    readFileSync(
-      new URL('../public/fixtures/prod-like/page-index-ab/manifest.json', import.meta.url),
-      'utf8',
-    ),
-  ) as { url_path: string; size_bytes: number; row_count: number };
-  const result = await page.evaluate(async (fixture) => {
-    const sdk = await import(new URL('/src/axon-browser-sdk.ts', location.href).href);
-    const workerUrl = new URL('/src/sandbox-query-worker.ts', location.href);
-    const client = sdk.createAxonBrowserClient({
-      worker: new Worker(workerUrl, { type: 'module', name: 'opfs-unavailable-small-query' }),
+for (const reason of ['unavailable', 'quota_exceeded'] as const) {
+  test(`reports OPFS ${reason} while non-spilling queries still succeed`, async ({
+    browserName,
+    page,
+  }, testInfo) => {
+    const quotaLimited = reason === 'quota_exceeded';
+    test.skip(browserName !== (quotaLimited ? 'chromium' : 'webkit'), 'OPFS failure control');
+    test.setTimeout(120_000);
+    const diagnostics: string[] = [];
+    page.on('console', (message) => {
+      if (message.text().includes('[axon] OPFS')) diagnostics.push(message.text());
     });
-    try {
-      await client.openParquetDataset(
-        'small_events',
-        {
-          table_uri: new URL('/fixtures/prod-like/page-index-ab', location.href).href,
-          partition_column_types: {},
-          browser_compatibility: { capabilities: {} },
-          required_capabilities: { capabilities: {} },
-          files: [
-            {
-              path: 'event-id.parquet',
-              url: new URL(fixture.url_path, location.href).href,
-              size_bytes: fixture.size_bytes,
-              partition_values: {},
-            },
-          ],
-        },
-        { requestId: 'open-opfs-unavailable-small-query' },
-      );
-      const executions = [];
-      for (let execution = 1; execution <= 2; execution += 1) {
-        const query = await client.query(
-          'small_events',
-          'SELECT MIN(event_id) AS min_event_id FROM small_events',
-          {
-            requestId: `query-opfs-unavailable-small-query-${execution}`,
-            preferredTarget: 'browser_wasm',
-            delivery: 'chunked_buffers',
-          },
-        );
-        executions.push({
-          externalMemory: query.response.capabilities.capabilities.browser_external_memory,
-          rows: query.preview?.rows,
+    if (quotaLimited) {
+      await page.context().route('**/src/sandbox-query-child-worker.ts*', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({
+          response,
+          body: `navigator.storage.estimate = async () => ({ quota: 2, usage: 0 });\n${await response.text()}`,
         });
-      }
-      return executions;
-    } finally {
-      client.terminate();
+      });
+      await page.goto('/');
+    } else {
+      const probe = await runWorkerProbe(page);
+      expect(probe.available).toBe(false);
+      expect(probe.reason ?? probe.error).toBeTruthy();
     }
-  }, manifest);
 
-  expect(result).toEqual([
-    { externalMemory: 'unsupported', rows: [['0']] },
-    { externalMemory: 'unsupported', rows: [['0']] },
-  ]);
-});
+    const manifest = JSON.parse(
+      readFileSync(
+        new URL('../public/fixtures/prod-like/page-index-ab/manifest.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { url_path: string; size_bytes: number; row_count: number };
+    const result = await page.evaluate(
+      async ({ fixture, spillSql, segments }) => {
+        const sdk: typeof import('../src/axon-browser-sdk.ts') = await import(
+          new URL('/src/axon-browser-sdk.ts', location.href).href
+        );
+        const workerUrl = new URL('/src/sandbox-query-worker.ts', location.href);
+        workerUrl.searchParams.set('datafusion_memory_profile_mib', '64');
+        const client = sdk.createAxonBrowserClient({
+          worker: new Worker(workerUrl, { type: 'module', name: 'opfs-unavailable-small-query' }),
+        });
+        try {
+          await client.openParquetDataset(
+            'spill_forcing_events',
+            {
+              table_uri: new URL('/fixtures/prod-like/page-index-ab', location.href).href,
+              partition_column_types: { segment: 'int64' },
+              browser_compatibility: { capabilities: {} },
+              required_capabilities: { capabilities: {} },
+              files: Array.from({ length: segments }, (_, segment) => ({
+                path: `segment=${segment}/event-id.parquet`,
+                url: new URL(fixture.url_path, location.href).href,
+                size_bytes: fixture.size_bytes,
+                partition_values: { segment: String(segment) },
+              })),
+            },
+            { requestId: 'open-opfs-unavailable-small-query' },
+          );
+          const executions = [];
+          let spillError;
+          for (let execution = 1; execution <= 2; execution += 1) {
+            const query = await client.query(
+              'spill_forcing_events',
+              'SELECT MIN(event_id) AS min_event_id FROM spill_forcing_events WHERE segment = 0',
+              {
+                requestId: `query-opfs-unavailable-small-query-${execution}`,
+                preferredTarget: 'browser_wasm',
+                delivery: 'chunked_buffers',
+              },
+            );
+            executions.push({
+              externalMemory: query.response.capabilities.capabilities.browser_external_memory,
+              rows: query.preview?.rows,
+            });
+            if (execution === 1) {
+              try {
+                await client.query('spill_forcing_events', spillSql, {
+                  requestId: 'query-opfs-unavailable-spill',
+                  preferredTarget: 'browser_wasm',
+                  delivery: 'chunked_buffers',
+                });
+              } catch (error) {
+                if (!(error instanceof sdk.AxonWorkerError)) throw error;
+                spillError = error.queryError;
+              }
+            }
+          }
+          return { executions, spillError };
+        } finally {
+          client.terminate();
+        }
+      },
+      { fixture: manifest, spillSql: SPILL_FORCING_SQL, segments: SPILL_FORCING_UNION_SEGMENTS },
+    );
+
+    await testInfo.attach('opfs-failure-diagnostics', {
+      body: diagnostics.join('\n'),
+      contentType: 'text/plain',
+    });
+    expect(result.spillError, diagnostics.join('\n')).toMatchObject({
+      code: 'resource_exhausted',
+      resource_details: { resource: 'spill_storage', reason },
+    });
+    const externalMemory = quotaLimited ? 'supported' : 'unsupported';
+    expect(result.executions).toEqual([
+      { externalMemory, rows: [['0']] },
+      { externalMemory, rows: [['0']] },
+    ]);
+  });
+}
 
 test('spill-forcing aggregate returns every expected row and leaves no active OPFS files', async ({
   browserName,
@@ -420,6 +465,10 @@ test('spill-forcing aggregate returns every expected row and leaves no active OP
     );
 
     const expandedRowCount = manifest.row_count * SPILL_FORCING_UNION_SEGMENTS;
+    await testInfo.attach('opfs-spill-accounting', {
+      body: JSON.stringify(result.runs.map((run) => run.externalMemory)),
+      contentType: 'application/json',
+    });
     const expectedRows = Array.from({ length: 500 }, (_, groupId) => {
       const rowCount =
         groupId < expandedRowCount % 500

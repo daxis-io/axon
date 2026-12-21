@@ -23,7 +23,7 @@ require() {
 }
 
 require 'wasm-stack-release-qualification:' "$ci" "CI has no release qualification fan-in job"
-require 'needs:[[:space:]]+\[rust, browser-external-memory-artifact, browser-datafusion-wasm-size\]' "$ci" "release qualification does not depend on every required Axon gate"
+require 'needs:[[:space:]]+\[rust, browser-external-memory-artifact, browser-datafusion-wasm-size, browser-webkit-opfs\]' "$ci" "release qualification does not depend on every required Axon gate"
 require '--production --ci' "$ci" "ordinary CI does not automatically enforce final mode for a populated lock"
 require '--production --final' "$ci" "release qualification does not run the production verifier in final mode"
 require 'Report unavailable deployment credentials[[:space:][:print:]]*exit 1' "$ci" "a populated final lock can silently skip release qualification when deployment credentials are absent"

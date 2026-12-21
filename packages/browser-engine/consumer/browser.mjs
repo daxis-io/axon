@@ -62,7 +62,9 @@ const url = `${origin}/preview/`;
 let browser;
 try {
   browser = await browserType.launch();
-  const context = await browser.newContext();
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: receipt.fixtureOrigin === 'loopback',
+  });
   const page = await context.newPage();
   const pageErrors = [];
   const external = [];
@@ -276,8 +278,102 @@ try {
       ),
     );
   }
+  const browserOwnedRequests = new Set();
+  if (receipt.fixtureOrigin === 'loopback') {
+    const kernel = await page.evaluate(() => window.proof.localKernelProof());
+    assert.equal(kernel.exact.snapshot_reader, 'delta_kernel');
+    assert.equal(kernel.exact.location.resolved_snapshot_version, 0);
+    assert.equal(kernel.exactRows, 131072);
+    assert.equal(kernel.latest.snapshot_reader, 'delta_kernel');
+    assert.equal(kernel.latest.location.resolved_snapshot_version, 1);
+    assert.equal(kernel.latestRows, 262144);
+    assert.equal(kernel.malformed.kind, 'AxonWorkerError');
+    assert.equal(kernel.afterFailureRows, kernel.latestRows);
+    assert.equal(kernel.cancelled.kind, 'AxonWorkerError');
+    assert.match(kernel.cancelled.message, /cancel/i);
+    assert.equal(kernel.afterCancelRows, kernel.latestRows);
+    console.log(`PASS ${name} installed SDK Kernel local replay, exact/latest and rollback`);
+
+    const publicRoot = `${receipt.publicEndpoint}/kernel-table/`;
+    for (const path of [
+      '_axon/public-delta-log-index.json',
+      '_delta_log/00000000000000000000.json',
+      '_delta_log/00000000000000000001.json',
+      'first.parquet',
+      'second.parquet',
+    ]) {
+      browserOwnedRequests.add(publicRoot + path);
+    }
+    const publicResult = await page.evaluate(
+      ({ publicTable, publicEndpoint }) => window.proof.publicKernelProof(publicTable, publicEndpoint),
+      receipt,
+    );
+    assert.equal(publicResult.exact.snapshot_reader, 'delta_kernel');
+    assert.equal(publicResult.exact.location.resolved_snapshot_version, 0);
+    assert.equal(publicResult.exactRows, 131072);
+    assert.equal(publicResult.latest.snapshot_reader, 'delta_kernel');
+    assert.equal(publicResult.latest.location.resolved_snapshot_version, 1);
+    assert.equal(publicResult.latestRows, 262144);
+    for (const url of browserOwnedRequests) {
+      assert(external.some((request) => request.url() === url), `expected browser-owned GET ${url}`);
+    }
+    assert(responses.some((response) =>
+      response.url() === publicRoot + 'second.parquet' && response.status() === 206),
+    'browser-owned public scan must use range reads');
+    console.log(`PASS ${name} installed SDK Kernel public R2 index, exact/latest and range reads`);
+
+    const invalid = ['nonadditive', 'changed_options', 'duplicate_options', 'duplicate_metadata'];
+    const combined = await page.evaluate(
+      ([endpoint, cases]) => window.proof.combinedKernelProof(endpoint, cases),
+      [receipt.publicEndpoint, invalid],
+    );
+    const selected = (opened, version) => {
+      assert.equal(opened.snapshot_reader, 'delta_kernel');
+      assert.equal(opened.location.resolved_snapshot_version, version);
+    };
+    selected(combined.pinned, 0);
+    selected(combined.latest, 38);
+    assert.deepEqual(combined.pinnedRows, [['1']]);
+    assert.deepEqual(combined.latestRows, [['1']]);
+    for (const { base, baseRows, evolved, rows } of combined.legacy) {
+      selected(base, 0);
+      selected(evolved, 1);
+      assert.deepEqual(baseRows, [['1'], ['2']]);
+      assert.deepEqual(rows, [['1', null], ['3', '30']]);
+    }
+    for (const [index, table] of invalid.entries()) {
+      assert.equal(combined.refused[index].kind, 'AxonWorkerError');
+      assert.equal(combined.refused[index].code, 'unsupported_feature');
+      assert.match(combined.refused[index].message, /metadata evolution/);
+      assert(!external.some((request) => request.url().startsWith(
+        `${receipt.publicEndpoint}/kernel-review/${table}/`,
+      ) && request.url().endsWith('.parquet')), `${table} read a data file before refusal`);
+    }
+    assert.deepEqual(combined.after, [['1', null], ['3', '30']]);
+    const reviewRoot = `${receipt.publicEndpoint}/kernel-review/`;
+    for (const request of external) {
+      if (!request.url().startsWith(reviewRoot)) continue;
+      const [table, ...path] = request.url().slice(reviewRoot.length).split('/');
+      assert(['large', 'writer-4', 'writer-5', 'writer-6', ...invalid].includes(table));
+      const object = path.join('/');
+      assert(/^_delta_log\/\d{20}\.json$|^_axon\/public-delta-log-index\.json$|^(?:data|a|b|c)\.parquet$/.test(object));
+      browserOwnedRequests.add(request.url());
+    }
+    const logResponses = responses.filter((response) =>
+      response.url().startsWith(`${reviewRoot}large/_delta_log/`) &&
+      response.request().method() === 'GET' && response.status() === 200,
+    );
+    const logBytes = logResponses.reduce((sum, response) =>
+      sum + Number(response.headers()['content-length']), 0);
+    assert(logBytes >= 35_023_392, 'large fixture must read its full JSON history');
+    assert(responses.some((response) =>
+      response.url() === `${reviewRoot}large/data.parquet` && response.status() === 206),
+    'large table SQL scan must use ranges');
+    console.log(`PASS ${name} installed SDK Kernel v38 and evolution: ${logResponses.length} log GETs, ${logBytes} log bytes`);
+  }
   for (const request of external) {
-    assert(sizes.has(request.url()), `unexpected off-origin request: ${request.url()}`);
+    assert(sizes.has(request.url()) || browserOwnedRequests.has(request.url()),
+      `unexpected off-origin request: ${request.url()}`);
     const headers = await request.allHeaders();
     assert(!headers.authorization && !headers.cookie, 'S3 requests must be anonymous');
   }
