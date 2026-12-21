@@ -117,6 +117,8 @@ type LocalDeltaRegistryFileRecord = LocalDeltaHandleFileRecord;
 type LocalDeltaRegistryRecord = LocalDeltaHandleStoreRecord<LocalFileSystemDirectoryHandle>;
 
 type ResolvedSnapshot = {
+  snapshot_reader?: string;
+  kernel_schema?: string;
   table_uri: string;
   snapshot_version: number;
   partition_column_types?: Partial<Record<string, ResolvedPartitionColumnType>>;
@@ -469,7 +471,11 @@ async function buildLocalDeltaRuntime(
     schemaName,
     storageLabel: `Local folder: ${table.tableRootName}`,
     descriptor,
-    catalogMetadata: catalogMetadataFromRuntimeFacts(descriptor, facts),
+    catalogMetadata: catalogMetadataFromRuntimeFacts(
+      descriptor,
+      facts,
+      snapshot.snapshot_reader === 'delta_kernel' ? snapshot.kernel_schema : undefined,
+    ),
     commits: buildDeltaCommitHistory(facts.commitLogs, snapshot.snapshot_version),
   };
 }
@@ -963,6 +969,7 @@ function invalidResolvedCapabilities(): LocalDeltaError {
 function catalogMetadataFromRuntimeFacts(
   descriptor: BrowserHttpSnapshotDescriptor,
   facts: LocalLogFacts,
+  kernelSchema: string | undefined,
 ): TableMetadata {
   const rows = descriptor.activeFiles.reduce((total, file) => {
     const statsRows = rowsFromStats(file.stats);
@@ -977,7 +984,8 @@ function catalogMetadataFromRuntimeFacts(
   }
 
   return create(TableMetadataSchema, {
-    columns: catalogColumnsFromSchema(facts.schemaString),
+    columns:
+      catalogColumnsFromSchema(kernelSchema) ?? catalogColumnsFromSchema(facts.schemaString) ?? [],
     partitionColumns: [...facts.partitionColumns],
     rowCount: BigInt(rows),
     sizeBytes,
@@ -990,10 +998,10 @@ function catalogMetadataFromRuntimeFacts(
 }
 
 function catalogColumnsFromSchema(schemaString: string | undefined) {
-  if (!schemaString) return [];
+  if (typeof schemaString !== 'string') return undefined;
   try {
     const schema = JSON.parse(schemaString) as unknown;
-    if (!isRecord(schema) || !Array.isArray(schema.fields)) return [];
+    if (!isRecord(schema) || !Array.isArray(schema.fields)) return undefined;
     return schema.fields.filter(isRecord).map((field) =>
       create(ColumnNodeSchema, {
         name: stringField(field, 'name') ?? 'column',
@@ -1002,7 +1010,7 @@ function catalogColumnsFromSchema(schemaString: string | undefined) {
       }),
     );
   } catch {
-    return [];
+    return undefined;
   }
 }
 

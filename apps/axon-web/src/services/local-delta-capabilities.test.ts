@@ -14,7 +14,12 @@ vi.mock('../wasm/axon_web_wasm.js', async (importOriginal) => {
   return { ...actual, default: vi.fn(async () => actual) };
 });
 
-import { openLocalDeltaTableFromFileList, releaseLocalDeltaObjectUrls } from './local-delta.ts';
+import {
+  openLocalDeltaTableFromFileList,
+  releaseLocalDeltaObjectUrls,
+  unregisterLocalDeltaRuntime,
+} from './local-delta.ts';
+import { PartitionColumnType } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 
 const DV_FIXTURE_ROOT = new URL(
   '../../tests/fixtures/delta-rs-table-with-deletion-logs/',
@@ -162,10 +167,82 @@ describe('local Delta folders with checkpoint-only capability evidence', () => {
     expect(runtime.descriptor.activeFiles.map((file) => file.path)).toEqual(['part-00000.parquet']);
     expect(runtime.descriptor.requiredCapabilities?.capabilities).toEqual([]);
     expect(runtime.descriptor.browserCompatibility?.capabilities).toEqual([]);
+    expect(runtime.catalogMetadata.columns).toMatchObject([
+      { name: 'id', type: 'long', nullable: true },
+    ]);
+    expect(runtime.commits).toEqual([]);
   });
 });
 
 describe('local Delta folders with JSON-commit capability evidence', () => {
+  it('uses the selected Kernel schema for latest and pinned local catalogs', async () => {
+    const metadata = tableMetadata({}, ['region']);
+    const region = { name: 'region', type: 'string', nullable: false, metadata: {} };
+    const value = { name: 'value', type: 'integer', nullable: true, metadata: {} };
+    metadata.metaData.schemaString = JSON.stringify({ type: 'struct', fields: [region] });
+    const files = [
+      tableFile(
+        '_delta_log/00000000000000000000.json',
+        jsonLines(
+          commitInfo('CREATE TABLE'),
+          { protocol: { minReaderVersion: 1, minWriterVersion: 2 } },
+          metadata,
+          {
+            add: {
+              path: 'part-00000.parquet',
+              partitionValues: { region: 'east' },
+              size: 7,
+              modificationTime: 1_690_885_056_000,
+              dataChange: true,
+            },
+          },
+        ),
+      ),
+      tableFile(
+        '_delta_log/00000000000000000001.json',
+        jsonLines(commitInfo('ADD COLUMNS'), {
+          metaData: {
+            ...metadata.metaData,
+            schemaString: JSON.stringify({ type: 'struct', fields: [region, value] }),
+          },
+        }),
+      ),
+      tableFile('part-00000.parquet', new Uint8Array(7)),
+    ];
+    const registryId = 'json-schema-evolution';
+    try {
+      const latest = await openLocalDeltaTableFromFileList(files, { registryId });
+      const pinned = await openLocalDeltaTableFromFileList(files, {
+        registryId,
+        snapshotVersion: 0,
+      });
+
+      expect(latest.catalogMetadata).toMatchObject({
+        latestSnapshotVersion: 1n,
+        columns: [
+          { name: 'region', type: 'string', nullable: false },
+          { name: 'value', type: 'integer', nullable: true },
+        ],
+        partitionColumns: ['region'],
+      });
+      expect(latest.descriptor.partitionColumnTypes).toEqual({
+        region: PartitionColumnType.STRING,
+      });
+      expect(latest.commits.map(({ v, current }) => [v, current])).toEqual([
+        [1, true],
+        [0, false],
+      ]);
+      expect(pinned.catalogMetadata).toMatchObject({
+        latestSnapshotVersion: 0n,
+        columns: [{ name: 'region', type: 'string', nullable: false }],
+        partitionColumns: ['region'],
+      });
+      expect(pinned.commits.map(({ v, current }) => [v, current])).toEqual([[0, true]]);
+    } finally {
+      await unregisterLocalDeltaRuntime(registryId);
+    }
+  });
+
   it('rejects a legacy-protocol change-data-feed table that the commit scan lets through', async () => {
     // Writer version 4 enables change data feed through table configuration alone, with no
     // protocol feature list for the JSON-commit scan to reject. The resolver reports it as
@@ -205,7 +282,7 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
   });
 });
 
-function tableMetadata(configuration: Record<string, string>) {
+function tableMetadata(configuration: Record<string, string>, partitionColumns: string[] = []) {
   return {
     metaData: {
       id: 'bc4dc621-70d1-4392-86c0-fb1cf9d0f04a',
@@ -214,7 +291,7 @@ function tableMetadata(configuration: Record<string, string>) {
         type: 'struct',
         fields: [{ name: 'id', type: 'long', nullable: true, metadata: {} }],
       }),
-      partitionColumns: [],
+      partitionColumns,
       configuration,
       createdTime: 1_690_885_055_727,
     },

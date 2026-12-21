@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { create, toJson } from '@bufbuild/protobuf';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -394,12 +395,55 @@ describe('local Delta registry persistence', () => {
     ).rejects.toMatchObject({ name: 'LocalDeltaError', code: 'invalid_delta_log' });
   });
 
-  it('retains available commit history through the resolved local snapshot', async () => {
+  it('rejects protocol-declared deletion vectors before resolving the snapshot', async () => {
+    const path = '_delta_log/00000000000000000000.json';
+    const fixture = new URL(
+      `../../tests/fixtures/unsupported-feature-table/${path}`,
+      import.meta.url,
+    );
+    const file = fileWithBrowserPath(path, readFileSync(fixture, 'utf8'), 'application/json');
+
+    await expect(
+      openLocalDeltaTableFromFileList([file], { registryId: 'session-only' }),
+    ).rejects.toMatchObject({
+      code: 'unsupported_delta_feature',
+      message:
+        'Selected local Delta table requires unsupported features: deletionVectors, deletionVectors.',
+    });
+    expect(resolve_delta_snapshot_from_manifest).not.toHaveBeenCalled();
+    expect(createObjectUrl).not.toHaveBeenCalled();
+  });
+
+  it('uses Kernel catalog columns and retains commit history through the pinned snapshot', async () => {
+    vi.mocked(resolve_delta_snapshot_from_manifest).mockImplementationOnce(
+      async (_manifestJson, tableUri, version) =>
+        JSON.stringify({
+          table_uri: tableUri,
+          snapshot_version: version,
+          snapshot_reader: 'delta_kernel',
+          kernel_schema: JSON.stringify({
+            type: 'struct',
+            fields: [
+              { name: 'id', type: 'long', nullable: false },
+              {
+                name: 'labels',
+                type: { type: 'array', elementType: 'string', containsNull: true },
+                nullable: true,
+              },
+            ],
+          }),
+          active_files: [],
+        }),
+    );
     const runtime = await openLocalDeltaTableFromFileList(deltaHistoryTableFiles(), {
       registryId: 'session-only',
       snapshotVersion: 2,
     });
 
+    expect(runtime.catalogMetadata.columns).toMatchObject([
+      { name: 'id', type: 'long', nullable: false },
+      { name: 'labels', type: 'unknown', nullable: true },
+    ]);
     expect(runtime.commits).toEqual([
       {
         v: 2,
