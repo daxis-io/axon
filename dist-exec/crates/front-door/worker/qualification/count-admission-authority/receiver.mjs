@@ -273,8 +273,13 @@ export default {
       return env.STORE_COORDINATOR[op](...args);
     }]));
     try {
-      const writer = writerEnabled(env) ? await observeWriter(env, request.headers) : null;
-      if (writerEnabled(env) && !writer) return reply({ status: "rejected", reason: "writer_unverified" });
+      const verifyWriter = writerEnabled(env);
+      if (!verifyWriter && (env.COUNT_JOINED_WRITER === "1" || request.headers.has("x-axon-count-writer-token") ||
+          request.headers.has("x-axon-count-writer-boot"))) {
+        return reply({ status: "rejected", reason: "writer_disabled" });
+      }
+      const writer = verifyWriter ? await observeWriter(env, request.headers) : null;
+      if (verifyWriter && !writer) return reply({ status: "rejected", reason: "writer_unverified" });
       // The preflight already bounds reads. Bound the one extra wire request before parsing it.
       const reader = request.body?.getReader();
       if (!reader) return new Response(null, { status: 400 });
