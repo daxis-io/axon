@@ -353,7 +353,17 @@ jobs:
 
       - name: Install browsers for the production bundle and external-memory qualification
         working-directory: apps/axon-web
-        run: npx playwright install --with-deps chromium firefox webkit
+        # Bounded retry: a hosted install stalled for 20+ minutes on a run that took 33 seconds
+        # before. Each attempt is capped, and the step cap keeps the whole retry bounded.
+        timeout-minutes: 26
+        run: |
+          for attempt in 1 2 3; do
+            if timeout 480 npx playwright install --with-deps chromium firefox webkit; then
+              exit 0
+            fi
+            echo "playwright install attempt ${attempt} failed or stalled; retrying"
+          done
+          exit 1
 
       - name: Set up Python for the Turntable Arrow oracle
         if: github.event_name == 'pull_request'
