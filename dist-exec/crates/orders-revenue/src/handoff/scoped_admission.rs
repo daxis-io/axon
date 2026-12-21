@@ -9,6 +9,7 @@ use axon_object_commit::count_store::{
     LoopbackEndpoint, ScopeBinding, BINDING_REQUEST, MAX_REPLY_BYTES, STOP_RELATIVE_KEY,
 };
 
+#[derive(Clone)]
 pub(super) struct ScopedAdmission {
     pub(super) bytes: u64,
     planning_cap: u64,
@@ -21,6 +22,7 @@ pub(super) struct ScopedAdmission {
     marker_owner: Option<String>,
     control_bucket: String,
     client: reqwest::Client,
+    executor: Option<axon_dist_harness::Executor>,
 }
 
 impl ScopedAdmission {
@@ -61,12 +63,47 @@ impl ScopedAdmission {
             owner: sha256_hex(profile.binding.enforcement_owner.as_bytes()),
             marker_owner,
             control_bucket: hosted.control_bucket.clone(),
+            executor: None,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .build()?,
         })
+    }
+
+    pub(super) fn with_execution(
+        mut self,
+        deployment: axon_front_door::deploy::Lookup<'_>,
+        profile_sha: &str,
+    ) -> Result<Self> {
+        if !self.capture_enabled() {
+            return Err("scoped COUNT execution probe requires capture".into());
+        }
+        let endpoint = |key| -> Result<String> {
+            let base = deployment(key).ok_or("missing loopback task endpoint")?;
+            let addr = LoopbackEndpoint::parse(&format!("{base}/v1/count-store"))?.addr();
+            Ok(format!("http://{addr}"))
+        };
+        let secret = deployment("LEAF_SHARED_SECRET").ok_or("missing task secret")?;
+        let dispatch_key =
+            deployment("COUNT_DISPATCH_HMAC_KEY").ok_or("missing COUNT dispatch key")?;
+        let leaf_pool = axon_leaf_client::LeafClient::count(
+            endpoint("LEAF_ENDPOINTS")?,
+            secret.clone(),
+            self.bytes - self.planning_cap,
+            &dispatch_key,
+            self.owner.clone(),
+            profile_sha,
+        )?;
+        let mut native_pool =
+            axon_leaf_client::LeafClient::new(vec![endpoint("NATIVE_ENDPOINTS")?], secret, 1)?;
+        native_pool.max_retries = 0;
+        self.executor = Some(axon_dist_harness::Executor::Http {
+            leaf_pool: Arc::new(leaf_pool),
+            native_pool: Some(Arc::new(native_pool)),
+        });
+        Ok(self)
     }
 
     pub(super) async fn qualify(
@@ -81,8 +118,9 @@ impl ScopedAdmission {
         };
         let store = CountStoreClient::new_expecting(
             ScopedTransport {
-                config: self,
+                config: self.clone(),
                 bound,
+                execution_nonce: None,
             },
             &self.scope,
         )
@@ -103,7 +141,7 @@ impl ScopedAdmission {
 
     async fn mark(
         &self,
-        store: &CountStoreClient<ScopedTransport<'_>>,
+        store: &CountStoreClient<ScopedTransport>,
         owner: &str,
     ) -> std::result::Result<(), Rejection> {
         let id = self.scope.execution_id();
@@ -146,14 +184,16 @@ impl ScopedAdmission {
             .await?;
         let store = CountStoreClient::new_expecting(
             ScopedTransport {
-                config: self,
-                bound,
+                config: self.clone(),
+                bound: bound.clone(),
+                execution_nonce: None,
             },
             &self.scope,
         )
         .map_err(|_| Rejection::ScopeMismatch)?;
+        let nonce = super::Uuid::new_v4().simple().to_string();
         let identity = json!({
-            "nonce": super::Uuid::new_v4().simple().to_string(),
+            "nonce": nonce,
             "manifest_sha256": binding.manifest_sha256,
             "deadline_at_ms": deadline_at_ms,
             "receipt_sha256": sha256_hex(&reservation_receipt(
@@ -233,12 +273,13 @@ impl ScopedAdmission {
             let query = count_query(binding.delta_version);
             let runtime = tokio::runtime::Handle::current();
             // The planner's future has the same Send limitation as in the front door.
-            let (_, plan) = tokio::task::spawn_blocking(move || {
+            let planning_store = store.clone();
+            let (planned, plan) = tokio::task::spawn_blocking(move || {
                 runtime.block_on(axon_front_door::plan::plan(
                     &query,
                     &execution,
                     &catalog,
-                    &store,
+                    &planning_store,
                     &root.url(),
                     &PlanDefaults::default(),
                     deadline_at_ms.saturating_sub(now_ms()),
@@ -266,13 +307,54 @@ impl ScopedAdmission {
             {
                 return Err(Rejection::SnapshotMismatch);
             }
-            Ok(json!({
+            let mut result = json!({
                 "snapshot": snapshot,
                 "planning_read_bytes": ops.snapshot().bytes_read,
                 "reserved_table_read_bytes": self.bytes,
                 "planned_leaf_tasks": plan.scans[0].leaf_tasks,
                 "planned_reducer_tasks": plan.run_tasks,
-            }))
+            });
+            if let Some(executor) = &self.executor {
+                let output = CountStoreClient::new_expecting(
+                    ScopedTransport {
+                        config: self.clone(),
+                        bound,
+                        execution_nonce: Some(nonce),
+                    },
+                    &self.scope,
+                )
+                .map_err(|_| Rejection::ScopeMismatch)?;
+                let ctx = super::RunContext {
+                    table_store: store,
+                    output: Arc::new(output),
+                    authorized: self.root.clone(),
+                    executor: executor.clone(),
+                    leaf_endpoints: Vec::new(),
+                    max_concurrency: 1,
+                    task_concurrency: 1,
+                    native_max_buffered_bytes: 16 << 20,
+                    scratch_root: None,
+                };
+                let error = axon_front_door::run::run(
+                    &ctx,
+                    planned,
+                    axon_dist_harness::RunControl::default(),
+                    deadline_at_ms,
+                    0,
+                )
+                .await
+                .err()
+                .ok_or(Rejection::OutcomeUnknown)?;
+                if ops
+                    .read_limit_exceeded
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(Rejection::ReadLimitExceeded);
+                }
+                result["planning_read_bytes"] = json!(ops.snapshot().bytes_read);
+                result["execution_refusal"] = json!(error.to_string());
+            }
+            Ok(result)
         }
         .await;
 
@@ -397,8 +479,9 @@ impl ScopedAdmission {
         let bound =
             ScopeBinding::from_wire(&reply).map_err(|_| Rejection::ScopedAdmissionRefused)?;
         let transport = ScopedTransport {
-            config: self,
+            config: self.clone(),
             bound: bound.clone(),
+            execution_nonce: None,
         };
         let store = CountStoreClient::new_expecting(transport, &self.scope)
             .map_err(|_| Rejection::ScopeMismatch)?;
@@ -410,6 +493,15 @@ impl ScopedAdmission {
     }
 
     async fn post(&self, body: Vec<u8>, limit: usize) -> std::result::Result<Vec<u8>, CallError> {
+        self.post_scoped(body, limit, None).await
+    }
+
+    async fn post_scoped(
+        &self,
+        body: Vec<u8>,
+        limit: usize,
+        nonce: Option<&str>,
+    ) -> std::result::Result<Vec<u8>, CallError> {
         let lost = |error: reqwest::Error| CallError::Lost(error.to_string());
         let mut request = self
             .client
@@ -429,6 +521,11 @@ impl ScopedAdmission {
                 .header("x-axon-count-marker-owner", owner)
                 .header("x-axon-count-output-root", self.root.url())
                 .header("x-axon-count-control", &self.control_bucket);
+        }
+        if let Some(nonce) = nonce {
+            request = request
+                .header("x-axon-count-execution-nonce", nonce)
+                .timeout(super::Duration::from_secs(2));
         }
         let mut response = request.send().await.map_err(lost)?;
         if response.status() != StatusCode::OK
@@ -453,12 +550,13 @@ impl ScopedAdmission {
     }
 }
 
-struct ScopedTransport<'a> {
-    config: &'a ScopedAdmission,
+struct ScopedTransport {
+    config: ScopedAdmission,
     bound: ScopeBinding,
+    execution_nonce: Option<String>,
 }
 
-impl ScopedTransport<'_> {
+impl ScopedTransport {
     fn allows(&self, request: &CountRequest) -> bool {
         if self.bound.role() != CountRole::Coordinator {
             return false;
@@ -470,6 +568,19 @@ impl ScopedTransport<'_> {
             return false;
         };
         let id = self.bound.execution_id();
+        if self.execution_nonce.is_some() {
+            let control = format!("x/{id}/_control/{id}");
+            return match request {
+                CountRequest::Get { key } | CountRequest::Cas { key, .. } => {
+                    key == &format!("{control}/_execution.json")
+                }
+                CountRequest::Create { key, .. } => {
+                    key == &format!("{control}/_execution.json")
+                        || key == &format!("{control}/partial/_stage.json")
+                }
+                _ => false,
+            };
+        }
         let legacy = format!("_ops/running/{id}");
         let marker = format!("{legacy}~{owner}");
         let slot = format!("_ops/owners/{id}");
@@ -487,7 +598,7 @@ type ScopedCall<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<CountReply, CallError>> + Send + 'a>,
 >;
 
-impl CountStoreTransport for ScopedTransport<'_> {
+impl CountStoreTransport for ScopedTransport {
     fn binding(&self) -> &ScopeBinding {
         &self.bound
     }
@@ -499,7 +610,14 @@ impl CountStoreTransport for ScopedTransport<'_> {
                     "outside the scoped coordinator transport".into(),
                 ));
             }
-            let bytes = self.config.post(request.to_wire(), MAX_REPLY_BYTES).await?;
+            let bytes = self
+                .config
+                .post_scoped(
+                    request.to_wire(),
+                    MAX_REPLY_BYTES,
+                    self.execution_nonce.as_deref(),
+                )
+                .await?;
             CountReply::from_wire(request.op(), &bytes)
                 .map_err(|error| CallError::BadReply(error.to_string()))
         })

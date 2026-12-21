@@ -1,6 +1,7 @@
 // Local receiver only. All owner/marker effects for this scope pass through one SQLite DO;
 // the read-only Store validates the request and no other writer is bound to these two keys.
 import { AdmissionLifecycle } from "./harness.mjs";
+import { executionClosed, executionEffect, executionJournal, executionKeys } from "./execution-probe.mjs";
 import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 
 const encoder = new TextEncoder();
@@ -46,6 +47,11 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL, nonce TEXT NOT NULL,
         state TEXT NOT NULL CHECK (state IN ('pending', 'closed', 'refused'))
       )`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS execution_effects (
+        seq INTEGER PRIMARY KEY, identity TEXT NOT NULL, key TEXT NOT NULL, op TEXT NOT NULL,
+        condition TEXT NOT NULL, operation_id TEXT NOT NULL, body_hex TEXT NOT NULL,
+        state TEXT NOT NULL, etag TEXT, bucket_attempted INTEGER NOT NULL DEFAULT 0
+      )`);
     });
   }
 
@@ -55,6 +61,10 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       effects: sql.exec("SELECT * FROM marker_effects ORDER BY seq").toArray(),
       operations: sql.exec("SELECT * FROM operations WHERE action != 'publish' ORDER BY seq").toArray(),
       ...(this.env.COUNT_CAPTURE_IDENTITY && { capture: this.#capture() ?? null }),
+      ...(this.env.COUNT_EXECUTION_PROBE === "1" && {
+        execution: executionJournal(sql),
+        capture: sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0] ?? null,
+      }),
       collisions: sql.exec("SELECT * FROM collisions ORDER BY operation_id").toArray(),
     };
   }
@@ -87,6 +97,22 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const held = await bounded(this.env.CONTROL, prefix + slot, maxMarker);
     return observed?.etag === create.etag && observed && hex(observed.bytes) === create.observed_hex &&
       held?.etag === first.etag && held && hex(held.bytes) === hex(encoder.encode(owner));
+  }
+
+  async executionCall(nonce, wire) {
+    const env = this.env;
+    const scope = markerScope(env);
+    const sql = this.ctx.storage.sql;
+    const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
+    if (env.COUNT_EXECUTION_PROBE !== "1" || this.ctx.id.name !== scope.scope ||
+        scope.scope !== env.COUNT_LIFECYCLE_SCOPE || grant?.nonce !== nonce ||
+        grant?.state !== "pending" || !await this.#heldMarker()) return rejected("execution_grant");
+    const allowed = () => {
+      const state = this.status();
+      return state.scope_bound && state.epoch === epoch && state.generation.active === generation &&
+        !state.stop.installed && this.#capture()?.state === "pending";
+    };
+    return executionEffect(this.ctx, env, scope, grant, allowed, wire);
   }
 
   async capturePhase(op, args) {
@@ -123,6 +149,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     }
     if (!await this.#heldMarker()) return rejected("marker_snapshot_changed");
 
+    if (op === "capture_finish" && env.COUNT_EXECUTION_PROBE === "1" &&
+        !await executionClosed(env, sql, identity, executionKeys(execution).record)) return unknown;
+
     // The grant and lifecycle STOP are ordered by the same SQLite object.
     const result = this.ctx.storage.transactionSync(() => {
       const lifecycle = this.status();
@@ -144,6 +173,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       }
       if (op === "capture_check" && current?.state === "pending" && !expired) return ok;
       if (op === "capture_finish" && ["pending", "closed"].includes(current?.state)) {
+        const effects = env.COUNT_EXECUTION_PROBE === "1" ? executionJournal(sql) : [];
+        if (effects.length && (effects.length !== 3 || effects.some(row => row.state !== "settled"))) return unknown;
         if (current.state === "pending") sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
         return ok;
       }

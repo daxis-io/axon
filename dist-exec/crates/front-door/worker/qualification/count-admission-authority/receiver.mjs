@@ -184,6 +184,17 @@ export default {
         }
         return response;
       }
+      const nonce = request.headers.get("x-axon-count-execution-nonce");
+      if (nonce !== null) {
+        if (env.COUNT_EXECUTION_PROBE !== "1" || !/^[0-9a-f]{32}$/.test(nonce)) {
+          return reply({ status: "rejected", reason: "execution_probe_disabled" });
+        }
+        const effect = lifecycleStub(env).executionCall(nonce, wire);
+        ctx.waitUntil(effect.then(() => {}, () => {}));
+        const result = await effect;
+        storeCalls.push({ op: wire.op, key: wire.args?.key ?? null, status: result.status, reason: result.reason });
+        return reply(result);
+      }
       if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_abandon", "capture_check", "capture_finish", "capture_release"].includes(wire?.op) &&
           Object.keys(wire).sort().join() === "args,op") {
         const effect = (async () => {

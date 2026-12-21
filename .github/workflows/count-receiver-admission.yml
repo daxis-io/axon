@@ -79,6 +79,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           REVIEWED_HEAD: 9247aa58387b6a3e6c3d4bf1a51f3c306ead279e
+          SCOPED_EXECUTION_BASE: 7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
@@ -95,6 +96,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=no)"
           git merge-base --is-ancestor "$REVIEWED_HEAD" HEAD
+          git merge-base --is-ancestor "$SCOPED_EXECUTION_BASE" HEAD
           git merge-base --is-ancestor "$AUTHORITY" HEAD
           git merge-base --is-ancestor "$MAIN_PIN" HEAD
           ops=crates/object-commit/src/ops.rs
@@ -183,7 +185,7 @@ jobs:
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
-            --arg reviewedHead "$REVIEWED_HEAD" --arg captureBase "$CAPTURE_BASE" --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg executionBase "$SCOPED_EXECUTION_BASE" --arg reviewedHead "$REVIEWED_HEAD" --arg captureBase "$CAPTURE_BASE" --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
             --arg store "$STORE" --arg storeAncestor "$STORE_ANCESTOR" \
             --arg markerOwner "$MARKER_OWNER" --arg scopedSource checkout \
             --arg checkoutClient "$checkout_client_hash" --arg restoredClient "$restored_client_hash" \
@@ -191,7 +193,7 @@ jobs:
             --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
             '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
-              reviewedHead:$reviewedHead, captureBase:$captureBase, settlementBase:$settlementBase, mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
+              executionBase:$executionBase, reviewedHead:$reviewedHead, captureBase:$captureBase, settlementBase:$settlementBase, mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
               storeCommit:$store, storeAncestor:$storeAncestor, markerOwner:$markerOwner,
               pristineRustChecks:true, checkoutClientSha256:$checkoutClient, restoredClientSha256:$restoredClient,
               scopedSource:$scopedSource, defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
@@ -232,9 +234,25 @@ jobs:
               and .results["capture-stop-restart"].status.generation.active == 1
               and .results["capture-finish-stop-restart"].audited.capture.state == "closed"
               and .results["capture-finish-stop-restart"].status.generation.active == 1
-              and .results["capture-stop-restart"].status.publication.fenced == false
+              and .results["capture-stop-restart"].status.publication.fenced == false' \
+            "$AXON_COUNT_ADMISSION_RECEIPT"
+          jq -e '
+              .results["capture-execution-refusal"] as $refused
+              | .results["capture-execution-stop"] as $stop
+              | .results["capture-execution-ack-lost"] as $lost
+              | ($refused.result[1].capture.execution_refusal | contains("durable_authority_required"))
+              and ($refused.finalJournal.execution | map(.bucket_attempted) == [1, 1, 1])
+              and $refused.status.generation.active == null
+              and $stop.finalJournal.execution[2].bucket_attempted == 0
+              and $stop.status.publication.fenced == false
+              and $stop.status.generation.active == 1
+              and $lost.beforeRestart.execution[2].state == "dispatched"
+              and $lost.finalJournal.execution[2].state == "settled"
+              and $lost.status.generation.active == null
               and (.results | has("default") and has("create-timeout") and has("refusals"))' \
             "$AXON_COUNT_ADMISSION_RECEIPT"
+          cd "$RUNNER_TEMP/count-admission"
+          sha256sum provenance.json joined.json test.tap pristine-rust-checks.txt > receipts.sha256
       - name: Retain the source-bound qualification receipts
         if: always()
         uses: actions/upload-artifact@v4

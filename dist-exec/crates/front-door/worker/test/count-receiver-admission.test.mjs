@@ -129,7 +129,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     new URL("../../../scan-leaf-worker/package.json", import.meta.url));
   const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
   const files = [
-    `${qual}/receiver.mjs`, `${qual}/marker-lifecycle.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
+    `${qual}/receiver.mjs`, `${qual}/marker-lifecycle.mjs`, `${qual}/execution-probe.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
     ...["count-store.js", "lib.js", "count-store-entry.js"].map(name => `${qual}/fixtures/count-store-239e5833/${name}`),
     "src/count-lifecycle.js",
   ];
@@ -185,7 +185,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart", "marker-collision",
     "capture-release", "capture-tampered", "capture-stop-restart", "capture-finish-stop-restart", "capture-begin-refused",
     "capture-finish-ack-lost", "capture-finish-unresolved", "capture-deadline-close", "capture-marker-replaced", "capture-plan-cap",
-    "capture-plan-rejected", "capture-unpinned"];
+    "capture-plan-rejected", "capture-unpinned", "capture-execution-refusal",
+    "capture-execution-stop", "capture-execution-ack-lost"];
   if (defaultBin) modes.push("default");
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -196,6 +197,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const release = () => barrier.resolve();
       st.after(release);
       const captureMode = mode.startsWith("capture-");
+      const executionProbe = mode.startsWith("capture-execution-");
       const markerMode = captureMode || mode.startsWith("marker-");
       const planRejected = mode === "capture-plan-rejected";
       const caseLog = planRejected
@@ -240,6 +242,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
             ...(markerMode && { COUNT_MARKER_OWNER: markerOwner }), COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
             COUNT_QUALIFICATION_FAULT: fault,
+            ...(executionProbe && { COUNT_EXECUTION_PROBE: "1" }),
             ...(captureMode && mode !== "capture-unpinned" && { COUNT_CAPTURE_IDENTITY: JSON.stringify(captureIdentity) }),
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
@@ -266,6 +269,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "capture-finish-unresolved": "lose-finish-before-do",
         "capture-deadline-close": "hold-capture-check",
         "capture-marker-replaced": "hold-capture-check",
+        "capture-execution-stop": "hold-close-before-cas",
+        "capture-execution-ack-lost": "lose-close-ack",
       }[mode] ?? "");
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
@@ -305,9 +310,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const child = startBoundedChild(st, mode === "default" ? defaultBin : bin,
         ["--authorized-handoff", profileDir, profileSha], { env: {
           AXON_COUNT_QUALIFICATION_STORE_ENDPOINT: relay?.endpoint ?? endpoint,
+          ...((executionProbe || mode === "default") && { AXON_COUNT_QUALIFICATION_EXECUTION: "1" }),
           ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwnerPin } : {}),
           ...((captureMode || mode === "default") && { AXON_COUNT_QUALIFICATION_CAPTURE: "1" }),
-          LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
+          LEAF_ENDPOINTS: executionProbe ? new URL(spies.endpoints.leaf).origin : spies.endpoints.leaf,
+          NATIVE_ENDPOINTS: executionProbe ? new URL(spies.endpoints.native).origin : spies.endpoints.native,
           TABLE_AWS_ENDPOINT: spies.endpoints.table,
           AWS_ENDPOINT_URL_S3: s3.endpoint, OUTPUT_AWS_ENDPOINT: s3.endpoint, CONTROL_AWS_ENDPOINT: s3.endpoint,
           AWS_ALLOW_HTTP: "true", AWS_ACCESS_KEY_ID: "local-access-key", AWS_SECRET_ACCESS_KEY: "local-test-key",
@@ -431,6 +438,91 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ]);
           }
           const pending = requestCount();
+          if (executionProbe) {
+            const record = `x/${execution}/_control/${execution}/_execution.json`;
+            const stage = `x/${execution}/_control/${execution}/partial/_stage.json`;
+            const states = async () => (await journal()).execution.map(row => [row.op, row.state, row.bucket_attempted]);
+            const getRecord = async () => JSON.parse((await read(record)).text);
+            const settle = [
+              ["create", "settled", 1], ["cas", "settled", 1], ["cas", "settled", 1],
+            ];
+            if (mode === "capture-execution-stop") {
+              await waitUntil(() => held.length === 1);
+              assert.deepEqual(held, ["/close-before-cas"]);
+              assert.deepEqual(await states(), [...settle.slice(0, 2), ["cas", "prepared", 0]]);
+              assert.equal((await getRecord()).state.Cancelled.fenced, false);
+              const installed = await lc("installStop", { epoch: 1, request_id: sha("execution CAS STOP") });
+              assert.equal(installed.ok, true);
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              assert.equal((await read(slot)).text, markerOwner);
+              release();
+            }
+            const result = await pending;
+            const beforeRestart = await journal();
+            const transport = await evidence();
+            const stageCalls = transport.storeCalls.filter(call => call.key === stage);
+            assert.deepEqual(stageCalls, [{ op: "create", key: stage,
+              status: "rejected", reason: "durable_authority_required" }]);
+            assert.deepEqual(await read(stage), { observed: "absent" });
+            assert.equal((await read(record)).provenance,
+              beforeRestart.execution[mode === "capture-execution-stop" ? 1 : 2].operation_id);
+            assert.equal(beforeRestart.execution.every(effect => effect.identity === beforeRestart.capture.identity), true);
+            assert.deepEqual(beforeRestart.execution.map(row => row.condition),
+              ["*", beforeRestart.execution[0].etag, beforeRestart.execution[1].etag]);
+            const closed = await getRecord();
+            assert.equal(closed.execution_id, execution);
+            assert.equal(closed.deadline_at_ms, captureDeadline);
+            assert.deepEqual(closed.stages, []);
+            assert.equal(closed.state.Cancelled.fenced, mode !== "capture-execution-stop");
+            const before = await lc("status");
+            if (mode === "capture-execution-refusal") {
+              assert.deepEqual(await states(), settle);
+              assert.equal(before.generation.active, null);
+              assert.equal((await read(slot)).text, `released:${markerOwner}`);
+              assert.deepEqual(await read(marker), { observed: "absent" });
+              assert.deepEqual([result[0], result[1].error], [503, "qualification_capture_settled"]);
+              assert.match(result[1].capture.execution_refusal, /durable_authority_required/);
+              assert.ok(result[1].capture.planning_read_bytes <= 16384);
+              assert.deepEqual(await query(), [409, "execution_used"]);
+              assert.deepEqual(await journal(), beforeRestart);
+            } else {
+              const stopped = mode === "capture-execution-stop";
+              assert.deepEqual(result, [502, { error: "outcome_unknown" }]);
+              assert.deepEqual(await states(), [...settle.slice(0, 2), stopped
+                ? ["cas", "refused", 0] : ["cas", "dispatched", 1]]);
+              assert.equal(before.stop.installed, stopped);
+              assert.equal(before.publication.fenced, false);
+              assert.equal(before.generation.active, 1);
+              assert.equal((await read(slot)).text, markerOwner);
+              assert.equal((await read(marker)).observed, "present");
+              await dispose();
+              disposal = undefined;
+              mf = boot(Number(new URL(base).port), "");
+              assert.equal(new URL(await mf.ready).href, new URL(base).href);
+              control = await mf.getR2Bucket("CONTROL", "receiver");
+              output = await mf.getR2Bucket("OUTPUT", "receiver");
+              assert.deepEqual(await journal(), beforeRestart);
+              assert.deepEqual(await getRecord(), closed);
+              assert.deepEqual(await lc("status"), before);
+              const grant = { ...captureIdentity, nonce: beforeRestart.capture.nonce };
+              if (stopped) {
+                assert.deepEqual(await wire("capture_finish", grant), { status: "stopped" });
+                assert.deepEqual(await wire("capture_release", grant), { status: "stopped" });
+                assert.equal((await read(slot)).text, markerOwner);
+              } else {
+                assert.equal((await wire("capture_finish", grant)).status, "ok");
+                assert.equal((await wire("capture_release", grant)).status, "ok");
+                assert.deepEqual(await states(), settle);
+                assert.equal((await lc("status")).generation.active, null);
+                assert.equal((await read(slot)).text, `released:${markerOwner}`);
+                assert.deepEqual(await read(marker), { observed: "absent" });
+              }
+            }
+            const finalJournal = await journal();
+            const status = await lc("status");
+            await finish({ short, result, beforeRestart, before, finalJournal, status, closed, transport }, staged);
+            return;
+          }
           if (mode.endsWith("stop-restart")) {
             const finishHeld = mode === "capture-finish-stop-restart";
             await waitUntil(() => held.length === 1);
