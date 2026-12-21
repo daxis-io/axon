@@ -859,9 +859,19 @@ export async function resolvePublicObjectStorageDescriptor(input: {
     throwIfPublicObjectStorageAborted(input.signal);
     if (error instanceof Error && error.name === 'AbortError') throw error;
     if (root.provider === 'r2') {
-      if (isPublicR2StaleIndexError(error)) {
+      const resolverError = parsePublicR2SnapshotError(error);
+      if (resolverError && isPublicR2StaleIndexError(resolverError)) {
         throw accessFailed(
           'public R2 Delta log index is stale or incomplete for the requested snapshot; republish the table index after all Delta log objects',
+        );
+      }
+      if (
+        resolverError?.code === 'object_store_protocol' &&
+        resolverError.message ===
+          'Delta log object identity could not be verified without a valid exposed strong ETag'
+      ) {
+        throw accessFailed(
+          'public R2 Delta log object identity could not be verified. Ensure the response includes a valid strong ETag and exposes it through CORS.',
         );
       }
       throw accessFailed(
@@ -925,33 +935,39 @@ export async function resolvePublicObjectStorageDescriptor(input: {
   return descriptor;
 }
 
-function isPublicR2StaleIndexError(error: unknown): boolean {
+function parsePublicR2SnapshotError(error: unknown): { code: string; message: string } | undefined {
   const serialized =
     error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
-  if (!serialized) return false;
+  if (!serialized) return;
 
   let structured: unknown;
   try {
     structured = JSON.parse(serialized);
   } catch {
-    return false;
+    return;
   }
   if (
     !isRecord(structured) ||
     typeof structured.code !== 'string' ||
     typeof structured.message !== 'string'
   ) {
-    return false;
+    return;
   }
-  if (structured.code === 'object_not_found') return true;
-  if (structured.code === 'object_store_protocol') {
-    return /^Delta log object '.+' (?:size|identity) changed between manifest and read$/.test(
-      structured.message,
+  return { code: structured.code, message: structured.message };
+}
+
+function isPublicR2StaleIndexError({ code, message }: { code: string; message: string }): boolean {
+  if (code === 'object_not_found') return true;
+  if (code === 'object_store_protocol') {
+    return (
+      message === 'Delta log object identity changed between manifest and read' ||
+      message === 'Delta log object size changed between manifest and read' ||
+      /^Delta log object '.+' (?:size|identity) changed between manifest and read$/.test(message)
     );
   }
-  if (structured.code !== 'invalid_request') return false;
+  if (code !== 'invalid_request') return false;
   return /^(?:delta log did not contain any commits or checkpoints|requested snapshot version \d+ exceeds the latest available version \d+|delta log replay expected commit file '.+'|missing checkpoint part '.+'|checkpoint sidecar '.+' referenced by '.+' was missing)$/.test(
-    structured.message,
+    message,
   );
 }
 

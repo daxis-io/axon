@@ -1,10 +1,11 @@
 import { create } from '@bufbuild/protobuf';
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   BrowserHttpFileDescriptorSchema,
   BrowserHttpSnapshotDescriptorSchema,
 } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
+import { resolveKernelSnapshot } from '../kernel-snapshot.ts';
 import {
   buildPublicDeltaLogManifest,
   clearPublicObjectStorageRuntimeCache,
@@ -393,6 +394,91 @@ describe('public R2 index acquisition', () => {
         },
       }),
     ).rejects.toThrow(/R2.*index.*stale|stale.*index/i);
+  });
+
+  const stale =
+    'public R2 Delta log index is stale or incomplete for the requested snapshot; republish the table index after all Delta log objects';
+  const runtimeFailure =
+    'public R2 Delta snapshot resolution failed; verify runtime compatibility and retry';
+  const unavailableIdentity =
+    'Delta log object identity could not be verified without a valid exposed strong ETag';
+
+  it.each([
+    ['object_store_protocol', 'Delta log object identity changed between manifest and read', stale],
+    ['object_store_protocol', 'Delta log object size changed between manifest and read', stale],
+    [
+      'object_store_protocol',
+      unavailableIdentity,
+      'public R2 Delta log object identity could not be verified. Ensure the response includes a valid strong ETag and exposes it through CORS.',
+    ],
+    [
+      'object_not_found',
+      "http request to 'https://example.test/log' failed with status 404 Not Found",
+      stale,
+    ],
+    [
+      'object_store_protocol',
+      "Delta log object 'commit.json' identity changed between manifest and read",
+      stale,
+    ],
+    [
+      'object_store_protocol',
+      "Delta log object 'commit.json' size changed between manifest and read",
+      stale,
+    ],
+    ['object_store_protocol', 'Delta log object identity or size changed', runtimeFailure],
+    [
+      'object_store_protocol',
+      'Delta log content changed between reads without a strong ETag',
+      runtimeFailure,
+    ],
+    [
+      'object_store_protocol',
+      'Delta log full-object request expected HTTP 200 OK, got 206 Partial Content',
+      runtimeFailure,
+    ],
+    [
+      'object_store_protocol',
+      'Delta log object identity changed between manifest and read (unexpected suffix)',
+      runtimeFailure,
+    ],
+    [
+      'execution_failed',
+      'Delta log object identity changed between manifest and read',
+      runtimeFailure,
+    ],
+    ['execution_failed', unavailableIdentity, runtimeFailure],
+  ])('maps the resolver failure %s / %s', async (code, message, expected) => {
+    const fetch = vi.fn(async (input: RequestInfo | URL) =>
+      responseAt(
+        String(input),
+        JSON.stringify(
+          index([
+            {
+              relative_path: '_delta_log/00000000000000000000.json',
+              size_bytes: 1722,
+              etag: '"v1"',
+            },
+          ]),
+        ),
+        { status: 200 },
+      ),
+    );
+    const resolve = vi.fn(async () => {
+      throw JSON.stringify({ code, message, target: 'browser_wasm' });
+    });
+
+    await expect(
+      resolvePublicObjectStorageDescriptor({
+        provider: 'r2',
+        tableUri: TABLE_URI,
+        endpoint: ENDPOINT,
+        fetch,
+        resolveDeltaSnapshotFromManifest: (...args) => resolveKernelSnapshot(resolve, ...args),
+      }),
+    ).rejects.toMatchObject({ code: 'public_storage_access_failed', message: expected });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledTimes(1);
   });
 
   it('classifies an invalid snapshot response as a sanitized runtime failure', async () => {
