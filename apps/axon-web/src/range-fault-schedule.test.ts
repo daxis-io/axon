@@ -16,6 +16,7 @@ import {
   expectedSpillForcingRows,
   forbiddenSpillViolations,
   parseSingleRange,
+  positiveFreshWrites,
   runGatedSteps,
   settleTeardown,
   shortReadResponse,
@@ -187,7 +188,24 @@ describe('RangeScheduleController parked release', () => {
     expect(controller.stats().fresh?.declared_bytes_requested).toBe(20);
     expect(await controller.abandonParked(1_000)).toBe(2);
     expect(controller.heldCount()).toBe(0);
-    expect(controller.snapshotEvents().at(-1)).toMatchObject({ event: 'abandon', count: 2 });
+    const abandonEvents = controller
+      .snapshotEvents()
+      .filter((event) => event.event.startsWith('abandon'));
+    expect(abandonEvents).toEqual([
+      expect.objectContaining({
+        event: 'abandon',
+        attempt: 1,
+        object: OBJECT_PATH,
+        range: 'bytes=0-9',
+      }),
+      expect.objectContaining({
+        event: 'abandon',
+        attempt: 2,
+        object: OBJECT_PATH,
+        range: 'bytes=0-9',
+        occurrence: 2,
+      }),
+    ]);
     expect(parked.abort).toHaveBeenCalledTimes(1);
   });
 });
@@ -532,6 +550,47 @@ describe('pinned snapshot version and raw-byte pins', () => {
   });
 });
 
+describe('positive fresh writes', () => {
+  const stale = { namespace: 'ns-old', file: 'spill-1', size: 8572128, last_modified: 100 };
+  const fresh = { namespace: 'ns-fresh', file: 'spill-1', size: 4096, last_modified: 200 };
+
+  it('counts no positive write for a stale file that reappears when the baseline omitted its namespace', () => {
+    // The baseline was partial: it did not list the forbidden namespace. The stale file reappears during
+    // the fresh run and must not be counted as fresh-spill evidence.
+    expect(
+      positiveFreshWrites({
+        baseline: [],
+        forbidden: [stale],
+        observed: [{ label: 'fresh sample 1', identities: [stale] }],
+      }),
+    ).toEqual([]);
+  });
+
+  it('counts no positive write when a reappearing forbidden namespace holds a different file name', () => {
+    const newFileInForbidden = { ...stale, file: 'spill-7' };
+    expect(
+      positiveFreshWrites({
+        baseline: [],
+        forbidden: [stale],
+        observed: [{ label: 'fresh sample 2', identities: [newFileInForbidden] }],
+      }),
+    ).toEqual([]);
+  });
+
+  it('counts a distinct namespace that was not in the baseline or the forbidden set', () => {
+    expect(
+      positiveFreshWrites({
+        baseline: [],
+        forbidden: [stale],
+        observed: [
+          { label: 'fresh sample 1', identities: [stale] },
+          { label: 'fresh sample 2', identities: [fresh] },
+        ],
+      }),
+    ).toEqual([fresh]);
+  });
+});
+
 describe('forbiddenSpillViolations', () => {
   const stale = { namespace: 'ns-old', file: 'spill-1', size: 8572128, last_modified: 100 };
   const other = { namespace: 'ns-fresh', file: 'spill-1', size: 1024, last_modified: 200 };
@@ -617,16 +676,38 @@ describe('bounded continuation and teardown', () => {
     expect(controller.heldCount()).toBe(0);
   });
 
-  it('bounds a never-settling abort and records the failure without throwing', async () => {
+  it('records a fulfilled, a rejected and a stalled abort per route, and never throws', async () => {
     const controller = new RangeScheduleController(OBJECT);
     controller.beginPhase('interrupt', 'hold');
-    const route = mockRoute('bytes=0-9');
-    (route as unknown as { abort: () => Promise<void> }).abort = () =>
+    const fulfilled = mockRoute('bytes=0-9');
+    const rejected = mockRoute('bytes=10-19');
+    const stalled = mockRoute('bytes=20-29');
+    (rejected as unknown as { abort: () => Promise<void> }).abort = () =>
+      Promise.reject(new Error('route already closed'));
+    (stalled as unknown as { abort: () => Promise<void> }).abort = () =>
       new Promise<void>(() => undefined);
-    await controller.handle(asRoute(route));
+    for (const route of [fulfilled, rejected, stalled]) await controller.handle(asRoute(route));
 
-    await expect(controller.abandonParked(20)).resolves.toBe(1);
-    expect(controller.snapshotEvents().at(-1)).toMatchObject({ event: 'abandon_failed', count: 1 });
+    await expect(controller.abandonParked(20)).resolves.toBe(3);
+
+    const events = controller.snapshotEvents().filter((event) => event.event.startsWith('abandon'));
+    expect(events).toEqual([
+      expect.objectContaining({ event: 'abandon', attempt: 1, range: 'bytes=0-9', occurrence: 1 }),
+      expect.objectContaining({
+        event: 'abandon_failed',
+        attempt: 2,
+        range: 'bytes=10-19',
+        occurrence: 1,
+        detail: 'rejected: route already closed',
+      }),
+      expect.objectContaining({
+        event: 'abandon_failed',
+        attempt: 3,
+        range: 'bytes=20-29',
+        occurrence: 1,
+        detail: expect.stringMatching(/^stalled: aborting parked request 3 exceeded 20ms$/),
+      }),
+    ]);
     expect(controller.heldCount()).toBe(0);
   });
 

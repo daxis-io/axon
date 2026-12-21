@@ -8,6 +8,7 @@ import {
   canonicalRequestsByPhase,
   expectedSpillForcingRows,
   forbiddenSpillViolations,
+  positiveFreshWrites,
   runGatedSteps,
   settleTeardown,
   withDeadline,
@@ -126,7 +127,7 @@ type OpenEvidence = {
 
 type RunEvidence = {
   label: string;
-  status: 'running' | 'passed' | 'failed';
+  status: 'running' | 'passed' | 'failed' | 'teardown_failed';
   error?: string;
   opens: Record<'fault' | 'interrupt' | 'fresh', OpenEvidence | undefined>;
   fault?: { outcome: QueryOutcome; signature: string; stats: PhaseStats };
@@ -652,17 +653,22 @@ async function runReplay(
       await persist();
       throw new Error(`fresh query did not complete: ${freshOutcome.message}`);
     }
-    // Fresh writes are bytes observed in namespaces absent from the baseline.
-    const freshWrites = freshProbes.flatMap((probe) =>
-      probe.identities.filter(
-        (identity) => identity.size > 0 && !baselineNamespaces.has(identity.namespace),
-      ),
-    );
     // Forbidden: the interrupted query's files at the positive termination probe, unioned with the
     // post-termination probe, so an entry that disappears later stays forbidden. Sampled fresh probes
     // and the terminal probe may not add a file in those namespaces.
+    const forbidden = [...termination.identities, ...interruptedBaseline.identities];
+    // Positive fresh writes exclude the whole forbidden set, not only the baseline, so a partial baseline
+    // cannot let a reappearing stale file count as fresh-spill evidence.
+    const freshWrites = positiveFreshWrites({
+      baseline: baseline.identities,
+      forbidden,
+      observed: freshProbes.map((probe, index) => ({
+        label: `fresh sample ${index + 1}`,
+        identities: probe.identities,
+      })),
+    });
     const violations = forbiddenSpillViolations({
-      forbidden: [...termination.identities, ...interruptedBaseline.identities],
+      forbidden,
       observed: [
         ...freshProbes.map((probe, index) => ({
           label: `fresh sample ${index + 1}`,
@@ -712,7 +718,10 @@ async function runReplay(
     expect(violations).toEqual([]);
     expect(interruptedScratch.filter((entry) => entry.after === 'changed')).toEqual([]);
     evidence.status = 'passed';
-    return { ...evidence, events: controller.snapshotEvents(), stats: controller.stats() };
+    // The evidence object itself is returned, so a teardown failure recorded in `finally` is visible to the caller.
+    evidence.events = controller.snapshotEvents();
+    evidence.stats = controller.stats();
+    return evidence;
   } catch (error) {
     evidence.status = 'failed';
     evidence.error = error instanceof Error ? error.message : String(error);
@@ -730,6 +739,8 @@ async function runReplay(
     );
     if (teardownError !== undefined) {
       evidence.teardown_error = teardownError;
+      // A teardown failure after a passing body is not a pass. A primary error keeps its own status.
+      if (evidence.status === 'passed') evidence.status = 'teardown_failed';
       await persist().catch(persistFailure);
     }
   }

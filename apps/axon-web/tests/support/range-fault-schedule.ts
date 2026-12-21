@@ -160,13 +160,21 @@ export async function runGatedSteps<S extends GatedSample>(
 
 // Rejects when `work` does not settle in time. The losing promise is not cancelled; callers avoid
 // awaiting it again, and the page or context that owns it is torn down by the caller.
+// Thrown by withDeadline when the deadline wins, so callers can tell a stalled call from a rejected one.
+export class DeadlineExceededError extends Error {
+  readonly deadlineExceeded = true;
+}
+
 export async function withDeadline<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms);
+        timer = setTimeout(
+          () => reject(new DeadlineExceededError(`${label} exceeded ${ms}ms`)),
+          ms,
+        );
       }),
     ]);
   } finally {
@@ -367,21 +375,37 @@ export class RangeScheduleController {
 
   // Requests parked on a terminated page can never be answered. Abort them with a bound so a stuck
   // route cannot hold the test, and record how many were left in flight.
+  // Each parked route is aborted under its own deadline, concurrently. A fulfilled abort is recorded as
+  // 'abandon'. A rejected or stalled abort is recorded as 'abandon_failed' with the route's identity. Neither
+  // outcome throws, so cleanup cannot replace the primary replay error.
   async abandonParked(timeoutMs: number): Promise<number> {
     const abandoned = this.held;
     this.held = [];
-    try {
-      await withDeadline(
-        Promise.allSettled(abandoned.map((parked) => parked.route.abort('aborted'))),
-        timeoutMs,
-        'abandoning parked storage requests',
-      );
-      this.record({ event: 'abandon', count: abandoned.length });
-    } catch (error) {
+    const outcomes = await Promise.all(
+      abandoned.map(async (parked) => {
+        try {
+          await withDeadline(
+            parked.route.abort('aborted'),
+            timeoutMs,
+            `aborting parked request ${parked.attempt}`,
+          );
+          return { parked, failure: undefined };
+        } catch (error) {
+          const stalled = error instanceof DeadlineExceededError;
+          const message = error instanceof Error ? error.message : String(error);
+          return { parked, failure: stalled ? `stalled: ${message}` : `rejected: ${message}` };
+        }
+      }),
+    );
+    for (const { parked, failure } of outcomes) {
       this.record({
-        event: 'abandon_failed',
-        count: abandoned.length,
-        detail: error instanceof Error ? error.message : String(error),
+        event: failure === undefined ? 'abandon' : 'abandon_failed',
+        attempt: parked.attempt,
+        object: parked.object,
+        range: parked.range,
+        occurrence: parked.occurrence,
+        held: 0,
+        ...(failure === undefined ? {} : { detail: failure }),
       });
     }
     return abandoned.length;
@@ -539,4 +563,19 @@ export function forbiddenSpillViolations(input: {
     }
   }
   return violations;
+}
+
+// The fresh write evidence. A write counts as positive only if it is bytes observed in a namespace that is
+// neither in the baseline nor in the forbidden set. The forbidden set (the interrupted query's namespaces at
+// the termination probe and after terminate) is excluded in full, so a partial baseline that omits a
+// forbidden namespace cannot turn a reappearing stale file into fresh-spill evidence.
+export function positiveFreshWrites(input: {
+  baseline: SpillFileStamp[];
+  forbidden: SpillFileStamp[];
+  observed: Array<{ label: string; identities: SpillFileStamp[] }>;
+}): SpillFileStamp[] {
+  const excluded = new Set([...input.baseline, ...input.forbidden].map((stamp) => stamp.namespace));
+  return input.observed
+    .flatMap((probe) => probe.identities)
+    .filter((identity) => identity.size > 0 && !excluded.has(identity.namespace));
 }
