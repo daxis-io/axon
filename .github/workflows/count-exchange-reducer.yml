@@ -133,3 +133,13 @@ jobs:
           name: count-exchange-${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ runner.temp }}/count-exchange/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && env.AXON_COUNT_JOINED_LEAF_BUILD != ''
+        with:
+          name: count-exchange-runtime-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            ${{ env.AXON_COUNT_ADMISSION_RECEIVER_BIN }}
+            ${{ env.AXON_COUNT_JOINED_REDUCER_BIN }}
+            ${{ env.AXON_COUNT_JOINED_LEAF_BUILD }}/build/index.js
+            ${{ env.AXON_COUNT_JOINED_LEAF_BUILD }}/build/index_bg.wasm
+          if-no-files-found: error

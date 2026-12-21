@@ -2,7 +2,8 @@
 import { sha256Hex } from "./gate.js";
 import { executionJournal, executionUnknown } from "./execution-probe.mjs";
 
-export const exchangeEnabled = env => env.COUNT_JOINED_DISPATCH === "1" && env.COUNT_JOINED_EXCHANGE === "1";
+export const exchangeEnabled = env =>
+  env.COUNT_EXECUTION_PROBE === "1" && env.COUNT_JOINED_DISPATCH === "1" && env.COUNT_JOINED_EXCHANGE === "1";
 export const fields = (value, names) => value && Object.keys(value).sort().join() === names;
 export const hex = body => Array.from(body, b => b.toString(16).padStart(2, "0")).join("");
 export const bytes = value => Uint8Array.from(value.match(/../g), b => Number.parseInt(b, 16));
@@ -30,6 +31,10 @@ export function initializeExchange(sql) {
     key TEXT PRIMARY KEY, requested INTEGER NOT NULL, returned INTEGER, sha256 TEXT,
     state TEXT NOT NULL
   )`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS joined_exchange_reads (
+    seq INTEGER PRIMARY KEY, key TEXT NOT NULL, role TEXT NOT NULL, operation_id TEXT,
+    requested INTEGER, returned INTEGER, state TEXT NOT NULL
+  )`);
 }
 
 export function exchangeJournal(sql) {
@@ -38,6 +43,10 @@ export function exchangeJournal(sql) {
 
 export function tableJournal(sql) {
   return sql.exec("SELECT * FROM joined_table_reads ORDER BY rowid").toArray();
+}
+
+export function exchangeReadJournal(sql) {
+  return sql.exec("SELECT * FROM joined_exchange_reads ORDER BY seq").toArray();
 }
 
 export async function tableRead(ctx, env, allocation, event, allowed) {
@@ -137,7 +146,10 @@ export async function exchangePut(ctx, env, scope, grant, allowed, stage, key, b
   if (step === 0) {
     if (c.leaf) {
       const lines = decoder.decode(body).split("\n");
-      valid = lines.length === 4 && lines[3] === "" &&
+      const group = JSON.parse(lines[1]);
+      const count = group?.states?.[0]?.Count;
+      valid = lines.length === 4 && lines[3] === "" && Number.isSafeInteger(count) && count >= 0 &&
+        same(group, { keys: [], states: [{ Count: count }] }) &&
         same(JSON.parse(lines[0]), { codec: "axon-agg-state-v1", schema_fingerprint: c.plan.schema_fingerprint,
           partition: 0, num_partitions: 1 }) && same(JSON.parse(lines[2]), { groups: 1 });
     } else {
@@ -230,10 +242,10 @@ export async function authorizeNative(ctx, env, scope, grant, allowed, body) {
 export async function exchangeGet(ctx, env, scope, grant, allowed, wire, role) {
   const sql = ctx.storage.sql;
   const rows = executionJournal(sql);
-  const key = scope.prefix + wire.args.key;
   if (!fields(wire.args, "key") || typeof wire.args.key !== "string" ||
       rows.some(row => row.identity !== grant.identity || row.state !== "settled") ||
       !await allowed.check()) return executionUnknown;
+  const key = scope.prefix + wire.args.key;
   if (role === "native") {
     if (rows.length < 15 || rows.length > 18 || exchangeJournal(sql)?.native_grant !== rows[14].operation_id ||
         Date.now() >= parse(rows[14].body_hex).lease_expires_at_ms) return reject("native_grant");
@@ -241,15 +253,21 @@ export async function exchangeGet(ctx, env, scope, grant, allowed, wire, role) {
     if (![9, 10, 11, 13].some(index => rows[index].key === key)) return reject("native_read_scope");
   }
   const row = rows.findLast(item => item.key === key && !item.key.includes("/_ops/count-read-v1/"));
-  if (!row) {
-    if (role === "coordinator" && ["partial", "final"].some(stage => wire.args.key === sealKey(scope.execution, stage))) {
-      const present = await env.CONTROL.head(key);
-      return !present && allowed.current() ? { status: "absent" } : executionUnknown;
-    }
-    return reject("execution_read_scope");
-  }
-  if (!await observe(bucketFor(env, scope, key), row) || !allowed.current()) return executionUnknown;
-  return { status: "ok", etag: row.etag, size: row.body_hex.length / 2, body: row.body_hex };
+  const absentSeal = role === "coordinator" &&
+    ["partial", "final"].some(stage => wire.args.key === sealKey(scope.execution, stage));
+  if (!row && !absentSeal) return reject("execution_read_scope");
+  const requested = row ? row.body_hex.length / 2 : null;
+  if (!allowed.current()) return executionUnknown;
+  const { seq } = sql.exec(`INSERT INTO joined_exchange_reads (key, role, operation_id, requested, state)
+    VALUES (?, ?, ?, ?, 'issued') RETURNING seq`, key, role, row?.operation_id ?? null, requested).one();
+  await ctx.storage.sync();
+  if (!allowed.current()) return executionUnknown;
+  const matches = row ? await observe(bucketFor(env, scope, key), row) : await env.CONTROL.head(key) === null;
+  if (!matches || !allowed.current()) return executionUnknown;
+  sql.exec("UPDATE joined_exchange_reads SET returned = ?, state = 'complete' WHERE seq = ?", requested, seq);
+  await ctx.storage.sync();
+  if (!allowed.current()) return executionUnknown;
+  return row ? { status: "ok", etag: row.etag, size: requested, body: row.body_hex } : { status: "absent" };
 }
 
 export async function exchangeComplete(ctx, env, scope, grant, allowed) {

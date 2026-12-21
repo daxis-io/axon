@@ -17,8 +17,8 @@ export class JoinedLeafAuthority extends WorkerEntrypoint {
   table(allocation, event) {
     return lifecycleStub(this.env).joinedLeaf("table", allocation, event);
   }
-  put(key, body, options) {
-    return lifecycleStub(this.env).joinedLeaf("put", key, body, options);
+  put(key, body, options, allocation) {
+    return lifecycleStub(this.env).joinedLeaf("put", key, body, options, allocation);
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -180,7 +180,8 @@ export default {
         }
       }
       if (url.pathname === "/reducer/v1/count-store") {
-        if (!digest.test(env.COUNT_REDUCER_CALLER ?? "") ||
+        const task = request.headers.get("x-axon-count-reducer-task");
+        if (!digest.test(task ?? "") || !digest.test(env.COUNT_REDUCER_CALLER ?? "") ||
             request.headers.get("x-axon-count-reducer-caller") !== env.COUNT_REDUCER_CALLER ||
             request.headers.get("x-axon-count-root") !== env.COUNT_STORE_ROOT ||
             request.headers.get("x-axon-count-execution") !== env.COUNT_STORE_EXECUTION_ID) {
@@ -188,7 +189,7 @@ export default {
         }
         try {
           const body = await boundedBytes(request, 9216);
-          const effect = stub.joinedNative("store", JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)));
+          const effect = stub.joinedNative("store", JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)), task);
           ctx.waitUntil(effect.then(() => {}, () => {}));
           return reply(await effect);
         } catch {

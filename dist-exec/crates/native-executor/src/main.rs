@@ -240,6 +240,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("LEAF_SHARED_SECRET must not be empty".into());
     }
     let uri = env::var("TABLE_URI_PREFIX").map_err(|_| "TABLE_URI_PREFIX missing or invalid")?;
+    if env::var_os("AXON_COUNT_REDUCER_STORE_ENDPOINT").is_some() && !uri.starts_with("file:///") {
+        return Err("COUNT reducer qualification requires a local table reader".into());
+    }
     let allow_root = env::var("ALLOW_ROOT_PREFIX").is_ok_and(|s| s == "1");
     if validate_prefix(&uri, allow_root).is_none() {
         return Err("invalid TABLE_URI_PREFIX".into());
@@ -415,6 +418,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let router = app(Arc::new(config));
+    #[cfg(feature = "count-exchange-qualification")]
+    let router = if env::var_os("AXON_COUNT_REDUCER_STORE_ENDPOINT").is_some() {
+        router.layer(axum::middleware::from_fn(count_exchange::bind_task))
+    } else {
+        router
+    };
     let log_scans = env::var("LEAF_LOG_LEVEL").is_ok_and(|v| v == "debug");
     let router = router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| async move {

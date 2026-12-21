@@ -59,12 +59,12 @@ async function server(t, handle) {
   return `http://127.0.0.1:${listener.address().port}`;
 }
 
-async function bodyOf(req) {
+async function bodyOf(req, cap = 8192) {
   let body = "";
   req.setEncoding("utf8");
   for await (const chunk of req) {
     body += chunk;
-    assert.ok(body.length <= 8192);
+    assert.ok(body.length <= cap);
   }
   return body;
 }
@@ -318,7 +318,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   if (leafBuild) modes.push("capture-joined-leaf", "capture-joined-stage-stop", "capture-joined-attempt-lost");
   if (reducerBin) {
     assert.ok(leafBuild && exchangeReceipts);
-    modes.splice(0, modes.length, "capture-joined-exchange", "capture-joined-exchange-stop");
+    modes.splice(0, modes.length, "capture-joined-leaf", "capture-joined-exchange", "capture-joined-exchange-stop");
   }
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -482,9 +482,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       if (exchange) {
         const nativeRelay = await server(st, async (req, res) => {
           assert.equal(req.url, "/v1/count-store");
-          const body = await bodyOf(req);
+          const body = await bodyOf(req, 9216);
           const wire = JSON.parse(body);
-          const entry = { op: wire.op, key: wire.args.key, complete: false };
+          const entry = { op: wire.op, key: wire.args.key, task: req.headers["x-axon-count-reducer-task"], complete: false };
           nativeStoreCalls.push(entry);
           const upstream = await fetch(new URL("/reducer/v1/count-store", base), {
             method: "POST", body, headers: req.headers, redirect: "error", signal: AbortSignal.timeout(4000),
@@ -748,6 +748,21 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(published.length, 0);
                 assert.equal(nativeCalls.length, 0);
                 assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+                await dispose();
+                disposal = undefined;
+                mf = boot(Number(base.port), "");
+                await mf.ready;
+                control = await mf.getR2Bucket("CONTROL", "receiver");
+                output = await mf.getR2Bucket("OUTPUT", "receiver");
+                proof.restartReplay = await query();
+                assert.deepEqual(proof.restartReplay, [409, "execution_used"]);
+                assert.equal(JSON.parse(probeRelay.calls.at(-1).body).op, "capture_lane");
+                assert.deepEqual((await evidence()).storeCalls, []);
+                assert.deepEqual(await journal(), proof.journal);
+                assert.deepEqual(await lc("status"), proof.status);
+                assert.ok(await control.head(root + marker));
+                const landed = proof.journal.execution.at(-1);
+                assert.equal((await output.head(landed.key)).customMetadata.operation, landed.operation_id);
               } else {
                 assert.equal(http, 200, JSON.stringify(proof.response));
                 assert.equal(responseHeaders["content-type"], "application/vnd.apache.arrow.stream");
@@ -759,6 +774,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(nativeCalls[0].status, 200);
                 assert.ok(nativeCalls[0].result.outcome.Ok);
                 assert.equal(proof.journal.exchange.native_task, nativeCalls[0].bodySha256);
+                assert.ok(nativeStoreCalls.every(call => call.complete && call.task === nativeCalls[0].bodySha256));
+                const nativeReads = proof.journal.exchangeReads.filter(read => read.role === "native");
+                assert.deepEqual(nativeReads.map(read => read.key), [13, 11, 10, 9].map(index => proof.journal.execution[index].key));
+                assert.ok(nativeReads.every(read => read.state === "complete" && read.returned === read.requested));
                 assert.equal(proof.journal.capture.state, "closed");
                 assert.equal(proof.journal.execution.length, 21);
                 assert.ok(proof.journal.execution.every(row => row.state === "settled" && row.bucket_attempted === 1));

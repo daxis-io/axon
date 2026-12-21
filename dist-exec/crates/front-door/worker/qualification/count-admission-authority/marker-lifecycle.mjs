@@ -6,7 +6,7 @@ import { authorizeLeaf, dispatchJournal, joinedEffect, leafPut, submit } from ".
 import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 
 import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet, exchangeJournal,
-  exchangePut, fields, initializeExchange, tableJournal, tableRead } from "./joined-exchange.mjs";
+  exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal } from "./joined-exchange.mjs";
 
 const encoder = new TextEncoder();
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
@@ -92,7 +92,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         probe: probeJournal(sql),
       }),
       ...(this.env.COUNT_JOINED_DISPATCH === "1" && { dispatch: dispatchJournal(sql) }),
-      ...(exchangeEnabled(this.env) && { exchange: exchangeJournal(sql), tableReads: tableJournal(sql) }),
+      ...(exchangeEnabled(this.env) && { exchange: exchangeJournal(sql), tableReads: tableJournal(sql), exchangeReads: exchangeReadJournal(sql) }),
       collisions: sql.exec("SELECT * FROM collisions ORDER BY operation_id").toArray(),
     };
   }
@@ -167,14 +167,15 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return { status: this.#capture() ? "used" : "ready" };
   }
 
-  async joinedNative(op, payload) {
+  async joinedNative(op, payload, task) {
     const env = this.env;
     const scope = markerScope(env);
     const grant = this.ctx.storage.sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
     if (!exchangeEnabled(env) || !this.#exchange() || !grant?.probe) return rejected("native_grant");
     const allowed = this.#dispatchGate(grant);
     if (op === "authorize") return authorizeNative(this.ctx, env, scope, grant, allowed, payload);
-    if (!fields(payload, "args,op")) return rejected("native_request");
+    if (typeof task !== "string" || !/^[0-9a-f]{64}$/.test(task) || this.#exchange().native_task !== task ||
+        !fields(payload, "args,op")) return rejected("native_request");
     if (payload.op === "get") return exchangeGet(this.ctx, env, scope, grant, allowed, payload, "native");
     const { args } = payload;
     if (payload.op !== "create" || !fields(args, "body_hex,key") || typeof args.key !== "string" ||

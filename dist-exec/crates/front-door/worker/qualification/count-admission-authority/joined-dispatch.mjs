@@ -84,7 +84,8 @@ export async function submit(ctx, env, grant, allowed, rows, bucket, key, op, co
     return executionUnknown;
   }
   const candidate = { key, etag: landed.etag, operation_id: operation, body_hex: bodyHex };
-  if (!strongETag.test(landed.etag) || !await observe(bucket, candidate)) return executionUnknown;
+  if (!strongETag.test(landed.etag) || !await observe(bucket, candidate) ||
+      (exchangeEnabled(env) && !allowed.current())) return executionUnknown;
   sql.exec("UPDATE execution_effects SET state = 'settled', etag = ? WHERE seq = ?", landed.etag, seq);
   await ctx.storage.sync();
   return { status: op === "create" ? "created" : "swapped", etag: landed.etag, size: body.length };
@@ -237,10 +238,10 @@ export async function authorizeLeaf(ctx, env, scope, grant, allowed, body, alloc
   return changed && await allowed.check();
 }
 
-export async function leafPut(ctx, env, scope, grant, allowed, key, body, options) {
+export async function leafPut(ctx, env, scope, grant, allowed, key, body, options, allocation) {
   const sql = ctx.storage.sql;
   const run = dispatchJournal(sql);
-  if (!run?.task_sha256 || !(body instanceof Uint8Array) || !fields(options?.onlyIf, "etagDoesNotMatch") ||
+  if (!run?.task_sha256 || (exchangeEnabled(env) && allocation !== run.allocation) || !(body instanceof Uint8Array) || !fields(options?.onlyIf, "etagDoesNotMatch") ||
       options.onlyIf.etagDoesNotMatch !== "*") return reject("leaf_write_scope");
   const claim = scope.prefix + `_ops/count-read-v1/${scope.execution}`;
   const rows = executionJournal(sql);

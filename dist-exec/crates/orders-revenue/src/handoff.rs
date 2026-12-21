@@ -975,6 +975,9 @@ fn load_ingress(
     #[cfg(feature = "count-admission-qualification")]
     let scoped = match deployment("AXON_COUNT_QUALIFICATION_EXECUTION").as_deref() {
         None => scoped,
+        Some("exchange") if profile.binding.enforcement_owner.trim().is_empty() => {
+            return Err("scoped COUNT exchange requires a named owner".into());
+        }
         Some(mode @ ("1" | "dispatch" | "exchange")) => Some(
             scoped
                 .ok_or("scoped COUNT execution probe requires a scoped Store endpoint")?

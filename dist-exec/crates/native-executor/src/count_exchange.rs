@@ -1,11 +1,46 @@
 //! The qualification executor uses the same V3 task route with a scoped point Store.
 use axon_native_executor::OutputConfig;
+use axon_object_commit::checksum::sha256_hex;
 use axon_object_commit::count_store::{
     CallError, CountReply, CountRequest, CountRole, CountStoreClient, CountStoreTransport,
     LoopbackEndpoint, ScopeBinding, MAX_REPLY_BYTES,
 };
 use axon_scan_task::v3::OutputRootV3;
+use axum::{
+    body::{to_bytes, Body},
+    extract::Request,
+    http::{Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
 use std::{env, error::Error, ffi::OsString, sync::Arc, time::Duration};
+
+tokio::task_local! {
+    static TASK_SHA256: String;
+}
+
+pub(super) async fn bind_task(request: Request, next: Next) -> Response {
+    match (
+        request.method(),
+        request.uri().path(),
+        request.uri().query(),
+    ) {
+        (&Method::GET, "/healthz", None) => return next.run(request).await,
+        (&Method::POST, "/v3/tasks", None) => {}
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), to_bytes(body, 8192)).await
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    TASK_SHA256
+        .scope(
+            sha256_hex(&bytes),
+            next.run(Request::from_parts(parts, Body::from(bytes))),
+        )
+        .await
+}
 
 pub(super) fn configure(
     endpoint: OsString,
@@ -67,12 +102,16 @@ impl CountStoreTransport for Transport {
                     "outside the reducer's point Store".into(),
                 ));
             }
+            let task = TASK_SHA256
+                .try_with(Clone::clone)
+                .map_err(|_| CallError::NotSent("missing native COUNT request identity".into()))?;
             let lost = |error: reqwest::Error| CallError::Lost(error.to_string());
             let mut reply = self
                 .client
                 .post(self.endpoint.url())
                 .header("content-type", "application/json")
                 .header("x-axon-count-reducer-caller", &self.caller)
+                .header("x-axon-count-reducer-task", task)
                 .header("x-axon-count-root", self.binding.root())
                 .header("x-axon-count-execution", self.binding.execution_id())
                 .body(request.to_wire())
