@@ -19,7 +19,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       REVIEWED_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
-      PINNED_SOURCE: 00916ca4d82109170cebc61af63e80299de3ebf5
+      PINNED_SOURCE: fe8184aa03658b0df81b1eab2bd393a2df7d7c06
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
     defaults:
@@ -58,7 +58,10 @@ jobs:
           jq -n --arg parent "$REVIEWED_PARENT" --arg head "$CANDIDATE" \
             --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg pinnedSource "$PINNED_SOURCE" \
             '{reviewedParent:$parent, candidate:$head, candidateTree:$tree, pinnedSource:$pinnedSource,
-              parentProofs:"reviewed-305.json"}' > "$receipts/provenance.json"
+              parentProofs:"reviewed-305.json",
+              priorDraft:{head:"d605c9b026d669245dca73156fc6185ca56fc7f1",
+                focused:{run:50736465451, runtime:17411063043, receipt:17410982104},
+                receiverImage:{run:50736465597,job:156561753330,receipt:17410744358}}}' > "$receipts/provenance.json"
       - name: Verify archived source and runtime evidence for reviewed PR 305
         env:
           GH_TOKEN: ${{ github.token }}
@@ -169,9 +172,16 @@ jobs:
             bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
           jq -e '.ack.status == "acknowledged" and .ack.local_drained and .ack.publication_fenced
             and .settled.capture.state == "closed" and .settledStatus.stop.installed
-            and .fenceAckLost.execution[-1].state == "dispatched"
+            and .fenceAckLost.execution[-1].state == "dispatched" and .fenceAckLostReply.status == "unknown"
+            and .fencedOnly.state.Cancelled.fenced and (.fencedOnly.lifecycle.publication.fenced | not)
+            and .preread.cap == 33315 and .preread.response == [413, "read_limit_exceeded"]
+            and .etagEvidence.controlUnchanged and .etagEvidence.persistedETag != .etagEvidence.observed.etag
+            and .resumeWhileHeld.response.error == "generation_active"
+            and .resumeWhileHeld.controlUnchanged and (.resumeWhileHeld.trace | length) == 0
             and .settledStatus.generation.active == 1 and (.settledStatus.provider.drained | not)' \
             "$AXON_COUNT_EXCHANGE_RECEIPTS/capture-joined-exchange-native-settlement.json"
+          jq -e '.bucketAckLost.persistedETag == null and .interrupted.reason == "settlement_unverified"' \
+            "$AXON_COUNT_EXCHANGE_RECEIPTS/capture-joined-exchange-native-settlement-no-bucket-ack.json"
           grep -Fx '# skipped 0' "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
           sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/native-sha256.txt"
           sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/leaf-sha256.txt"
