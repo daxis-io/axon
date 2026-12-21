@@ -11,6 +11,7 @@ apps/axon-web/public/fixtures/s3-perf/table/
 apps/axon-web/playwright-report/
 apps/axon-web/src/wasm/
 apps/axon-web/test-results/
+apps/axon-web/test-results-storage-fault-replay/
 
 # Vercel CLI link and prebuilt output
 .vercel/

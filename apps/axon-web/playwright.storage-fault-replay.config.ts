@@ -8,6 +8,9 @@ const port = new URL(baseURL).port || '443';
 export default defineConfig({
   testDir: './tests',
   testMatch: /opfs-storage-fault-replay\.spec\.ts/,
+  // Separate from test-results/: Playwright clears its output directory at the start of each run,
+  // and the external-memory qualification runs in the same CI job right after this lane.
+  outputDir: 'test-results-storage-fault-replay',
   preserveOutput: 'always',
   workers: 1,
   timeout: 10 * 60_000,

@@ -320,7 +320,21 @@ async function runReplay(
       await controller.releaseAll();
       quiescentAfter = controller.arrivalCount();
     }
+    // Interruption happens while a spill write is active: bytes are on disk in an open spill file,
+    // and the query is still blocked on parked storage requests.
     expect(controller.heldCount()).toBeGreaterThan(0);
+    expect(
+      controller
+        .snapshotEvents()
+        .filter((event) => event.event === 'spill_probe')
+        .at(-1),
+    ).toMatchObject({ spill_files: expect.any(Number), spill_bytes: expect.any(Number) });
+    expect(
+      controller
+        .snapshotEvents()
+        .filter((event) => event.event === 'spill_probe')
+        .at(-1)?.spill_bytes,
+    ).toBeGreaterThan(0);
     controller.recordTerminate();
     await terminateStoredClient(page);
     const interrupted = await awaitStoredQuery(page);
@@ -394,6 +408,26 @@ test('a short range read fails typed, and termination during an OPFS spill repla
   // Evidence is attached before the cross-run comparisons, so a failing comparison still leaves
   // the ordered traces behind for inspection.
   const orderedTraceMatches = JSON.stringify(second.events) === JSON.stringify(first.events);
+  // One summary line per run in the CI step log, so the counts survive even without the artifact.
+  for (const [index, run] of [first, second].entries()) {
+    const probes = run.events.filter((event) => event.event === 'spill_probe');
+    const termination = probes.at(-1);
+    console.log(
+      `storage-fault-replay run-${index + 1}: ${JSON.stringify({
+        interrupt_probes: probes.length,
+        spill_bytes_at_termination: termination?.spill_bytes,
+        spill_files_at_termination: termination?.spill_files,
+        held_at_termination: termination?.held,
+        interrupt_requests: run.stats.interrupt?.requests,
+        interrupt_high_water_held: run.stats.interrupt?.high_water_held,
+        fresh_requests: run.stats.fresh?.requests,
+        fresh_spill_bytes_written: run.fresh.spill.bytes_written,
+        fresh_spill_bytes_read: run.fresh.spill.bytes_read,
+        fault_message: run.faulted.status === 'failed' ? run.faulted.message : null,
+        ordered_trace_matches: orderedTraceMatches,
+      })}`,
+    );
+  }
   await testInfo.attach('storage-fault-replay-evidence', {
     body: JSON.stringify(
       {
