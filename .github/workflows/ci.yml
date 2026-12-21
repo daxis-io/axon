@@ -355,6 +355,26 @@ jobs:
         working-directory: apps/axon-web
         run: npx playwright install --with-deps chromium firefox webkit
 
+      - name: Set up Python for the Turntable Arrow oracle
+        if: github.event_name == 'pull_request'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Test the Turntable Preview editor against a loopback candidate
+        if: github.event_name == 'pull_request'
+        working-directory: apps/axon-web
+        env:
+          AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
+          AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
+          AXON_TURNTABLE_EDITOR_CANDIDATE_DIR: ${{ runner.temp }}/axon-web-turntable-editor-loopback
+        run: |
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==22.0.0
+          VITE_AXON_TURNTABLE_PREVIEW_ORIGIN=https://127.0.0.1:4189 \
+            node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
+              "$AXON_TURNTABLE_EDITOR_CANDIDATE_DIR"
+          node --experimental-strip-types --test tests/private-delta/turntable-editor.test.mjs
+
       - name: Test the opt-in private reader
         if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
         working-directory: apps/axon-web

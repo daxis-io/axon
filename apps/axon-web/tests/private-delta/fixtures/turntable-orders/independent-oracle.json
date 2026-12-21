@@ -1,0 +1,29 @@
+{
+  "source_commit": "292a5ae73a38f06f8cc9eadfd96d6ee2e72fd672",
+  "parquet_sha256": "41d79b628ad469567b33b3188d4361f25526cd5228b3799b63320b170c48ba94",
+  "sql": "SELECT CAST(day AS VARCHAR) AS day, CAST(SUM(amount_cents) AS BIGINT) AS total_cents, COUNT(order_id) AS order_count FROM orders WHERE order_id IN ('a', 'b') AND status = 'paid' AND day >= DATE '2026-01-01' AND day < DATE '2026-01-02' GROUP BY day",
+  "fields": [
+    {
+      "name": "day",
+      "type": "string_view",
+      "nullable": false
+    },
+    {
+      "name": "total_cents",
+      "type": "int64",
+      "nullable": true
+    },
+    {
+      "name": "order_count",
+      "type": "int64",
+      "nullable": false
+    }
+  ],
+  "rows": [
+    [
+      "2026-01-01",
+      "800",
+      "2"
+    ]
+  ]
+}

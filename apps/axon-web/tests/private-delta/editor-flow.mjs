@@ -129,35 +129,7 @@ export async function exerciseEditor({
         });
         window.publicationObserver.observe(document.body, { childList: true, subtree: true });
       });
-    // One Playwright handle observes only the next private Run worker. No app hook,
-    // extra query, or global containing the result bytes is needed.
-    const capture = await page.evaluateHandle((path) => {
-      const run = { messages: [] };
-      const button = document.querySelector('.run-group .btn.primary');
-      button.addEventListener(
-        'click',
-        (event) => {
-          if (event.isTrusted) run.clickAt = performance.now();
-        },
-        { once: true, capture: true },
-      );
-      const NativeWorker = window.Worker;
-      window.Worker = class extends NativeWorker {
-        constructor(url, options) {
-          super(url, options);
-          if (new URL(url, location.href).href !== new URL(path, location.origin).href) return;
-          window.Worker = NativeWorker;
-          this.addEventListener('message', ({ data }) => {
-            if (data.bytes instanceof Uint8Array) {
-              run.ipcAt ??= performance.now();
-              run.messages.push(data.bytes.length <= 65536 ? Array.from(data.bytes) : null);
-              run.snapshot = data.version;
-            }
-          });
-        }
-      };
-      return run;
-    }, workerPath);
+    const capture = await captureRunIpc(page, workerPath);
     await page.locator('.btn.primary', { hasText: 'Run' }).click();
     if (phase === 'denied') {
       await expect(page.locator('.res-meta')).toContainText('failed', { timeout: 30000 });
@@ -280,4 +252,36 @@ export async function exerciseEditor({
   }
   assert.deepEqual(errors, []);
   return { metadata, observations };
+}
+
+export function captureRunIpc(page, workerPath) {
+  // One Playwright handle observes only the next private Run worker. No app hook,
+  // extra query, or global containing the result bytes is needed.
+  return page.evaluateHandle((path) => {
+    const run = { messages: [] };
+    const button = document.querySelector('.run-group .btn.primary');
+    button.addEventListener(
+      'click',
+      (event) => {
+        if (event.isTrusted) run.clickAt = performance.now();
+      },
+      { once: true, capture: true },
+    );
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      constructor(url, options) {
+        super(url, options);
+        if (new URL(url, location.href).href !== new URL(path, location.origin).href) return;
+        window.Worker = NativeWorker;
+        this.addEventListener('message', ({ data }) => {
+          if (data.bytes instanceof Uint8Array) {
+            run.ipcAt ??= performance.now();
+            run.messages.push(data.bytes.length <= 65536 ? Array.from(data.bytes) : null);
+            run.snapshot = data.version;
+          }
+        });
+      }
+    };
+    return run;
+  }, workerPath);
 }

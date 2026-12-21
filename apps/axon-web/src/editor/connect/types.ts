@@ -36,7 +36,7 @@ export type ConnectForm = {
   // unity catalog
   uc_full_name: string;
   uc_version: string;
-  ucDiscovery?: CatalogDiscoverySnapshot;
+  brokeredDiscovery?: CatalogDiscoverySnapshot;
   // delta sharing
   ds_mode: 'profile' | 'manual';
   ds_profile_name: string;

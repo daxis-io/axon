@@ -292,15 +292,6 @@ fn message_indicates_filesystem_access_denied(message: &str) -> bool {
         || normalized.contains("(os error 13)")
 }
 
-fn message_indicates_access_denied(message: &str) -> bool {
-    let normalized = message.to_ascii_lowercase();
-    message_indicates_filesystem_access_denied(message)
-        || normalized.contains("unauthenticated")
-        || normalized.contains("unauthorized")
-        || normalized.contains("401")
-        || normalized.contains("403")
-}
-
 #[cfg(feature = "datafusion")]
 pub fn map_datafusion_error(error: DataFusionError, target: ExecutionTarget) -> QueryError {
     if let Some(object_store_error) = find_object_store_error(&error) {
@@ -648,27 +639,28 @@ fn query_error_from_execution_message(
 ) -> Option<QueryError> {
     let normalized = message.to_ascii_lowercase();
 
-    if normalized.contains("not found")
-        || normalized.contains("404")
+    let code = if normalized.contains("not found")
         || normalized.contains("no such file or directory")
         || normalized.contains("os error 2")
     {
-        return Some(QueryError::new(
-            QueryErrorCode::ObjectStoreProtocol,
-            message.to_string(),
-            target,
-        ));
-    }
+        QueryErrorCode::ObjectStoreProtocol
+    } else if message_indicates_filesystem_access_denied(message) {
+        // DataFusion may flatten the file path and OS error into one message.
+        // A status-like substring of the path must not override an explicit denial.
+        QueryErrorCode::AccessDenied
+    } else if normalized.contains("404") {
+        QueryErrorCode::ObjectStoreProtocol
+    } else if normalized.contains("unauthenticated")
+        || normalized.contains("unauthorized")
+        || normalized.contains("401")
+        || normalized.contains("403")
+    {
+        QueryErrorCode::AccessDenied
+    } else {
+        return None;
+    };
 
-    if message_indicates_access_denied(message) {
-        return Some(QueryError::new(
-            QueryErrorCode::AccessDenied,
-            message.to_string(),
-            target,
-        ));
-    }
-
-    None
+    Some(QueryError::new(code, message.to_string(), target))
 }
 
 fn normalize_local_path(path: PathBuf, target: ExecutionTarget) -> Result<Url, QueryError> {
@@ -924,7 +916,9 @@ mod tests {
     fn datafusion_execution_errors_with_os_error_13_map_to_access_denied() {
         let error = map_datafusion_error(
             DataFusionError::Execution(
-                "failed to open parquet file: Permission denied (os error 13)".to_string(),
+                "Parquet error: Failed to fetch metadata for file /tmp/part-404c.parquet: \
+                 Unable to open file /tmp/part-404c.parquet: Permission denied (os error 13)"
+                    .to_string(),
             ),
             ExecutionTarget::Native,
         );

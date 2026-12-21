@@ -1,0 +1,4 @@
+{"commitInfo":{"operation":"WRITE"}}
+{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"configuration":{},"format":{"options":{},"provider":"parquet"},"id":"d97c39b0-72c5-49b8-9f49-28fe5c9e5cee","partitionColumns":[],"schemaString":"{\"fields\":[{\"metadata\":{},\"name\":\"order_id\",\"nullable\":false,\"type\":\"string\"},{\"metadata\":{},\"name\":\"day\",\"nullable\":false,\"type\":\"date\"},{\"metadata\":{},\"name\":\"status\",\"nullable\":false,\"type\":\"string\"},{\"metadata\":{},\"name\":\"currency\",\"nullable\":false,\"type\":\"string\"},{\"metadata\":{},\"name\":\"amount_cents\",\"nullable\":false,\"type\":\"long\"}],\"type\":\"struct\"}"}}
+{"add":{"dataChange":true,"modificationTime":0,"partitionValues":{},"path":"orders-0.parquet","size":1374,"tags":{"arco.content.sha256":"41d79b628ad469567b33b3188d4361f25526cd5228b3799b63320b170c48ba94"}}}

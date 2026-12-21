@@ -17,12 +17,25 @@ import {
 } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import { brokeredCanonicalTable } from './canonical-table-identity.ts';
 import type { CatalogDiscoverySnapshot } from './catalog-provider.ts';
-import { CONNECTOR_FEATURES } from './connector-features.ts';
+import {
+  CONNECTOR_FEATURES,
+  TURNTABLE_PREVIEW_TABLE,
+  assertFacadeMode,
+} from './connector-features.ts';
 import type { BrokeredDeltaSource } from './query-source.ts';
-import { authorizeFacade } from './facade-client.ts';
+import { authorizeFacade, type FacadeOpen } from './facade-client.ts';
 import { requireSameTable } from './brokered-grant.ts';
 
-function validateSelection(fullName: string, version: number) {
+function validateSelection(fullName: string, version: number, mode: FacadeOpen['mode']) {
+  if (mode === 'turntable_preview') {
+    assertFacadeMode(mode);
+    if (
+      fullName !== TURNTABLE_PREVIEW_TABLE.fullName ||
+      version !== TURNTABLE_PREVIEW_TABLE.version
+    )
+      throw new Error('Select the pinned Turntable Preview orders snapshot.');
+    return;
+  }
   if (
     !CONNECTOR_FEATURES.bffAuthServiceConnectors ||
     !/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName) ||
@@ -36,11 +49,12 @@ export async function discoverBrokeredTable(
   fullName: string,
   version: number,
   signal: AbortSignal,
+  mode?: FacadeOpen['mode'],
 ): Promise<CatalogDiscoverySnapshot> {
-  validateSelection(fullName, version);
+  validateSelection(fullName, version, mode);
   const requestId = crypto.randomUUID();
   const access = await authorizeFacade(
-    { fullName, version, requestId },
+    { fullName, version, requestId, mode },
     signal,
     Date.now() + 120_000,
   );
@@ -87,12 +101,12 @@ export async function resolveBrokeredRead(
   signal: AbortSignal,
   deadline: number,
 ) {
-  validateSelection(source.fullName, version);
+  validateSelection(source.fullName, version, source.mode);
   if (version !== source.snapshot) throw new Error('Selected private snapshot changed.');
   if (!equals(CanonicalResourceRefSchema, resource, brokeredCanonicalTable(source).resource!))
     throw new Error('Selected private resource changed.');
   const access = await authorizeFacade(
-    { fullName: source.fullName, version, requestId },
+    { fullName: source.fullName, version, requestId, mode: source.mode },
     signal,
     deadline,
   );
