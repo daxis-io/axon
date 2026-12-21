@@ -1416,7 +1416,7 @@ test.describe('editor (Phase 1 smoke)', () => {
             try {
               await page.locator('.btn.primary', { hasText: 'Run' }).click();
               await expect.poll(() => tailReadStarted, { timeout: 30_000 }).toBe(true);
-              await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+              await page.locator('.run-group').getByRole('button', { name: /^Cancel\b/ }).click();
               await expect(page.locator('.res-meta')).toContainText('cancelled');
               expect(dataGets).toBe(dataBeforeRefusal);
             } finally {

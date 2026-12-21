@@ -1338,10 +1338,15 @@ fn kernel_error(error: delta_kernel::Error) -> QueryError {
             crate::runtime_target(),
         ),
         delta_kernel::Error::GenericError { source } => {
-            match source.downcast::<SnapshotTransportError>() {
-                Ok(error) => error.0,
-                Err(source) => snapshot_execution_error(source.to_string()),
-            }
+            // The executor wraps failures while it owns the caller's memory lease.
+            // Follow the typed sources to recover Axon's transport classification.
+            let root: &(dyn std::error::Error + 'static) = source.as_ref();
+            std::iter::successors(Some(root), |cause| cause.source())
+                .find_map(|cause| cause.downcast_ref::<SnapshotTransportError>())
+                .map_or_else(
+                    || snapshot_execution_error(source.to_string()),
+                    |error| error.0.clone(),
+                )
         }
         other => snapshot_execution_error(other.to_string()),
     }
