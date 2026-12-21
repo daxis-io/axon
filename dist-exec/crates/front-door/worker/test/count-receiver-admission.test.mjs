@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -8,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { JoinedTables } from "../qualification/count-admission-authority/joined-tables.mjs";
 import { startBoundedChild } from "../tools/bounded-child.mjs";
 import { startDispatchSpy, waitUntil } from "../tools/dispatch-spy.mjs";
 
@@ -15,6 +17,8 @@ const bin = process.env.AXON_COUNT_ADMISSION_RECEIVER_BIN;
 const defaultBin = process.env.AXON_COUNT_ADMISSION_DEFAULT_BIN;
 const provenancePath = process.env.AXON_COUNT_ADMISSION_PROVENANCE;
 const fixtureCommit = "38d1bc61fe2d29157341c344cb7467f9ac074e1c";
+const legacyCaptureCommit = "7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b";
+const legacyExecutionCommit = "a164c4acab1e35d1a9cbe3cc424c89c07416cfcc";
 const receiptPath = process.env.AXON_COUNT_ADMISSION_RECEIPT;
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const worker = fileURLToPath(new URL("..", import.meta.url));
@@ -35,6 +39,8 @@ const preflightOps = ["binding", "binding", "head", "get"];
 const createOps = [...preflightOps, "binding", "get", "create"];
 const bearer = "c".repeat(64);
 const cap = 33316;
+const leafBuild = process.env.AXON_COUNT_JOINED_LEAF_BUILD;
+const taskSecret = "local-task-secret";
 
 async function server(t, handle) {
   const listener = createServer((req, res) => {
@@ -104,6 +110,55 @@ async function scopeRelay(t, target) {
   return relay;
 }
 
+// Relay only inside the qualification harness. The grant nonce stays in test memory.
+async function executionRelay(t, base, id, mode, held, barrier) {
+  const stage = `x/${id}/_control/${id}/partial/_stage.json`;
+  assert.equal(base.protocol, "http:");
+  assert.equal(base.hostname, "127.0.0.1");
+  const relay = { nonce: null, stageSeen: false, calls: [], leafRequest: null };
+  relay.endpoint = (await server(t, async (req, res) => {
+    const path = new URL(req.url, base).pathname;
+    assert.ok(["/v1/count-store", "/probe-leaf/v3/count", "/probe-native/v3/tasks"].includes(path));
+    const body = await bodyOf(req);
+    const wire = path === "/v1/count-store" ? JSON.parse(body) : null;
+    if (wire?.op === "capture_begin") relay.nonce = wire.args.nonce;
+    const stageCreate = wire?.op === "create" && wire.args.key === stage;
+    if (mode === "capture-execution-transport" && relay.stageSeen && wire?.op === "get" &&
+        req.headers["x-axon-count-execution-nonce"]) {
+      res.writeHead(503).end();
+      return;
+    }
+    if (stageCreate && mode === "capture-execution-wrong-key") wire.args.key += ".foreign";
+    const headers = Object.fromEntries(Object.entries(req.headers)
+      .filter(([key]) => key === "content-type" || key === "x-leaf-shared-secret" || key.startsWith("x-axon-count-")));
+    if (path === "/probe-leaf/v3/count") relay.leafRequest = { path, body, headers };
+    const upstream = await fetch(new URL(path, base), {
+      method: "POST", headers, body: wire ? JSON.stringify(wire) : body, redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    let reply = await upstream.text();
+    if (mode.startsWith("capture-joined-")) relay.calls.push({ path, body, headers, status: upstream.status, reply });
+    if (stageCreate) {
+      relay.stageSeen = true;
+      if (mode === "capture-execution-malformed") reply = "{";
+      if (mode === "capture-execution-wrong-reason") reply = JSON.stringify({
+        status: "rejected", reason: "unrelated durable_authority_required",
+      });
+      if (mode === "capture-execution-unexpected-success") reply = JSON.stringify({
+        status: "created", etag: "f".repeat(32), size: wire.args.body_hex.length / 2,
+      });
+      if (mode === "capture-execution-dispatch" || mode === "capture-execution-output") {
+        held.push("/stage-reply");
+        await barrier.promise;
+      }
+    }
+    const metrics = upstream.headers.get("x-axon-export-metrics");
+    res.writeHead(upstream.status, { "content-type": "application/json",
+      ...(metrics && { "x-axon-export-metrics": metrics }) }).end(reply);
+  })) + "/v1/count-store";
+  return relay;
+}
+
 const refused = [503, "scoped_admission_refused"];
 const mismatch = [403, "scope_mismatch"];
 const refusals = [
@@ -117,25 +172,83 @@ const refusals = [
   ["oversized-body", { request: args => { args.body_hex = "61".repeat(1200); } }, "body_too_large", preflightOps, refused],
 ];
 
+test("the joined table facade exposes one exact bounded GET per pinned object", async () => {
+  const fixture = [{ key: "pinned/_fixture.json", requested: 8, bytes: 3 },
+    { key: "pinned/file.parquet", requested: 4, bytes: 4 }];
+  const calls = [];
+  const trace = [];
+  const bucket = { async get(key, options) {
+    calls.push({ key, options });
+    const bytes = fixture.find(read => read.key === key).bytes;
+    return { size: bytes, body: new Response(new Uint8Array(bytes)).body };
+  } };
+  const record = event => trace.push(event);
+  assert.throws(() => new JoinedTables(bucket, fixture, 11, record), /count_table_allowance/);
+  const tables = new JoinedTables(bucket, fixture, 12, record);
+  for (const method of ["put", "delete", "createMultipartUpload", "resumeMultipartUpload", "list", "head"]) {
+    assert.equal(tables[method], undefined);
+  }
+  assert.deepEqual(Object.getOwnPropertyNames(Object.getPrototypeOf(tables)), ["constructor", "get"]);
+  const opts = length => ({ range: { offset: 0, length } });
+  await assert.rejects(tables.get("foreign/_fixture.json", opts(8)), /count_table_read_scope/);
+  await assert.rejects(tables.get(fixture[0].key, opts(9)), /count_table_read_scope/);
+  await assert.rejects(tables.get(fixture[0].key, { range: { ...opts(8).range, suffix: 1 } }), /count_table_read_scope/);
+  assert.deepEqual(calls, []);
+  for (const { key, requested, bytes } of fixture) {
+    const object = await tables.get(key, { onlyIf: undefined, range: { ...opts(requested).range, suffix: undefined } });
+    assert.equal(object.arrayBuffer, undefined);
+    assert.equal(object.bodyUsed, false);
+    assert.equal((await new Response(object.body).arrayBuffer()).byteLength, bytes);
+    assert.equal(object.bodyUsed, true);
+    await assert.rejects(tables.get(key, opts(requested)), /count_table_read_scope/);
+  }
+  assert.deepEqual(calls, fixture.map(({ key, requested }) => ({ key, options: opts(requested) })));
+  assert.deepEqual(trace, fixture.map(({ key, requested, bytes }) =>
+    ({ key, range: opts(requested).range, requested, returned: bytes, status: "complete" })));
+});
+
+test("the joined table facade rejects an overlong or truncated underlying body", async () => {
+  const fixture = [{ key: "pinned/file.parquet", requested: 4, bytes: 4 }];
+  for (const bytes of [3, 5]) {
+    const trace = [];
+    const bucket = { get: async () => ({ size: 4, body: new Response(new Uint8Array(bytes)).body }) };
+    const tables = new JoinedTables(bucket, fixture, 4, event => trace.push(event));
+    const range = { offset: 0, length: 4 };
+    const { body } = await tables.get(fixture[0].key, { range });
+    await assert.rejects(new Response(body).arrayBuffer(), /count_table_body_size/);
+    assert.deepEqual(trace, [{ key: fixture[0].key, range, requested: 4, returned: bytes, status: "failed" }]);
+  }
+});
+
 test("the preflight bridge is the exact reviewed #290 file", async () => {
   assert.equal(sha(await readFile(join(worker, pin))), pinDigest);
 });
 
 test("native authorized COUNT uses one scoped reservation and an opt-in capture grant", {
   skip: !bin && "set AXON_COUNT_ADMISSION_RECEIVER_BIN to the qualification-feature build",
-  timeout: 120_000,
+  timeout: 165_000,
 }, async t => {
   const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
     new URL("../../../scan-leaf-worker/package.json", import.meta.url));
   const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
   const files = [
-    `${qual}/receiver.mjs`, `${qual}/marker-lifecycle.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
+    `${qual}/receiver.mjs`, `${qual}/marker-lifecycle.mjs`, `${qual}/execution-probe.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
     ...["count-store.js", "lib.js", "count-store-entry.js"].map(name => `${qual}/fixtures/count-store-239e5833/${name}`),
-    "src/count-lifecycle.js",
+    `${qual}/joined-dispatch.mjs`, "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js",
   ];
   const modules = await Promise.all(files.map(async rel => ({
     type: "ESModule", path: join(worker, rel), contents: await readFile(join(worker, rel)),
   })));
+  const priorModules = (commit, names) => modules.map((module, index) => {
+    const rel = files[index];
+    return names.some(name => rel === `${qual}/${name}`) ? { ...module,
+      contents: execFileSync("git", ["show", `${commit}:dist-exec/crates/front-door/worker/${rel}`],
+        { cwd: worker }),
+    } : module;
+  });
+  const legacyCaptureModules = priorModules(legacyCaptureCommit, ["receiver.mjs", "marker-lifecycle.mjs"]);
+  const legacyExecutionModules = priorModules(legacyExecutionCommit,
+    ["receiver.mjs", "marker-lifecycle.mjs", "execution-probe.mjs"]);
   const fixture = new URL("../../../scan-leaf/tests/data/table-without-dv-small/", import.meta.url);
   const parquet = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
   const log0 = "_delta_log/00000000000000000000.json";
@@ -181,12 +294,26 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     assert.notEqual(executableSha256, defaultExecutableSha256);
   }
 
+  const leafModules = leafBuild && [
+    { type: "ESModule", path: join(leafBuild, "joined-leaf.mjs"), contents: await readFile(join(worker, qual, "joined-leaf.mjs")) },
+    { type: "ESModule", path: join(leafBuild, "joined-tables.mjs"), contents: await readFile(join(worker, qual, "joined-tables.mjs")) },
+    { type: "ESModule", path: join(leafBuild, "private-count.js"), contents: await readFile(new URL("../../../scan-leaf-worker/private-count.js", import.meta.url)) },
+    { type: "ESModule", path: join(leafBuild, "build/index.js") },
+    { type: "CompiledWasm", path: join(leafBuild, "build/index_bg.wasm") },
+  ];
+  const leafInputs = leafModules && Object.fromEntries(await Promise.all(leafModules.map(async module =>
+    [module.path.slice(leafBuild.length + 1), sha(module.contents ?? await readFile(module.path))])));
   const results = {};
   const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart", "marker-collision",
     "capture-release", "capture-tampered", "capture-stop-restart", "capture-finish-stop-restart", "capture-begin-refused",
     "capture-finish-ack-lost", "capture-finish-unresolved", "capture-deadline-close", "capture-marker-replaced", "capture-plan-cap",
-    "capture-plan-rejected", "capture-unpinned"];
+    "capture-plan-rejected", "capture-unpinned", "capture-execution-refusal",
+    "capture-execution-stop", "capture-execution-ack-lost", "capture-execution-wrong-key",
+    "capture-execution-wrong-reason", "capture-execution-malformed", "capture-execution-transport",
+    "capture-execution-unexpected-success", "capture-execution-dispatch", "capture-execution-output",
+    "capture-legacy-pending", "capture-legacy-stop", "capture-execution-legacy", "capture-execution-legacy-empty"];
   if (defaultBin) modes.push("default");
+  if (leafBuild) modes.push("capture-joined-leaf", "capture-joined-stage-stop", "capture-joined-attempt-lost");
   for (const mode of modes) {
     await t.test(mode, async st => {
       const dir = await mkdtemp(join(tmpdir(), "axon-receiver-admission-"));
@@ -196,6 +323,16 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const release = () => barrier.resolve();
       st.after(release);
       const captureMode = mode.startsWith("capture-");
+      const joined = mode.startsWith("capture-joined-");
+      const events = [];
+      const executionProbe = mode.startsWith("capture-execution-") || joined;
+      const legacyCapture = mode.startsWith("capture-legacy-");
+      const legacyExecution = mode.startsWith("capture-execution-legacy");
+      const legacyEmpty = mode === "capture-execution-legacy-empty";
+      const holdLegacyGrant = legacyCapture || legacyEmpty;
+      const legacyModules = legacyCapture ? legacyCaptureModules : legacyExecution ? legacyExecutionModules : modules;
+      const executionNegative = executionProbe && !legacyExecution &&
+        !["capture-execution-refusal", "capture-execution-stop", "capture-execution-ack-lost"].includes(mode);
       const markerMode = captureMode || mode.startsWith("marker-");
       const planRejected = mode === "capture-plan-rejected";
       const caseLog = planRejected
@@ -230,29 +367,57 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           profile_sha256: profileSha, reserved_table_read_bytes: caseCap,
         })),
       };
-      const boot = (port, fault) => new Miniflare(convertV4MiniflareOptions({
+      const tablePrefix = requestBinding.table_uri.slice("r2://tables/".length);
+      const tableFixture = [
+        { key: tablePrefix + "_fixture.json", requested: 16384, bytes: Buffer.byteLength(manifestJson) },
+        { key: tablePrefix + parquet, requested: manifest[1].byte_size, bytes: manifest[1].byte_size },
+      ];
+      const boot = (port, fault, probeEnabled = executionProbe, bootModules = modules, joinedEnabled = joined) => new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
         resourcePersistencePath: join(dir, "runtime"),
         workers: [{
-          name: "receiver", modules, modulesRoot: worker, compatibilityDate: "2026-11-01",
+          name: "receiver", modules: bootModules, modulesRoot: worker, compatibilityDate: "2026-11-01",
           bindings: {
             COUNT_LIFECYCLE_SCOPE: scope, COUNT_STORE_ENABLED: "1",
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
             ...(markerMode && { COUNT_MARKER_OWNER: markerOwner }), COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
             COUNT_QUALIFICATION_FAULT: fault,
+            ...(probeEnabled && { COUNT_EXECUTION_PROBE: "1" }),
+            ...(joinedEnabled && { COUNT_JOINED_DISPATCH: "1" }),
+            ...(joined && { COUNT_QUALIFICATION_TABLE_URI: requestBinding.table_uri,
+              COUNT_OWNER_SHA256: owner, COUNT_DISPATCH_HMAC_KEY: "a".repeat(64),
+              LEAF_SHARED_SECRET: taskSecret, OUTPUT_URI_PREFIX: outputRoot }),
             ...(captureMode && mode !== "capture-unpinned" && { COUNT_CAPTURE_IDENTITY: JSON.stringify(captureIdentity) }),
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
           durableObjects: { COUNT_LIFECYCLE: { className: markerMode ? "MarkerAdmissionLifecycle" : "AdmissionLifecycle", useSQLite: true } },
           serviceBindings: {
             STORE_COORDINATOR: { name: "receiver", entrypoint: "CountCoordinatorStore" },
+            ...(joined && {
+              COUNT_DISPATCH: { name: "receiver", entrypoint: "CountDispatch" },
+              COUNT_LEAF: { name: "leaf", entrypoint: "CountLeaf" },
+            }),
             HOLD: async request => {
               held.push(new URL(request.url).pathname);
               await barrier.promise;
               return new Response(null, { status: 204 });
             },
           },
-        }],
+        }, ...(joined ? [{
+          name: "leaf", modules: leafModules, modulesRoot: leafBuild, compatibilityDate: "2026-11-01",
+          bindings: { LEAF_SHARED_SECRET: taskSecret, TABLE_URI_PREFIX: joinedBinding.table_uri,
+            COUNT_TABLE_FIXTURE: JSON.stringify(tableFixture),
+            OUTPUT_URI_PREFIX: outputRoot, MAX_CONCURRENT_SCANS: "1", MAX_BUFFERED_BYTES: "16777216" },
+          r2Buckets: ["TABLES"],
+          serviceBindings: {
+            AUTHORITY: { name: "receiver", entrypoint: "JoinedLeafAuthority" },
+            STOP_STATUS: { name: "receiver", entrypoint: "JoinedLeafAuthority" },
+            TRACE: async request => {
+              events.push({ path: new URL(request.url).pathname, ...await request.json() });
+              return new Response(null, { status: 204 });
+            },
+          },
+        }] : [])],
       }));
       let mf = boot(0, {
         "lost-ack": "lose-response-after-put",
@@ -266,7 +431,16 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "capture-finish-unresolved": "lose-finish-before-do",
         "capture-deadline-close": "hold-capture-check",
         "capture-marker-replaced": "hold-capture-check",
-      }[mode] ?? "");
+        "capture-execution-stop": "hold-close-before-cas",
+        "capture-execution-ack-lost": "lose-close-ack",
+        "capture-legacy-pending": "hold-capture-ack",
+        "capture-legacy-stop": "hold-capture-ack",
+        "capture-execution-legacy": "lose-close-ack",
+        "capture-execution-legacy-empty": "hold-capture-ack",
+        "capture-joined-leaf": "hold-claim-before-put",
+        "capture-joined-stage-stop": "hold-stage-before-put",
+        "capture-joined-attempt-lost": "hold-attempt-ack",
+      }[mode] ?? "", executionProbe, legacyModules);
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
       st.after(async () => {
@@ -277,6 +451,14 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const base = await mf.ready;
       let control = await mf.getR2Bucket("CONTROL", "receiver");
       let output = await mf.getR2Bucket("OUTPUT", "receiver");
+      if (joined) {
+        const tables = await mf.getR2Bucket("TABLES", "leaf");
+        const prefix = requestBinding.table_uri.slice("r2://tables/".length);
+        for (const [index, path] of paths.entries()) await tables.put(prefix + path, sourceBytes[index]);
+        await tables.put(prefix + "_fixture.json", manifestJson);
+        await tables.put(prefix + log1, v1);
+        await tables.put(prefix + "new-data.parquet", sourceBytes[1]);
+      }
       const admin = async (path, body) => {
         const response = await mf.dispatchFetch(new URL(path, base), {
           ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
@@ -300,11 +482,14 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       await spies.selfCheck();
       const s3 = await directS3(st);
       const endpoint = new URL("/v1/count-store", base).href;
-      const relay = mode === "refusals" ? await scopeRelay(st, endpoint) : null;
+      const probeRelay = executionProbe || legacyCapture
+        ? await executionRelay(st, base, execution, mode, held, barrier) : null;
+      const relay = mode === "refusals" ? await scopeRelay(st, endpoint) : probeRelay;
       const config = fileURLToPath(new URL("../../config/", import.meta.url));
       const child = startBoundedChild(st, mode === "default" ? defaultBin : bin,
         ["--authorized-handoff", profileDir, profileSha], { env: {
           AXON_COUNT_QUALIFICATION_STORE_ENDPOINT: relay?.endpoint ?? endpoint,
+          ...((executionProbe || mode === "default") && { AXON_COUNT_QUALIFICATION_EXECUTION: joined ? "dispatch" : "1" }),
           ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwnerPin } : {}),
           ...((captureMode || mode === "default") && { AXON_COUNT_QUALIFICATION_CAPTURE: "1" }),
           LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
@@ -313,7 +498,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           AWS_ALLOW_HTTP: "true", AWS_ACCESS_KEY_ID: "local-access-key", AWS_SECRET_ACCESS_KEY: "local-test-key",
           AWS_REGION: "us-east-1", AWS_CONDITIONAL_PUT: "etag", AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false",
           TABLES: `orders=${requestBinding.table_uri}`, OUTPUT_URI_PREFIX: profile.hosted.output_root, CONTROL_BUCKET: "control",
-          LEAF_SHARED_SECRET: "local-task-secret", COUNT_DISPATCH_HMAC_KEY: "a".repeat(64),
+          LEAF_SHARED_SECRET: taskSecret, COUNT_DISPATCH_HMAC_KEY: "a".repeat(64),
           PRICING_CONFIG: join(config, "pricing.json"), SPEND_GUARD_CONFIG: join(config, "spend-guard.local.json"),
         } });
       const address = await child.announce(line => {
@@ -342,7 +527,15 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         assert.equal(spies.total(), 0);
         if (mode !== "default") assert.deepEqual(s3.calls, []);
         const controlKeys = (await control.list()).objects.map(object => object.key);
-        assert.deepEqual((await output.list()).objects, []);
+        const outputKeys = (await output.list()).objects.map(object => object.key);
+        if (!joined) assert.deepEqual(outputKeys, []);
+        if (executionProbe) {
+          const expectedArrivals = { leaf: 0, native: 0, output: 0 };
+          if (mode === "capture-execution-dispatch") expectedArrivals.leaf = expectedArrivals.native = 1;
+          if (mode === "capture-execution-output") expectedArrivals.output = 1;
+          const { leaf, native, output: outputArrivals } = (await admin("/marker-journal", {})).probe;
+          assert.deepEqual({ leaf, native, output: outputArrivals }, expectedArrivals);
+        }
         assert.deepEqual((await readdir(dir)).sort(), [...(staged ? ["absent-source"] : []), "profile.json", "runtime"]);
         const exit = await child.stop();
         assert.equal(exit.confirmed, true);
@@ -351,7 +544,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         for (const url of [`http://${address}/`, base]) {
           await assert.rejects(fetch(url, { signal: AbortSignal.timeout(2000) }), error => error.cause?.code === "ECONNREFUSED");
         }
-        results[mode] = { ...result, controlKeys, outputKeys: [],
+        results[mode] = { ...result, controlKeys, outputKeys,
           externalArrivals: { s3: s3.calls.length, ...Object.fromEntries(
             Object.entries(spies.counts).map(([name, requests]) => [name, requests.length])) },
           receiverExit: exit, listenersClosed: true };
@@ -394,10 +587,18 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         const short = await query(caseCap - 1);
         assert.deepEqual(short, [413, "read_limit_exceeded"]);
         assert.deepEqual(await evidence(), empty);
+        if (joined) {
+          assert.deepEqual(probeRelay.calls, []);
+          assert.deepEqual(events, []);
+          assert.deepEqual((await journal()).execution, []);
+          assert.deepEqual((await output.list()).objects, []);
+        }
         if (captureMode) {
           const phases = () => admin("/capture-evidence", {});
           assert.deepEqual(await query(caseCap, captureDeadline, requestBinding, "d".repeat(64)), [403, "access_denied"]);
           assert.deepEqual(await query(caseCap, captureDeadline, { ...requestBinding, scope_id: "foreign" }),
+            [403, "scope_mismatch"]);
+          if (joined) assert.deepEqual(await query(caseCap, captureDeadline, { ...requestBinding, enforcement_owner: "foreign" }),
             [403, "scope_mismatch"]);
           assert.deepEqual(await query(caseCap, captureDeadline, { ...requestBinding, delta_version: 1 }),
             [409, "snapshot_mismatch"]);
@@ -419,7 +620,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           assert.deepEqual((await control.list()).objects, []);
           assert.equal((await journal()).capture, null);
 
-          const staged = !["capture-stop-restart", "capture-begin-refused"].includes(mode);
+          const staged = !holdLegacyGrant && !["capture-stop-restart", "capture-begin-refused"].includes(mode);
           if (staged) {
             await mkdir(join(profile.source_directory, "_delta_log"), { recursive: true });
             await Promise.all([
@@ -430,7 +631,434 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               writeFile(join(profile.source_directory, "new-data.parquet"), sourceBytes[1]),
             ]);
           }
+          assert.deepEqual(events, []);
           const pending = requestCount();
+          if (joined) {
+            const claimKey = root + `_ops/count-read-v1/${execution}`;
+            const successfulLeaf = mode === "capture-joined-leaf";
+            const lost = mode === "capture-joined-attempt-lost";
+            const stageKey = root + `x/${execution}/_control/${execution}/partial/_stage.json`;
+            const replayEffect = async (row, allowSecret = true) => {
+              const { op, key, body_hex, condition } = row;
+              return wire(op, { key: key.slice(root.length), body_hex, ...(op === "cas" && { etag: condition }) },
+                { "x-axon-count-execution-nonce": probeRelay.nonce,
+                  ...(allowSecret && { "x-leaf-shared-secret": taskSecret }) });
+            };
+            const abandon = () => wire("capture_abandon", { ...captureIdentity, nonce: probeRelay.nonce });
+            const checkHeld = async () => {
+              assert.deepEqual(await abandon(), successfulLeaf
+                ? { status: "rejected", reason: "capture_already_granted" } : { status: "stopped" });
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              assert.deepEqual(await wire("capture_release", { ...captureIdentity, nonce: probeRelay.nonce }),
+                successfulLeaf ? { status: "unknown", attempted: true } : { status: "stopped" });
+            };
+            let atStop = null;
+            let claimInterleave = null;
+            if (successfulLeaf) {
+              await waitUntil(() => held.includes("/claim-before-put"));
+              const before = await journal();
+              const claim = before.execution.at(-1);
+              assert.deepEqual([claim.key, claim.state, claim.bucket_attempted], [claimKey, "prepared", 0]);
+              const { path, headers, body } = probeRelay.leafRequest;
+              const competing = await fetch(new URL(path, base), {
+                method: "POST", headers, body, signal: AbortSignal.timeout(2000),
+              });
+              const refusal = await competing.json();
+              assert.deepEqual([competing.status, refusal.error], [403, "count_attempt_unavailable"]);
+              await checkHeld();
+              assert.deepEqual(await journal(), before);
+              assert.equal(await output.head(claimKey), null);
+              assert.deepEqual(events, []);
+              assert.equal((await lc("status")).stop.installed, false);
+              claimInterleave = { claim, duplicateStatus: competing.status, tableReads: events.length };
+              release();
+            } else {
+              const barrierKey = lost ? "/attempt-ack" : "/stage-before-put";
+              await waitUntil(() => held.includes(barrierKey));
+              atStop = await journal();
+              const last = atStop.execution.at(-1);
+              assert.deepEqual(await abandon(), { status: "rejected", reason: "capture_already_granted" });
+              assert.deepEqual(await journal(), atStop);
+              assert.deepEqual([last.state, last.bucket_attempted], lost ? ["dispatched", 1] : ["prepared", 0]);
+              const object = await control.get(last.key);
+              if (lost) {
+                assert.equal(last.op, "cas");
+                assert.match(last.key, /partial\/[^/]+\/_fence\.json$/);
+                assert.equal(object.customMetadata.operation, last.operation_id);
+                assert.equal(Buffer.from(await object.arrayBuffer()).toString("hex"), last.body_hex);
+                assert.equal(JSON.parse(Buffer.from(last.body_hex, "hex")).fence, 1);
+                assert.deepEqual(await replayEffect(last), { status: "unknown", attempted: true });
+                assert.deepEqual(await journal(), atStop);
+              } else {
+                assert.equal(last.key, stageKey);
+                assert.equal(object, null);
+              }
+              assert.equal((await lc("installStop", { epoch: 1, request_id: sha(mode) })).ok, true);
+              release();
+            }
+            const result = await pending;
+            const beforeRestart = await journal();
+            const status = await lc("status");
+            const reservation = await control.get(physical);
+            const reservationBody = await reservation.text();
+            assert.equal(sha(reservationBody), captureIdentity.receipt_sha256);
+            const capture = JSON.parse(beforeRestart.capture.identity);
+            assert.equal(capture.owner, markerOwner);
+            assert.equal(capture.reservation, reservation.customMetadata.operation);
+            const allocation = JSON.parse(reservationBody);
+            assert.deepEqual([allocation.planning_read_bytes, allocation.leaf_read_bytes, allocation.reserved_table_read_bytes],
+              [16384, 16932, 33316]);
+            assert.deepEqual(result, [502, { error: "outcome_unknown" }], JSON.stringify({ beforeRestart, events, calls: probeRelay.calls.map(({ path, status, reply }) => ({ path, status, reply })) }));
+            assert.equal(status.stop.installed, !successfulLeaf);
+            assert.equal(status.publication.fenced, false);
+            assert.equal(status.provider.drained, false);
+            if (!successfulLeaf) assert.equal(status.stop.request_id, sha(mode));
+            assert.equal(status.generation.active, 1);
+            assert.equal(await control.head(stopKey), null);
+            const expected = successfulLeaf
+              ? [["create", "settled", 1], ["create", "settled", 1], ["cas", "settled", 1],
+                  ["create", "settled", 1], ["create", "settled", 1], ["cas", "settled", 1],
+                  ["create", "settled", 1], ["cas", "settled", 1], ["create", "settled", 1]]
+              : lost
+                ? [["create", "settled", 1], ["create", "settled", 1], ["cas", "settled", 1],
+                    ["create", "settled", 1], ["create", "settled", 1], ["cas", "settled", 1],
+                    ["create", "settled", 1], ["cas", "dispatched", 1]]
+                : [["create", "settled", 1], ["create", "refused", 0]];
+            assert.deepEqual(beforeRestart.execution.map(row => [row.op, row.state, row.bucket_attempted]),
+              expected, JSON.stringify({ beforeRestart, events, calls: probeRelay.calls.map(({ path, status, reply }) => ({ path, status, reply })) }));
+            for (const row of beforeRestart.execution) {
+              assert.equal(row.identity, beforeRestart.capture.identity);
+              const bodyDigest = sha(Buffer.from(row.body_hex, "hex"));
+              assert.equal(row.operation_id, sha(JSON.stringify(["count-joined-dispatch-v1", row.identity,
+                probeRelay.nonce, row.seq, row.key, row.op, row.condition, bodyDigest])));
+            }
+            const submitted = beforeRestart.execution;
+            if (successfulLeaf || lost) {
+              for (const [index, previous] of [[2, 0], [5, 2], [7, 3]]) {
+                assert.equal(submitted[index].key, submitted[previous].key);
+                assert.equal(submitted[index].condition, submitted[previous].etag);
+              }
+            }
+            const last = submitted.at(-1);
+            const leafCalls = probeRelay.calls.filter(call => call.path === "/probe-leaf/v3/count");
+            assert.equal(leafCalls.length, successfulLeaf ? 1 : 0);
+            let duplicateLeaf;
+            if (successfulLeaf) {
+              const [leaf] = leafCalls;
+              const task = JSON.parse(leaf.body);
+              const partial = JSON.parse(Buffer.from(beforeRestart.execution[1].body_hex, "hex"));
+              const final = JSON.parse(Buffer.from(beforeRestart.execution[4].body_hex, "hex"));
+              assert.deepEqual([partial.limits.max_bytes, final.limits.max_bytes], [65536, 4096]);
+              assert.deepEqual([task.identity.fence, task.identity.invocation_id, task.deadline_at_ms], [1, "f1-i1", captureDeadline]);
+              const hash = sha(leaf.body);
+              assert.equal(beforeRestart.dispatch.task_sha256, hash);
+              assert.equal(beforeRestart.dispatch.attempt_operation, beforeRestart.execution[7].operation_id);
+              const claim = await output.get(claimKey);
+              assert.equal(claim.customMetadata.operation, last.operation_id);
+              assert.equal(await claim.text(), `${hash}:16932`);
+              assert.deepEqual(events.slice(0, 2), tableFixture.map(({ key, requested, bytes }) =>
+                ({ path: "/table", key, range: { offset: 0, length: requested },
+                  requested, returned: bytes, status: "complete" })));
+              assert.equal(events.length, 3, JSON.stringify(events));
+              const wasm = events[2];
+              assert.equal(wasm.path, "/wasm");
+              assert.equal(wasm.status, 200);
+              assert.ok(JSON.parse(wasm.metrics).wasm_memory_bytes > 0);
+              const leafResult = JSON.parse(wasm.body);
+              assert.equal(leafResult.identity.execution_id, execution);
+              assert.equal(leafResult.outcome.Err.kind, "Io");
+              assert.ok(leafResult.outcome.Err.message.includes(beforeRestart.dispatch.refused_key));
+              assert.match(leafResult.outcome.Err.message, /aggregate_state_part_create_requires_authority/);
+              assert.match(beforeRestart.dispatch.refused_key, /00000000000000000000\.aggstate$/);
+              assert.ok(beforeRestart.dispatch.refused_bytes > 0);
+              assert.match(beforeRestart.dispatch.refused_sha256, /^[0-9a-f]{64}$/);
+              assert.deepEqual((await output.list()).objects.map(o => o.key), [claimKey]);
+              duplicateLeaf = { path: leaf.path, body: leaf.body, headers: leaf.headers };
+            } else {
+              assert.deepEqual(events, []);
+              assert.deepEqual((await output.list()).objects, []);
+            }
+            assert.equal(probeRelay.calls.filter(call => call.path === "/probe-native/v3/tasks").length, 0);
+            assert.equal((await read(slot)).text, markerOwner);
+            assert.equal((await read(marker)).observed, "present");
+            assert.deepEqual((await replayEffect(beforeRestart.execution[0], false)).reason, "execution_transport");
+            await checkHeld();
+            await dispose();
+            disposal = undefined;
+            mf = boot(Number(new URL(base).port), "", true, modules, false);
+            await mf.ready;
+            const disabledReplay = await replayEffect(submitted[0]);
+            assert.deepEqual(disabledReplay, { status: "rejected", reason: "execution_profile_changed" });
+            assert.deepEqual(await abandon(), successfulLeaf
+              ? { status: "rejected", reason: "execution_profile_changed" } : { status: "stopped" });
+            assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+            assert.deepEqual(await lc("status"), status);
+            assert.equal((await read(slot)).text, markerOwner);
+            assert.equal((await read(marker)).observed, "present");
+            await dispose();
+            mf = boot(Number(new URL(base).port), "");
+            disposal = undefined;
+            await mf.ready;
+            control = await mf.getR2Bucket("CONTROL", "receiver");
+            output = await mf.getR2Bucket("OUTPUT", "receiver");
+            const replay = await replayEffect(beforeRestart.execution[successfulLeaf ? 7 : beforeRestart.execution.length - 1]);
+            assert.equal(replay.status, successfulLeaf ? "rejected" : "stopped");
+            assert.deepEqual(await query(), [409, "execution_used"]);
+            if (duplicateLeaf) {
+              const forged = await fetch(new URL(duplicateLeaf.path, base), {
+                method: "POST", headers: { ...duplicateLeaf.headers, "x-axon-count-signature-v1": "0".repeat(64) },
+                body: duplicateLeaf.body,
+              });
+              assert.equal(forged.status, 401);
+              const duplicate = await fetch(new URL(duplicateLeaf.path, base), {
+                method: "POST", headers: duplicateLeaf.headers, body: duplicateLeaf.body,
+              });
+              assert.equal(duplicate.status, 403);
+              assert.equal((await duplicate.json()).error, "count_attempt_unavailable");
+              assert.equal(events.length, 3);
+            }
+            const finalJournal = await journal();
+            assert.deepEqual(finalJournal, beforeRestart);
+            assert.deepEqual(await lc("status"), status);
+            await checkHeld();
+            const landed = await control.head(lost ? last.key : stageKey);
+            assert.equal(landed?.customMetadata.operation, lost ? last.operation_id :
+              successfulLeaf ? beforeRestart.execution[1].operation_id : undefined);
+            await finish({ short, result, allocation, atStop, claimInterleave, disabledReplay, status, finalJournal, replay, events,
+              leafCalls: leafCalls.map(call => ({ path: call.path, status: call.status, taskSha256: sha(call.body) })),
+              transport: await evidence(), nativeArrivals: 0 }, true);
+            return;
+          }
+          if (legacyCapture || legacyExecution) {
+            const stopped = mode === "capture-legacy-stop";
+            if (holdLegacyGrant) {
+              await waitUntil(() => held.includes("/capture-ack"));
+              if (stopped) assert.equal((await lc("installStop", { epoch: 1, request_id: sha("legacy STOP") })).ok, true);
+            }
+            if (!holdLegacyGrant) await pending;
+            const oldJournal = await journal();
+            const { identity, state, nonce: omittedNonce } = oldJournal.capture;
+            const oldGrant = { identity, state };
+            assert.equal(Object.hasOwn(oldJournal.capture, "probe"), false);
+            assert.equal(oldGrant.state, "pending");
+            if (legacyExecution) assert.equal(omittedNonce, probeRelay.nonce);
+            const grant = { ...captureIdentity, nonce: probeRelay.nonce };
+            const oldStatus = await lc("status");
+            const oldSlot = await read(slot);
+            const oldMarker = await read(marker);
+            assert.equal(oldStatus.stop.installed, stopped);
+            assert.equal(oldStatus.generation.active, 1);
+            assert.equal(oldSlot.text, markerOwner);
+            assert.equal(oldMarker.observed, "present");
+            if (legacyExecution) {
+              assert.deepEqual(oldJournal.execution.map(row => [row.state, row.bucket_attempted]),
+                legacyEmpty ? [] : [["settled", 1], ["settled", 1], ["dispatched", 1]]);
+            }
+
+            assert.deepEqual(await pending, [502, { error: "outcome_unknown" }]);
+            if (holdLegacyGrant) {
+              // The old actor never received its grant and exited before any recovery call.
+              assert.equal((await phases()).some(call => call.op === "capture_check"), false);
+            }
+            const restart = async probeEnabled => {
+              await dispose();
+              release();
+              disposal = undefined;
+              mf = boot(Number(new URL(base).port), "", probeEnabled);
+              assert.equal(new URL(await mf.ready).href, new URL(base).href);
+              control = await mf.getR2Bucket("CONTROL", "receiver");
+              output = await mf.getR2Bucket("OUTPUT", "receiver");
+              const migrated = await journal();
+              assert.deepEqual(migrated.capture, { ...oldGrant, probe: Number(legacyExecution) });
+              assert.deepEqual(migrated.effects, oldJournal.effects);
+              assert.deepEqual(await lc("status"), oldStatus);
+              assert.deepEqual(await read(slot), oldSlot);
+              assert.deepEqual(await read(marker), oldMarker);
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              return migrated;
+            };
+            const mismatchBoot = await restart(legacyCapture);
+            const denial = stopped ? { status: "stopped" } : { status: "rejected", reason: "execution_probe_disabled" };
+            for (const op of ["capture_finish", "capture_release", "capture_abandon"]) {
+              assert.deepEqual(await wire(op, grant), denial);
+            }
+            if (legacyCapture) {
+              assert.deepEqual(mismatchBoot.execution, []);
+              assert.deepEqual(await wire("create", { key: `x/${execution}/_control/${execution}/_execution.json`,
+                body_hex: "7b7d" }, { "x-axon-count-execution-nonce": grant.nonce }),
+              { status: "rejected", reason: "execution_grant" });
+            }
+            const matchingBoot = await restart(legacyExecution);
+            assert.deepEqual(await wire("capture_release", grant), stopped ? denial : { status: "unknown", attempted: true });
+            if (legacyExecution) {
+              assert.deepEqual(matchingBoot.execution, oldJournal.execution);
+              assert.equal(matchingBoot.probe.proven, 0);
+              assert.equal((await wire("capture_prove", grant)).status, "unknown");
+              assert.equal((await wire("capture_finish", grant)).status, "unknown");
+              assert.equal((await lc("status")).generation.active, 1);
+            } else if (!stopped) {
+              assert.equal((await wire("capture_finish", grant)).status, "ok");
+              assert.equal((await wire("capture_release", grant)).status, "ok");
+              assert.equal((await lc("status")).generation.active, null);
+              assert.equal((await read(slot)).text, `released:${markerOwner}`);
+              assert.deepEqual(await read(marker), { observed: "absent" });
+            } else {
+              assert.deepEqual(await wire("capture_finish", grant), denial);
+              assert.equal((await lc("status")).generation.active, 1);
+            }
+            await finish({ short, legacyCommit: legacyCapture ? legacyCaptureCommit : legacyExecutionCommit,
+              oldGrant, oldStatus, mismatchBoot, matchingBoot, status: await lc("status") }, staged);
+            return;
+          }
+          if (executionProbe) {
+            const record = `x/${execution}/_control/${execution}/_execution.json`;
+            const stage = `x/${execution}/_control/${execution}/partial/_stage.json`;
+            const states = async () => (await journal()).execution.map(row => [row.op, row.state, row.bucket_attempted]);
+            const getRecord = async () => JSON.parse((await read(record)).text);
+            const settle = [
+              ["create", "settled", 1], ["cas", "settled", 1], ["cas", "settled", 1],
+            ];
+            if (mode === "capture-execution-dispatch" || mode === "capture-execution-output") {
+              await waitUntil(() => held.includes("/stage-reply"));
+              if (mode === "capture-execution-dispatch") {
+                for (const path of ["/probe-leaf/v3/count", "/probe-native/v3/tasks"]) {
+                  const denied = await fetch(new URL(path, probeRelay.endpoint), { method: "POST", body: "{}" });
+                  assert.equal(denied.status, 403);
+                  assert.equal((await denied.json()).reason, "execution_dispatch_prohibited");
+                }
+              } else {
+                const denied = await wire("create", { key: `x/${execution}/${execution}/part`, body_hex: "00" },
+                  { "x-axon-count-execution-nonce": probeRelay.nonce });
+                assert.equal(denied.reason, "execution_key_or_role");
+              }
+              release();
+            }
+            if (mode === "capture-execution-stop") {
+              await waitUntil(() => held.length === 1);
+              assert.deepEqual(held, ["/close-before-cas"]);
+              assert.deepEqual(await states(), [...settle.slice(0, 2), ["cas", "prepared", 0]]);
+              assert.equal((await getRecord()).state.Cancelled.fenced, false);
+              const installed = await lc("installStop", { epoch: 1, request_id: sha("execution CAS STOP") });
+              assert.equal(installed.ok, true);
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              assert.equal((await read(slot)).text, markerOwner);
+              release();
+            }
+            const result = await pending;
+            const beforeRestart = await journal();
+            const transport = await evidence();
+            assert.equal(Object.hasOwn(beforeRestart.capture, "nonce"), false);
+            assert.ok(!JSON.stringify({ beforeRestart, transport }).includes(probeRelay.nonce));
+            const grant = { ...captureIdentity, nonce: probeRelay.nonce };
+            if (executionNegative) {
+              assert.deepEqual(result, [502, { error: "outcome_unknown" }]);
+              assert.equal(beforeRestart.probe.proven, 0);
+              assert.equal(beforeRestart.capture.state, "pending");
+              assert.equal((await lc("status")).generation.active, 1);
+              assert.equal((await read(slot)).text, markerOwner);
+              assert.equal((await read(marker)).observed, "present");
+              assert.deepEqual(await read(stage), { observed: "absent" });
+              assert.equal((await wire("capture_finish", grant)).status, "unknown");
+              assert.equal((await wire("capture_release", grant)).status, "unknown");
+              assert.equal((await wire("capture_abandon", grant)).reason, "capture_already_granted");
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              assert.deepEqual(await query(), [409, "execution_used"]);
+              if (mode === "capture-execution-transport") {
+                // Expiry of an unresolved grant does not authorize cleanup.
+                await delay(Math.max(0, captureDeadline - Date.now() + 10));
+                assert.equal((await wire("capture_finish", grant)).status, "unknown");
+                assert.equal((await wire("capture_release", grant)).status, "unknown");
+                assert.equal((await wire("capture_abandon", grant)).reason, "capture_already_granted");
+              }
+              assert.deepEqual(await journal(), beforeRestart);
+              await finish({ short, result, beforeRestart, status: await lc("status"), transport }, staged);
+              return;
+            }
+            const stageCalls = transport.storeCalls.filter(call => call.key === stage);
+            assert.deepEqual(stageCalls, [{ op: "create", key: stage,
+              status: "rejected", reason: "durable_authority_required" }]);
+            assert.deepEqual(await read(stage), { observed: "absent" });
+            assert.equal((await read(record)).provenance,
+              beforeRestart.execution[mode === "capture-execution-stop" ? 1 : 2].operation_id);
+            assert.ok(beforeRestart.execution.every(effect =>
+              effect.identity === beforeRestart.capture.identity && effect.key === root + record));
+            assert.deepEqual(beforeRestart.execution.map(row => row.condition),
+              ["*", beforeRestart.execution[0].etag, beforeRestart.execution[1].etag]);
+            const closed = await getRecord();
+            assert.equal(closed.execution_id, execution);
+            assert.equal(closed.deadline_at_ms, captureDeadline);
+            assert.deepEqual(closed.stages, []);
+            assert.equal(closed.state.Cancelled.fenced, mode !== "capture-execution-stop");
+            const before = await lc("status");
+            if (mode === "capture-execution-refusal") {
+              assert.deepEqual(await states(), settle);
+              assert.equal(before.generation.active, null);
+              assert.equal((await read(slot)).text, `released:${markerOwner}`);
+              assert.deepEqual(await read(marker), { observed: "absent" });
+              assert.deepEqual([result[0], result[1].error], [503, "qualification_capture_settled"]);
+              assert.deepEqual(result[1].capture.execution_refusal,
+                { key: root + stage, reason: "durable_authority_required" });
+              assert.ok(result[1].capture.planning_read_bytes <= 16384);
+              assert.deepEqual(await query(), [409, "execution_used"]);
+              assert.deepEqual(await journal(), beforeRestart);
+            } else {
+              const stopped = mode === "capture-execution-stop";
+              assert.deepEqual(result, [502, { error: "outcome_unknown" }]);
+              assert.deepEqual(await states(), [...settle.slice(0, 2), stopped
+                ? ["cas", "refused", 0] : ["cas", "dispatched", 1]]);
+              assert.equal(before.stop.installed, stopped);
+              assert.equal(before.publication.fenced, false);
+              assert.equal(before.generation.active, 1);
+              assert.equal((await read(slot)).text, markerOwner);
+              assert.equal((await read(marker)).observed, "present");
+              if (!stopped) {
+                const replayHeaders = { "x-axon-count-execution-nonce": probeRelay.nonce };
+                const [open, , close] = beforeRestart.execution;
+                assert.equal((await wire("create", { key: record, body_hex: open.body_hex },
+                  replayHeaders)).reason, "execution_transition");
+                assert.equal((await wire("cas", { key: record, body_hex: close.body_hex, etag: close.condition },
+                  replayHeaders)).reason, "execution_transition");
+                assert.deepEqual(await query(), [409, "execution_used"]);
+                assert.deepEqual(await journal(), beforeRestart);
+              }
+              await dispose();
+              disposal = undefined;
+              if (!stopped) {
+                mf = boot(Number(new URL(base).port), "", false);
+                assert.equal(new URL(await mf.ready).href, new URL(base).href);
+                for (const op of ["capture_finish", "capture_release", "capture_abandon"]) {
+                  assert.deepEqual(await wire(op, grant), { status: "rejected", reason: "execution_probe_disabled" });
+                }
+                assert.equal((await read(slot)).text, markerOwner);
+                assert.equal((await lc("status")).generation.active, 1);
+                await dispose();
+                disposal = undefined;
+              }
+              mf = boot(Number(new URL(base).port), "");
+              assert.equal(new URL(await mf.ready).href, new URL(base).href);
+              control = await mf.getR2Bucket("CONTROL", "receiver");
+              output = await mf.getR2Bucket("OUTPUT", "receiver");
+              assert.deepEqual(await journal(), beforeRestart);
+              assert.deepEqual(await getRecord(), closed);
+              assert.deepEqual(await lc("status"), before);
+              if (stopped) {
+                assert.deepEqual(await wire("capture_finish", grant), { status: "stopped" });
+                assert.deepEqual(await wire("capture_release", grant), { status: "stopped" });
+                assert.equal((await read(slot)).text, markerOwner);
+              } else {
+                assert.equal((await wire("capture_finish", grant)).status, "ok");
+                assert.equal((await wire("capture_release", grant)).status, "ok");
+                assert.deepEqual(await states(), settle);
+                assert.equal((await lc("status")).generation.active, null);
+                assert.equal((await read(slot)).text, `released:${markerOwner}`);
+                assert.deepEqual(await read(marker), { observed: "absent" });
+              }
+            }
+            const finalJournal = await journal();
+            const status = await lc("status");
+            await finish({ short, result, beforeRestart, before, finalJournal, status, closed, transport }, staged);
+            return;
+          }
           if (mode.endsWith("stop-restart")) {
             const finishHeld = mode === "capture-finish-stop-restart";
             await waitUntil(() => held.length === 1);
@@ -892,7 +1520,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   assert.equal(Object.keys(results).length, modes.length);
   if (receiptPath) await writeFile(receiptPath, JSON.stringify({
     node: process.version, miniflare: require("miniflare/package.json").version, workerd: require("workerd/package.json").version,
-    executableSha256, defaultExecutableSha256, provenance, sourceInputs,
+    executableSha256, defaultExecutableSha256, provenance, sourceInputs, leafInputs,
     joinedFixture: { manifest, tableUri: joinedBinding.table_uri, activeSnapshot: binding.active_snapshot_sha256,
       v1LogSha256: sha(v1), v1DataSha256: manifest[1].sha256 },
     manifest, role: "coordinator", root, owner, markerOwner: markerOwnerPin, execution, cap, results,

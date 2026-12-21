@@ -1,24 +1,25 @@
 name: Ballista private Worker bridge width-one fixture
 
 on:
-  pull_request:
-    types: [labeled]
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full lowercase main commit SHA approved for this one-shot
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: ballista-width-one-${{ github.event.pull_request.number }}
+  group: ballista-width-one
   cancel-in-progress: false
 
 jobs:
   joined-linux:
     if: >-
-      github.repository == 'daxis-io/axon' && github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'qualification/ballista-width-one-bridge' &&
-      github.event.label.name == format('baw1-{0}', github.event.pull_request.head.sha) &&
-      github.run_attempt == '1'
+      github.repository == 'daxis-io/axon' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      inputs.reviewed_sha == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -28,20 +29,23 @@ jobs:
       - name: Check out the exact reviewed head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Check activation, platform, scratch, and sealed inputs
         env:
-          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-          REVIEW_LABEL: ${{ github.event.label.name }}
+          REVIEW_HEAD: ${{ github.sha }}
+          APPROVED_SHA: ${{ inputs.reviewed_sha }}
         run: |
           set -euo pipefail
           umask 077
           q=qualification/ballista-width-one-bridge
           scratch="$RUNNER_TEMP/ballista-width-one"
           mkdir "$scratch" "$scratch/report" "$scratch/work"
-          [[ "$REVIEW_HEAD" =~ ^[a-f0-9]{40}$ && "$REVIEW_LABEL" == "baw1-$REVIEW_HEAD" ]]
-          [[ "$(git rev-parse HEAD)" == "$REVIEW_HEAD" && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$REVIEW_HEAD" =~ ^[a-f0-9]{40}$ && "$APPROVED_SHA" == "$REVIEW_HEAD" ]] || exit 1
+          [[ "$GITHUB_REPOSITORY" == daxis-io/axon && "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 1
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" == "$REVIEW_HEAD" && "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 1
+          [[ "$(git rev-parse HEAD)" == "$REVIEW_HEAD" ]] || exit 1
+          printf 'head=%s run=%s attempt=%s\n' "$REVIEW_HEAD" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$scratch/report/activation.txt"
           test "$(uname -sm)" = "Linux x86_64"
           grep -qx 'VERSION_ID="24.04"' /etc/os-release
           df -Pk "$scratch/work" > "$scratch/report/disk.txt"
@@ -72,7 +76,7 @@ jobs:
           timeout --kill-after=5s 120s npm ci --ignore-scripts --no-audit --no-fund --cache "$work/npm-cache"
       - name: Run one query on isolated native Linux
         env:
-          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_HEAD: ${{ github.sha }}
         run: |
           set -euo pipefail
           bash qualification/ballista-width-one-bridge/run.sh "$RUNNER_TEMP/ballista-width-one" "$REVIEW_HEAD"
@@ -82,6 +86,7 @@ jobs:
         with:
           name: ballista-width-one-receipt-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            ${{ runner.temp }}/ballista-width-one/report/activation.txt
             ${{ runner.temp }}/ballista-width-one/report/prep.json
             ${{ runner.temp }}/ballista-width-one/report/joined.json
             ${{ runner.temp }}/ballista-width-one/report/namespace.txt
