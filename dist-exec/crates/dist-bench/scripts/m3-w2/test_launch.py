@@ -4,7 +4,9 @@ import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import os
 import shlex
+import signal
 import socket
 import stat
 import subprocess
@@ -13,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call, patch
 
@@ -1230,27 +1233,46 @@ def offline_creds() -> dict[str, Any]:
 
 
 def staged_guest(root: Path) -> dict[str, Any]:
-    # Host copies and guest copies hold the same bytes at different paths, as on a mount-free guest.
+    # Host and guest copies hold the same bytes at different paths, as on a mount-free guest.
     cfg = configuration(root)
     cfg["files"] = {}
     cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
                     "python": "/test/python", "launcher": "/test/launcher", "inputs": {},
-                    "run_dir": str(root / "run"), "min_free_bytes": 1 << 30}
+                    "run_dir": str(root / "run" / "w2"), "min_free_bytes": launch.GUEST_MIN_FREE}
+    (root / "run").mkdir(mode=0o700)
     for role in launch.GUEST_INPUT_ROLES:
         host, guest = root / "host" / role, root / "guest" / role
         host.parent.mkdir(parents=True, exist_ok=True)
         guest.parent.mkdir(parents=True, exist_ok=True)
         host.write_bytes(f"{role} bytes".encode())
         guest.write_bytes(host.read_bytes())
-        # Pin the mode: the guest rule refuses group- or world-writable inputs, and umask varies by host.
-        guest.chmod(0o644)
+        # Pin modes explicitly: the guest rule refuses group- or world-writable inputs, and umask varies.
+        guest.chmod(0o755 if role in launch.GUEST_EXECUTABLE_ROLES else 0o644)
         cfg["files"][role] = {"path": str(host), "sha256": launch.sha(host)}
         cfg["guest"]["inputs"][role] = str(guest)
     return cfg
 
 
+@contextlib.contextmanager
+def dedicated_ext4(free=1 << 40):
+    # The live Lima root is not a dedicated mount, so the mount table and free space are fixed in tests.
+    def mount(path, *args, **kwargs):
+        return (os.path.realpath(path), "ext4")
+
+    with patch.object(launch, "mount_of", side_effect=mount), \
+            patch.object(launch.os, "statvfs", return_value=SimpleNamespace(f_bavail=free, f_frsize=1)):
+        yield
+
+
+def fake_mount(mount_point, filesystem):
+    # Mount-table stand-in: the parent is its own dedicated mount unless a point is given.
+    def mount(path, *args, **kwargs):
+        return (mount_point or os.path.realpath(path), filesystem)
+
+    return mount
+
+
 def guest_prepare_transport(args, env, timeout=None, capture=True, payload=None):
-    # Simulates the pinned SSH route by running the guest helper in-process.
     return launch.prepare_guest(launch.decode(payload))
 
 
@@ -1259,27 +1281,27 @@ def receipt_transport(args, env, timeout, payload, limit):
     return head, body
 
 
-class GuestFake(FakeOperator):
-    def verify_guest_listener(self, present):
-        return self.stage("guest-listeners")
+def prepared(root: Path):
+    # Runs the real preflight and returns the config, the operator, and the run directory it created.
+    cfg = staged_guest(root)
+    evidence = root / "evidence"
+    evidence.mkdir(exist_ok=True)
+    op = launch.Operator(cfg, offline_creds(), evidence, time.monotonic() + 800, root / "lock")
+    with dedicated_ext4(), patch.object(launch, "run_command", side_effect=guest_prepare_transport):
+        op.anchor = op.guest_prepare()["anchor"]
+    return cfg, op
 
-    def start_guest_forward(self):
-        self.stage("guest-forward")
 
-    def guest_prepare(self):
-        return self.stage("guest-prepare", {"run_dir": self.cfg["guest"]["run_dir"]})
+def dead_pid() -> int:
+    # A reaped child's pid names no live process group, so the producer reads as quiesced.
+    child = subprocess.Popen(["true"])
+    child.wait()
+    return child.pid
 
-    def benchmark(self):
-        # No host score files exist before the receipt pull, exactly as in guest-local launches.
-        self.stage("benchmark")
 
-    def pull_receipts(self):
-        self.stage("pull")
-        card, receipt = score(self.cfg)
-        launch.publish_no_clobber(self.dir / "score.json.submission.json", launch.encode(receipt))
-        if self.failure is None:
-            launch.publish_no_clobber(self.dir / "score.json", launch.encode(card))
-        return {}
+def read_guest_header(op):
+    head, _, body = launch.read_guest({"anchor": op.anchor, "files": launch.GUEST_RECEIPTS}).partition(b"\n")
+    return launch.decode(head), body
 
 
 class GuestLocalContract(unittest.TestCase):
@@ -1294,7 +1316,7 @@ class GuestLocalContract(unittest.TestCase):
             self.assertEqual(op.input_path("benchmark"), cfg["files"]["benchmark"]["path"])
             self.assertEqual(op.out_dir(), op.dir)
 
-    def test_guest_local_contract_is_all_or_nothing_and_canonical(self):
+    def test_guest_local_contract_is_all_or_nothing_canonical_and_floored(self):
         with tempfile.TemporaryDirectory() as root:
             base = staged_guest(Path(root).resolve())["guest"]
             cases = {
@@ -1305,12 +1327,13 @@ class GuestLocalContract(unittest.TestCase):
                 "relative input": {**base, "inputs": {**base["inputs"], "dataset": "guest/dataset"}},
                 "dotdot input": {**base, "inputs": {**base["inputs"], "dataset": "/guest/../dataset"}},
                 "trailing slash run": {**base, "run_dir": base["run_dir"] + "/"},
-                "tiny reserve": {**base, "min_free_bytes": 1 << 20},
+                "below spill plus reserve": {**base, "min_free_bytes": launch.GUEST_MIN_FREE - 1},
             }
             for name, guest in cases.items():
                 with self.subTest(name=name), self.assertRaises(launch.Refused):
                     launch.validate_guest_local(guest)
             launch.validate_guest_local(base)
+            self.assertEqual(launch.ENGINE_SPILL_BYTES, 4 << 30)
 
     def test_filesystem_type_uses_longest_mount_prefix_and_decodes_escapes(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1326,47 +1349,53 @@ class GuestLocalContract(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(launch.fs_type(path, mountinfo=str(table)), expected)
 
-    def test_guest_benchmark_uses_guest_paths_and_never_host_paths(self):
+    def test_guest_benchmark_binds_its_three_inputs_and_uses_guest_paths_only(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
             cfg = staged_guest(root_path)
             op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
                                  time.monotonic() + 800, root_path / "lock")
             (root_path / "evidence").mkdir()
+            op.anchor = {"run_dir": cfg["guest"]["run_dir"]}
             with patch.object(op, "bench_command") as command:
                 op.benchmark()
             role, argv, env, _ = command.call_args.args
             self.assertEqual(role, "benchmark")
             self.assertEqual(argv[0], cfg["guest"]["inputs"]["benchmark"])
-            self.assertEqual(argv[argv.index("--dataset") + 1], cfg["guest"]["inputs"]["dataset"])
-            self.assertEqual(argv[argv.index("--pricing") + 1], cfg["guest"]["inputs"]["pricing"])
-            self.assertEqual(argv[argv.index("--json") + 1], str(root_path / "run" / "score.json"))
-            self.assertEqual(argv[argv.index("--markdown") + 1], str(root_path / "run" / "score.md"))
-            self.assertEqual(env["TMPDIR"], str(root_path / "run"))
+            dataset, pricing = argv.index("--dataset") + 1, argv.index("--pricing") + 1
+            self.assertEqual(argv[dataset], cfg["guest"]["inputs"]["dataset"])
+            self.assertEqual(argv[pricing], cfg["guest"]["inputs"]["pricing"])
+            self.assertEqual(command.call_args.kwargs["bind"], {0: "benchmark", dataset: "dataset", pricing: "pricing"})
+            self.assertEqual(argv[argv.index("--json") + 1], cfg["guest"]["run_dir"] + "/score.json")
+            self.assertEqual(env["TMPDIR"], cfg["guest"]["run_dir"])
             host = str(root_path / "host")
             self.assertFalse(any(host in str(value) for value in [*argv, *env.values()]))
 
-    def test_guest_prepare_creates_fresh_private_run_dir_after_exact_input_checks(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
-                patch.object(launch, "run_command", side_effect=guest_prepare_transport):
+
+class GuestPreflight(unittest.TestCase):
+    def test_fresh_private_run_directory_is_anchored_by_identity(self):
+        with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
-            cfg = staged_guest(root_path)
-            op = launch.Operator(cfg, offline_creds(), root_path, time.monotonic() + 800, root_path / "lock")
-            result = op.guest_prepare()
-            self.assertEqual(result["inputs"], {r: cfg["files"][r]["sha256"] for r in launch.GUEST_INPUT_ROLES})
-            self.assertEqual(stat.S_IMODE((root_path / "run").stat().st_mode), 0o700)
+            cfg, op = prepared(root_path)
+            run = Path(cfg["guest"]["run_dir"])
+            self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
+            self.assertEqual(op.anchor["run_dir"], cfg["guest"]["run_dir"])
+            with dedicated_ext4():
+                self.assertEqual(launch.anchor_of(str(run)), op.anchor)
 
     def test_preactivation_drift_refuses_before_any_mutation(self):
-        # Each case must refuse inside the guest-prepare step, before the launch touches the provider.
-        for case in ("guest hash", "guest missing", "guest symlink", "host pin", "run dir exists",
-                     "scratch reserve", "non-ext4"):
+        cases = ("guest hash", "guest missing", "guest symlink", "benchmark not executable",
+                 "front door not executable", "host pin", "run dir exists", "scratch floor",
+                 "non-ext4", "non-dedicated mount", "group-writable parent", "symlinked ancestor")
+        for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
                 root_path = Path(root).resolve()
                 cfg = staged_guest(root_path)
                 guest_paths = cfg["guest"]["inputs"]
-                op = launch.Operator(cfg, offline_creds(), root_path, time.monotonic() + 800,
-                                     root_path / "lock")
-                filesystem = "apfs" if case == "non-ext4" else "ext4"
+                evidence = root_path / "evidence"
+                evidence.mkdir()
+                op = launch.Operator(cfg, offline_creds(), evidence, time.monotonic() + 800, root_path / "lock")
+                free, filesystem, mount_point = 1 << 40, "ext4", None
                 if case == "guest hash":
                     Path(guest_paths["benchmark"]).write_bytes(b"different bytes")
                 elif case == "guest missing":
@@ -1376,107 +1405,260 @@ class GuestLocalContract(unittest.TestCase):
                     target.write_bytes(b"dataset bytes")
                     Path(guest_paths["dataset"]).unlink()
                     Path(guest_paths["dataset"]).symlink_to(target)
+                elif case == "benchmark not executable":
+                    Path(guest_paths["benchmark"]).chmod(0o644)
+                elif case == "front door not executable":
+                    Path(guest_paths["front_door"]).chmod(0o644)
                 elif case == "host pin":
                     cfg["files"]["front_door"]["sha256"] = "0" * 64
                 elif case == "run dir exists":
-                    (root_path / "run").mkdir(mode=0o700)
-                elif case == "scratch reserve":
-                    cfg["guest"]["min_free_bytes"] = 1 << 50
-                with patch.object(launch, "fs_type", return_value=filesystem), \
+                    (root_path / "run" / "w2").mkdir(mode=0o700)
+                elif case == "scratch floor":
+                    free = launch.GUEST_MIN_FREE - 1
+                elif case == "non-ext4":
+                    filesystem = "apfs"
+                elif case == "non-dedicated mount":
+                    mount_point = "/"
+                elif case == "group-writable parent":
+                    (root_path / "run").chmod(0o770)
+                elif case == "symlinked ancestor":
+                    (root_path / "alias").symlink_to(root_path / "run")
+                    cfg["guest"]["run_dir"] = str(root_path / "alias" / "w2")
+                with patch.object(launch, "mount_of", side_effect=fake_mount(mount_point, filesystem)), \
+                        patch.object(launch.os, "statvfs",
+                                     return_value=SimpleNamespace(f_bavail=free, f_frsize=1)), \
                         patch.object(launch, "run_command", side_effect=guest_prepare_transport), \
                         self.assertRaises(launch.Refused):
                     op.guest_prepare()
-                if case != "run dir exists":
-                    self.assertFalse((root_path / "run").exists())
+                self.assertFalse((root_path / "run" / "w2" / "guest-finality.json").exists())
+                if case not in ("run dir exists", "group-writable parent"):
+                    self.assertFalse((root_path / "run" / "w2").exists())
 
-    def test_guest_receipts_publish_present_files_and_refuse_unsafe_ones(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
-                patch.object(launch, "run_stream", side_effect=receipt_transport):
+    def test_replaced_run_directory_fails_identity_revalidation(self):
+        with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
-            cfg = staged_guest(root_path)
-            run = root_path / "run"
+            cfg, op = prepared(root_path)
+            run = Path(cfg["guest"]["run_dir"])
+            os.rename(run, root_path / "run" / "moved")
             run.mkdir(mode=0o700)
-            (run / "score.json.submission.json").write_bytes(b'{"state":"may_have_submitted"}')
-            (run / "score.json").write_bytes(b'{"mode":"score"}')
-            outside = root_path / "outside.md"
-            outside.write_text("not a receipt")
-            (run / "score.md").symlink_to(outside)
-            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
-                                 time.monotonic() + 800, root_path / "lock")
-            (root_path / "evidence").mkdir()
-            with self.assertRaises(launch.Refused):
-                op.pull_receipts()
-            self.assertEqual((op.dir / "score.json.submission.json").read_bytes(),
-                             b'{"state":"may_have_submitted"}')
-            self.assertEqual((op.dir / "score.json").read_bytes(), b'{"mode":"score"}')
-            self.assertFalse((op.dir / "score.md").exists())
-            self.assertEqual(sorted(p.name for p in op.dir.iterdir() if p.name.startswith(".")), [])
-            manifest = launch.get_json(op.dir / "guest-receipt-manifest.json")
-            self.assertEqual(manifest["score.md"], {"state": "refused"})
+            with dedicated_ext4(), self.assertRaises(launch.Refused):
+                launch.open_run(op.anchor)
 
-    def test_guest_receipts_refuse_oversize_and_pull_partial_submission_only(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
-                patch.object(launch, "run_stream", side_effect=receipt_transport):
+    def test_run_parent_replaced_by_symlink_is_not_traversed(self):
+        with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
-            cfg = staged_guest(root_path)
-            run = root_path / "run"
-            run.mkdir(mode=0o700)
-            (run / "score.md").write_bytes(b"x" * ((1 << 20) + 1))
-            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
-                                 time.monotonic() + 800, root_path / "lock")
-            (root_path / "evidence").mkdir()
-            with self.assertRaises(launch.Refused):
-                op.pull_receipts()
-            self.assertFalse((op.dir / "score.md").exists())
-            # A failed benchmark can leave only the pre-POST submission receipt.
-            # Each launch pulls once into its own evidence directory; a later pull never replaces a manifest.
-            (run / "score.md").unlink()
-            (run / "score.json.submission.json").write_bytes(b'{"state":"may_have_submitted"}')
-            partial_dir = root_path / "evidence-partial"
-            partial_dir.mkdir()
-            partial = launch.Operator(cfg, offline_creds(), partial_dir, time.monotonic() + 800,
-                                      root_path / "lock")
-            self.assertEqual(partial.pull_receipts()["score.json"], {"state": "absent"})
-            self.assertEqual((partial.dir / "score.json.submission.json").read_bytes(),
-                             b'{"state":"may_have_submitted"}')
-            self.assertFalse((partial.dir / "score.json").exists())
+            cfg, op = prepared(root_path)
+            elsewhere = root_path / "elsewhere"
+            (elsewhere / "w2").mkdir(parents=True, mode=0o700)
+            os.rename(root_path / "run", root_path / "run-moved")
+            (root_path / "run").symlink_to(elsewhere)
+            with dedicated_ext4(), self.assertRaises(launch.Refused):
+                launch.open_run(op.anchor)
 
-    def test_receipt_publication_never_clobbers_and_never_replays(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
-                patch.object(launch, "run_stream", side_effect=receipt_transport) as transport:
+    @unittest.skipUnless(sys.platform.startswith("linux"), "descriptor execution needs /proc (Linux guest)")
+    def test_bound_inputs_are_reverified_and_invoked_through_descriptors(self):
+        with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
-            cfg = staged_guest(root_path)
-            run = root_path / "run"
-            run.mkdir(mode=0o700)
-            (run / "score.json").write_bytes(b'{"new":true}')
-            evidence = root_path / "evidence"
-            evidence.mkdir()
-            (evidence / "score.json").write_bytes(b'{"old":true}')
-            op = launch.Operator(cfg, offline_creds(), evidence, time.monotonic() + 800, root_path / "lock")
-            with self.assertRaises(FileExistsError):
-                op.pull_receipts()
-            self.assertEqual((evidence / "score.json").read_bytes(), b'{"old":true}')
-            self.assertEqual(sorted(p.name for p in evidence.iterdir()), ["score.json"])
-            transport.assert_called_once()
+            cfg, op = prepared(root_path)
+            script = root_path / "guest" / "echo-arg"
+            script.write_text('#!/bin/sh\nprintf \'{"arg":"%s"}\' "$1"\n')
+            script.chmod(0o700)
+            dataset = cfg["guest"]["inputs"]["dataset"]
+            request = {"argv": [str(script), dataset], "env": {"PATH": "/usr/bin:/bin"}, "timeout": 5,
+                       "capture": True,
+                       "bind": {"0": {"path": str(script), "sha256": launch.sha(script)},
+                                "1": {"path": dataset, "sha256": cfg["files"]["dataset"]["sha256"]}}}
+            with dedicated_ext4():
+                self.assertTrue(launch.exec_guest(dict(request))["arg"].startswith("/proc/self/fd/"))
+                Path(dataset).write_bytes(b"swapped")
+                with self.assertRaises(launch.Refused):
+                    launch.exec_guest(dict(request))
 
-    def test_receipt_transfer_uses_stable_timeout_regardless_of_budget(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
-                patch.object(launch, "run_stream", side_effect=receipt_transport) as transport:
+    @unittest.skipUnless(sys.platform.startswith("linux"), "descriptor execution needs /proc (Linux guest)")
+    def test_anchored_benchmark_records_quiesced_finality_on_success(self):
+        with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
-            cfg = staged_guest(root_path)
-            (root_path / "run").mkdir(mode=0o700)
-            (root_path / "evidence").mkdir()
-            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
-                                 time.monotonic() + 800, root_path / "lock")
-            op.phase_end = time.monotonic() - 5
+            cfg, op = prepared(root_path)
+            script = root_path / "guest" / "benchmark-stub"
+            script.write_text("#!/bin/sh\nsleep 30 &\nexit 0\n")   # a leftover child must be swept
+            script.chmod(0o700)
+            request = {"argv": [str(script)], "env": {"PATH": "/usr/bin:/bin"}, "capture": False, "timeout": 10,
+                       "bind": {"0": {"path": str(script), "sha256": launch.sha(script)}},
+                       "anchor": op.anchor, "role": "benchmark", "execution_id": cfg["id"]}
+            with dedicated_ext4():
+                launch.exec_guest(request)
+                finality = launch.get_json(Path(cfg["guest"]["run_dir"]) / "guest-finality.json")
+                self.assertEqual(finality, {"role": "benchmark", "execution_id": cfg["id"], "timed_out": False,
+                                            "quiesced": True, "returncode": 0})
+                header, _ = read_guest_header(op)
+                self.assertEqual(header["quiesce"], {"producer": "recorded", "group_alive": False})
+                self.assertTrue(launch.guest_finality_final(finality, header["quiesce"], cfg["id"]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "descriptor execution needs /proc (Linux guest)")
+    def test_anchored_benchmark_timeout_records_unfinal_finality_and_kills_the_group(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            cfg, op = prepared(root_path)
+            script = root_path / "guest" / "hang-stub"
+            script.write_text("#!/bin/sh\nsleep 30\n")
+            script.chmod(0o700)
+            request = {"argv": [str(script)], "env": {"PATH": "/usr/bin:/bin"}, "capture": False, "timeout": 1,
+                       "bind": {"0": {"path": str(script), "sha256": launch.sha(script)}},
+                       "anchor": op.anchor, "role": "benchmark", "execution_id": cfg["id"]}
+            with dedicated_ext4(), self.assertRaises(launch.Refused):
+                launch.exec_guest(request)
+            finality = launch.get_json(Path(cfg["guest"]["run_dir"]) / "guest-finality.json")
+            self.assertTrue(finality["timed_out"] and finality["quiesced"])
+            self.assertFalse(launch.guest_finality_final(finality, {"producer": "recorded", "group_alive": False},
+                                                         cfg["id"]))
+
+
+class GuestReceipts(unittest.TestCase):
+    def setUp(self):
+        # Fixture files take their mode from umask; pin it so the guest's permission rules see the intended modes.
+        self.previous_umask = os.umask(0o022)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.cfg, self.op = prepared(self.root)
+        self.run_path = Path(self.cfg["guest"]["run_dir"])
+        self.outside = self.root / "outside"
+        self.outside.write_bytes(b"outside")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.umask(self.previous_umask)
+
+    def operator(self, evidence_name):
+        evidence = self.root / evidence_name
+        evidence.mkdir()
+        op = launch.Operator(self.cfg, offline_creds(), evidence, time.monotonic() + 800, self.root / "lock")
+        op.anchor = self.op.anchor
+        return op, evidence
+
+    def submission(self):
+        (self.run_path / "score.json.submission.json").write_bytes(b'{"state":"may_have_submitted"}')
+
+    def finality(self, **overrides):
+        record = {"role": "benchmark", "execution_id": self.cfg["id"], "timed_out": False,
+                  "quiesced": True, "returncode": 0, **overrides}
+        (self.run_path / "guest-finality.json").write_bytes(launch.encode(record))
+
+    def complete(self):
+        self.submission()
+        self.finality()
+        producer = {"pgid": dead_pid(), "execution_id": self.cfg["id"]}
+        (self.run_path / "guest-producer.json").write_bytes(launch.encode(producer))
+        (self.run_path / "score.json").write_bytes(b'{"score":true}')
+        (self.run_path / "score.md").write_bytes(b"# score")
+
+    def test_read_refuses_symlink_hardlink_oversize_and_writable_files(self):
+        self.complete()
+        os.remove(self.run_path / "score.md")
+        os.symlink(self.outside, self.run_path / "score.md")
+        os.remove(self.run_path / "score.json")
+        os.link(self.outside, self.run_path / "score.json")         # second name for an outside inode
+        with dedicated_ext4():
+            header, _ = read_guest_header(self.op)
+        states = {row["name"]: row for row in header["files"]}
+        self.assertEqual(states["score.md"]["state"], "refused")
+        self.assertEqual(states["score.json"]["state"], "refused")
+        self.assertEqual(states["score.json.submission.json"]["state"], "present")
+
+        os.remove(self.run_path / "score.md")
+        os.remove(self.run_path / "score.json")
+        (self.run_path / "score.md").write_bytes(b"x" * ((1 << 20) + 1))
+        (self.run_path / "score.json").write_bytes(b"{}")
+        (self.run_path / "score.json").chmod(0o664)
+        with dedicated_ext4():
+            header, _ = read_guest_header(self.op)
+        states = {row["name"]: row for row in header["files"]}
+        self.assertEqual(states["score.md"]["reason"], "oversize")
+        self.assertEqual(states["score.json"]["reason"], "nonregular-foreign-owner-writable-or-hardlinked")
+
+    def test_read_refuses_a_file_mutated_over_the_read(self):
+        self.complete()
+        real_read = os.read
+        target = (self.run_path / "score.json").stat().st_ino
+        touched = []
+
+        def mutating_read(fd, size):
+            chunk = real_read(fd, size)
+            if not touched and os.fstat(fd).st_ino == target:
+                touched.append(True)
+                os.utime(self.run_path / "score.json", ns=(1, 1))     # changes ctime while the descriptor is open
+            return chunk
+
+        with dedicated_ext4(), patch.object(launch.os, "read", side_effect=mutating_read):
+            header, _ = read_guest_header(self.op)
+        states = {row["name"]: row for row in header["files"]}
+        self.assertEqual(touched, [True])
+        self.assertEqual(states["score.json"]["state"], "refused")
+        self.assertEqual(states["score.json"]["reason"], "mutated-during-read")
+
+    def test_submission_publishes_first_and_survives_a_later_host_collision(self):
+        self.complete()
+        op, evidence = self.operator("evidence-a")
+        (evidence / "score.json").write_bytes(b'{"old":true}')    # a host file that already exists
+        with dedicated_ext4(), patch.object(launch, "run_stream", side_effect=receipt_transport), \
+                self.assertRaises(FileExistsError):
             op.pull_receipts()
-            self.assertEqual(transport.call_args.args[2], launch.RECEIPT_PULL_TIMEOUT)
+        self.assertEqual((evidence / "score.json.submission.json").read_bytes(), b'{"state":"may_have_submitted"}')
+        self.assertEqual((evidence / "score.json").read_bytes(), b'{"old":true}')
+
+    def test_later_receipt_failure_keeps_submission_and_finality_durable(self):
+        self.complete()
+        os.remove(self.run_path / "score.md")
+        os.symlink(self.outside, self.run_path / "score.md")
+        op, evidence = self.operator("evidence-b")
+        with dedicated_ext4(), patch.object(launch, "run_stream", side_effect=receipt_transport), \
+                self.assertRaises(launch.Refused):
+            op.pull_receipts()
+        self.assertEqual((evidence / "score.json.submission.json").read_bytes(), b'{"state":"may_have_submitted"}')
+        self.assertTrue((evidence / "guest-finality.json").exists())
+        self.assertEqual((evidence / "score.json").read_bytes(), b'{"score":true}')
+        self.assertFalse((evidence / "score.md").exists())
+        manifest = launch.get_json(evidence / "guest-receipt-manifest.json")
+        self.assertEqual(manifest["files"]["score.md"]["state"], "refused")
+        self.assertTrue(manifest["final"])
+
+    def test_nonfinal_producer_publishes_submission_and_withholds_score_files(self):
+        self.submission()
+        self.finality(timed_out=True, returncode=-9)
+        (self.run_path / "score.json").write_bytes(b'{"partial":true}')
+        (self.run_path / "score.md").write_bytes(b"partial")
+        op, evidence = self.operator("evidence-c")
+        with dedicated_ext4(), patch.object(launch, "run_stream", side_effect=receipt_transport):
+            result = op.pull_receipts()
+        self.assertFalse(result["final"])
+        self.assertTrue((evidence / "score.json.submission.json").exists())
+        self.assertFalse((evidence / "score.json").exists())
+        self.assertFalse((evidence / "score.md").exists())
+        self.assertEqual(result["files"]["score.json"]["state"], "withheld")
+
+    def test_publication_never_clobbers_and_never_replays(self):
+        self.complete()
+        op, evidence = self.operator("evidence-d")
+        (evidence / "score.json.submission.json").write_bytes(b"prior")
+        with dedicated_ext4(), patch.object(launch, "run_stream", side_effect=receipt_transport) as transport, \
+                self.assertRaises(FileExistsError):
+            op.pull_receipts()
+        self.assertEqual((evidence / "score.json.submission.json").read_bytes(), b"prior")
+        self.assertEqual(sorted(p.name for p in evidence.iterdir() if p.name != "guest-receipt-manifest.json"),
+                         ["score.json.submission.json"])
+        transport.assert_called_once()
+
+    def test_pull_uses_stable_timeout_regardless_of_budget(self):
+        self.complete()
+        op, _ = self.operator("evidence-e")
+        op.phase_end = time.monotonic() - 5
+        with dedicated_ext4(), patch.object(launch, "run_stream", side_effect=receipt_transport) as transport:
+            op.pull_receipts()
+        self.assertEqual(transport.call_args.args[2], launch.RECEIPT_PULL_TIMEOUT)
 
     def test_stream_transport_bounds_output_and_wall_time(self):
         python = [sys.executable, "-I", "-B", "-c"]
         with self.assertRaises(launch.Refused):
-            launch.run_stream([*python, "import sys; sys.stdout.buffer.write(b'x' * 100)"],
-                              {}, 10, b"", 10)
+            launch.run_stream([*python, "import sys; sys.stdout.buffer.write(b'x' * 100)"], {}, 10, b"", 10)
         started = time.monotonic()
         with self.assertRaises(launch.Refused):
             launch.run_stream([*python, "import time; time.sleep(60)"], {}, 0.5, b"", 10)
@@ -1486,58 +1668,178 @@ class GuestLocalContract(unittest.TestCase):
         self.assertEqual((head, body), (b"h", b"body"))
 
 
-class GuestLocalLifecycle(unittest.TestCase):
-    def run_guest(self, failure=None):
-        with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root).resolve()
-            cfg = configuration(root_path)
-            cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
-                            "python": "/test/python", "launcher": "/test/launcher",
-                            "inputs": {r: f"/guest/{r}" for r in launch.GUEST_INPUT_ROLES},
-                            "run_dir": str(root_path / "run"), "min_free_bytes": 1 << 30}
-            op = GuestFake(cfg, root_path, failure)
-            rc = op.run()
-            closeout = launch.get_json(op.dir / "closeout.json")
-            return rc, op.calls, closeout, op.interlock.exists()
+class GuestLive(FakeOperator):
+    # Real preflight, real anchored read, and real publication. Only the benchmark body and the closeout
+    # stages are simulated; each scenario states what the producer leaves in the run directory.
+    def __init__(self, cfg, directory, failure=None, scenario="complete"):
+        super().__init__(cfg, directory, failure)
+        self.scenario = scenario
+        self.arm = self.record_arm
 
-    def test_verified_guest_export_pulls_after_closeout_and_releases(self):
-        rc, calls, closeout, held = self.run_guest()
-        self.assertEqual(rc, 0)
-        self.assertFalse(held)
+    def record_arm(self, seconds):
+        self.calls.append(f"arm:{seconds}")
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+
+    def verify_guest_listener(self, present):
+        return self.stage("guest-listeners")
+
+    def start_guest_forward(self):
+        self.stage("guest-forward")
+
+    def benchmark(self):
+        run = Path(self.cfg["guest"]["run_dir"])
+        pid = dead_pid()
+        # The submission is the pre-POST receipt: it carries the exact identity the verifier requires.
+        (run / "score.json.submission.json").write_bytes(launch.encode(score(self.cfg)[1]))
+        if self.scenario == "preexisting_host_score":
+            (self.dir / "score.json").write_bytes(b'{"old":true}')
+        if self.scenario in ("complete", "preexisting_host_score", "symlink_md"):
+            (run / "score.json").write_bytes(launch.encode(score(self.cfg)[0]))
+            if self.scenario == "symlink_md":
+                (run / "score.md").symlink_to(self.dir / "outside")
+            else:
+                (run / "score.md").write_bytes(b"# score")
+        if self.scenario == "timeout":
+            (run / "score.json").write_bytes(b'{"partial":true}')
+        failed = self.failure == "benchmark"
+        record = {"role": "benchmark", "execution_id": self.cfg["id"], "timed_out": self.scenario == "timeout",
+                  "quiesced": True, "returncode": 1 if failed or self.scenario == "timeout" else 0}
+        (run / "guest-producer.json").write_bytes(launch.encode({"pgid": pid, "execution_id": self.cfg["id"]}))
+        (run / "guest-finality.json").write_bytes(launch.encode(record))
+        self.stage("benchmark")
+
+    def drain(self, initial):
+        return self.stage("drain", {"zero_native": self.failure != "native"})
+
+
+def live_run(root, scenario="complete", failure=None, prepare_failure=False, operator_class=GuestLive):
+    cfg = staged_guest(root)
+    op = operator_class(cfg, root, failure, scenario)
+    prepare = guest_prepare_transport
+    if prepare_failure:
+        def prepare(*args, **kwargs):
+            raise launch.Refused("prepare drift")
+    with dedicated_ext4(), patch.object(launch, "run_command", side_effect=prepare), \
+            patch.object(launch, "run_stream", side_effect=receipt_transport):
+        rc = op.run()
+    closeout = launch.get_json(op.dir / "closeout.json") if (op.dir / "closeout.json").exists() else None
+    return rc, op, closeout
+
+
+class GuestLocalLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.previous_umask = os.umask(0o022)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.umask(self.previous_umask)
+
+    def arms(self, op):
+        return [c for c in op.calls if c.startswith("arm:")]
+
+    def test_verified_export_pulls_after_closeout_and_releases(self):
+        rc, op, closeout = live_run(self.root)
+        self.assertEqual(rc, 0, op.calls)
+        self.assertFalse(op.interlock.exists())
         self.assertTrue(closeout["verified_parity"])
         self.assertTrue(closeout["guest_receipts_pulled"])
-        for before, after in (("guest-prepare", "deploy-active"), ("fence", "pull"),
-                              ("profile-stop", "rollback"), ("revoke", "pull")):
-            self.assertLess(calls.index(before), calls.index(after))
+        self.assertTrue(closeout["guest_final"])
+        self.assertTrue((op.dir / "guest-preflight.json").exists())
+        self.assertLess(op.calls.index("guest-listeners"), op.calls.index("deploy-active"))
+        self.assertLess(op.calls.index("revoke"), op.calls.index("arm:60"))
+        self.assertEqual(self.arms(op), ["arm:60", "arm:0"])
 
-    def test_failed_receipt_transfer_keeps_stop_rollback_drain_and_revocation(self):
-        rc, calls, closeout, held = self.run_guest("pull")
+    def test_failed_transfer_keeps_stop_rollback_drain_and_revocation_and_stays_unresolved(self):
+        with patch.object(launch.Operator, "pull_receipts", side_effect=launch.Refused("transfer failed")):
+            rc, op, closeout = live_run(self.root)
         self.assertEqual(rc, 2)
-        self.assertTrue(held)
+        self.assertTrue(op.interlock.exists())
         self.assertFalse(closeout["verified_parity"])
         self.assertFalse(closeout["guest_receipts_pulled"])
-        self.assertEqual(calls.count("benchmark"), 1)
         for name in ("profile-stop", "rollback", "drain", "fence", "revoke"):
-            self.assertIn(name, calls)
-        self.assertLess(calls.index("profile-stop"), calls.index("pull"))
-        self.assertLess(calls.index("revoke"), calls.index("pull"))
+            self.assertIn(name, op.calls)
+        self.assertEqual(op.calls.count("benchmark"), 1)
+        self.assertLess(op.calls.index("revoke"), op.calls.index("arm:60"))
 
-    def test_preactivation_guest_drift_never_activates(self):
-        rc, calls, closeout, held = self.run_guest("guest-prepare")
+    def test_timed_out_benchmark_pulls_submission_and_withholds_score_files(self):
+        rc, op, closeout = live_run(self.root, scenario="timeout")
         self.assertEqual(rc, 2)
-        self.assertNotIn("deploy-active", calls)
-        self.assertNotIn("benchmark", calls)
-        self.assertFalse(held)
+        self.assertTrue(op.interlock.exists())
+        self.assertFalse(closeout["guest_final"])
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertFalse((op.dir / "score.json").exists())
+
+    def test_host_collision_after_submission_leaves_launch_unresolved(self):
+        rc, op, closeout = live_run(self.root, scenario="preexisting_host_score")
+        self.assertEqual(rc, 2)
+        self.assertTrue(op.interlock.exists())
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertFalse(closeout["verified_parity"])
+        self.assertTrue(closeout["guest_receipts_pulled"] is False)
+
+    def test_refused_later_receipt_stays_unresolved_with_earlier_receipts_durable(self):
+        rc, op, closeout = live_run(self.root, scenario="symlink_md")
+        self.assertEqual(rc, 2)
+        self.assertTrue(op.interlock.exists())
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertTrue((op.dir / "score.json").exists())
+        self.assertFalse(closeout["verified_parity"])
 
     def test_ambiguous_benchmark_pulls_partial_submission_without_replay(self):
-        rc, calls, closeout, held = self.run_guest("benchmark")
+        rc, op, closeout = live_run(self.root, failure="benchmark")
         self.assertEqual(rc, 2)
-        self.assertEqual(calls.count("benchmark"), 1)
-        self.assertIn("pull", calls)
-        self.assertIn("fallback", calls)
+        self.assertEqual(op.calls.count("benchmark"), 1)
+        self.assertIn("fallback", op.calls)
         self.assertTrue(closeout["guest_receipts_pulled"])
         self.assertFalse(closeout["verified_parity"])
-        self.assertTrue(held)
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertTrue(op.interlock.exists())
+
+    def test_preactivation_guest_drift_never_activates(self):
+        rc, op, closeout = live_run(self.root, prepare_failure=True)
+        self.assertEqual(rc, 2)
+        self.assertNotIn("deploy-active", op.calls)
+        self.assertNotIn("benchmark", op.calls)
+        self.assertFalse(op.interlock.exists())
+
+    def test_hung_closeout_hits_the_original_watchdog_with_no_extension(self):
+        class Hung(GuestLive):
+            def drain(self, initial):
+                self.calls.append("drain-start")
+                time.sleep(60)
+
+        def expired(_signum, _frame):
+            raise launch.Refused("detached closeout watchdog expired")
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            op = Hung(staged_guest(self.root), self.root, None, "complete")
+            signal.setitimer(signal.ITIMER_REAL, 2)     # stands in for end + CLOSEOUT in execute()
+            started = time.monotonic()
+            with dedicated_ext4(), patch.object(launch, "run_command", side_effect=guest_prepare_transport), \
+                    patch.object(launch, "run_stream", side_effect=receipt_transport):
+                rc = op.run()
+            elapsed = time.monotonic() - started
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertIn("drain-start", op.calls)
+        self.assertLess(elapsed, 10)                    # the hung step was interrupted at the original 2 s
+        self.assertEqual(self.arms(op), ["arm:60", "arm:0"])   # the only re-arm is the post-closeout phase
+        self.assertLess(op.calls.index("revoke"), op.calls.index("arm:60"))
+        self.assertEqual(rc, 2)
+
+    def test_shared_path_closeout_schema_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root).resolve()
+            op = FakeOperator(configuration(path), path)
+            self.assertEqual(op.run(), 0)
+            closeout = launch.get_json(op.dir / "closeout.json")
+            self.assertEqual(set(closeout), {"result", "execution_id", "may_submit", "seeded", "closure_verified",
+                                             "verified_parity", "unconfirmed_revocations",
+                                             "billing_reconciliation"})
 
 
 if __name__ == "__main__":

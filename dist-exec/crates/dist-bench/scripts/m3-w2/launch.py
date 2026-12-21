@@ -2,6 +2,7 @@
 """One guarded #301 run against a pre-uploaded, privately approved #289 version."""
 
 import base64
+import contextlib
 import datetime as dt
 import errno
 import fcntl
@@ -50,13 +51,26 @@ SCOPES = ("fixture_reader", "result_reader", "control_operator", "w1_reader",
           "door_fixture", "door_exchange", "door_control")
 INSTANCE_RESOURCES = {"standard-1": (0.5, 4096, 8000, "8GB"), "standard-2": (1, 6144, 12000, "12GB")}
 RETIRE_REASON = "private export launch retired"
-# Guest-local mode: inputs are pre-staged on the guest and every run output lands in one fresh directory.
+# Guest-local mode: inputs are staged on the guest and every run output lands in one fresh directory.
 GUEST_INPUT_ROLES = ("benchmark", "front_door", "dataset", "pricing")
+GUEST_EXECUTABLE_ROLES = ("benchmark", "front_door")
 GUEST_PREPARE_TIMEOUT = 60
+# DataFusion spill cap of the retained benchmark (DEFAULT_SPILL_BYTES in dist-bench/src/oracle.rs at fe06f12).
+ENGINE_SPILL_BYTES = 4 << 30
+# Non-engine writes: receipts, JSON/Markdown outputs, and slack for a partially removed spill tree.
+GUEST_OTHER_WRITE_RESERVE = 1 << 30
+GUEST_MIN_FREE = ENGINE_SPILL_BYTES + GUEST_OTHER_WRITE_RESERVE
+GUEST_PRODUCER = "guest-producer.json"
+GUEST_FINALITY = "guest-finality.json"
+# Producer-side records are written by the helper, never by the benchmark. Order is publication priority.
+GUEST_RECEIPTS = {"score.json.submission.json": 64 << 10, GUEST_FINALITY: 64 << 10,
+                  "score.json": MAX_JSON, "score.md": 1 << 20}
 # Stable and independent of the operator budget so a slow or dead transfer cannot consume closeout time.
 RECEIPT_PULL_TIMEOUT = 30
-GUEST_RECEIPTS = {"score.json": MAX_JSON, "score.json.submission.json": 64 << 10, "score.md": 1 << 20}
+# Own post-closeout phase, armed only after STOP, rollback, drain, and revocation have completed.
+RECEIPT_PHASE_TIMEOUT = 60
 RECEIPT_STREAM_LIMIT = sum(GUEST_RECEIPTS.values()) + 4096
+DIR_READ = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 GUEST_BOOTSTRAP = """import hashlib, sys
 path, digest, mode = sys.argv[1:]
 with open(path, "rb") as stream:
@@ -167,12 +181,12 @@ def validate_guest_local(guest):
             "guest-local inputs must name the exact roles")
     for path in (*guest["inputs"].values(), guest["run_dir"]):
         require(canonical_absolute(path), "guest-local paths must be absolute and canonical")
-    require(type(guest["min_free_bytes"]) is int and 1 << 30 <= guest["min_free_bytes"] <= 1 << 40,
-            "invalid guest scratch reserve")
+    require(type(guest["min_free_bytes"]) is int and GUEST_MIN_FREE <= guest["min_free_bytes"] <= 1 << 40,
+            "guest scratch floor must cover the engine spill cap plus the non-engine reserve")
 
 
-def fs_type(path, mountinfo="/proc/self/mountinfo"):
-    # Longest mount-point prefix wins; mount-point escapes such as \040 are decoded.
+def mount_of(path, mountinfo="/proc/self/mountinfo"):
+    # Longest mount-point prefix wins; returns (mount point, filesystem type).
     target = os.path.realpath(path)
     best = None
     with open(mountinfo, encoding="utf-8") as stream:
@@ -183,87 +197,308 @@ def fs_type(path, mountinfo="/proc/self/mountinfo"):
                 if best is None or len(mount) > len(best[0]):
                     best = (mount, right.split()[0])
     require(best is not None, "mount table has no matching filesystem")
-    return best[1]
+    return best
 
 
-def verify_run_dir(run_dir):
-    st = os.stat(run_dir, follow_symlinks=False)
-    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700
-            and os.path.realpath(run_dir) == str(run_dir) and fs_type(run_dir) == "ext4",
-            "guest run directory drift")
+def fs_type(path, mountinfo="/proc/self/mountinfo"):
+    return mount_of(path, mountinfo)[1]
 
 
-def verify_input(path, digest):
-    # O_NOFOLLOW plus hashing the same descriptor keeps the verified bytes the executed bytes.
-    require(os.path.realpath(path) == str(path), "guest input path must be canonical")
+def identity(st):
+    return [st.st_dev, st.st_ino]
+
+
+def open_directory(path):
+    # Walks from / one component at a time with O_NOFOLLOW, so no symlink anywhere on the chain is traversed.
+    require(canonical_absolute(path), "directory path must be absolute and canonical")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        for part in Path(path).parts[1:]:
+            child = os.open(part, DIR_READ, dir_fd=fd)
+            os.close(fd)
+            fd = child
     except OSError as error:
-        raise Refused("guest input missing or unreadable") from error
-    with os.fdopen(fd, "rb") as stream:
-        st = os.fstat(stream.fileno())
-        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o022 == 0,
+        os.close(fd)
+        raise Refused("directory chain refused") from error
+    return fd
+
+
+def trusted_parent(path):
+    fd = open_directory(path)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o022 == 0
+                and fs_type(path) == "ext4", "run parent must be an owned private ext4 directory")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def digest_fd(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    while chunk := os.read(fd, 1 << 20):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def open_verified_file(path, digest, *, executable):
+    # The returned descriptor names the verified inode; callers use it, not the path, for every later read.
+    require(canonical_absolute(path), "guest input path must be absolute and canonical")
+    parent, name = posixpath.split(path)
+    pfd = open_directory(parent)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pfd)
+    except OSError as error:
+        raise Refused("guest input missing, symlinked, or unreadable") from error
+    finally:
+        os.close(pfd)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+                and st.st_mode & 0o022 == 0 and (not executable or st.st_mode & 0o100),
                 "guest input is not a private regular file")
-        require(hashlib.file_digest(stream, "sha256").hexdigest() == digest, "guest input hash drift")
-    return digest
+        require(digest_fd(fd) == digest, "guest input hash drift")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_run(anchor):
+    # Re-establishes the run directory from its trusted parent and checks both recorded identities.
+    require(isinstance(anchor, dict) and canonical_absolute(anchor.get("run_dir")), "run anchor missing")
+    parent, name = posixpath.split(anchor["run_dir"])
+    pfd = trusted_parent(parent)
+    try:
+        require(identity(os.fstat(pfd)) == anchor["parent_identity"], "run parent identity drift")
+        rfd = os.open(name, DIR_READ, dir_fd=pfd)
+    except OSError as error:
+        raise Refused("run directory missing or replaced") from error
+    finally:
+        os.close(pfd)
+    try:
+        st = os.fstat(rfd)
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700
+                and identity(st) == anchor["run_identity"], "run directory identity drift")
+    except BaseException:
+        os.close(rfd)
+        raise
+    return rfd
+
+
+def anchor_of(run_dir):
+    parent, name = posixpath.split(run_dir)
+    pfd = trusted_parent(parent)
+    try:
+        try:
+            rfd = os.open(name, DIR_READ, dir_fd=pfd)
+        except OSError as error:
+            raise Refused("run directory missing") from error
+        try:
+            st = os.fstat(rfd)
+            require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+                    and stat.S_IMODE(st.st_mode) == 0o700, "run directory must be a private directory")
+            return {"run_dir": run_dir, "parent_identity": identity(os.fstat(pfd)), "run_identity": identity(st)}
+        finally:
+            os.close(rfd)
+    finally:
+        os.close(pfd)
+
+
+def file_key(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def read_at(dirfd, name, limit):
+    # Every acceptance check runs on the descriptor being read, and a post-read name check catches replacement.
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "refused", "symlink-or-unreadable"
+    try:
+        before = os.fstat(fd)
+        if not (stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and before.st_nlink == 1
+                and before.st_mode & 0o022 == 0):
+            return "refused", "nonregular-foreign-owner-writable-or-hardlinked"
+        if before.st_size > limit:
+            return "refused", "oversize"
+        chunks = bytearray()
+        while len(chunks) <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - len(chunks)))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) > limit or file_key(os.fstat(fd)) != file_key(before):
+            return "refused", "mutated-during-read"
+        if identity(os.stat(name, dir_fd=dirfd, follow_symlinks=False)) != identity(before):
+            return "refused", "replaced-during-read"
+        return "present", bytes(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_at(dirfd, name, data):
+    # Exclusive create: the helper's records are never overwritten, and a pre-existing name is refused.
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dirfd)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.fsync(dirfd)
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def producer_state(dirfd):
+    state, data = read_at(dirfd, GUEST_PRODUCER, 4096)
+    if state != "present":
+        return {"producer": state, "group_alive": None}
+    record = decode(data)
+    require(isinstance(record, dict) and type(record.get("pgid")) is int and record["pgid"] > 0,
+            "producer record malformed")
+    return {"producer": "recorded", "group_alive": group_alive(record["pgid"])}
 
 
 def prepare_guest(request):
-    run_dir = Path(request["run_dir"])
-    require(canonical_absolute(request["run_dir"]) and not os.path.lexists(run_dir),
-            "guest run directory must be fresh")
+    run_dir = request["run_dir"]
+    require(canonical_absolute(run_dir), "guest run directory must be absolute and canonical")
+    parent, name = posixpath.split(run_dir)
+    require(name not in ("", ".", ".."), "guest run directory name invalid")
     require(set(request["inputs"]) == set(GUEST_INPUT_ROLES), "guest input roles drift")
-    parent = run_dir.parent
-    parent_st = os.stat(parent, follow_symlinks=False)
-    require(stat.S_ISDIR(parent_st.st_mode) and parent_st.st_uid == os.getuid()
-            and os.path.realpath(parent) == str(parent) and fs_type(parent) == "ext4",
-            "guest run parent must be an owned ext4 directory")
-    space = os.statvfs(parent)
-    require(space.f_bavail * space.f_frsize >= request["min_free_bytes"], "guest scratch below reserve")
-    # Input checks come before the mkdir so a refused preflight consumes no fresh run directory.
-    inputs = {role: verify_input(Path(row["path"]), row["sha256"]) for role, row in request["inputs"].items()}
-    os.mkdir(run_dir, 0o700)
-    os.chmod(run_dir, 0o700)
-    verify_run_dir(run_dir)
-    return {"run_dir": str(run_dir), "filesystem": "ext4", "inputs": inputs}
-
-
-def read_regular(path, limit):
-    # None means refused: symlink, non-regular, oversize, replaced during the read, or unreadable.
+    require(type(request["min_free_bytes"]) is int and request["min_free_bytes"] >= GUEST_MIN_FREE,
+            "guest scratch floor below contract")
+    pfd = trusted_parent(parent)
     try:
-        before = os.stat(path, follow_symlinks=False)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
-            return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-                return None
-            data = stream.read(limit + 1)
-    except OSError:
-        return None
-    return data if len(data) <= limit else None
+        # A dedicated mount means the parent's own mount point is the parent: spill and scratch cannot share it.
+        require(mount_of(parent)[0] == parent, "run parent must be a dedicated mount")
+        space = os.statvfs(pfd)
+        require(space.f_bavail * space.f_frsize >= request["min_free_bytes"], "scratch below floor")
+        digests = {}
+        for role in GUEST_INPUT_ROLES:
+            row = request["inputs"][role]
+            os.close(open_verified_file(row["path"], row["sha256"], executable=role in GUEST_EXECUTABLE_ROLES))
+            digests[role] = row["sha256"]
+        # Inputs are verified before the fresh directory exists, so a refused preflight consumes nothing.
+        try:
+            os.mkdir(name, 0o700, dir_fd=pfd)
+        except FileExistsError as error:
+            raise Refused("guest run directory must be fresh") from error
+        rfd = os.open(name, DIR_READ, dir_fd=pfd)
+        try:
+            os.fchmod(rfd, 0o700)
+            st = os.fstat(rfd)
+            require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid(), "created run directory drift")
+            anchor = {"run_dir": run_dir, "parent_identity": identity(os.fstat(pfd)), "run_identity": identity(st)}
+        finally:
+            os.close(rfd)
+    finally:
+        os.close(pfd)
+    return {"anchor": anchor, "filesystem": "ext4", "inputs": digests}
 
 
 def read_guest(request):
-    # Returns one JSON header line followed by the present files' bytes, in header order.
-    run_dir = Path(request["run_dir"])
+    # One JSON header line, then the present files' bytes in header order. Producer quiescence is part of the header.
     require(request["files"] == GUEST_RECEIPTS, "receipt allowlist drift")
-    verify_run_dir(run_dir)
-    rows, chunks = [], []
-    for name, limit in GUEST_RECEIPTS.items():
-        path = run_dir / name
-        if not os.path.lexists(path):
-            rows.append({"name": name, "state": "absent"})
-            continue
-        data = read_regular(path, limit)
-        if data is None:
-            rows.append({"name": name, "state": "refused"})
-            continue
-        rows.append({"name": name, "state": "present", "size": len(data),
-                     "sha256": hashlib.sha256(data).hexdigest()})
-        chunks.append(data)
-    return encode({"files": rows}) + b"\n" + b"".join(chunks)
+    rfd = open_run(request["anchor"])
+    try:
+        rows, chunks = [], []
+        for name, limit in GUEST_RECEIPTS.items():
+            state, value = read_at(rfd, name, limit)
+            if state == "present":
+                rows.append({"name": name, "state": state, "size": len(value),
+                             "sha256": hashlib.sha256(value).hexdigest()})
+                chunks.append(value)
+            elif state == "refused":
+                rows.append({"name": name, "state": state, "reason": value})
+            else:
+                rows.append({"name": name, "state": state})
+        quiesce = producer_state(rfd)
+    finally:
+        os.close(rfd)
+    return encode({"files": rows, "quiesce": quiesce}) + b"\n" + b"".join(chunks)
+
+
+def quiesce_group(proc):
+    # The benchmark leads its own session, so its process group is the whole producer tree.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=5)
+    deadline = time.monotonic() + 5
+    while group_alive(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return not group_alive(proc.pid)
+
+
+def run_guest_command(argv, env, timeout, capture, pass_fds, run_fd, role, execution_id):
+    require(timeout > 0, "command deadline exhausted")
+    proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=pass_fds)
+    if run_fd is None:
+        # Unanchored invocations (the STOP helper in shared or guest-local mode) keep the original process semantics.
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except BaseException:
+            stop_process(proc)
+            raise
+        require(proc.returncode == 0, "command failed")
+        return decode(out) if capture else None
+    record: dict[str, Any] = {"role": role, "execution_id": execution_id, "timed_out": False}
+    captured: bytes | None = None
+    try:
+        if run_fd is not None:
+            write_at(run_fd, GUEST_PRODUCER, encode({"pgid": proc.pid, "execution_id": execution_id}))
+        try:
+            captured, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            record["timed_out"] = True
+    finally:
+        record["quiesced"] = quiesce_group(proc)
+        record["returncode"] = proc.returncode
+        if run_fd is not None:
+            write_at(run_fd, GUEST_FINALITY, encode(record))
+    require(not record["timed_out"] and proc.returncode == 0, "command failed")
+    return decode(captured) if capture else None
+
+
+def exec_guest(request):
+    argv = list(request["argv"])
+    run_fd = open_run(request["anchor"]) if request.get("anchor") is not None else None
+    fds = []
+    try:
+        bindings = request.get("bind")
+        if bindings is None:
+            exe = Path(argv[0])
+            require(exe.is_absolute() and sha(exe) == request["digest"], "guest executable hash drift")
+        else:
+            # Every bound input is re-verified now and invoked through its own descriptor, never by path.
+            for key, spec in bindings.items():
+                index = int(key)
+                require(argv[index] == spec["path"], "bound argument drift")
+                fd = open_verified_file(spec["path"], spec["sha256"], executable=index == 0)
+                fds.append(fd)
+                argv[index] = f"/proc/self/fd/{fd}"
+        return run_guest_command(argv, request["env"], request["timeout"], request["capture"],
+                                 fds, run_fd, request.get("role"), request.get("execution_id"))
+    finally:
+        for fd in fds:
+            os.close(fd)
+        if run_fd is not None:
+            os.close(run_fd)
 
 
 def run_stream(args, env, timeout, payload, limit):
@@ -272,7 +507,9 @@ def run_stream(args, env, timeout, payload, limit):
     proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True)
     stdin, stdout = proc.stdin, proc.stdout
-    require(stdin is not None and stdout is not None, "receipt pipes missing")
+    if stdin is None or stdout is None:
+        stop_process(proc)
+        raise Refused("receipt pipes missing")
     timer = threading.Timer(timeout, stop_process, (proc,))
     timer.daemon = True
     timer.start()
@@ -280,7 +517,7 @@ def run_stream(args, env, timeout, payload, limit):
         stdin.write(payload)
         stdin.close()
         chunks = bytearray()
-        while chunk := stdout.read1(65536):
+        while chunk := stdout.read(65536):
             chunks.extend(chunk)
             require(len(chunks) <= limit, "oversized receipt stream")
         stdout.close()
@@ -298,6 +535,14 @@ def run_stream(args, env, timeout, payload, limit):
     head, separator, body = bytes(chunks).partition(b"\n")
     require(separator == b"\n", "receipt header missing")
     return head, body
+
+
+def guest_finality_final(finality, quiesce, execution_id):
+    # Only a completed, quiesced benchmark with a recorded producer makes score files final.
+    return (isinstance(finality, dict) and finality.get("role") == "benchmark"
+            and finality.get("execution_id") == execution_id and finality.get("timed_out") is False
+            and finality.get("returncode") == 0 and finality.get("quiesced") is True
+            and quiesce.get("producer") == "recorded" and quiesce.get("group_alive") is False)
 
 
 def config(path):
@@ -474,18 +719,19 @@ def run_command(args, env, timeout, capture=True, payload=None) -> Any:
 def stop_process(proc):
     if proc is None:
         return
+    # macOS reports EPERM for signals to an exiting group leader; on that path the wait below still reaps it.
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         return
+    except PermissionError:
+        pass
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
         pass
-    try:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
     proc.wait(timeout=2)
 
 
@@ -627,6 +873,9 @@ class Operator:
         self.fresh_profile_verified = False
         self.verified_leases: set[str] = set()
         self.started = now_ms()
+        # Run-directory anchor from guest preparation; the post-closeout phase timer is injected by execute().
+        self.anchor: dict[str, Any] | None = None
+        self.arm: Any = lambda seconds: None
 
     def retain(self, name, data):
         write_receipt(self.dir / f"{name}.json", encode(data))
@@ -935,45 +1184,61 @@ class Operator:
         request = {"run_dir": guest["run_dir"], "min_free_bytes": guest["min_free_bytes"],
                    "inputs": {role: {"path": guest["inputs"][role], "sha256": digests[role]}
                               for role in GUEST_INPUT_ROLES}}
-        expected = {"run_dir": guest["run_dir"], "filesystem": "ext4", "inputs": digests}
         result = run_command(self.guest_command("--guest-prepare"), self.base_env,
                              self.operation_timeout(GUEST_PREPARE_TIMEOUT), payload=encode(request))
-        require(result == expected, "guest run directory or input drift")
+        require(isinstance(result, dict) and set(result) == {"anchor", "filesystem", "inputs"}
+                and result["filesystem"] == "ext4" and result["inputs"] == digests
+                and isinstance(result["anchor"], dict) and result["anchor"].get("run_dir") == guest["run_dir"],
+                "guest run directory or input drift")
         return result
 
     def pull_receipts(self):
-        # Only allowlisted finalized names move; each host write is a fresh no-clobber publication.
-        guest = self.cfg["guest"]
+        # Publication priority: submission, finality, then score files, and only when the producer is final.
         header, body = run_stream(self.guest_command("--guest-read"), self.base_env, RECEIPT_PULL_TIMEOUT,
-                                  encode({"run_dir": guest["run_dir"], "files": GUEST_RECEIPTS}),
-                                  RECEIPT_STREAM_LIMIT)
+                                  encode({"anchor": self.anchor, "files": GUEST_RECEIPTS}), RECEIPT_STREAM_LIMIT)
         manifest = decode(header)
-        rows = manifest["files"] if isinstance(manifest, dict) else None
-        require(isinstance(rows, list) and [row.get("name") for row in rows] == list(GUEST_RECEIPTS),
-                "receipt manifest mismatch")
+        require(isinstance(manifest, dict) and isinstance(manifest.get("files"), list)
+                and isinstance(manifest.get("quiesce"), dict), "receipt manifest mismatch")
+        rows = manifest["files"]
+        require([row.get("name") for row in rows] == list(GUEST_RECEIPTS), "receipt manifest mismatch")
         offset = 0
-        refused = []
-        published = {}
+        parts = {}
         for row in rows:
             name, state = row["name"], row.get("state")
-            if state in ("absent", "refused"):
-                published[name] = {"state": state}
-                if state == "refused":
-                    refused.append(name)
-                continue
-            require(state == "present", "receipt state drift")
-            size = row["size"]
-            require(type(size) is int and 0 <= size <= GUEST_RECEIPTS[name] and offset + size <= len(body),
-                    "receipt size drift")
-            data = body[offset:offset + size]
-            offset += size
-            require(hashlib.sha256(data).hexdigest() == row["sha256"], "receipt digest drift")
-            publish_no_clobber(self.dir / name, data)
-            published[name] = {"state": "present", "size": size, "sha256": row["sha256"]}
+            if state == "present":
+                size = row["size"]
+                require(type(size) is int and 0 <= size <= GUEST_RECEIPTS[name] and offset + size <= len(body),
+                        "receipt size drift")
+                data = body[offset:offset + size]
+                offset += size
+                require(hashlib.sha256(data).hexdigest() == row["sha256"], "receipt digest drift")
+                parts[name] = ("present", data)
+            elif state in ("absent", "refused"):
+                parts[name] = (state, row.get("reason"))
+            else:
+                raise Refused("receipt state drift")
         require(offset == len(body), "receipt stream length drift")
-        self.retain("guest-receipt-manifest", published)
+        finality_state, finality_bytes = parts[GUEST_FINALITY]
+        finality = decode(finality_bytes) if finality_state == "present" else None
+        final = guest_finality_final(finality, manifest["quiesce"], self.cfg["id"])
+        published = {}
+        try:
+            for name, (state, value) in parts.items():
+                if state != "present":
+                    published[name] = {"state": state, "reason": value}
+                    continue
+                if name not in (GUEST_FINALITY, "score.json.submission.json") and not final:
+                    published[name] = {"state": "withheld", "reason": "producer not final"}
+                    continue
+                publish_no_clobber(self.dir / name, value)
+                published[name] = {"state": "present", "size": len(value),
+                                   "sha256": hashlib.sha256(value).hexdigest()}
+        finally:
+            self.retain("guest-receipt-manifest", {"final": final, "quiesce": manifest["quiesce"],
+                                                   "files": published})
+        refused = [name for name, (state, _) in parts.items() if state == "refused"]
         require(not refused, "guest receipt refused")
-        return published
+        return {"final": final, "files": published}
 
     def start_guest_forward(self):
         if self.cfg.get("guest"):
@@ -990,15 +1255,25 @@ class Operator:
         require(listeners == ([f"127.0.0.1:{self.port}"] if present else []),
                 "guest forwarding listener drift")
 
-    def bench_command(self, role, argv, env, timeout, capture=False):
+    def bench_command(self, role, argv, env, timeout, capture=False, bind=None):
         timeout = self.operation_timeout(timeout)
         if not self.cfg.get("guest"):
             require(sha(Path(argv[0])) == self.cfg["files"][role]["sha256"], "local executable hash drift")
             return run_command(argv, env, timeout, capture=capture)
-        payload = encode({"argv": argv, "env": env, "timeout": max(0, timeout - 2),
-                          "digest": self.cfg["files"][role]["sha256"], "capture": capture})
+        request = {"argv": argv, "env": env, "timeout": max(0, timeout - 2),
+                   "digest": self.cfg["files"][role]["sha256"], "capture": capture}
+        if guest_local(self.cfg):
+            # Each bound argument is re-verified on the guest and invoked through its descriptor.
+            require(bind is not None, "guest-local invocation must bind its inputs")
+            request["bind"] = {str(index): {"path": argv[index], "sha256": self.cfg["files"][name]["sha256"]}
+                               for index, name in bind.items()}
+            request["role"] = role
+            if role == "benchmark":
+                require(self.anchor is not None, "guest run directory not prepared")
+                request["anchor"] = self.anchor
+                request["execution_id"] = self.cfg["id"]
         return run_command(self.guest_command("--guest-exec"), self.base_env, timeout,
-                           capture=capture, payload=payload)
+                           capture=capture, payload=encode(request))
 
     def wait_fresh(self):
         require(self.bridge is not None, "private bridge not started")
@@ -1041,7 +1316,9 @@ class Operator:
                # #301 requires a nonempty value at startup even with no metrics sources.
                "LEAF_SHARED_SECRET": "unused-pinned-w2",
                "CLOUDFLARE_ACCOUNT_ID": cfg["account"], "TMPDIR": str(out)}
-        self.bench_command("benchmark", args, env, remaining(self.deadline - TAIL * 1000, self.end - TAIL))
+        bind = {0: "benchmark", args.index("--dataset") + 1: "dataset", args.index("--pricing") + 1: "pricing"}
+        self.bench_command("benchmark", args, env, remaining(self.deadline - TAIL * 1000, self.end - TAIL),
+                           bind=bind if guest_local(cfg) else None)
 
     def drain(self, initial):
         end = time.monotonic() + DRAIN
@@ -1179,7 +1456,8 @@ class Operator:
                 "--bucket-allowlist", self.cfg["exchange_bucket"] + "," + self.cfg["control_bucket"],
                 "--spend-cap-usd", str(self.cfg["budget"]["application_cap_usd"])]
         # The independent command's external transport does not debit the profile's STOP pool.
-        reply = self.bench_command("front_door", args, env, 45, capture=True)
+        reply = self.bench_command("front_door", args, env, 45, capture=True,
+                                   bind={0: "front_door"} if guest_local(self.cfg) else None)
         require(reply["publication_fenced"] is True and reply["fence"]["failed"] == [],
                 "independent STOP fence refused")
         return reply
@@ -1276,7 +1554,9 @@ class Operator:
             if guest_local(cfg):
                 # Before any provider mutation: the fresh run directory and pinned inputs must match.
                 phase = "guest-preflight"
-                self.retain("guest-preflight", self.guest_prepare())
+                preflight = self.guest_prepare()
+                self.retain("guest-preflight", preflight)
+                self.anchor = preflight["anchor"]
             self.bridge_start()
             self.start_guest_forward()
             deadline_window(cfg, True)
@@ -1358,12 +1638,19 @@ class Operator:
                 revoked = self.attempt("revocation", self.revoke)
                 if drain and profile:
                     self.attempt("provider-usage", self.meter, profile, drain)
-        # Transfer runs only after the safety closeout; a failed or stalled pull leaves the launch unresolved.
+        # Receipt transfer is its own phase after safety closeout. Its timer is armed only now, and it is
+        # disarmed afterwards, so the closeout watchdog itself is never extended.
         receipts = None
         if self.may_submit and guest_local(cfg):
-            receipts = self.attempt("guest-receipts", self.pull_receipts)
+            self.arm(RECEIPT_PHASE_TIMEOUT)
+            try:
+                receipts = self.attempt("guest-receipts", self.pull_receipts)
+            finally:
+                self.arm(0)
+        # Score files count only from a final producer. A failed or partial pull can never supply that.
+        ready = client_ok and (not guest_local(cfg) or (receipts is not None and receipts["final"] is True))
         parity = False
-        if client_ok and isinstance(record, dict) and "state" in record:
+        if ready and isinstance(record, dict) and "state" in record:
             try:
                 verify_score(get_json(self.dir / "score.json"), get_json(self.dir / "score.json.submission.json"),
                              cfg, record)
@@ -1376,14 +1663,18 @@ class Operator:
                        and (not self.may_resume or retired) and (not self.may_submit or record)
                        and not unconfirmed_revocations)
         success = bool(settled and parity and ledger)
-        self.retain("closeout", {
+        closeout = {
             "result": "verified_with_billing_pending" if success else "unresolved_or_failed",
             "execution_id": cfg["id"], "may_submit": self.may_submit, "seeded": self.seeded,
             "closure_verified": settled, "verified_parity": parity,
             "unconfirmed_revocations": unconfirmed_revocations,
-            "guest_receipts_pulled": (receipts is not None) if guest_local(cfg) else None,
             "billing_reconciliation": {"owner": cfg["budget"]["billing_owner"], "reserve_held": True},
-        })
+        }
+        if guest_local(cfg):
+            # Added only for guest-local launches, so the shared-path closeout schema is unchanged.
+            closeout["guest_receipts_pulled"] = receipts is not None
+            closeout["guest_final"] = bool(receipts and receipts["final"])
+        self.retain("closeout", closeout)
         if success or (settled and not self.may_submit):
             self.interlock.unlink()
             sync_directory(self.interlock.parent)
@@ -1398,9 +1689,7 @@ def guest_mode(mode):
         return 0
     if mode == "--guest-exec":
         request = decode(sys.stdin.buffer.read(MAX_JSON + 1))
-        exe = Path(request["argv"][0])
-        require(exe.is_absolute() and sha(exe) == request["digest"], "guest executable hash drift")
-        result = run_command(request["argv"], request["env"], request["timeout"], request["capture"])
+        result = exec_guest(request)
         if request["capture"]:
             print(json.dumps(result))
         return 0
@@ -1452,11 +1741,13 @@ def execute(config_path, credentials_path):
                 raise Refused("detached closeout watchdog expired")
 
             signal.signal(signal.SIGALRM, hard_deadline)
-            # The receipt pull follows closeout, so the watchdog keeps its stable transfer allowance.
-            grace = RECEIPT_PULL_TIMEOUT if guest_local(cfg) else 0
-            signal.setitimer(signal.ITIMER_REAL, max(1, end + CLOSEOUT + grace - time.monotonic()))
+            # The original hard watchdog covers STOP, rollback, drain, and revocation with no extension.
+            signal.setitimer(signal.ITIMER_REAL, max(1, end + CLOSEOUT - time.monotonic()))
             try:
-                code = Operator(cfg, creds, evidence, end, interlock).run()
+                operator = Operator(cfg, creds, evidence, end, interlock)
+                # Only the post-closeout receipt phase re-arms the timer, and it does so with its own bound.
+                operator.arm = lambda seconds: signal.setitimer(signal.ITIMER_REAL, seconds)
+                code = operator.run()
             except BaseException:
                 pass
             os._exit(code)

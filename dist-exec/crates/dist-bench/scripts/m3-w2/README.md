@@ -61,20 +61,44 @@ The config uses the following fields.
 | `lease_policies` | One approved `id` and canonical `policies_sha256` per R2 credential role, from that account-owned token's creation/verification evidence |
 | `aws_cli`, `wrangler`, `tool_path`, `port` | Absolute executable paths, an absolute PATH list for their interpreters/helpers, and an unused IPv4 loopback port |
 | `campaign_lock`, `evidence_dir` | Existing shared private lock file and a new directory under an existing 0700 private evidence parent |
-| `guest` | Optional SSH route with absolute `ssh`, `config`, `python`, `launcher` and an SSH config host alias `host`. Guest-local inputs are optional and set together: `inputs` maps `benchmark`, `front_door`, `dataset`, and `pricing` to absolute guest paths; `run_dir` is an absolute guest path that must not exist yet; `min_free_bytes` is the required free space on its ext4 parent (1 GiB to 1 TiB). Without these, the guest uses the shared host paths unchanged. |
+| `guest` | Optional SSH route with absolute `ssh`, `config`, `python`, `launcher` and an SSH config host alias `host`. Guest-local inputs are optional and set together: `inputs` maps `benchmark`, `front_door`, `dataset`, and `pricing` to absolute guest paths; `run_dir` is an absolute guest path that must not exist yet; `min_free_bytes` is the free space required on its parent, at least 5 GiB (the 4 GiB engine spill cap plus 1 GiB of non-engine writes). Without these, the guest uses the shared host paths unchanged. |
 
-Guest-local launches verify each staged input against the same pinned hash as
-the host copy, and they create the fresh `run_dir` (mode 0700, ext4) before
-activation. Refused preflight creates nothing and never touches the provider.
-The benchmark writes its evidence and `TMPDIR` into `run_dir`. After the STOP,
-rollback, drain, and revocation closeout, the launcher pulls only
-`score.json`, `score.json.submission.json`, and `score.md` through the same
-pinned SSH route. Each file has a byte limit, must be a regular non-symlink
-file, and is published into the host evidence directory with a no-clobber link.
-The pull has a fixed 30-second timeout, never reissues the benchmark, and runs
-even after a failed or ambiguous attempt, so partial submission receipts reach
-the host. A failed or refused pull leaves the launch unresolved; it never delays
-or skips STOP, rollback, drain, or revocation.
+Guest-local launches are Linux-only and use descriptor-relative access throughout.
+The guest helper refuses unless `run_dir` sits in an owned, private (no group or
+world write), ext4 directory whose parent is a dedicated mount, with no symlink
+anywhere on the path. Preflight verifies every staged input against its pinned
+hash through a descriptor, requires the benchmark and STOP binaries to be
+owner-executable, and only then creates the fresh 0700 run directory. A refused
+preflight creates nothing and never touches the provider. The run directory is
+re-anchored by its recorded parent and directory identity before every guest
+call. Each benchmark or STOP invocation re-verifies its bound inputs, including
+`dataset` and `pricing`, and runs them through `/proc/self/fd` descriptors
+rather than by path.
+
+The benchmark runs as a session leader. After it exits or times out, the helper
+kills its process group and records `guest-finality.json` (role, execution ID,
+return code, `timed_out`, `quiesced`). Score files count as final only for a
+completed, quiesced benchmark with a recorded producer. The receipt pull runs
+after STOP, rollback, drain, and revocation, and only then. It reads four
+allowlisted names through the same pinned SSH route: the pre-POST submission
+receipt, the finality record, `score.json`, and `score.md`. Each read is bounded,
+rejects symlinks, hardlinks, non-regular or foreign or group- or world-writable
+files, and any file mutated during the read. Publication order is the submission
+first, then finality, then score files, and only when final. Each host write is
+a no-clobber link. A later failure never removes an earlier publication, and any
+failure leaves the launch unresolved. The stream has a fixed 30-second timeout.
+The post-closeout phase has its own 60-second timer, armed after closeout and
+disarmed after publication. The detached closeout watchdog is never extended. The
+benchmark is never reissued.
+
+Engine spill is bounded by the retained benchmark's 4 GiB DataFusion
+`max_temp_directory_size` (`DEFAULT_SPILL_BYTES` in `dist-bench/src/oracle.rs`,
+checked at `fe06f12`). The engine checks that cap as spill files are written, so
+the physical overshoot is at most one in-flight batch. The scratch directory is
+created under `TMPDIR` inside the run directory, and no other benchmark path
+writes large local files. JSON, Markdown, and receipt writes total at most the
+receipt limits, about 5 MiB. The 5 GiB floor is a start-of-run check. The
+physical bound is the dedicated volume itself.
 
 Keep the W1-owned applications pinned to W1. The operator compares the approved
 `apps.*.instance_type` with the application's named type or the exact explicit
