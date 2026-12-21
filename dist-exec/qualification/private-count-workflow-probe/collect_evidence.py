@@ -1,4 +1,4 @@
-"""Post-create readers for the disposable unsigned COUNT Workflow probe."""
+"""Evidence readers for the disposable unsigned COUNT Workflow probe."""
 
 from contextlib import closing
 import http.client
@@ -87,6 +87,49 @@ def _connection(timeout):
     return http.client.HTTPSConnection("api.cloudflare.com", timeout=timeout)
 
 
+def _workflow_version_snapshot(get, scope, caller):
+    target = f"/workflows/{scope.workflow_name}"
+    identity = {"id": scope.workflow_id, "name": scope.workflow_name,
+                "script_name": caller, "class_name": _WORKFLOW_CLASS}
+    pin = scope.workflow_version_id
+    detail = _response_result(get(target))
+    if (any(detail.get(key) != value for key, value in identity.items())
+            or ("version_id" in detail and detail["version_id"] != pin)):
+        raise ValueError("Workflow identity or version echo mismatch")
+
+    page_size = 100
+    inventory_target = f"{target}/versions?page=1&per_page={page_size}"
+    response = _decode_json(get(inventory_target).decode("utf-8"))
+    if type(response) is not dict or response.get("success") is not True:
+        raise ValueError("expected a successful Workflow version inventory")
+    rows = response.get("result")
+    if type(rows) is not list or len(rows) != 1:
+        raise ValueError("expected exactly one deployed Workflow version")
+    info = response.get("result_info")
+    if (type(info) is not dict or info.get("cursor", "") != ""
+            or not ({"total_count", "total_pages"} & info.keys())):
+        raise ValueError("unverified Workflow version pagination")
+    pagination = {"count": 1, "per_page": page_size, "page": 1, "total_count": 1, "total_pages": 1}
+    if any(type(info.get(key)) is not int or info[key] != value for key, value in pagination.items()
+           if key in info or key in ("count", "per_page")):
+        raise ValueError("unverified Workflow version pagination")
+
+    version_target = f"{target}/versions/{pin}"
+    expected = {"id": pin, "workflow_id": scope.workflow_id, "class_name": _WORKFLOW_CLASS}
+    row = rows[0]
+    if type(row) is not dict or any(row.get(key) != value for key, value in expected.items()):
+        raise ValueError("Workflow version inventory mismatch")
+    version = _response_result(get(version_target))
+    if any(version.get(key) != value for key, value in expected.items()):
+        raise ValueError("Workflow version detail mismatch")
+    return _json_bytes({
+        "workflow_target": target, "workflow_identity": {key: detail[key] for key in identity},
+        "inventory_target": inventory_target, "result_info": {key: info[key] for key in pagination if key in info},
+        "inventory_version": {key: row[key] for key in expected},
+        "version_target": version_target, "version": {key: version[key] for key in expected},
+    })
+
+
 def _active_read(get, role, scope, workers, directory):
     if role == "workflow":
         caller = workers["caller"]["name"]
@@ -152,6 +195,8 @@ def _reader(argv):
             raw = get(scope.instance_target)
         elif operation == "step":
             raw = get(scope.step_target(step))
+        elif operation == "workflow_version_snapshot":
+            raw = _workflow_version_snapshot(get, scope, pins["workers"]["caller"]["name"])
         else:
             raw = _active_read(get, operation, scope, pins["workers"], Path(directory))
         sys.stdout.buffer.write(raw)
@@ -204,6 +249,8 @@ class EvidenceCollector:
             "output_and_versions_match": False,
         }
         self.evidence_deadline = None
+        self._created_at = None
+        self._pre_version_observed_at = None
         self._persist()
 
     def _persist(self):
@@ -245,7 +292,11 @@ class EvidenceCollector:
                 or not _valid_read_observation(1, created_at_utc_ms)):
             raise ValueError("expected pre-create monotonic and UTC times")
         self.receipt["created_at_utc_ms"] = created_at_utc_ms
+        self._created_at = created_at
         try:
+            failure = self.receipt.get("workflow_version_observation", {}).get("pre_create_failure")
+            if failure in ("stopped", "authorization_denied"):
+                raise ReadFailure(failure)
             self._collect_instance(create_raw, created_at)
         except ReadFailure as exc:
             self.receipt["collection_failure"] = {"status": exc.status}
@@ -265,6 +316,7 @@ class EvidenceCollector:
         ):
             raise ReadFailure("create_identity_mismatch")
         self.receipt["create_identity"] = "exact"
+        self.receipt["create_response_echoes"] = {key: created[key] for key in ("id", "workflow_id", "version_id")}
         sequence = 0
         settle_deadline = created_at + 60
         while True:
@@ -326,6 +378,70 @@ class EvidenceCollector:
             sequence=1, observed_at_utc_ms=utc_ms,
         ) or self.receipt["full_step_output"]["status"] != "exact":
             raise ReadFailure("unresolved_full_step")
+
+    def observe_workflow_version_before_create(self, deadline):
+        """Capture a verified one-version snapshot after provisioning, before create."""
+        if self._created_at is not None or "workflow_version_observation" in self.receipt:
+            raise ValueError("expected a single pre-create Workflow version observation")
+        if not math.isfinite(deadline):
+            raise ValueError("expected a finite pre-create read deadline")
+        observation = self.receipt["workflow_version_observation"] = {"status": "unresolved"}
+        try:
+            raw, observed, utc_ms = self._read("workflow_version_snapshot", deadline)
+            if self._stopped():
+                raise ReadFailure("stopped")
+            observation["pre_create"] = {**json.loads(raw), "observed_at_utc_ms": utc_ms}
+            self._pre_version_observed_at = observed
+        except ReadFailure as exc:
+            observation["pre_create_failure"] = exc.status
+        finally:
+            self._persist()
+        return observation
+
+    def observe_workflow_version_after_completion(self):
+        """Compare snapshots and instance echoes within the disposable run window."""
+        observation = self.receipt.setdefault("workflow_version_observation", {"status": "unresolved"})
+        if "post_completion" in observation or "post_completion_failure" in observation:
+            raise ValueError("post-completion Workflow version observation is single-use")
+        try:
+            if (self._pre_version_observed_at is None or self._created_at is None
+                    or self._pre_version_observed_at >= self._created_at):
+                raise ReadFailure("missing_pre_create_observation")
+            if (self.evidence_deadline is None or any(
+                    check["status"] == "authorization_denied"
+                    for check in self.receipt.get("active_version_rechecks", {}).values())):
+                raise ReadFailure("no_completion_read_window")
+            try:
+                terminal = _response_result((self.directory / "terminal-instance.raw.json").read_bytes())
+            except (OSError, ValueError, RecursionError):
+                raise ReadFailure("missing_or_invalid_terminal_instance") from None
+            scope = self.scope
+            echoes, conflicts = _check_echoes(terminal, {**_owned_echo_expectations(scope), "id": scope.instance_id})
+            trigger = terminal.get("trigger")
+            if (terminal.get("status") != "complete" or terminal.get("versionId") != scope.workflow_version_id
+                    or type(trigger) is not dict or trigger.get("source") != "api" or conflicts
+                    or self.receipt.get("create_response_echoes", {}).get("version_id") != scope.workflow_version_id):
+                raise ReadFailure("instance_version_evidence_mismatch")
+            observation["terminal_instance"] = {
+                "target": scope.instance_target, "response_echoes": {**echoes, "trigger.source": trigger["source"]},
+                "observed_at_utc_ms": self.receipt["instance_terminal"]["observed_at_utc_ms"],
+            }
+            raw, _, utc_ms = self._read("workflow_version_snapshot", self.evidence_deadline)
+            if self._stopped():
+                raise ReadFailure("stopped")
+            snapshot = json.loads(raw)
+            observation["post_completion"] = {**snapshot, "observed_at_utc_ms": utc_ms}
+            pre = observation["pre_create"]
+            if snapshot["workflow_identity"] != pre["workflow_identity"] or snapshot["version"] != pre["version"]:
+                raise ReadFailure("workflow_version_observations_differ")
+            observation["status"] = "matched"
+        except ReadFailure as exc:
+            observation["post_completion_failure"] = exc.status
+            if exc.status in ("stopped", "authorization_denied"):
+                self.evidence_deadline = None
+        finally:
+            self._persist()
+        return observation
 
     def recheck_versions(self):
         """Run the four role readers before teardown, including unresolved completed runs."""

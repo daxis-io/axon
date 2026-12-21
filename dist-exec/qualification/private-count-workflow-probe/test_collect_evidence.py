@@ -28,6 +28,8 @@ WORKERS = {
     for role in ("caller", "dispatch", "stand_in")
 }
 WORKFLOW = f"/workflows/{SCOPE.workflow_name}"
+VERSION_LIST = f"{WORKFLOW}/versions?page=1&per_page=100"
+VERSION_DETAIL = f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}"
 AUTH_ENV = "EXAMPLE_READ_BEARER"
 BEARER = "fixture-only-bearer"
 UNRETAINED = "fixture-private-payload"
@@ -44,6 +46,20 @@ def terminal(preview=None):
         "steps": [{"type": "step", "name": STEP, "success": True, "attempts": [{"success": True}],
                    "config": {"retries": {"limit": 0}, "timeout": "3 seconds"}}],
         "params": {"private": UNRETAINED},
+    }
+
+
+def snapshot_bodies():
+    version = {"id": SCOPE.workflow_version_id, "workflow_id": SCOPE.workflow_id,
+               "class_name": "PrivateCountProbe"}
+    return {
+        WORKFLOW: {"success": True, "result": {
+            "id": SCOPE.workflow_id, "name": SCOPE.workflow_name,
+            "script_name": WORKERS["caller"]["name"], "class_name": "PrivateCountProbe",
+        }},
+        VERSION_LIST: {"success": True, "result": [version.copy()],
+                       "result_info": {"count": 1, "page": 1, "per_page": 100, "total_count": 1, "total_pages": 1}},
+        VERSION_DETAIL: {"success": True, "result": version},
     }
 
 
@@ -139,6 +155,15 @@ class CollectorTest(unittest.TestCase):
         return {"id": f"deployment-{role}", "versions": [
             {"version_id": version or WORKERS[role]["version_id"], "percentage": 100},
         ]}
+
+    def setup_version_observation(self):
+        for target, body in snapshot_bodies().items():
+            # The direct active-version recheck uses the same Workflow detail target.
+            self.routes[target] = [json.dumps(body).encode()] * 3
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+
+    def pre_create_observation(self):
+        return self.collector.observe_workflow_version_before_create(time.monotonic() + 5)
 
     def collect(self, *, elapsed=0):
         return self.collector.collect_instance(
@@ -279,6 +304,84 @@ class CollectorTest(unittest.TestCase):
         self.assertFalse(receipt["output_and_versions_match"])
         self.assertNotIn(f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}", self.targets())
 
+    def test_point_in_time_version_match_keeps_direct_recheck_unresolved(self):
+        self.setup_version_observation()
+        self.assertEqual(self.pre_create_observation()["status"], "unresolved")
+        self.collect()
+        observation = self.collector.observe_workflow_version_after_completion()
+        self.assertEqual(observation["status"], "matched")
+        for phase in ("pre_create", "post_completion"):
+            self.assertEqual(observation[phase]["inventory_target"], VERSION_LIST)
+            self.assertEqual(observation[phase]["inventory_version"]["id"], SCOPE.workflow_version_id)
+            self.assertEqual(observation[phase]["version"]["id"], SCOPE.workflow_version_id)
+        self.assertEqual(observation["terminal_instance"]["response_echoes"]["versionId"], SCOPE.workflow_version_id)
+        receipt = self.collector.recheck_versions()
+        self.assertEqual(receipt["create_response_echoes"]["version_id"], SCOPE.workflow_version_id)
+        self.assertEqual(receipt["active_version_rechecks"]["workflow"]["status"], "read_failed")
+        self.assertFalse(receipt["output_and_versions_match"])
+        self.assertEqual(receipt["verdict"], "not_hosted_qualified")
+        self.assertEqual(receipt, self.read_receipt())
+        self.assertEqual(self.targets()[:9], [
+            WORKFLOW, VERSION_LIST, VERSION_DETAIL, SCOPE.instance_target, SCOPE.step_target(STEP),
+            WORKFLOW, VERSION_LIST, VERSION_DETAIL, WORKFLOW,
+        ])
+
+    def test_version_observation_requires_a_pre_create_snapshot(self):
+        self.setup_version_observation()
+        self.collect()
+        observation = self.collector.observe_workflow_version_after_completion()
+        self.assertEqual(observation["status"], "unresolved")
+        self.assertEqual(observation["post_completion_failure"], "missing_pre_create_observation")
+        self.assertNotIn(VERSION_LIST, self.targets())
+
+    def test_version_observation_rejects_a_snapshot_after_create_started(self):
+        self.setup_version_observation()
+        self.pre_create_observation()
+        self.collect(elapsed=10)
+        observation = self.collector.observe_workflow_version_after_completion()
+        self.assertEqual(observation["post_completion_failure"], "missing_pre_create_observation")
+        self.assertEqual(self.targets().count(VERSION_LIST), 1)
+
+    def test_version_observation_rejects_terminal_version_echo_drift(self):
+        self.setup_version_observation()
+        self.routes[SCOPE.instance_target] = [envelope({**terminal(), "versionId": "different-version"})]
+        self.pre_create_observation()
+        self.collect()
+        observation = self.collector.observe_workflow_version_after_completion()
+        self.assertEqual(observation["status"], "unresolved")
+        self.assertEqual(observation["post_completion_failure"], "instance_version_evidence_mismatch")
+        self.assertEqual(self.targets().count(VERSION_LIST), 1)
+
+    def test_version_observation_rejects_post_completion_workflow_drift(self):
+        self.setup_version_observation()
+        self.routes[WORKFLOW][1] = envelope({
+            **snapshot_bodies()[WORKFLOW]["result"], "id": "different-workflow",
+        })
+        self.pre_create_observation()
+        self.collect()
+        observation = self.collector.observe_workflow_version_after_completion()
+        self.assertEqual(observation["status"], "unresolved")
+        self.assertEqual(observation["post_completion_failure"], "invalid_response")
+        self.assertEqual(self.targets().count(VERSION_LIST), 1)
+
+    def test_denied_post_completion_observation_ends_the_read_window(self):
+        self.setup_version_observation()
+        self.routes[VERSION_LIST][1] = 403
+        self.pre_create_observation()
+        self.collect()
+        observation = self.collector.observe_workflow_version_after_completion()
+        self.assertEqual(observation["status"], "unresolved")
+        self.assertEqual(observation["post_completion_failure"], "authorization_denied")
+        self.assertIsNone(self.collector.evidence_deadline)
+        self.assertEqual(self.targets().count(VERSION_DETAIL), 1)
+
+    def test_denied_pre_create_observation_prevents_instance_readback(self):
+        self.setup_version_observation()
+        self.routes[VERSION_LIST][0] = 403
+        self.assertEqual(self.pre_create_observation()["pre_create_failure"], "authorization_denied")
+        self.assertEqual(self.collect()["collection_failure"]["status"], "authorization_denied")
+        self.assertEqual(self.targets(), [WORKFLOW, VERSION_LIST])
+
     def test_worker_identity_mismatch_never_reads_its_deployments(self):
         self.routes[SCOPE.instance_target] = [envelope(terminal())]
         self.routes["/workers/workers/id-caller"] = [envelope({"id": "id-caller", "name": "different"})]
@@ -337,6 +440,49 @@ class CollectorTest(unittest.TestCase):
                     cleanup.append(self.targets())
         self.assertEqual(cleanup, [[SCOPE.instance_target]])
         self.assertEqual(self.read_receipt()["verdict"], "not_hosted_qualified")
+
+
+class WorkflowVersionSnapshotTest(unittest.TestCase):
+    def test_only_complete_single_version_inventories_are_admitted(self):
+        for change in (
+            {"total_count": 2}, {"total_pages": 2}, {"cursor": "next"}, {"page": 2}, {"count": True},
+        ):
+            with self.subTest(change=change):
+                bodies = snapshot_bodies()
+                bodies[VERSION_LIST]["result_info"].update(change)
+                self.assert_snapshot_rejected(bodies)
+
+        bodies = snapshot_bodies()
+        del bodies[VERSION_LIST]["result_info"]["total_count"]
+        del bodies[VERSION_LIST]["result_info"]["total_pages"]
+        self.assert_snapshot_rejected(bodies)
+
+    def test_extra_or_mismatched_versions_and_scope_are_rejected(self):
+        for target, key, value in (
+            (WORKFLOW, "version_id", "conflicting-active-version"),
+            (VERSION_LIST, "id", "other-version"),
+            (VERSION_LIST, "workflow_id", "other-workflow"),
+            (VERSION_DETAIL, "id", "other-version"),
+            (VERSION_DETAIL, "workflow_id", "other-workflow"),
+            (VERSION_DETAIL, "class_name", "OtherClass"),
+        ):
+            with self.subTest(target=target, key=key):
+                bodies = snapshot_bodies()
+                result = bodies[target]["result"]
+                row = result[0] if target == VERSION_LIST else result
+                row[key] = value
+                self.assert_snapshot_rejected(bodies)
+
+        bodies = snapshot_bodies()
+        bodies[VERSION_LIST]["result"].append({**bodies[VERSION_LIST]["result"][0], "id": "extra-version"})
+        self.assert_snapshot_rejected(bodies)
+
+    def assert_snapshot_rejected(self, bodies):
+        def get(target):
+            return json.dumps(bodies[target]).encode()
+
+        with self.assertRaises(ValueError):
+            collect_evidence._workflow_version_snapshot(get, SCOPE, WORKERS["caller"]["name"])
 
 
 if __name__ == "__main__":
