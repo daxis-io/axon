@@ -254,6 +254,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
           this.#step(3)) return rejected("capture_unavailable");
       const current = this.#capture();
       const expired = Date.now() >= pin.deadline_at_ms;
+      // Abandon may insert a refusal before begin, or replay that exact refusal.
+      // An existing pending grant cannot transition here, including during a leaf write.
       if (op === "capture_begin" || op === "capture_abandon") {
         if (current) {
           if (op === "capture_abandon" && current.state === "refused" &&

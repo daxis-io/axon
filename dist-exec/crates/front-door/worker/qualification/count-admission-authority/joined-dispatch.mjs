@@ -1,6 +1,6 @@
 // Qualification authority for the two COUNT stages and one leaf attempt.
 import { executionJournal, executionUnknown } from "./execution-probe.mjs";
-import { sha256Hex, WRITE_REFUSED } from "./gate.js";
+import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -45,6 +45,9 @@ async function submit(ctx, env, grant, allowed, rows, bucket, key, op, condition
   const fault = env.COUNT_QUALIFICATION_FAULT;
   if (seq === 2 && fault === "hold-stage-before-put") {
     await (await env.HOLD.fetch("http://hold/stage-before-put")).arrayBuffer();
+  }
+  if (seq === 9 && fault === "hold-claim-before-put") {
+    await (await env.HOLD.fetch("http://hold/claim-before-put")).arrayBuffer();
   }
   sql.exec("UPDATE execution_effects SET state = 'dispatched' WHERE seq = ?", seq);
   await ctx.storage.sync();
@@ -180,14 +183,15 @@ export async function authorizeLeaf(ctx, env, scope, grant, allowed, body, alloc
       dispatchJournal(sql)?.task_sha256 !== null || !(body instanceof Uint8Array) ||
       body.byteLength > 1024 * 1024) return false;
   const { execution, prefix } = scope;
+  if (env.COUNT_OWNER_SHA256 !== env.COUNT_STORE_OWNER_SHA256) return false;
   const stage = parse(rows[1].body_hex);
   const fence = parse(rows[7].body_hex);
   const pin = JSON.parse(grant.identity);
   const hash = await sha256Hex(body);
   const task = JSON.parse(decoder.decode(body));
   const { identity, task: { ScanToObjects: scan } = {} } = task;
-  const receipt = await env.CONTROL.get(prefix + `_ops/count-admission-v1/${env.COUNT_STORE_OWNER_SHA256}/${execution}`);
-  if (!receipt || receipt.size > 1024) return false;
+  const receipt = await env.CONTROL.get(prefix + reservationKey(env));
+  if (!receipt || receipt.size > 1024 || receipt.customMetadata?.operation !== pin.reservation) return false;
   const receiptBytes = new Uint8Array(await receipt.arrayBuffer());
   const allowance = JSON.parse(decoder.decode(receiptBytes)).leaf_read_bytes;
   if (await sha256Hex(receiptBytes) !== pin.receipt_sha256 || allocation !== `${hash}:${allowance}` ||

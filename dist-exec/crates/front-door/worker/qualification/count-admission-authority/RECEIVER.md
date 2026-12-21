@@ -279,3 +279,25 @@ The `joined` GitHub Actions job builds the native receiver and the normal leaf J
 from the exact PR head. It runs the focused suite in a loopback-only network namespace.
 Its receipt includes the parent source and proof identifiers, child blob IDs, binaries
 and package hashes, per-case SQLite/R2 state, and the actual WASM body and metrics.
+
+The fixture secret travels only over the numeric loopback endpoint accepted by Rust's
+`LoopbackEndpoint::parse`. The scoped client disables proxies and redirects. The relay
+also pins its numeric loopback upstream and rejects redirects before forwarding the
+secret. The enforcement-owner digest selects the reservation, while the marker owner
+pins the exact running marker and owner slot. Dispatch rechecks the reservation's
+operation metadata and exact receipt digest and matches the leaf sink to the stage
+plan under the settled execution digest and task fence.
+
+The invocation's TABLES binding supports only two exact one-shot GETs. It reserves
+the requested range before R2, meters the underlying stream once and passes only its
+bounded body to WASM. The trace records requested and returned lengths independently.
+The normal WASM build uses the named `STOP_STATUS` service for lifecycle and physical
+record reads. This local service supplies observations and cannot write a provider STOP.
+
+The leaf's HTTP 200 carries a versioned task result with an `Err` at the refused
+aggregate-state part. It conveys neither an accepted receipt nor a query result. The
+qualification holds a real claim intent, submits a concurrent copy of the signed
+request and checks zero extra bucket attempts and table reads. Abandon can only create
+a refusal before begin or replay that exact refusal. The joined tests exercise abandon
+while the claim is pending, after dispatch and around the unacknowledged attempt write,
+including across restarts with the joined mode disabled.
