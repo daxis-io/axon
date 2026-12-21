@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import {
   RangeScheduleController,
+  canonicalRequestsByPhase,
   expectedSpillForcingRows,
   type PhaseStats,
   type ScheduleEvent,
@@ -390,11 +391,9 @@ test('a short range read fails typed, and termination during an OPFS spill repla
     'message',
     expect.stringMatching(/returned \d+ bytes, but Content-Range declared \d+/),
   );
-  expect(second.events).toEqual(first.events);
-  expect(second.stats).toEqual(first.stats);
-  expect(second.fresh.rows).toEqual(first.fresh.rows);
-  expect(second.fresh.spill).toEqual(first.fresh.spill);
-
+  // Evidence is attached before the cross-run comparisons, so a failing comparison still leaves
+  // the ordered traces behind for inspection.
+  const orderedTraceMatches = JSON.stringify(second.events) === JSON.stringify(first.events);
   await testInfo.attach('storage-fault-replay-evidence', {
     body: JSON.stringify(
       {
@@ -403,6 +402,7 @@ test('a short range read fails typed, and termination during an OPFS spill repla
         union_segments: UNION_SEGMENTS,
         memory_profile_mib: Number(MEMORY_PROFILE_MIB),
         fault_attempt: FAULT_ATTEMPT,
+        ordered_trace_matches: orderedTraceMatches,
         runs: [first, second],
       },
       null,
@@ -410,4 +410,14 @@ test('a short range read fails typed, and termination during an OPFS spill repla
     ),
     contentType: 'application/json',
   });
+
+  // Phase-level request multisets, faults and retries must repeat exactly. The interrupt phase is
+  // excluded: where it terminates depends on how the parked batch interleaves with the spill
+  // writes. Its own invariants (a spill byte observed, requests still parked) are asserted per run.
+  expect(canonicalRequestsByPhase(second.events, ['interrupt'])).toEqual(
+    canonicalRequestsByPhase(first.events, ['interrupt']),
+  );
+  expect(second.stats.fresh).toEqual(first.stats.fresh);
+  expect(second.fresh.rows).toEqual(first.fresh.rows);
+  expect(second.fresh.spill).toEqual(first.fresh.spill);
 });

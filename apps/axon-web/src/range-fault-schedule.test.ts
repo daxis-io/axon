@@ -4,6 +4,7 @@ import type { Route } from '@playwright/test';
 import { describe, expect, it, vi } from 'vitest';
 import {
   RangeScheduleController,
+  canonicalRequestsByPhase,
   expectedSpillForcingRows,
   parseSingleRange,
   shortReadResponse,
@@ -174,6 +175,75 @@ describe('RangeScheduleController', () => {
     const controller = new RangeScheduleController(OBJECT);
     controller.beginPhase('interrupt', 'hold');
     await expect(controller.releaseOldest()).rejects.toThrow('no held request to release');
+  });
+});
+
+describe('canonicalRequestsByPhase', () => {
+  it('sorts each phase request multiset, counts faults, and drops excluded phases', () => {
+    const events = [
+      {
+        seq: 1,
+        phase: 'fresh',
+        event: 'request' as const,
+        attempt: 2,
+        range: 'bytes=10-19',
+        repeats_range: false,
+        declared_bytes: 10,
+      },
+      {
+        seq: 2,
+        phase: 'fresh',
+        event: 'request' as const,
+        attempt: 1,
+        range: 'bytes=0-9',
+        repeats_range: false,
+        declared_bytes: 10,
+      },
+      {
+        seq: 3,
+        phase: 'fault',
+        event: 'short_read' as const,
+        attempt: 1,
+        range: 'bytes=0-9',
+        declared_bytes: 10,
+        delivered_bytes: 5,
+      },
+      {
+        seq: 4,
+        phase: 'interrupt',
+        event: 'request' as const,
+        attempt: 1,
+        range: 'bytes=20-29',
+        repeats_range: false,
+        declared_bytes: 10,
+      },
+    ];
+
+    const summary = canonicalRequestsByPhase(events, ['interrupt']);
+
+    expect(summary).toEqual({
+      fresh: {
+        requests: ['bytes=0-9|declared=10|repeats=false', 'bytes=10-19|declared=10|repeats=false'],
+        faults: 0,
+      },
+      fault: { requests: [], faults: 1 },
+    });
+  });
+
+  it('is independent of arrival order, which is why the ordered trace is evidence only', () => {
+    const request = (seq: number, range: string) => ({
+      seq,
+      phase: 'fresh',
+      event: 'request' as const,
+      attempt: seq,
+      range,
+      repeats_range: false,
+      declared_bytes: 10,
+    });
+    const forward = [request(1, 'bytes=0-9'), request(2, 'bytes=10-19')];
+    const reversed = [request(1, 'bytes=10-19'), request(2, 'bytes=0-9')];
+
+    expect(canonicalRequestsByPhase(reversed)).toEqual(canonicalRequestsByPhase(forward));
   });
 });
 

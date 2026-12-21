@@ -288,6 +288,29 @@ export class RangeScheduleController {
   }
 }
 
+// The requests each phase issued, as a sorted multiset, with event order and sequence numbers
+// removed. Concurrent footer reads for the union segments can reach the controller in a different
+// order from run to run, so the ordered trace is evidence, not an equality gate. The multiset of
+// requests, faults and retries per phase must match, except for phases named in `excludePhases`.
+export function canonicalRequestsByPhase(
+  events: ScheduleEvent[],
+  excludePhases: readonly string[] = [],
+): Record<string, { requests: string[]; faults: number }> {
+  const summary: Record<string, { requests: string[]; faults: number }> = {};
+  for (const event of events) {
+    if (excludePhases.includes(event.phase)) continue;
+    const entry = (summary[event.phase] ??= { requests: [], faults: 0 });
+    if (event.event === 'request') {
+      entry.requests.push(
+        `${event.range ?? 'full'}|declared=${event.declared_bytes}|repeats=${event.repeats_range}`,
+      );
+    }
+    if (event.event === 'short_read') entry.faults += 1;
+  }
+  for (const entry of Object.values(summary)) entry.requests.sort();
+  return summary;
+}
+
 // Expected rows for the spill-forcing aggregate over `unionSegments` copies of a pinned fixture
 // with `rowCount` rows each. Mirrors the closed-form check in opfs-external-memory.spec.ts.
 export function expectedSpillForcingRows(rowCount: number, unionSegments: number): string[][] {
