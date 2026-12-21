@@ -216,13 +216,15 @@ function container() {
 }
 
 function coordinatorStorage() {
-  return {
+  const storage = {
     record: undefined,
     async get() { return this.record; },
     async put(key, value) { assert.equal(key, "start_state"); this.record = value; },
     async sync() {},
     async setAlarm(at) { this.alarmAt = at; },
   };
+  storage.kv = { put(key, value) { assert.equal(key, "start_state"); storage.record = value; } };
+  return storage;
 }
 
 test("the coordinator registers exactly its two fixed intercepts before start and ignores endpoint vars", async () => {
@@ -637,6 +639,28 @@ test("export claims once and a warm query, alternate execution and DO restart do
   assert.equal(calls.filter(([event]) => event === "alarm").length, 1);
   const native = new NativeExecutor(ctx, env);
   assert.equal((await native.fetch(task("axon-native.internal", "/v3/tasks"))).status, 404);
+});
+
+test("bounded export refuses a coordinator redirect and spends the one submit", async () => {
+  const { ctx, calls } = boundedContext();
+  const getPort = ctx.container.getTcpPort;
+  let forwards = 0;
+  ctx.container.getTcpPort = (port) => ({
+    async fetch(url, init) {
+      if (new URL(url).pathname !== "/v1/queries") return getPort(port).fetch(url, init);
+      forwards++;
+      assert.equal(init.redirect, "manual");
+      return Response.redirect("https://example.invalid", 307);
+    },
+  });
+  const coordinator = new CoordinatorContainer(ctx, boundedEnv());
+  const response = await coordinator.fetch(boundedQuery());
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: "container_redirect" });
+  assert.equal(response.headers.get("location"), null);
+  assert.equal((await coordinator.fetch(boundedQuery())).status, 409);
+  assert.equal(forwards, 1);
+  assert.equal(calls.filter(([event]) => event === "alarm").length, 1);
 });
 
 test("private export carries its fixed endpoint through readiness and refuses an expired forward", async (t) => {

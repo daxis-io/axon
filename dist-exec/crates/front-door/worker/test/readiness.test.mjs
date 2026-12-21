@@ -215,7 +215,7 @@ test("a stopped coordinator stays fenced until its pending destroy settles", { t
     startContainer: c.start,
     idleTimeoutMs: 60000,
     startRecord: {
-      storage: { ...c.storage, put: async () => {}, sync: async () => {} },
+      storage: { ...c.storage, put: async () => {}, sync: async () => {}, kv: { put() {} } },
       fingerprint: "private-v1",
     },
   });
@@ -244,6 +244,50 @@ test("a stopped coordinator stays fenced until its pending destroy settles", { t
   assert.equal(c.starts, 1);
   assert.equal(c.probes, 2);
   assert.equal(c.destroys, 1);
+});
+
+test("a refused commit cannot authorize a coordinator that survives retirement", async () => {
+  const release = deferred();
+  const c = fakeContainer({ destroy: async () => { throw new Error("destroy failed"); } });
+  let stored;
+  let outstandingWrite;
+  const storage = {
+    get: async () => stored,
+    put: async (_key, record) => {
+      if (record.state === "committed") {
+        outstandingWrite = release.promise.then(() => { stored = record; });
+        await outstandingWrite;
+      } else {
+        stored = record;
+      }
+    },
+    setAlarm: c.storage.setAlarm,
+    sync: async () => { c.log.push(["sync", stored.state]); },
+    kv: { put() { throw new Error("synchronous commit failed"); } },
+  };
+  const makeGate = () => createReadinessGate({
+    container: c, port: 8090, path: READY.path, settings: READY,
+    prepare: () => null, startContainer: c.start, idleTimeoutMs: 60000,
+    startRecord: { storage, fingerprint: "private-v1" },
+  });
+  const gate = makeGate();
+  const cold = await gate.admit(gate.enter());
+  gate.leave();
+  assert.equal((await cold.refusal.json()).error, "start_record_unavailable");
+  assert.deepEqual(c.log.slice(0, 4), [["sync", "pending"], ["start", 1], ["inactivity"], ["probe", 1]]);
+  assert.equal(c.running, true);
+  await assert.rejects(gate.alarm(), /private coordinator cleanup did not complete/);
+  assert.ok(c.destroys >= 1);
+
+  release.resolve();
+  await outstandingWrite;
+  const replacement = makeGate();
+  const warm = await replacement.admit(replacement.enter());
+  replacement.leave();
+  assert.equal(warm.refusal?.status, 503, "late storage completion must not authorize a replacement DO");
+  assert.equal((await warm.refusal.json()).error, "container_config_stale");
+  assert.deepEqual(stored, { state: "pending" });
+  assert.equal(c.starts, 1);
 });
 
 // ---- Admission and timeout: both roles.
@@ -944,7 +988,7 @@ test("diagnostics are off by default and require the exact private opt-in", asyn
     [{ ...DIAGNOSTICS_ON, PRIVATE_M3: undefined }, 503],
   ]) {
     const c = fakeContainer();
-    Object.assign(c.storage, { put: async () => {}, sync: async () => {} });
+    Object.assign(c.storage, { put: async () => {}, sync: async () => {}, kv: { put() {} } });
     const p = processFor("coordinator", c, env(vars), privateDoor);
     const response = await p.fetch(call("coordinator"));
     assert.equal(response.status, status);

@@ -69,9 +69,11 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   `/healthz` returns Worker liveness before authorization. Readiness probes use the actual Container
   ports, where both Rust servers answer `GET /healthz` without executor credentials.
 - The regular private coordinator arms a durable cleanup alarm and flushes a `pending` record before starting.
-  The bounded W2 profile uses its own launch claim and deadline alarm. The regular coordinator commits its non-secret
-  routing fingerprint after inactivity setup and the health probe. After Durable Object replacement, the
-  running coordinator is re-probed and serves new work only with a matching committed record and the required
+  After inactivity setup and the health probe, it publishes the non-secret routing fingerprint using
+  [synchronous SQLite KV](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#synchronous-kv-api)
+  before the setup cutoff. Cloudflare's output gate holds outgoing I/O through persistence.
+  After Durable Object replacement, the running coordinator is re-probed and serves new work only
+  with a matching committed record and the required
   bindings and intercept API. A missing, pending or mismatched record gives 503 `container_config_stale`.
   Authenticated execution status and cancel can still reach the healthy warm coordinator. A replacement
   Durable Object reapplies the configured inactivity timeout when a request or alarm finds a running
@@ -329,7 +331,8 @@ intercept or calling start, including for an estimate or metrics. It permits at
 most one estimate, one submit, eight metrics requests, eight status requests, and
 one cancel. The submit slot is charged before readiness. A request whose
 deadline expires during readiness can use that slot without forwarding to the
-coordinator. A forwarded submit reaches the same coordinator and persisted
+coordinator. Shared coordinator forwards use manual redirect handling. A 3xx returns
+502 `container_redirect` and keeps the charged slot. A forwarded submit reaches the same coordinator and persisted
 execution record directly so the Worker can refuse warm submissions even if
 it could serve a cached reply. The coordinator rejects native placement in the
 estimate and before query admission. Its W2 process has no native client or

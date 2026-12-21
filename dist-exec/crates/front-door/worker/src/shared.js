@@ -116,7 +116,7 @@ export function makeFrontDoor(mode) {
         headers: request.headers,
         body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
       };
-      if (mode.internalNativeOnly && !this.exportLaunch) init.redirect = "manual";
+      if (mode.internalNativeOnly) init.redirect = "manual";
       // Never start (or reach) a container, or its stand-in, without the mode's authorization.
       const unauthorized = mode.gate(this.env);
       if (unauthorized) return unauthorized;

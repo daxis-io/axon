@@ -155,13 +155,13 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
 
   const fail = () => ({ ok: false, refusal: notReady() });
 
-  async function writeStartRecord(g, record) {
+  async function writePendingStartRecord(g) {
     const { storage } = startRecord;
     const written = await within(forGen(g, async () => {
       if (typeof storage?.sync !== "function") return false;
-      await storage.put(START_RECORD_KEY, record);
+      await storage.put(START_RECORD_KEY, { state: "pending" });
       // A reset immediately after start must still leave a cleanup alarm.
-      if (record.state === "pending") await storage.setAlarm(Date.now() + idleTimeoutMs);
+      await storage.setAlarm(Date.now() + idleTimeoutMs);
       await storage.sync();
       return true;
     }), g.deadline - Date.now());
@@ -198,7 +198,7 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
         return { ok: false, refusal: intercepts.value };
       }
       // Invalidate any previous commit on disk before the provider can start a new process.
-      if (startRecord && !await writeStartRecord(g, { state: "pending" })) {
+      if (startRecord && !await writePendingStartRecord(g)) {
         return { ok: false, refusal: recordUnavailable() };
       }
       const start = await within(startOnce(g, trace), remaining());
@@ -228,8 +228,15 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
       g.inactivityBound = inactive.value === true;
     }
     if (!await probeReady(g, trace)) return fail();
-    if (fresh && startRecord && !await writeStartRecord(g, { state: "committed", fingerprint: startRecord.fingerprint })) {
-      return { ok: false, refusal: recordUnavailable() };
+    if (fresh && startRecord) {
+      if (Date.now() >= g.deadline || !container.running) return fail();
+      try {
+        // Publish synchronously so a timeout cannot refuse setup while a commit is pending.
+        // The SQLite output gate holds outbound I/O until the write is durable.
+        startRecord.storage.kv.put(START_RECORD_KEY, { state: "committed", fingerprint: startRecord.fingerprint });
+      } catch {
+        return { ok: false, refusal: recordUnavailable() };
+      }
     }
     return { ok: true };
   }
