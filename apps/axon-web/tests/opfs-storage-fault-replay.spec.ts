@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import {
   RangeScheduleController,
@@ -23,6 +24,8 @@ import {
 // accounting must match across the two runs.
 
 const FIXTURE_DIR = new URL('../public/fixtures/prod-like/page-index-ab/', import.meta.url);
+// Matches outputDir in playwright.storage-fault-replay.config.ts; the CI artifact step uploads it.
+const EVIDENCE_DIR = new URL('../test-results-storage-fault-replay/', import.meta.url);
 const PINNED_OBJECT_SHA256 = '27c03fe1530ad0de3da608192d3a7742ad0c07884e9176daec98ec098ec66a2e';
 const FIXTURE_ROUTE = /\/fixtures\/prod-like\/page-index-ab\/event-id\.parquet$/;
 const UNION_SEGMENTS = 16;
@@ -410,7 +413,10 @@ test('a short range read fails typed, and termination during an OPFS spill repla
   const orderedTraceMatches = JSON.stringify(second.events) === JSON.stringify(first.events);
   // One summary line per run in the CI step log, so the counts survive even without the artifact.
   for (const [index, run] of [first, second].entries()) {
-    const probes = run.events.filter((event) => event.event === 'spill_probe');
+    // Only interrupt-phase probes describe the termination; the fresh phase probes after completion.
+    const probes = run.events.filter(
+      (event) => event.phase === 'interrupt' && event.event === 'spill_probe',
+    );
     const termination = probes.at(-1);
     console.log(
       `storage-fault-replay run-${index + 1}: ${JSON.stringify({
@@ -423,25 +429,31 @@ test('a short range read fails typed, and termination during an OPFS spill repla
         fresh_requests: run.stats.fresh?.requests,
         fresh_spill_bytes_written: run.fresh.spill.bytes_written,
         fresh_spill_bytes_read: run.fresh.spill.bytes_read,
+        spill_files_after_fresh: run.freshSpillAfter.files,
+        spill_bytes_after_fresh: run.freshSpillAfter.bytes,
         fault_message: run.faulted.status === 'failed' ? run.faulted.message : null,
         ordered_trace_matches: orderedTraceMatches,
       })}`,
     );
   }
+  // Written directly rather than through testInfo.attach: the CI artifact step reads this path.
+  const evidence = JSON.stringify(
+    {
+      pinned_object_sha256: PINNED_OBJECT_SHA256,
+      fixture_revision: 'local-page-index-ab-v1',
+      union_segments: UNION_SEGMENTS,
+      memory_profile_mib: Number(MEMORY_PROFILE_MIB),
+      fault_attempt: FAULT_ATTEMPT,
+      ordered_trace_matches: orderedTraceMatches,
+      runs: [first, second],
+    },
+    null,
+    2,
+  );
+  await mkdir(EVIDENCE_DIR, { recursive: true });
+  await writeFile(new URL('storage-fault-replay-evidence.json', EVIDENCE_DIR), `${evidence}\n`);
   await testInfo.attach('storage-fault-replay-evidence', {
-    body: JSON.stringify(
-      {
-        pinned_object_sha256: PINNED_OBJECT_SHA256,
-        fixture_revision: 'local-page-index-ab-v1',
-        union_segments: UNION_SEGMENTS,
-        memory_profile_mib: Number(MEMORY_PROFILE_MIB),
-        fault_attempt: FAULT_ATTEMPT,
-        ordered_trace_matches: orderedTraceMatches,
-        runs: [first, second],
-      },
-      null,
-      2,
-    ),
+    body: evidence,
     contentType: 'application/json',
   });
 
