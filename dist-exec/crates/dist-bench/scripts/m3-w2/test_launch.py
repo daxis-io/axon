@@ -1234,6 +1234,42 @@ USAGE = {"benchmark": "echo 'Usage: axon-dist-bench run [OPTIONS]'",
          "front_door": "echo 'Usage: axon-front-door stop [OPTIONS]'"}
 
 
+KERNEL_MOUNTINFO = (
+    '23 29 0:21 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw\n'
+    '24 29 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n'
+    '25 29 0:5 / /dev rw,nosuid,relatime shared:2 - devtmpfs udev rw,size=1982736k,nr_inodes=495684,mode=755,inode64\n'
+    '26 25 0:23 / /dev/pts rw,nosuid,noexec,relatime shared:3 - devpts devpts rw,gid=5,mode=620,ptmxmode=000\n'
+    '27 29 0:24 / /run rw,nosuid,nodev,noexec,relatime shared:5 - tmpfs tmpfs rw,size=400440k,mode=755,inode64\n'
+    '28 23 0:25 / /sys/firmware/efi/efivars rw,nosuid,nodev,noexec,relatime shared:8 - efivarfs efivarfs rw\n'
+    '29 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw,discard,errors=remount-ro,commit=30\n'
+    '30 23 0:6 / /sys/kernel/security rw,nosuid,nodev,noexec,relatime shared:9 - securityfs securityfs rw\n'
+    '31 25 0:26 / /dev/shm rw,nosuid,nodev shared:4 - tmpfs tmpfs rw,inode64\n'
+    '32 27 0:27 / /run/lock rw,nosuid,nodev,noexec,relatime shared:6 - tmpfs tmpfs rw,size=5120k,inode64\n'
+    '33 23 0:28 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:10 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n'  # noqa: E501
+    '34 23 0:29 / /sys/fs/pstore rw,nosuid,nodev,noexec,relatime shared:11 - pstore pstore rw\n'
+    '35 23 0:30 / /sys/fs/bpf rw,nosuid,nodev,noexec,relatime shared:12 - bpf bpf rw,mode=700\n'
+    '36 24 0:31 / /proc/sys/fs/binfmt_misc rw,relatime shared:14 - autofs systemd-1 rw,fd=32,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=3138\n'  # noqa: E501
+    '37 25 0:19 / /dev/mqueue rw,nosuid,nodev,noexec,relatime shared:15 - mqueue mqueue rw\n'
+    '38 25 0:32 / /dev/hugepages rw,nosuid,nodev,relatime shared:16 - hugetlbfs hugetlbfs rw,pagesize=2M\n'
+    '39 23 0:7 / /sys/kernel/debug rw,nosuid,nodev,noexec,relatime shared:17 - debugfs debugfs rw\n'
+    '40 23 0:12 / /sys/kernel/tracing rw,nosuid,nodev,noexec,relatime shared:18 - tracefs tracefs rw\n'
+    '41 23 0:33 / /sys/fs/fuse/connections rw,nosuid,nodev,noexec,relatime shared:19 - fusectl fusectl rw\n'
+    '42 23 0:20 / /sys/kernel/config rw,nosuid,nodev,noexec,relatime shared:20 - configfs configfs rw\n'
+    '44 29 259:0 / /boot rw,relatime shared:30 - ext4 /dev/vda16 rw\n'
+    '46 44 253:15 / /boot/efi rw,relatime shared:46 - vfat /dev/vda15 rw,fmask=0077,dmask=0077,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro\n'  # noqa: E501
+    '48 36 0:34 / /proc/sys/fs/binfmt_misc rw,nosuid,nodev,noexec,relatime shared:48 - binfmt_misc binfmt_misc rw\n'
+    '268 27 0:44 / /run/user/501 rw,nosuid,nodev,relatime shared:270 - tmpfs tmpfs rw,size=400436k,nr_inodes=100109,mode=700,uid=501,gid=1000,inode64\n'  # noqa: E501
+    '286 29 253:17 / /mnt/lima-m3-1g-spill-140958b rw,relatime shared:353 - ext4 /dev/vdb1 rw'
+)
+
+KERNEL_FDINFO = (
+    'pos:\t0\n'
+    'flags:\t0100000\n'
+    'mnt_id:\t29\n'
+    'ino:\t263696\n'
+)
+
+
 def offline_creds() -> dict[str, Any]:
     return {"management": "offline", "coordinator": "offline", "leaf": "offline",
             "scopes": {role: {"id": "offline", "key": "offline"} for role in launch.SCOPES}}
@@ -1291,10 +1327,11 @@ def host_mounts(root: Path, *, spill_devid="8:17", spill_fstype="ext4", spill_ro
             link.unlink()
         link.symlink_to(target)
     def topmost_identity(fd):
-        # Kernel view: the topmost mount on the path is the one an open descriptor lives on.
+        # Kernel view: the topmost mount on the path is the one an open descriptor lives on. Read from the table
+        # file directly, so tests that patch launch.mount_snapshot do not change what the kernel reports.
         real = os.readlink(f"/proc/self/fd/{fd}")
         best = None
-        for row in launch.mount_entries(str(table)):
+        for row in launch.parse_mountinfo(table.read_text(encoding="utf-8")):
             if real == row["mount"] or real.startswith(row["mount"].rstrip("/") + "/"):
                 if best is None or len(row["mount"]) >= len(best["mount"]):
                     best = row
@@ -1310,7 +1347,7 @@ def host_mounts(root: Path, *, spill_devid="8:17", spill_fstype="ext4", spill_ro
 def backing_of(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        return launch.verify_dedicated_backing(fd)
+        return launch.verify_dedicated_backing(fd, str(path), launch.mount_snapshot())
     finally:
         os.close(fd)
 
@@ -1318,9 +1355,16 @@ def backing_of(path):
 def exec_mount_of(path):
     fd = os.open(path, os.O_RDONLY)
     try:
-        return launch.verify_exec_mount(fd)
+        return launch.verify_exec_mount(fd, launch.mount_snapshot())
     finally:
         os.close(fd)
+
+
+def request_for(cfg):
+    # The guest preflight request exactly as the operator sends it, built from the staged configuration.
+    return {"run_dir": cfg["guest"]["run_dir"], "min_free_bytes": cfg["guest"]["min_free_bytes"],
+            "inputs": {role: {"path": cfg["guest"]["inputs"][role], "sha256": cfg["files"][role]["sha256"]}
+                       for role in launch.GUEST_INPUT_ROLES}}
 
 
 def guest_prepare_transport(args, env, timeout=None, capture=True, payload=None):
@@ -1413,27 +1457,57 @@ class GuestLocalContract(unittest.TestCase):
             launch.validate_guest_local(base)
             self.assertEqual(launch.ENGINE_SPILL_BYTES, 4 << 30)
 
-    def test_mount_entries_parse_ids_and_decode_escapes(self):
-        with tempfile.TemporaryDirectory() as root:
-            table = Path(root) / "mountinfo"
-            table.write_text("21 1 8:1 / / rw,relatime - ext4 /dev/root rw\n"
-                             "31 21 8:2 / /mnt/with\\040space rw - ext4 /dev/scratch rw\n")
-            rows = launch.mount_entries(str(table))
-            self.assertEqual([(r["id"], r["mount"], r["devid"], r["fstype"]) for r in rows],
-                             [(21, "/", "8:1", "ext4"), (31, "/mnt/with space", "8:2", "ext4")])
+    def test_real_kernel_mountinfo_parses_with_optional_tags_and_superblock_fields(self):
+        rows = launch.parse_mountinfo(KERNEL_MOUNTINFO)
+        self.assertEqual(len(rows), len(KERNEL_MOUNTINFO.splitlines()))
+        spill = next(row for row in rows if row["mount"] == "/mnt/lima-m3-1g-spill-140958b")
+        self.assertEqual((spill["id"], spill["parent"], spill["devid"], spill["fstype"], spill["source"]),
+                         (286, 29, "253:17", "ext4", "/dev/vdb1"))
+        self.assertIn("rw", spill["options"])
+        self.assertEqual([row["order"] for row in rows], list(range(len(rows))))
 
-    def test_mount_identity_must_be_present_exactly_once_and_well_formed(self):
-        self.assertEqual(launch.parse_mnt_id("pos:\t0\nmnt_id:\t29\nflags:\t0\n"), 29)
-        for text in ("pos:\t0\n", "mnt_id:\t29\nmnt_id:\t30\n", "mnt_id:\tabc\n"):
-            with self.subTest(text=text), self.assertRaises(launch.Refused):
+    def test_mountinfo_rows_missing_mandatory_shape_refuse(self):
+        base = "286 29 253:17 / /mnt/scratch rw,relatime - ext4 /dev/vdb1 rw"
+        cases = {
+            "missing superblock options": "286 29 253:17 / /mnt/scratch rw,relatime - ext4 /dev/vdb1",
+            "nonnumeric parent id": "286 x 253:17 / /mnt/scratch rw,relatime - ext4 /dev/vdb1 rw",
+            "missing separator": "286 29 253:17 / /mnt/scratch rw,relatime ext4 /dev/vdb1 rw",
+            "relative mount point": "286 29 253:17 / mnt/scratch rw,relatime - ext4 /dev/vdb1 rw",
+            "malformed device": "286 29 vdb1 / /mnt/scratch rw,relatime - ext4 /dev/vdb1 rw",
+            "relative root": "286 29 253:17 x /mnt/scratch rw,relatime - ext4 /dev/vdb1 rw",
+            "too few leading fields": "286 29 253:17 / /mnt/scratch - ext4 /dev/vdb1 rw",
+            "options field absent": "286 29 253:17 / /mnt/scratch - ext4 /dev/vdb1 rw",
+        }
+        self.assertEqual(launch.parse_mountinfo(base)[0]["id"], 286)
+        for name, line in cases.items():
+            with self.subTest(case=name), self.assertRaises(launch.Refused):
+                launch.parse_mountinfo(line)
+
+    def test_optional_tag_fields_between_options_and_separator_are_accepted(self):
+        line = ("300 29 253:17 / /mnt/scratch rw,relatime shared:353 master:4 propagate_from:3 unbindable"
+                " - ext4 /dev/vdb1 rw")
+        row = launch.parse_mountinfo(line)[0]
+        self.assertEqual((row["id"], row["devid"], row["fstype"]), (300, "253:17", "ext4"))
+
+    def test_real_kernel_fdinfo_yields_the_mount_identity(self):
+        self.assertEqual(launch.parse_mnt_id(KERNEL_FDINFO), 29)
+
+    def test_fdinfo_key_count_is_checked_before_any_value(self):
+        cases = {
+            "valid id followed by an empty duplicate": "mnt_id:\t29\nmnt_id:\t\n",
+            "valid id followed by an equal duplicate": "mnt_id:\t29\nmnt_id:\t29\n",
+            "empty identity alone": "mnt_id:\t\n",
+            "non-digit identity": "mnt_id:\t29x\n",
+            "missing identity": "pos:\t0\nflags:\t0\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name), self.assertRaises(launch.Refused):
                 launch.parse_mnt_id(text)
+        self.assertEqual(launch.parse_mnt_id("mnt_idx:\t5\nmnt_id:\t29\n"), 29)
 
     def test_malformed_mount_table_row_refuses(self):
-        with tempfile.TemporaryDirectory() as root:
-            table = Path(root) / "mountinfo"
-            table.write_text("not a mount row\n")
-            with self.assertRaises(launch.Refused):
-                launch.mount_entries(str(table))
+        with self.assertRaises(launch.Refused):
+            launch.parse_mountinfo("not a mount row\n")
 
     @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
     def test_backing_accepts_exact_direct_virtio_disks(self):
@@ -1704,6 +1778,67 @@ class GuestPreflight(unittest.TestCase):
                    "bind": {"0": {"path": str(binary), "sha256": launch.sha(binary)}}}
         with host_mounts(self.root):
             self.assertEqual(launch.exec_guest(request), {"argv0": str(binary)})
+
+    def test_admission_reads_the_mount_table_once_then_revalidates_once(self):
+        real_snapshot = launch.mount_snapshot
+        calls = []
+
+        def counting():
+            calls.append(True)
+            return real_snapshot()
+
+        with host_mounts(self.root), patch.object(launch, "mount_snapshot", side_effect=counting), \
+                patch.object(launch, "run_command", side_effect=guest_prepare_transport):
+            request = request_for(staged_guest(self.root))
+            launch.prepare_guest(request)
+        self.assertEqual(len(calls), 2)
+
+    def test_scratch_vanishing_between_the_two_reads_is_refused(self):
+        request = request_for(staged_guest(self.root))
+        with host_mounts(self.root) as _:
+            table = self.root / "mountinfo"
+            full = launch.parse_mountinfo(table.read_text(encoding="utf-8"))
+            gone = [row for row in full if row["mount"] != str(self.root / "spill")]
+            with patch.object(launch, "mount_snapshot", side_effect=[full, gone]), \
+                    self.assertRaises(launch.Refused):
+                launch.prepare_guest(request)
+
+    def test_alias_resolving_to_another_mount_is_refused(self):
+        # The descriptor is on the hidden scratch mount (286) while the path's visible topmost mount is a root bind.
+        overmount = f"300 29 8:1 / {self.root / 'spill'} rw,relatime - ext4 /dev/vda1 rw"
+        with host_mounts(self.root, extra=[overmount]):
+            with patch.object(launch, "fd_mount_identity", return_value=(286, (8, 17))), \
+                    self.assertRaises(launch.Refused):
+                launch.prepare_guest(request_for(staged_guest(self.root)))
+
+    def test_new_directory_on_another_mount_is_refused_before_any_mutation(self):
+        request = request_for(staged_guest(self.root))
+        with host_mounts(self.root):
+            inspect = launch.fd_mount_identity
+
+            def other_mount(fd):
+                if os.readlink(f"/proc/self/fd/{fd}").endswith("/w2"):
+                    return 999, (8, 17)
+                return inspect(fd)
+
+            with patch.object(launch, "fd_mount_identity", side_effect=other_mount), \
+                    patch.object(launch.os, "fchmod") as fchmod, self.assertRaises(launch.Refused):
+                launch.prepare_guest(request)
+            fchmod.assert_not_called()
+
+    def test_new_directory_replaced_before_inspection_is_refused(self):
+        request = request_for(staged_guest(self.root))
+        real_stat = os.stat
+
+        def replaced(path, *args, **kwargs):
+            real = real_stat(path, *args, **kwargs)
+            if path == "w2" and kwargs.get("dir_fd") is not None:
+                return SimpleNamespace(st_mode=real.st_mode, st_dev=real.st_dev, st_ino=real.st_ino + 1)
+            return real
+
+        with host_mounts(self.root), patch.object(launch.os, "stat", side_effect=replaced), \
+                self.assertRaises(launch.Refused):
+            launch.prepare_guest(request)
 
     def test_run_directory_replacement_after_exec_lands_output_in_the_original_inode(self):
         cfg, op = prepared(self.root)

@@ -70,7 +70,13 @@ kernel `mnt_id` from `/proc/self/fdinfo/<fd>` must match exactly one row of
 lookup could validate a hidden mount under a stacked overmount, so it is not
 used for admission. Missing, duplicate, or malformed identities fail closed.
 The run directory must stay on the same mount, and its anchor records that mount
-ID.
+ID. Admission reads the mount table once and resolves the parent,
+root, and alias from that snapshot. The table is read again immediately before
+the anchored directory is returned, and admission fails closed if the admitted
+mount or the path's mount chain changed in between. The mount table must match
+mandatory kernel row shape, including superblock options. Optional `tag:value`
+fields are accepted. A new run directory is checked for identity and mount
+before any mutation.
 The guest helper refuses unless `run_dir` sits in an owned, private (no group or
 world write), ext4 directory whose parent is a dedicated mount, with no symlink
 anywhere on the path. Preflight verifies every staged input against its pinned
