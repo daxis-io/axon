@@ -231,18 +231,15 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (this.#settlingStop) return rejected("settlement_in_progress");
     this.#settlingStop = true;
     try {
-      const native = this.#exchange();
-      if (!native?.native_task || !sql.exec("SELECT task FROM joined_native_drain WHERE task = ?", native.native_task).toArray().length ||
-          exchangeReadJournal(sql).some(row => row.state !== "complete") ||
-          tableJournal(sql).length !== 2 || tableJournal(sql).some(row => row.state !== "complete")) {
-        return rejected("local_work_unsettled");
-      }
-      // Replay is decided before any binding RPC, verification or write. An exact stored proof either
-      // answers read-only, or drift is refused. Only a STOP with no stored proof reaches the fence below.
+      // A stored proof is decided first. Its exact witness (owner, admitted task, durable journal) must still
+      // match the live state, or the STOP is refused as drift before any other reason is reported. The
+      // local-work checks below key on the admitted task, so they would otherwise mask a task drift as
+      // local_work_unsettled. Only a STOP with no stored proof reaches the first-acknowledgement path.
       const stored = sql.exec(
         "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
         epoch, args.request_id, stop.seq, generation).toArray()[0];
       if (stored) return this.#replayStop(stored, scope, stop, args.request_id);
+      if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
       const pin = JSON.parse(grant.identity);
       const configured = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
       const binding = await env.STORE_COORDINATOR.binding();
@@ -306,6 +303,17 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return { owner: markerScope(this.env).owner, task: native.native_task, witness: JSON.stringify(rows) };
   }
 
+  // Read-only completeness of the local work that the first acknowledgement requires: the native drain for the
+  // admitted task, a complete exchange, and two complete table reads.
+  #localWorkSettled() {
+    const sql = this.ctx.storage.sql;
+    const native = this.#exchange();
+    return Boolean(native?.native_task) &&
+      sql.exec("SELECT task FROM joined_native_drain WHERE task = ?", native.native_task).toArray().length > 0 &&
+      !exchangeReadJournal(sql).some(row => row.state !== "complete") &&
+      tableJournal(sql).length === 2 && !tableJournal(sql).some(row => row.state !== "complete");
+  }
+
   // Replay of a stored acknowledgement. Read-only: no SQLite write, no sync, no bucket call, no binding RPC.
   // The stored identity and witness must match the live state exactly. Anything else is drift and refused.
   #replayStop(stored, scope, stop, requestId) {
@@ -317,6 +325,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (!exact || this.status().publication.fenced !== true || this.#capture()?.state !== "closed") {
       return rejected("stop_ack_drift");
     }
+    // The exact witness covers the journal, not the exchange tables, so the completeness checks still hold on replay.
+    if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
     const rows = executionJournal(this.ctx.storage.sql);
     const part = rows[15];
     const terminal = rows.at(-1);
