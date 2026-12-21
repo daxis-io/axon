@@ -426,9 +426,17 @@ try {
     try {
       await cleanup("dispose Workerd", () => mf?.dispose());
     } finally {
-      for (const id of [containerId, decoyId]) {
-        if (/^[0-9a-f]{64}$/.test(id ?? "")) await cleanup("remove owned test container", () => docker("rm", "-f", id));
-      }
+      // Non-force remove refuses a live target. Preserve a failed guest for diagnosis.
+      if (!failed && ownedStart) await cleanup("remove stopped owned guest", async () => {
+        const state = await guest.inspect(ownedStart.containerId);
+        assert.equal(state.State.StartedAt, ownedStart.startedAt);
+        assert.equal(state.Config.Labels["axon-launch"], ownedStart.startLabel);
+        await docker("rm", ownedStart.containerId);
+      });
+      if (!failed && decoyId) await cleanup("remove unstarted decoy", async () => {
+        assert.equal((await guest.inspect(decoyId)).State.Status, "created");
+        await docker("rm", decoyId);
+      });
     }
   }
   if (!failed && cleanupError) throw cleanupError;
@@ -590,10 +598,10 @@ async function qualifyReady(initial, eligibleHandle, prepared) {
     imageId: state.Image, containerId: state.Id, startLabel, ready,
     processOnly: true, fixtureMount: { destination: fixtureMount.Destination, writable: fixtureMount.RW },
     network: state.HostConfig.NetworkMode, publishedPorts: Object.keys(state.HostConfig.PortBindings ?? {}),
-    stopRecordUnchanged: true, reapedChildren: drained.processDrain.observedProcesses
-      .filter(p => p.role !== "supervisor" && drained.processDrain.processObservations.some(row =>
-        row.pid === p.pid && row.startTicks === p.startTicks && row.absent && row.afterStartTicks === null))
-      .map(({ role, pid, startTicks }) => ({ role, pid, startTicks })),
+    stopRecordUnchanged: true, reapedChildren: drained.processDrain.processObservations
+      .filter(row => row.absent && row.afterStartTicks === null)
+      .map(({ pid, startTicks }) => ({ pid, startTicks, role: pin.ready.processes.find(p => p.pid === pid)?.role }))
+      .filter(row => row.role === "forwarder" || row.role === "receiver"),
     supervisorExitCode: drained.processDrain.exitCode, profileZeroedInPlace: true,
   });
   console.log("PASS: real Workerd SQLite owner, one image boot and two exact stdin deliveries, durable STOP and generation held, pinned guest process drain recorded");
