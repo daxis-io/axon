@@ -19,7 +19,7 @@ use wasm_datafusion_session::{
     BrowserDataFusionCursorCancellation, BrowserDataFusionIpcCursor,
     BrowserDataFusionIpcCursorItem, BrowserDataFusionMemoryMetrics, BrowserDataFusionQueryTerminal,
     BrowserDataFusionResultPageOrder, BrowserDataFusionSession, IpcCursorMetrics, IpcPreview,
-    IpcStreamLimits, IpcTransportChunk, ManifestLogObject, QueryTerminalStatus,
+    IpcStreamLimits, IpcTransportChunk, KernelReplayUsage, ManifestLogObject, QueryTerminalStatus,
 };
 use wasm_http_object_store::HttpRangeReader;
 use wasm_parquet_engine::{ObjectSource, ParquetMetadataCache, ScanTarget};
@@ -463,11 +463,12 @@ impl SandboxQuerySession {
         &mut self,
         name: String,
         snapshot_json: String,
+        kernel_schema: Option<String>,
     ) -> Result<String, JsValue> {
         let snapshot = serde_json::from_str::<BrowserHttpSnapshotDescriptor>(&snapshot_json)
             .map_err(|error| JsValue::from_str(&format!("invalid snapshot descriptor: {error}")))?;
         self.session
-            .open_delta_table(name.clone(), snapshot)
+            .open_delta_table_with_kernel_schema(name, snapshot, kernel_schema.as_deref())
             .await
             .map_err(query_error_to_js_value)?;
 
@@ -750,7 +751,7 @@ pub async fn resolve_delta_snapshot_from_manifest(
         snapshot_version.map(|version| version as u64),
         manifest.objects,
     );
-    let snapshot = match cancel {
+    let (snapshot, kernel_schema, kernel_replay_usage) = match cancel {
         Some(cancel) => {
             use futures_util::future::{select, Either};
             let abort = wasm_bindgen_futures::JsFuture::from(cancel);
@@ -768,11 +769,15 @@ pub async fn resolve_delta_snapshot_from_manifest(
     #[derive(Serialize)]
     struct KernelSnapshot {
         snapshot_reader: &'static str,
+        kernel_schema: String,
+        kernel_replay_usage: KernelReplayUsage,
         #[serde(flatten)]
         snapshot: query_contract::ResolvedSnapshotDescriptor,
     }
     serde_json::to_string(&KernelSnapshot {
         snapshot_reader: "delta_kernel",
+        kernel_schema,
+        kernel_replay_usage,
         snapshot,
     })
     .map_err(|error| JsValue::from_str(&format!("snapshot serialization failed: {error}")))

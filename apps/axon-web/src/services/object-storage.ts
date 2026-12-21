@@ -133,8 +133,11 @@ const MAX_PUBLIC_DELTA_LOG_LIST_PAGES =
 const MAX_PUBLIC_DELTA_LOG_LIST_PAGE_BYTES = MAX_PUBLIC_R2_INDEX_BYTES;
 const DEFAULT_PUBLIC_DELTA_LOG_LIST_TIMEOUT_MS = DEFAULT_PUBLIC_R2_INDEX_TIMEOUT_MS;
 const publicObjectStorageRuntimeCache = new Map<string, PublicObjectStorageRuntimeCacheEntry>();
+export const publicKernelSchemas = new WeakMap<BrowserHttpSnapshotDescriptor, string>();
 
 type ResolvedPublicSnapshot = {
+  snapshot_reader?: string;
+  kernel_schema?: string;
   table_uri: string;
   snapshot_version: number;
   partition_column_types?: Partial<Record<string, ResolvedPartitionColumnType>>;
@@ -884,7 +887,7 @@ export async function resolvePublicObjectStorageDescriptor(input: {
     throw accessFailed('public object storage snapshot resolver returned an invalid version');
   }
 
-  return create(BrowserHttpSnapshotDescriptorSchema, {
+  const descriptor = create(BrowserHttpSnapshotDescriptorSchema, {
     tableUri: root.tableUri,
     snapshotVersion: BigInt(snapshot.snapshot_version),
     partitionColumnTypes: generatedPartitionColumnTypes(snapshot.partition_column_types ?? {}),
@@ -916,6 +919,10 @@ export async function resolvePublicObjectStorageDescriptor(input: {
       }),
     ),
   });
+  if (snapshot.snapshot_reader === 'delta_kernel' && typeof snapshot.kernel_schema === 'string') {
+    publicKernelSchemas.set(descriptor, snapshot.kernel_schema);
+  }
+  return descriptor;
 }
 
 function isPublicR2StaleIndexError(error: unknown): boolean {

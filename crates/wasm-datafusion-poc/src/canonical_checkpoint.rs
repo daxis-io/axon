@@ -23,7 +23,7 @@ use delta_kernel::tasks::{
     AdmittedFooter, AdmittedHead, AdmittedListingPage, AdmittedRead, AsyncOperationDriver,
     CpuSlice, FailureKind, FileDescriptor, FooterLimits, ObjectIdentity, OperationFailure,
     OperationTask, Resource, ResourceExhausted, ScanMetadataTask, SnapshotLoadTask, TaskLimits,
-    TaskStep,
+    TaskStep, TaskUsage,
 };
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -36,7 +36,7 @@ use query_contract::{
     validate_browser_object_url, BrowserObjectUrlPolicy, QueryError, QueryErrorCode, QueryResource,
     QueryResourceDetails, QueryResourceReason, ResolvedFileDescriptor, ResolvedSnapshotDescriptor,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasm_http_object_store::HttpRangeReader;
 
@@ -1045,13 +1045,36 @@ impl AdmittedJsonLogStorage for StagedAuthority {
     }
 }
 
+#[derive(Serialize)]
+pub struct KernelReplayUsage {
+    load: KernelTaskUsage,
+    scan: KernelTaskUsage,
+}
+
+#[derive(Serialize)]
+struct KernelTaskUsage {
+    work_units: usize,
+    task_state_peak: usize,
+    metadata_peak: usize,
+}
+
+impl KernelTaskUsage {
+    fn capture(usage: TaskUsage<'_>) -> Self {
+        Self {
+            work_units: usage.usage(Resource::WorkUnits).consumed(),
+            task_state_peak: usage.usage(Resource::TaskStateBytes).peak_live(),
+            metadata_peak: usage.usage(Resource::MetadataAllocatedBytes).peak_live(),
+        }
+    }
+}
+
 /// Resolves active files and their selected version through Kernel. The caller retains
 /// the authority to attach data URLs and uses the existing bounded scan path.
 pub async fn resolve_kernel_snapshot(
     table_uri: String,
     version: Option<u64>,
     objects: Vec<ManifestLogObject>,
-) -> Result<ResolvedSnapshotDescriptor, QueryError> {
+) -> Result<(ResolvedSnapshotDescriptor, String, KernelReplayUsage), QueryError> {
     let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
     let session = datafusion::prelude::SessionContext::new_with_config(config);
     let registration = StagedAuthority::install_manifest(&session, objects)
@@ -1074,6 +1097,7 @@ pub async fn resolve_kernel_snapshot(
     let mut task = SnapshotLoadTask::try_new(id, evaluation, &registration.root, version, limits)
         .map_err(snapshot_error)?;
     let snapshot = drive_task(&mut task, &mut driver, limits).await?;
+    let load = KernelTaskUsage::capture(task.accounting());
     drop(driver);
     let properties = snapshot.table_properties();
     let mut configuration: BTreeMap<_, _> =
@@ -1121,12 +1145,13 @@ pub async fn resolve_kernel_snapshot(
             configuration.insert("delta.columnMapping.mode".to_owned(), mode.to_owned());
         }
     }
+    let schema_json = serde_json::to_string(snapshot.schema().as_ref())
+        .map_err(|error| snapshot_execution_error(error.to_string()))?;
     let (partition_column_types, mut capabilities) =
         wasm_delta_snapshot::classify_snapshot_metadata(
             serde_json::to_value(snapshot.protocol())
                 .map_err(|error| snapshot_execution_error(error.to_string()))?,
-            serde_json::to_string(snapshot.schema().as_ref())
-                .map_err(|error| snapshot_execution_error(error.to_string()))?,
+            schema_json.clone(),
             snapshot.partition_columns().to_vec(),
             configuration,
         )?;
@@ -1191,6 +1216,7 @@ pub async fn resolve_kernel_snapshot(
                 error
             }
         })?;
+    let scan = KernelTaskUsage::capture(task.accounting());
     let mut live = Vec::new();
     for batch in batches.iter() {
         live = batch
@@ -1230,14 +1256,18 @@ pub async fn resolve_kernel_snapshot(
         });
     }
     active_files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(ResolvedSnapshotDescriptor {
-        table_uri,
-        snapshot_version,
-        partition_column_types,
-        browser_compatibility: capabilities.clone(),
-        required_capabilities: capabilities,
-        active_files,
-    })
+    Ok((
+        ResolvedSnapshotDescriptor {
+            table_uri,
+            snapshot_version,
+            partition_column_types,
+            browser_compatibility: capabilities.clone(),
+            required_capabilities: capabilities,
+            active_files,
+        },
+        schema_json,
+        KernelReplayUsage { load, scan },
+    ))
 }
 
 async fn drive_task<T: OperationTask>(

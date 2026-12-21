@@ -1,3 +1,4 @@
+import { commitPath, evolvedR2History, largeR2History, r2Index } from './fixtures/browser-kernel-r2/tables.ts';
 import { create, toJson } from '@bufbuild/protobuf';
 import {
   expect,
@@ -1177,8 +1178,20 @@ test.describe('editor (Phase 1 smoke)', () => {
     expect(persisted).not.toContain('X-Goog');
   });
 
-  for (const provider of ['r2', 'gcs', 's3'] as const) {
-    test(`connects public ${provider} through Kernel`, async ({ page }) => {
+  for (const [provider, history] of [
+    ['r2', 'checkpoint'], ['gcs', 'checkpoint'], ['s3', 'checkpoint'],
+    ['r2', 'v38'], ['r2', 'writer-4'], ['r2', 'writer-5'], ['r2', 'writer-6'],
+  ] as const) {
+    const label = history === 'checkpoint' ? '' : ` (${history})`;
+    test(`connects public ${provider} through Kernel${label}`, async ({ page }) => {
+      test.setTimeout(100_000);
+      const review = history === 'checkpoint' ? undefined : history === 'v38'
+        ? largeR2History() : evolvedR2History(Number(history.slice('writer-'.length)));
+      const lastVersion = history === 'v38' ? 38 : 1;
+      let publishLatest = false;
+      let logGets = 0;
+      let logBytes = 0;
+      const latestLogPaths = new Set<string>();
       const bucket = 'axon-public-data';
       const providerScheme = provider === 'gcs' ? 'gs' : provider;
       const tablePath = 'fixtures/onboarding-v1/table';
@@ -1234,20 +1247,30 @@ test.describe('editor (Phase 1 smoke)', () => {
             status: 200,
             contentType: 'application/json',
             headers: { 'access-control-allow-origin': APP_ORIGIN },
-            body: JSON.stringify({
-              schema_version: 1,
-              table_uri: tableUri,
-              objects: fixtureManifest.objects.map(({ relative_path, size_bytes }) => ({
-                relative_path,
-                size_bytes,
-              })),
-            }),
+            body: JSON.stringify(review
+              ? r2Index(tableUri, publishLatest
+                ? review.logs
+                : new Map([[commitPath(0), review.logs.get(commitPath(0))!]]))
+              : { schema_version: 1, table_uri: tableUri, objects: fixtureManifest.objects }),
           });
           return;
         }
 
         const relativePath = decodeURIComponent(requestUrl.pathname.slice(tablePrefix.length));
-        const bytes = readFileSync(join(fixtureRoot, relativePath));
+        if (review?.logs.has(relativePath)) {
+          const bytes = review.logs.get(relativePath)!;
+          if (publishLatest && route.request().method() === 'GET') {
+            latestLogPaths.add(relativePath);
+            logGets++;
+            logBytes += bytes.length;
+          }
+          await route.fulfill({
+            body: bytes,
+            headers: { 'access-control-allow-origin': APP_ORIGIN },
+          });
+          return;
+        }
+        const bytes = review ? review.data.get(relativePath)! : readFileSync(join(fixtureRoot, relativePath));
         await fulfillRangeRequest(route, bytes, APP_ORIGIN);
       });
 
@@ -1304,33 +1327,56 @@ test.describe('editor (Phase 1 smoke)', () => {
         persistedTable.name,
       );
       await expect(page.locator('.queryref-bar .qref')).toContainText(persistedTable.name);
-      // Require the query's page-side descriptor resolution after the connection and reload.
-      await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
-      await page
-        .locator('.code-input')
-        .fill(`SELECT COUNT(*) AS row_count FROM "${persistedTable.name}"`);
-      await page.locator('.btn.primary', { hasText: 'Run' }).click();
-      await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, {
-        timeout: 30_000,
-      });
-      await expect(page.locator('table.grid tbody tr')).toHaveCount(1);
-      await expect(page.locator('table.grid')).toContainText('row_count');
-      await expect(page.locator('table.grid')).toContainText('4');
+      const run = async (sql: string, headers: string[], rows: string[][], version?: number) => {
+        await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
+        await page.locator('.code-input').fill(sql);
+        await page.locator('.btn.primary', { hasText: 'Run' }).click();
+        await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 70_000 });
+        const grid = page.locator('table.grid');
+        await expect(grid.locator('tbody tr')).toHaveCount(rows.length);
+        for (const [index, header] of headers.entries()) {
+          await expect(grid.locator('thead th').nth(index + 1)).toContainText(header);
+        }
+        for (const [index, row] of rows.entries()) {
+          await expect(grid.locator('tbody tr').nth(index).locator('td:not(.gutter-cell)')).toHaveText(row);
+        }
+        const marks = () => page.evaluate(() =>
+          performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').map((mark) =>
+            (mark as PerformanceMark).detail),
+        );
+        await expect.poll(marks, { timeout: 70_000 }).toHaveLength(1);
+        if (version !== undefined) expect((await marks())[0].snapshot_version).toBe(version);
+        return (await marks())[0];
+      };
+      const count = `SELECT COUNT(*) AS row_count FROM "${persistedTable.name}"`;
+      if (review) {
+        const pin = page.getByTitle('Pin snapshot version (time travel)');
+        await pin.click();
+        await expect(page.getByTitle('Unpin snapshot')).toContainText('v0');
+        if (history === 'v38') await run(count, ['row_count'], [['1']], 0);
+        else await run(`SELECT id FROM "${persistedTable.name}" ORDER BY id`, ['id'], [['1'], ['2']], 0);
+        publishLatest = true;
+        await page.getByTitle('Unpin snapshot').click();
+        const metrics = history === 'v38'
+          ? await run(count, ['row_count'], [['1']], lastVersion)
+          : await run(`SELECT id, added FROM "${persistedTable.name}" ORDER BY id`,
+              ['id', 'added'], [['1', 'NULL'], ['3', '30']], lastVersion);
+        expect(latestLogPaths.size).toBe(lastVersion + 1);
+        if (history === 'v38') expect(logBytes).toBeGreaterThanOrEqual(35_023_392);
+        console.log('ordinary editor R2 replay', { history, logGets, logBytes, metrics });
+      } else {
+        await run(count, ['row_count'], [['4']]);
+      }
       if (provider === 'r2') {
         expect(
           endpointRequests.filter((url) => url.includes('public-delta-log-index.json')),
-        ).toHaveLength(2);
+        ).toHaveLength(review ? 3 : 2);
         expect(endpointRequests.some((url) => /[?&](?:list-type|prefix)=/i.test(url))).toBe(false);
       } else {
         expect(
           endpointRequests.filter((url) => new URL(url).searchParams.has('continuation-token')),
         ).toHaveLength(2);
       }
-      expect(
-        await page.evaluate(
-          () => performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').length,
-        ),
-      ).toBe(1);
     });
   }
 

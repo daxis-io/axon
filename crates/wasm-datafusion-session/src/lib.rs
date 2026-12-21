@@ -37,7 +37,8 @@ pub use arrow_ipc_table::{
 
 pub use wasm_datafusion_poc::{
     resolve_kernel_snapshot, ArrowIpcPhase, BrowserDataFusionMemoryMetrics, IpcCursorMetrics,
-    IpcPreview, IpcStreamLimits, IpcTransportChunk, ManifestLogObject, QueryTerminalStatus,
+    IpcPreview, IpcStreamLimits, IpcTransportChunk, KernelReplayUsage, ManifestLogObject,
+    QueryTerminalStatus,
 };
 use wasm_datafusion_poc::{
     BrowserQueryCancellation, CursorFault, DataFusionIpcCursor, DataFusionScanMetricsSummary,
@@ -278,6 +279,7 @@ impl BrowserDataFusionIpcCursor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CachedDataFusionTable {
     descriptor: BrowserHttpSnapshotDescriptor,
+    kernel_schema: Option<DeltaTableSchema>,
     materialized: MaterializedBrowserSnapshot,
     use_footer_admission: bool,
     last_prepared: Option<CachedPreparedDataFusionTable>,
@@ -477,12 +479,24 @@ impl BrowserDataFusionSession {
         name: impl Into<String>,
         descriptor: BrowserHttpSnapshotDescriptor,
     ) -> Result<(), QueryError> {
-        let name = name.into();
+        self.open_delta_table_with_kernel_schema(name.into(), descriptor, None)
+            .await
+    }
+
+    pub async fn open_delta_table_with_kernel_schema(
+        &mut self,
+        name: String,
+        descriptor: BrowserHttpSnapshotDescriptor,
+        kernel_schema: Option<&str>,
+    ) -> Result<(), QueryError> {
+        let kernel_schema = kernel_schema
+            .map(DeltaTableSchema::from_kernel_json)
+            .transpose()?;
         // These hints are not tied to the HTTP object whose rows we execute.
         let materialized = self
             .runtime
             .materialize_snapshot_without_descriptor_stats(&descriptor)?;
-        self.open_materialized_table(name, descriptor, materialized, true)
+        self.open_materialized_table(name, descriptor, materialized, true, kernel_schema)
             .await
     }
 
@@ -552,7 +566,7 @@ impl BrowserDataFusionSession {
         let name = name.into();
         let materialized = self.runtime.materialize_parquet_dataset(&dataset)?;
         let descriptor = snapshot_descriptor_from_parquet_dataset(dataset);
-        self.open_materialized_table(name, descriptor, materialized, false)
+        self.open_materialized_table(name, descriptor, materialized, false, None)
             .await
     }
 
@@ -562,6 +576,7 @@ impl BrowserDataFusionSession {
         descriptor: BrowserHttpSnapshotDescriptor,
         materialized: MaterializedBrowserSnapshot,
         use_footer_admission: bool,
+        kernel_schema: Option<DeltaTableSchema>,
     ) -> Result<(), QueryError> {
         // Snapshot opens replace a same-named table by deregistering it. Refuse to do that to an
         // Arrow IPC table the caller still holds.
@@ -569,7 +584,10 @@ impl BrowserDataFusionSession {
         let carried_prepared = self
             .tables
             .get(&name)
-            .filter(|table| table.use_footer_admission == use_footer_admission)
+            .filter(|table| {
+                table.use_footer_admission == use_footer_admission
+                    && table.kernel_schema == kernel_schema
+            })
             .and_then(|table| table.last_prepared.as_ref())
             .and_then(|prepared| {
                 let key = prepared_cache_key_for_descriptor_reopen(
@@ -616,6 +634,7 @@ impl BrowserDataFusionSession {
         self.insert_table(
             name,
             descriptor,
+            kernel_schema,
             materialized,
             use_footer_admission,
             carried_prepared,
@@ -1063,7 +1082,11 @@ impl BrowserDataFusionSession {
         bootstrapped: Option<&BootstrappedBrowserSnapshot>,
         query_budget: BrowserDataFusionQueryBudget,
     ) -> Result<(), QueryError> {
-        let schema = datafusion_delta_schema(descriptor, bootstrapped)?;
+        let kernel_schema = self
+            .tables
+            .get(name)
+            .and_then(|table| table.kernel_schema.as_ref());
+        let schema = datafusion_delta_schema(descriptor, bootstrapped, kernel_schema)?;
         let object_etags = bootstrapped_object_etags_by_path(bootstrapped);
         let delta_descriptor = DeltaTableDescriptor::from_browser_http_snapshot_with_object_etags(
             name.to_string(),
@@ -1101,6 +1124,7 @@ impl BrowserDataFusionSession {
         &mut self,
         name: String,
         descriptor: BrowserHttpSnapshotDescriptor,
+        kernel_schema: Option<DeltaTableSchema>,
         materialized: MaterializedBrowserSnapshot,
         use_footer_admission: bool,
         last_prepared: Option<CachedPreparedDataFusionTable>,
@@ -1112,6 +1136,7 @@ impl BrowserDataFusionSession {
             name.clone(),
             CachedDataFusionTable {
                 descriptor,
+                kernel_schema,
                 materialized,
                 use_footer_admission,
                 last_prepared,
@@ -1203,14 +1228,71 @@ fn snapshot_descriptor_from_parquet_dataset(
 fn datafusion_delta_schema(
     descriptor: &BrowserHttpSnapshotDescriptor,
     bootstrapped: Option<&BootstrappedBrowserSnapshot>,
+    kernel_schema: Option<&DeltaTableSchema>,
 ) -> Result<DeltaTableSchema, QueryError> {
     let mut fields = Vec::new();
     let mut field_names = BTreeSet::new();
 
     if let Some(bootstrapped) = bootstrapped {
-        for field in bootstrapped.validate_uniform_schema()?.fields {
-            if field_names.insert(field.name.clone()) {
-                fields.push(datafusion_schema_field_from_parquet_field(&field)?);
+        let partition_columns = descriptor_partition_columns(descriptor);
+        let uniform = bootstrapped.validate_uniform_schema();
+        let logical_fields = kernel_schema.map(|schema| {
+            schema
+                .fields
+                .iter()
+                .filter(|field| !partition_columns.contains(&field.name))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        // A Kernel snapshot may retain older files without newly added nullable columns.
+        if let Some(logical_fields) = logical_fields.filter(|logical| {
+            !uniform.as_ref().is_ok_and(|physical| {
+                logical.iter().all(|field| {
+                    physical
+                        .fields
+                        .iter()
+                        .any(|present| present.name == field.name)
+                })
+            })
+        }) {
+            for file in bootstrapped.active_files() {
+                if !file.partition_values().keys().eq(partition_columns.iter()) {
+                    return Err(session_execution_error(
+                        "Kernel snapshot file has incompatible partition columns",
+                    ));
+                }
+                let physical = file
+                    .metadata()
+                    .fields
+                    .iter()
+                    .map(datafusion_schema_field_from_parquet_field)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if physical.len() > logical_fields.len()
+                    || !physical
+                        .iter()
+                        .zip(&logical_fields)
+                        .all(|(actual, expected)| {
+                            actual.name == expected.name
+                                && actual.data_type == expected.data_type
+                                && (!actual.nullable || expected.nullable)
+                        })
+                    || logical_fields[physical.len()..]
+                        .iter()
+                        .any(|field| !field.nullable)
+                {
+                    return Err(session_execution_error(format!(
+                        "Parquet file '{}' does not match the selected Kernel schema",
+                        file.path()
+                    )));
+                }
+            }
+            field_names.extend(logical_fields.iter().map(|field| field.name.clone()));
+            fields = logical_fields;
+        } else {
+            for field in uniform?.fields {
+                if field_names.insert(field.name.clone()) {
+                    fields.push(datafusion_schema_field_from_parquet_field(&field)?);
+                }
             }
         }
     }

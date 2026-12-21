@@ -3,6 +3,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { commitPath, indexPath, largeR2History, r2Index } from './fixtures/browser-kernel-r2/tables.ts';
+
 const fixtureRoot = fileURLToPath(
   new URL('./fixtures/canonical-checkpoint-v2-json-sidecar-tail/table/', import.meta.url),
 );
@@ -165,59 +167,42 @@ test('an unmodified DV-enabled V2 checkpoint is refused on the ordinary editor a
   });
 });
 
-async function serveUnversionedR2(page: Page, tailLength: number, oversizedRecord = false) {
+async function serveUnversionedR2(page: Page, tailLength: number, oversizedRecord = false, oversizedObject = false) {
   const endpoint = 'https://axon-review-r2.example';
   const tableUri = 'r2://axon-review/table';
-  const parquet = [...fixture].find(([path]) => !path.startsWith('_delta_log/'))![1];
-  const json = (...actions: object[]) => Buffer.from(actions.map((a) => JSON.stringify(a)).join('\n') + '\n');
-  const commitPath = (version: number) => `_delta_log/${String(version).padStart(20, '0')}.json`;
-  const tail = json({
-    commitInfo: { operation: 'WRITE', userMetadata: oversizedRecord ? 'x'.repeat(900 * 1024) : 'fixture' },
-  });
-  const log = new Map([
-    [commitPath(0), json(
-      { protocol: { minReaderVersion: 1, minWriterVersion: 2 } },
-      { metaData: {
-        id: '4d563966-0d74-453c-b5e1-e3a27fbb6345',
-        format: { provider: 'parquet', options: {} },
-        configuration: {},
-        partitionColumns: [],
-        schemaString: JSON.stringify({ type: 'struct', fields: [
-          { name: 'id', type: 'long', nullable: true, metadata: {} },
-          { name: 'value', type: 'string', nullable: true, metadata: {} },
-        ] }),
-      } },
-      { add: { path: 'data.parquet', size: parquet.length, modificationTime: 1, partitionValues: {}, dataChange: true } },
-    )],
-    ...Array.from({ length: tailLength }, (_, index): [string, Buffer] => [commitPath(index + 1), tail]),
-  ]);
+  const { logs: log, data } = largeR2History(tailLength, oversizedRecord);
+  if (oversizedObject) log.set(commitPath(1), Buffer.from(JSON.stringify({
+    commitInfo: { userMetadata: 'x'.repeat(5 * 1024 * 1024) },
+  }) + '\n'));
+  let dataGets = 0;
+  let logGets = 0;
+  let logBytes = 0;
   const fetched = new Set<string>();
   await page.context().route(`${endpoint}/table/**`, async (route) => {
     const path = new URL(route.request().url()).pathname.slice('/table/'.length);
-    if (path === '_axon/public-delta-log-index.json') {
+    if (path === indexPath) {
       await route.fulfill({
-        json: {
-          schema_version: 1,
-          table_uri: tableUri,
-          objects: [...log].map(([relative_path, bytes]) => ({ relative_path, size_bytes: bytes.length })),
-        },
+        json: r2Index(tableUri, log),
         headers: allowCrossOrigin,
       });
       return;
     }
     if (path === 'data.parquet') {
-      await fulfillObject(route, parquet, '"r2-fixture-data"');
+      if (route.request().method() === 'GET') dataGets++;
+      await fulfillObject(route, data.get(path)!, '"r2-fixture-data"');
       return;
     }
     const bytes = log.get(path);
     if (!bytes) throw new Error(`unexpected object ${path}`);
     fetched.add(path);
+    if (route.request().method() === 'GET') { logGets++; logBytes += bytes.length; }
     await fulfillObject(route, bytes);
   });
   return {
     endpoint,
     tableUri,
     fetched,
+    traffic: () => ({ logGets, logBytes, dataGets }),
     totalBytes: [...log.values()].reduce((total, bytes) => total + bytes.length, 0),
   };
 }
@@ -246,9 +231,40 @@ test('R2 index without ETags opens and scans the latest snapshot', async ({ page
   expect(fetched.size).toBe(2);
 });
 
-test('R2 opening beyond Kernel replay limits returns a typed refusal and retains the open table', async ({ page }) => {
-  const { endpoint, tableUri, totalBytes } = await serveUnversionedR2(page, 38, true);
-  expect(totalBytes).toBeGreaterThan(32 * 1024 * 1024);
+test('R2 no-ETag v38 replays under the shipping Kernel limits', async ({ page }) => {
+  test.setTimeout(90_000);
+  const { endpoint, tableUri, totalBytes, traffic } = await serveUnversionedR2(page, 38, true);
+  expect(totalBytes).toBe(35_023_392);
+  await page.goto('/');
+  const proof = await page.evaluate(async ({ endpoint, tableUri }) => {
+    const { createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
+    const sdk = createAxonBrowserClient({
+      workerUrl: new URL('/src/sandbox-query-worker.ts', location.href),
+    });
+    const source = { kind: 'public_object_storage', provider: 'r2', tableUri, endpoint } as const;
+    const count = async () => (await sdk.query('events', 'SELECT COUNT(*) AS n FROM events')).preview?.rows;
+    try {
+      const initial = await sdk.openDeltaLocation('events', { source, snapshotVersion: 0 });
+      const pinnedRows = await count();
+      const latest = await sdk.openDeltaLocation('events', { source });
+      return { initial, pinnedRows, latest, rows: await count() };
+    } finally {
+      sdk.terminate();
+    }
+  }, { endpoint, tableUri });
+  expect(proof.initial.snapshot_reader).toBe('delta_kernel');
+  expect(proof.initial.location.resolved_snapshot_version).toBe(0);
+  expect(proof.pinnedRows).toEqual([['1']]);
+  expect(proof.latest.snapshot_reader).toBe('delta_kernel');
+  expect(proof.latest.location.resolved_snapshot_version).toBe(38);
+  expect(proof.rows).toEqual([['1']]);
+  expect(traffic().logBytes).toBeGreaterThanOrEqual(totalBytes);
+  console.log('R2 v38 source worker traffic', traffic());
+});
+
+
+test('R2 oversized log refusal preserves the pinned registration', async ({ page }) => {
+  const { endpoint, tableUri, traffic } = await serveUnversionedR2(page, 1, false, true);
   await page.goto('/');
   const proof = await page.evaluate(async ({ endpoint, tableUri }) => {
     const { AxonWorkerError, createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
@@ -265,17 +281,24 @@ test('R2 opening beyond Kernel replay limits returns a typed refusal and retains
         if (!(error instanceof AxonWorkerError)) throw error;
         refusal = error.queryError;
       }
-      const query = await sdk.query('events', 'SELECT COUNT(*) AS n FROM events');
-      return { initial, refusal, rows: query.preview?.rows };
+      return { initial, refusal };
     } finally {
-      sdk.terminate();
+      (window as unknown as { retainedR2: typeof sdk }).retainedR2 = sdk;
     }
   }, { endpoint, tableUri });
   expect(proof.initial.location.resolved_snapshot_version).toBe(0);
   expect(proof.refusal).toMatchObject({
     code: 'resource_exhausted',
-    message: expect.stringMatching(/(?:WorkUnits|MetadataAllocatedBytes) exhausted/),
     resource_details: { resource: 'snapshot_resolution', reason: 'quota_exceeded' },
   });
-  expect(proof.rows).toEqual([['1']]);
+  expect(traffic().dataGets).toBe(0);
+  const rows = await page.evaluate(async () => {
+    const { retainedR2 } = window as unknown as { retainedR2: import('../src/axon-browser-sdk.ts').AxonBrowserClient };
+    try {
+      return (await retainedR2.query('events', 'SELECT COUNT(*) AS n FROM events')).preview?.rows;
+    } finally {
+      retainedR2.terminate();
+    }
+  });
+  expect(rows).toEqual([['1']]);
 });

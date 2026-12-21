@@ -17,6 +17,9 @@ import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  evolvedR2History, indexPath as reviewIndex, invalidR2Histories, largeR2History, r2Index,
+} from '../../apps/axon-web/tests/fixtures/browser-kernel-r2/tables.ts';
 
 const tarball = process.argv[2] && resolve(process.argv[2]);
 assert(tarball && existsSync(tarball) && statSync(tarball).isFile(), 'SDK tarball is required');
@@ -250,6 +253,11 @@ function startFixtureServer(root, files, provenance, tls) {
     table_uri: publicTable,
     objects: [...logs].map(([relative_path, bytes]) => ({ relative_path, size_bytes: bytes.length })),
   })));
+  const reviewTables = new Map([
+    ['large', largeR2History()],
+    ...[4, 5, 6].map((writer) => [`writer-${writer}`, evolvedR2History(writer)]),
+    ...invalidR2Histories.map((invalid) => [invalid, evolvedR2History(4, invalid)]),
+  ]);
   return createServer(tls, (request, response) => {
     const index = /^\/objects\/(\d+)$/.exec(request.url)?.[1];
     const kernelPath = request.url.startsWith(kernelPrefix) && request.url.slice(kernelPrefix.length);
@@ -262,6 +270,31 @@ function startFixtureServer(root, files, provenance, tls) {
     response.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, ETag');
     if (request.method === 'OPTIONS') return response.writeHead(204).end();
     if (request.method !== 'GET' && request.method !== 'HEAD') return response.writeHead(405).end();
+    const review = /^\/kernel-review\/([\w-]+)\/(.+)$/.exec(request.url);
+    if (review) {
+      const [, name, path] = review;
+      const table = reviewTables.get(name);
+      if (!table) return response.writeHead(404).end();
+      const data = table.data.get(path);
+      const bytes = path === reviewIndex
+        ? Buffer.from(JSON.stringify(r2Index(`r2://axon-sdk-fixture/kernel-review/${name}`, table.logs)))
+        : table.logs.get(path) ?? data;
+      if (!bytes) return response.writeHead(404).end();
+      const range = data ? /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '') : null;
+      const start = range ? Number(range[1]) : 0;
+      const end = range?.[2] ? Math.min(Number(range[2]), bytes.length - 1) : bytes.length - 1;
+      if (start > end || (data && request.headers.range && !range)) {
+        return response.writeHead(416, { 'Content-Range': `bytes */${bytes.length}` }).end();
+      }
+      response.setHeader('Content-Length', end - start + 1);
+      if (data) {
+        response.setHeader('Accept-Ranges', 'bytes');
+        response.setHeader('ETag', `"${sha256(bytes)}"`);
+      }
+      if (range) response.setHeader('Content-Range', `bytes ${start}-${end}/${bytes.length}`);
+      return response.writeHead(range ? 206 : 200)
+        .end(request.method === 'GET' ? bytes.subarray(start, end + 1) : undefined);
+    }
     const log = logs.get(kernelPath);
     if (log) {
       response.setHeader('Content-Type', kernelPath === indexPath ? 'application/json' : 'application/x-ndjson');

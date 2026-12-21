@@ -132,6 +132,8 @@ export type BrowserHttpFileDescriptor = {
 export type BrowserHttpSnapshotDescriptor = {
   table_uri: string;
   snapshot_version: number;
+  /** @internal Logical schema supplied by browser-owned Kernel replay. */
+  kernel_schema?: string;
   partition_column_types?: Partial<Record<string, PartitionColumnType>>;
   browser_compatibility?: CapabilityReport;
   required_capabilities?: CapabilityReport;

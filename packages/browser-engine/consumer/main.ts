@@ -171,6 +171,48 @@ async function publicKernelProof(tableUri: string, endpoint: string) {
   }
 }
 
+async function combinedKernelProof(endpoint: string, invalidCases: string[]) {
+  const sdk = createAxonBrowserClient({ workerUrl });
+  const open = (table: string, snapshotVersion?: number) => sdk.openDeltaLocation('events', {
+    source: {
+      kind: 'public_object_storage', provider: 'r2',
+      tableUri: `r2://axon-sdk-fixture/kernel-review/${table}`, endpoint,
+    },
+    snapshotVersion,
+  });
+  const rows = async (sql: string) => {
+    const { result } = await sdk.query('events', sql);
+    const table = tableFromIPC(result.bytes);
+    return Array.from(table, (row) => table.schema.fields.map(({ name }) =>
+      row[name] == null ? null : String(row[name]),
+    ));
+  };
+  const count = () => rows('SELECT COUNT(*) AS n FROM events');
+  try {
+    const pinned = await open('large', 0);
+    const pinnedRows = await count();
+    const latest = await open('large');
+    const latestRows = await count();
+    const legacy = [];
+    for (const writer of [4, 5, 6]) {
+      const table = `writer-${writer}`;
+      const base = await open(table, 0);
+      const baseRows = await rows('SELECT id FROM events ORDER BY id');
+      const evolved = await open(table);
+      legacy.push({ writer, base, baseRows, evolved,
+        rows: await rows('SELECT id, added FROM events ORDER BY id') });
+    }
+    const refused = [];
+    for (const invalid of invalidCases) {
+      refused.push(await refusal(() => open(invalid)));
+    }
+    const after = await rows('SELECT id, added FROM events ORDER BY id');
+    return { pinned, pinnedRows, latest, latestRows, legacy, refused, after };
+  } finally {
+    sdk.terminate();
+  }
+}
+
 async function localIpc() {
   const projection =
     "SELECT CAST('9007199254740993.25' AS DECIMAL(38,2)) AS amount, DATE '2024-02-29' AS day FROM ipc_seed";
@@ -249,6 +291,7 @@ Object.assign(window, {
     filtered,
     localKernelProof,
     publicKernelProof,
+    combinedKernelProof,
     invalidParameter: () =>
       refusal(() => filtered('2026-02-30', 'us-east', 'invalid-binding', true)),
     capability: async () => {

@@ -321,6 +321,53 @@ try {
       response.url() === publicRoot + 'second.parquet' && response.status() === 206),
     'browser-owned public scan must use range reads');
     console.log(`PASS ${name} installed SDK Kernel public R2 index, exact/latest and range reads`);
+
+    const invalid = ['nonadditive', 'changed_options', 'duplicate_options', 'duplicate_metadata'];
+    const combined = await page.evaluate(
+      ([endpoint, cases]) => window.proof.combinedKernelProof(endpoint, cases),
+      [receipt.publicEndpoint, invalid],
+    );
+    const selected = (opened, version) => {
+      assert.equal(opened.snapshot_reader, 'delta_kernel');
+      assert.equal(opened.location.resolved_snapshot_version, version);
+    };
+    selected(combined.pinned, 0);
+    selected(combined.latest, 38);
+    assert.deepEqual(combined.pinnedRows, [['1']]);
+    assert.deepEqual(combined.latestRows, [['1']]);
+    for (const { base, baseRows, evolved, rows } of combined.legacy) {
+      selected(base, 0);
+      selected(evolved, 1);
+      assert.deepEqual(baseRows, [['1'], ['2']]);
+      assert.deepEqual(rows, [['1', null], ['3', '30']]);
+    }
+    for (const [index, table] of invalid.entries()) {
+      assert.equal(combined.refused[index].kind, 'AxonWorkerError');
+      assert(!external.some((request) => request.url().startsWith(
+        `${receipt.publicEndpoint}/kernel-review/${table}/`,
+      ) && request.url().endsWith('.parquet')), `${table} read a data file before refusal`);
+    }
+    assert.deepEqual(combined.after, [['1', null], ['3', '30']]);
+    const reviewRoot = `${receipt.publicEndpoint}/kernel-review/`;
+    for (const request of external) {
+      if (!request.url().startsWith(reviewRoot)) continue;
+      const [table, ...path] = request.url().slice(reviewRoot.length).split('/');
+      assert(['large', 'writer-4', 'writer-5', 'writer-6', ...invalid].includes(table));
+      const object = path.join('/');
+      assert(/^_delta_log\/\d{20}\.json$|^_axon\/public-delta-log-index\.json$|^(?:data|a|b|c)\.parquet$/.test(object));
+      browserOwnedRequests.add(request.url());
+    }
+    const logResponses = responses.filter((response) =>
+      response.url().startsWith(`${reviewRoot}large/_delta_log/`) &&
+      response.request().method() === 'GET' && response.status() === 200,
+    );
+    const logBytes = logResponses.reduce((sum, response) =>
+      sum + Number(response.headers()['content-length']), 0);
+    assert(logBytes >= 35_023_392, 'large fixture must read its full JSON history');
+    assert(responses.some((response) =>
+      response.url() === `${reviewRoot}large/data.parquet` && response.status() === 206),
+    'large table SQL scan must use ranges');
+    console.log(`PASS ${name} installed SDK Kernel v38 and evolution: ${logResponses.length} log GETs, ${logBytes} log bytes`);
   }
   for (const request of external) {
     assert(sizes.has(request.url()) || browserOwnedRequests.has(request.url()),

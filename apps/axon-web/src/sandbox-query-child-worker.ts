@@ -257,12 +257,12 @@ async function handleOpenDeltaTable(
   if ('snapshot_selection' in request && (request.browser_source || request.public_storage)) {
     adopted = await resolveBrowserOwnedSnapshot(request, signal);
     signal?.throwIfAborted();
-    opened = await session.open_delta_table(command.name, JSON.stringify(adopted));
+    opened = await openResolvedSnapshot(session, command.name, adopted);
   } else {
     opened =
       'snapshot_selection' in request
         ? await openCanonicalCheckpointTable(session, command, signal)
-        : await session.open_delta_table(command.name, JSON.stringify(request));
+        : await openResolvedSnapshot(session, command.name, request);
   }
   const output = JSON.parse(opened) as SandboxOpenTableOutput;
   emitCacheMetrics(context, output.cache_metrics);
@@ -280,6 +280,11 @@ async function handleOpenDeltaTable(
         : {}),
     },
   });
+}
+
+function openResolvedSnapshot(session: SandboxQuerySession, name: string, request: BrowserHttpSnapshotDescriptor) {
+  const { kernel_schema, ...descriptor } = request;
+  return session.open_delta_table(name, JSON.stringify(descriptor), kernel_schema);
 }
 
 async function resolveBrowserOwnedSnapshot(
@@ -361,8 +366,10 @@ async function resolveBrowserOwnedSnapshot(
     version,
     signal,
   );
-  const { snapshot_reader, ...selected } = JSON.parse(json) as ResolvedSnapshotDescriptor & {
+  const { snapshot_reader, kernel_replay_usage: _usage, ...selected } = JSON.parse(json) as ResolvedSnapshotDescriptor & {
     snapshot_reader?: string;
+    kernel_replay_usage?: unknown;
+    kernel_schema?: string;
   };
   if (snapshot_reader !== 'delta_kernel') {
     throw queryError('execution_failed', 'browser snapshot was not resolved by Kernel');

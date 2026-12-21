@@ -116,6 +116,7 @@ import type {
 import { isCurrentLocalDeltaObjectUrl, localDeltaCommitHistory } from './local-delta.ts';
 import {
   lookupPublicObjectStorageRuntimeCache,
+  publicKernelSchemas,
   resolvePublicObjectStorageDescriptor,
   type PublicObjectStorageDescriptorResolutionMetrics,
 } from './object-storage.ts';
@@ -410,6 +411,7 @@ function sdkSnapshotDescriptor(
   return {
     table_uri: descriptor.tableUri,
     snapshot_version: safeContractInteger(descriptor.snapshotVersion, 'snapshot_version'),
+    ...(publicKernelSchemas.has(descriptor) && { kernel_schema: publicKernelSchemas.get(descriptor) }),
     partition_column_types: Object.fromEntries(
       Object.entries(descriptor.partitionColumnTypes).map(([name, value]) => [
         name,

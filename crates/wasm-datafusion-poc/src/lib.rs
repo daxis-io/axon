@@ -3,7 +3,7 @@
 #[cfg(target_arch = "wasm32")]
 mod browser_spill;
 mod canonical_checkpoint;
-pub use canonical_checkpoint::{resolve_kernel_snapshot, ManifestLogObject};
+pub use canonical_checkpoint::{resolve_kernel_snapshot, KernelReplayUsage, ManifestLogObject};
 mod exact_decimal_casts;
 mod ipc_cursor;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -349,6 +349,39 @@ pub struct DeltaTableSchema {
 impl DeltaTableSchema {
     pub fn new(fields: Vec<DeltaTableSchemaField>) -> Self {
         Self { fields }
+    }
+
+    pub fn from_kernel_json(json: &str) -> Result<Self, QueryError> {
+        use delta_kernel::engine::arrow_conversion::TryIntoArrow;
+
+        let schema: delta_kernel::schema::StructType =
+            serde_json::from_str(json).map_err(|_| {
+                QueryError::new(
+                    QueryErrorCode::InvalidRequest,
+                    "invalid Kernel snapshot schema",
+                    runtime_target(),
+                )
+            })?;
+        let schema: Schema = (&schema).try_into_arrow().map_err(|error| {
+            QueryError::new(
+                QueryErrorCode::UnsupportedFeature,
+                error.to_string(),
+                runtime_target(),
+            )
+        })?;
+        Ok(Self::new(
+            schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    DeltaTableSchemaField::new(
+                        field.name(),
+                        field.data_type().clone(),
+                        field.is_nullable(),
+                    )
+                })
+                .collect(),
+        ))
     }
 
     fn arrow_schema(&self) -> SchemaRef {
