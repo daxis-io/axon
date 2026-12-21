@@ -3,25 +3,39 @@
 //! Kernel-path regressions for multipart checkpoint selection and log-object identity.
 //!
 //! These cases replay scenarios that the legacy resolver covers in
-//! `wasm-delta-snapshot/tests/checkpoints.rs` and `tests/http_storage.rs`:
+//! `wasm-delta-snapshot/tests/checkpoints.rs` and `tests/http_storage.rs`.
 //!
-//! * Selection (leftover sets, competing complete sets, hints) runs through the staged
-//!   `open_canonical_checkpoint_table` entry point, and the rows are compared with the committed
-//!   `independent-oracle.json`. The legacy resolver runs over the same bytes as a differential.
+//! * Selection runs through the staged `open_canonical_checkpoint_table` entry point. Expected rows
+//!   are derived from the committed checkpoint bytes (the active adds) and the committed data-file
+//!   bytes, and the committed `independent-oracle.json` is checked against that derivation. The
+//!   legacy resolver is a differential over the same bytes.
 //! * Log identity (ETag) runs through `resolve_kernel_snapshot`, the manifest entry point that the
 //!   browser's `resolve_delta_snapshot_from_manifest` calls, against loopback HTTP objects.
 //!
+//! Competing and leftover sets are built from the fixture's own checkpoint bytes. A competitor is a
+//! complete two-part set whose part 1 drops the first add of the fixture's part 1. Every leftover or
+//! competing part is a distinct, valid parquet file, so a substitution changes the active files and
+//! rows rather than reproducing the oracle.
+//!
+//! The Kernel task path that the staged facade uses never reads `_last_checkpoint`. Hints are
+//! therefore inert on both entry points here. The hint cases prove only that a hint cannot change
+//! the selection; they do not exercise hint-driven selection, which the legacy reader has.
+//!
 //! The fixture's table enables deletion vectors, so the browser manifest path refuses it at the
-//! capability gate after loading. The identity cases therefore assert that a changed ETag fails
-//! before that gate, and that matching ETags reach it.
+//! capability gate after loading. The identity cases assert that a changed ETag fails before that
+//! gate, and that matching ETags reach it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-use arrow_array::{cast::AsArray, Int64Array, RecordBatch};
+use arrow_array::{cast::AsArray, Array, Int64Array, RecordBatch, StructArray};
+use arrow_schema::SchemaRef;
+use bytes::Bytes;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ArrowWriter;
 use query_contract::{
-    CapabilityKey, QueryError, QueryErrorCode, ResolvedSnapshotDescriptor,
+    CapabilityKey, ExecutionTarget, QueryError, QueryErrorCode, ResolvedSnapshotDescriptor,
     SnapshotResolutionRequest,
 };
 use serde_json::{json, Value};
@@ -64,8 +78,19 @@ impl LogObject {
 
 /// Loopback servers for a manifest. They stay alive for as long as the value does.
 struct ServedManifest {
-    _servers: Vec<RequestCapturingServer>,
+    servers: Vec<RequestCapturingServer>,
     rows: Vec<(String, String, u64, &'static str)>,
+}
+
+impl ServedManifest {
+    /// Requests the loopback server received for each manifest object, keyed by relative path.
+    fn reads_by_path(&self) -> BTreeMap<String, usize> {
+        self.rows
+            .iter()
+            .zip(&self.servers)
+            .map(|((path, _, _, _), server)| (path.clone(), server.recorded_requests().len()))
+            .collect()
+    }
 }
 
 fn fixture_dir() -> PathBuf {
@@ -84,13 +109,6 @@ fn fixture_part(part: u32) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
-/// The complete three-part set exactly as the fixture publishes it.
-fn complete_three_part_set() -> Vec<LogObject> {
-    (1..=3)
-        .map(|part| LogObject::current(checkpoint_part_path(part, 3), fixture_part(part)))
-        .collect()
-}
-
 fn fixture_manifest() -> Value {
     serde_json::from_slice(
         &fs::read(fixture_dir().join("fixture-manifest.json")).expect("fixture manifest"),
@@ -98,7 +116,14 @@ fn fixture_manifest() -> Value {
     .expect("fixture manifest should parse")
 }
 
-/// The native oracle's rows for the complete set, as `(id, value)` strings.
+/// The committed three-part set (the target), exactly as the fixture publishes it.
+fn complete_three_part_set() -> Vec<LogObject> {
+    (1..=3)
+        .map(|part| LogObject::current(checkpoint_part_path(part, 3), fixture_part(part)))
+        .collect()
+}
+
+/// The native oracle's rows for the complete three-part set, as `[id, value]` strings.
 fn oracle_rows() -> Vec<Vec<String>> {
     let oracle: Value = serde_json::from_slice(
         &fs::read(fixture_dir().join("independent-oracle.json")).expect("oracle"),
@@ -124,15 +149,23 @@ fn oracle_rows() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The five active data files that the checkpoint adds, as the legacy reader reports them. The
-/// checkpoint stores URL-encoded paths, so `%` in the manifest name appears as `%25`.
-fn expected_active_paths() -> BTreeSet<String> {
+/// The five data-file names that the fixture manifest pins, as the manifest spells them.
+fn manifest_data_names() -> BTreeSet<String> {
     fixture_manifest()["objects"]
         .as_array()
         .expect("fixture objects")
         .iter()
         .filter_map(|object| object["relative_path"].as_str())
         .filter(|path| !path.starts_with("_delta_log/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The legacy reader's spelling of the active files: checkpoint adds store URL-encoded paths, so
+/// `%` appears as `%25`.
+fn expected_active_paths() -> BTreeSet<String> {
+    manifest_data_names()
+        .into_iter()
         .map(|path| path.replace('%', "%25"))
         .collect()
 }
@@ -155,6 +188,144 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn read_batches(bytes: &[u8]) -> (SchemaRef, Vec<RecordBatch>) {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
+        .expect("parquet footer should parse");
+    let schema = builder.schema().clone();
+    let batches = builder
+        .build()
+        .expect("parquet reader should build")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parquet batches should decode");
+    (schema, batches)
+}
+
+fn write_batches(schema: SchemaRef, batches: &[RecordBatch]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut bytes, schema, None).expect("parquet writer should open");
+    for batch in batches {
+        writer.write(batch).expect("batch should write");
+    }
+    writer.close().expect("parquet file should close");
+    bytes
+}
+
+/// `(batch index, row index)` of every checkpoint row that carries an `add` action, in file order.
+fn add_rows(batches: &[RecordBatch]) -> Vec<(usize, usize)> {
+    let mut rows = Vec::new();
+    for (batch_index, batch) in batches.iter().enumerate() {
+        let add = batch
+            .column_by_name("add")
+            .expect("checkpoint should have an add column")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("add should be a struct");
+        for row in 0..batch.num_rows() {
+            if !add.is_null(row) {
+                rows.push((batch_index, row));
+            }
+        }
+    }
+    rows
+}
+
+/// Decoded data-file paths of every `add` action in a checkpoint part, in file order.
+fn add_paths(bytes: &[u8]) -> Vec<String> {
+    let (_, batches) = read_batches(bytes);
+    let mut paths = Vec::new();
+    for batch in &batches {
+        let add = batch
+            .column_by_name("add")
+            .expect("add column")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("add struct");
+        let path = add
+            .column_by_name("path")
+            .expect("add.path")
+            .as_string::<i32>();
+        for row in 0..batch.num_rows() {
+            if !add.is_null(row) {
+                paths.push(path.value(row).replace("%25", "%"));
+            }
+        }
+    }
+    paths
+}
+
+/// The fixture part with its first `add` action removed. Every other row is kept, so the result is
+/// a valid checkpoint part whose active files differ from the committed bytes. Only parts that
+/// carry adds qualify; part 3 of the committed set has none.
+fn without_first_add(bytes: &[u8]) -> Vec<u8> {
+    let (schema, batches) = read_batches(bytes);
+    let (target_batch, target_row) = *add_rows(&batches)
+        .first()
+        .expect("the part must carry an add to remove");
+
+    let mut kept = Vec::new();
+    for (index, batch) in batches.iter().enumerate() {
+        if index != target_batch {
+            kept.push(batch.clone());
+            continue;
+        }
+        if target_row > 0 {
+            kept.push(batch.slice(0, target_row));
+        }
+        let after = batch.num_rows() - target_row - 1;
+        if after > 0 {
+            kept.push(batch.slice(target_row + 1, after));
+        }
+    }
+    write_batches(schema, &kept)
+}
+
+/// A distinct, valid variant of fixture part `part`: the same checkpoint with one add removed.
+fn variant_part(part: u32) -> Vec<u8> {
+    let variant = without_first_add(&fixture_part(part));
+    assert_ne!(variant, fixture_part(part), "variant {part} must differ");
+    variant
+}
+
+fn batch_rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id should be Int64");
+            let values = batch.column(1).as_string::<i32>();
+            (0..batch.num_rows())
+                .map(move |index| {
+                    vec![ids.value(index).to_string(), values.value(index).to_owned()]
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Rows `[id, value]` of the named data files, sorted by id. Read from the committed data bytes,
+/// independently of Kernel.
+fn data_rows(names: &BTreeSet<String>) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for name in names {
+        let bytes = fs::read(fixture_dir().join("table").join(name))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let (_, batches) = read_batches(&bytes);
+        rows.extend(batch_rows(&batches));
+    }
+    rows.sort_by_key(|row| row[0].parse::<i64>().expect("id should be numeric"));
+    rows
+}
+
+/// Rows that a set of checkpoint parts selects: the union of the data files its adds name.
+fn expected_rows_for(parts: &[&[u8]]) -> Vec<Vec<String>> {
+    let names: BTreeSet<String> = parts.iter().flat_map(|part| add_paths(part)).collect();
+    data_rows(&names)
+}
+
 /// Staged JSON in the shape `open_canonical_checkpoint_table` admits.
 fn staged_json(objects: &[LogObject]) -> String {
     let staged: Vec<Value> = objects
@@ -175,14 +346,10 @@ fn staged_json(objects: &[LogObject]) -> String {
 /// The five data files the checkpoint adds. The staged input must carry them so that the SQL rows
 /// can be read, even though admission registers only the `_delta_log` objects.
 fn data_objects() -> Vec<LogObject> {
-    fixture_manifest()["objects"]
-        .as_array()
-        .expect("fixture objects")
-        .iter()
-        .filter_map(|object| object["relative_path"].as_str())
-        .filter(|path| !path.starts_with("_delta_log/"))
+    manifest_data_names()
+        .into_iter()
         .map(|path| {
-            let bytes = fs::read(fixture_dir().join("table").join(path))
+            let bytes = fs::read(fixture_dir().join("table").join(&path))
                 .unwrap_or_else(|error| panic!("{path}: {error}"));
             LogObject::current(path, bytes)
         })
@@ -205,26 +372,7 @@ async fn kernel_open_rows(objects: &[LogObject]) -> Result<(u64, Vec<Vec<String>
     let (_schema, batches) = engine
         .sql_to_record_batches("SELECT id, value FROM fixture ORDER BY id")
         .await?;
-    Ok((version, rows(&batches)))
-}
-
-fn rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
-    batches
-        .iter()
-        .flat_map(|batch| {
-            let ids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("id should be Int64");
-            let values = batch.column(1).as_string::<i32>();
-            (0..batch.num_rows())
-                .map(move |index| {
-                    vec![ids.value(index).to_string(), values.value(index).to_owned()]
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    Ok((version, batch_rows(&batches)))
 }
 
 fn serve(objects: &[LogObject]) -> ServedManifest {
@@ -243,10 +391,7 @@ fn serve(objects: &[LogObject]) -> ServedManifest {
         ));
         servers.push(server);
     }
-    ServedManifest {
-        _servers: servers,
-        rows,
-    }
+    ServedManifest { servers, rows }
 }
 
 async fn kernel_manifest_descriptor(
@@ -303,6 +448,52 @@ fn active_paths(descriptor: &ResolvedSnapshotDescriptor) -> BTreeSet<String> {
         .collect()
 }
 
+/// Two-part competitor at version 5: part 1 is the fixture's part 1 without its first add, and part
+/// 2 is the fixture's part 2 unchanged. Both parts exist, so the set is complete.
+fn competitor_two_part_set() -> Vec<LogObject> {
+    vec![
+        LogObject::current(checkpoint_part_path(1, 2), variant_part(1)),
+        LogObject::current(checkpoint_part_path(2, 2), fixture_part(2)),
+    ]
+}
+
+/// Leftover parts of a larger, incomplete set. Each part is a distinct variant of the fixture part
+/// with the same number, so none of them can be mistaken for the committed bytes.
+fn leftover_objects(parts: &[u32]) -> Vec<LogObject> {
+    parts
+        .iter()
+        .map(|&part| LogObject::current(checkpoint_part_path(part, 4), variant_part(part)))
+        .collect()
+}
+
+/// A rejected log identity is a typed `ObjectStoreProtocol` on the browser target, with no
+/// capability gate, and its message must contain one of the fragments accepted for this fixture.
+fn assert_identity_rejection(error: &QueryError, fragments: &[&str], label: &str) {
+    assert_eq!(
+        error.code,
+        QueryErrorCode::ObjectStoreProtocol,
+        "{label}: {}",
+        error.message
+    );
+    assert_eq!(error.target, ExecutionTarget::BrowserWasm, "{label}");
+    assert!(error.fallback_reason.is_none(), "{label}");
+    assert!(
+        fragments
+            .iter()
+            .any(|fragment| error.message.contains(fragment)),
+        "{label}: unrelated protocol error, expected one of {fragments:?}: {}",
+        error.message
+    );
+}
+
+fn with_hint(mut objects: Vec<LogObject>, hint: Value) -> Vec<LogObject> {
+    objects.push(LogObject::current(
+        "_delta_log/_last_checkpoint",
+        hint.to_string().into_bytes(),
+    ));
+    objects
+}
+
 #[test]
 fn fixture_parts_match_the_pinned_digests() {
     // The regressions replay these exact bytes, so drift in the committed fixture must fail here
@@ -317,49 +508,182 @@ fn fixture_parts_match_the_pinned_digests() {
     }
 }
 
+#[test]
+fn derived_expectations_match_the_native_oracle() {
+    // Anchors the derivation. Rows computed from the three-part checkpoint bytes and the data-file
+    // bytes must equal the committed oracle, so the competitor expectations rest on the same
+    // derivation.
+    let parts: Vec<Vec<u8>> = (1..=3).map(fixture_part).collect();
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    assert_eq!(expected_rows_for(&refs), oracle_rows());
+    let adds: BTreeSet<String> = parts.iter().flat_map(|part| add_paths(part)).collect();
+    assert_eq!(adds, manifest_data_names());
+}
+
 #[tokio::test]
-async fn kernel_ignores_leftover_multipart_sets_with_more_parts() {
-    // A failed checkpoint attempt can leave a larger, incomplete set beside the complete one.
-    // Parts of the two sets must never be combined into the selected checkpoint.
-    for (label, leftover_parts) in [
-        ("two of four parts", vec![1, 3]),
+async fn kernel_selects_the_three_part_set_when_a_two_part_set_at_the_same_version_is_complete() {
+    // Both sets are complete at version 5. Kernel takes the greatest complete checkpoint of one
+    // version, and a multi-part instance orders by its part count, so the three-part set wins.
+    let three = complete_three_part_set();
+    let two = competitor_two_part_set();
+    let oracle = oracle_rows();
+    let competitor_parts: Vec<&[u8]> = two.iter().map(|object| object.bytes.as_slice()).collect();
+    let competitor = expected_rows_for(&competitor_parts);
+    assert_ne!(
+        competitor, oracle,
+        "the competitor must answer differently from the oracle"
+    );
+
+    // Each set opens alone, so a wrong choice in the combined case cannot hide behind the other set.
+    let (version, rows) = kernel_open_rows(&two)
+        .await
+        .expect("the two-part competitor is complete on its own");
+    assert_eq!(version, CHECKPOINT_VERSION as u64);
+    assert_eq!(rows, competitor, "competitor rows, opened alone");
+
+    let (version, rows) = kernel_open_rows(&three)
+        .await
+        .expect("the three-part set is complete on its own");
+    assert_eq!(version, CHECKPOINT_VERSION as u64);
+    assert_eq!(rows, oracle, "target rows, opened alone");
+
+    // Both present, no hint.
+    let mut both = three.clone();
+    both.extend(two.clone());
+    let (version, rows) = kernel_open_rows(&both)
+        .await
+        .expect("Kernel should select a complete set");
+    assert_eq!(version, CHECKPOINT_VERSION as u64);
+    assert_eq!(
+        rows, oracle,
+        "combined selection must be the three-part set"
+    );
+
+    // Hints naming the competitor, the target, and no set. The task path never reads
+    // `_last_checkpoint`, so each hint must leave the selection on the three-part set.
+    for hint in [
+        json!({"version": CHECKPOINT_VERSION, "size": 1, "parts": 2}),
+        json!({"version": CHECKPOINT_VERSION, "size": 1, "parts": 3}),
+        json!({"version": CHECKPOINT_VERSION, "size": 1}),
+    ] {
+        let (version, rows) = kernel_open_rows(&with_hint(both.clone(), hint.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("hint {hint}: {error:?}"));
+        assert_eq!(version, CHECKPOINT_VERSION as u64, "hint {hint}");
+        assert_eq!(rows, oracle, "hint {hint}");
+    }
+
+    // Observed reads: the manifest path loads the selected checkpoint and never fetches the
+    // competitor. The gate that refuses this table runs after loading, so it reports the reads.
+    let manifest = serve(&both);
+    let error = kernel_manifest_descriptor(&manifest)
+        .await
+        .expect_err("the deletion-vector gate runs after the load");
+    assert_eq!(error.code, QueryErrorCode::UnsupportedFeature);
+    let reads = manifest.reads_by_path();
+    for object in &three {
+        assert!(
+            reads[&object.relative_path] >= 1,
+            "target {} must be read",
+            object.relative_path
+        );
+    }
+    for object in &two {
+        assert_eq!(
+            reads[&object.relative_path], 0,
+            "competitor {} must not be read",
+            object.relative_path
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_resolver_agrees_with_kernel_on_the_three_part_set_over_a_two_part_competitor() {
+    // The legacy reader's tie-break for two complete multi-part sets, over the same served bytes.
+    let mut both = complete_three_part_set();
+    both.extend(competitor_two_part_set());
+    let legacy = legacy_manifest_descriptor(&serve(&both))
+        .await
+        .expect("legacy should select a complete set");
+    assert_eq!(legacy.snapshot_version, CHECKPOINT_VERSION);
+    assert_eq!(active_paths(&legacy), expected_active_paths());
+}
+
+#[tokio::test]
+async fn kernel_ignores_leftover_parts_and_a_substituted_part_changes_the_rows() {
+    // A failed checkpoint attempt can leave a larger, incomplete set beside the complete one. Its
+    // parts are distinct valid bytes, so combining them with the target would change the rows.
+    let oracle = oracle_rows();
+    for (label, leftover) in [
+        ("two of four parts", vec![1, 2]),
         ("first part of four", vec![1]),
     ] {
-        let mut objects = complete_three_part_set();
-        for part in leftover_parts {
-            objects.push(LogObject::current(
-                checkpoint_part_path(part, 4),
-                fixture_part(part),
-            ));
+        let three = complete_three_part_set();
+        let leftover_objects = leftover_objects(&leftover);
+        for object in &leftover_objects {
+            assert_ne!(
+                object.bytes,
+                fixture_part(1),
+                "{label}: leftover bytes must be distinct"
+            );
         }
 
-        // Baseline: the complete set alone answers with the oracle rows. Part 1 as a complete
-        // single-part set answers differently, so a selection that drew on the leftover parts
-        // would change the rows and fail below.
-        let (_, complete_rows) = kernel_open_rows(&complete_three_part_set())
-            .await
-            .expect("the complete set is admissible on its own");
-        assert_eq!(complete_rows, oracle_rows(), "{label}");
-        let part_one_alone = vec![LogObject::current(
-            checkpoint_part_path(1, 1),
-            fixture_part(1),
-        )];
-        let (_, part_one_rows) = kernel_open_rows(&part_one_alone)
-            .await
-            .expect("a complete single-part set is admissible on its own");
-        assert_ne!(part_one_rows, oracle_rows(), "{label}");
+        // Each leftover part, substituted for the target's part of the same number, must change
+        // the rows. A swap that reads leftover bytes therefore cannot pass the oracle.
+        for &part in &leftover {
+            let mut swapped = three.clone();
+            swapped[(part - 1) as usize] =
+                LogObject::current(checkpoint_part_path(part, 3), variant_part(part));
+            let (version, rows) = kernel_open_rows(&swapped)
+                .await
+                .unwrap_or_else(|error| panic!("{label}: swap {part}: {error:?}"));
+            assert_eq!(version, CHECKPOINT_VERSION as u64, "{label}: swap {part}");
+            assert_ne!(
+                rows, oracle,
+                "{label}: substituting leftover part {part} must be observable"
+            );
+        }
 
-        let (version, kernel) = kernel_open_rows(&objects)
+        let mut objects = three.clone();
+        objects.extend(leftover_objects.clone());
+        let (version, rows) = kernel_open_rows(&objects)
             .await
             .unwrap_or_else(|error| panic!("{label}: Kernel rejected the complete set: {error:?}"));
         assert_eq!(version, CHECKPOINT_VERSION as u64, "{label}");
-        assert_eq!(kernel, oracle_rows(), "{label}");
+        assert_eq!(rows, oracle, "{label}");
 
-        let legacy = legacy_manifest_descriptor(&serve(&objects))
+        // Hints naming a leftover set, and a missing one, are inert on this path.
+        for hint in [
+            json!({"version": CHECKPOINT_VERSION, "size": 1, "parts": 4}),
+            json!({"version": CHECKPOINT_VERSION, "size": 1}),
+        ] {
+            let (_, rows) = kernel_open_rows(&with_hint(objects.clone(), hint.clone()))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: hint {hint}: {error:?}"));
+            assert_eq!(rows, oracle, "{label}: hint {hint}");
+        }
+
+        // The leftover objects must never be fetched; the target must be.
+        let manifest = serve(&objects);
+        let error = kernel_manifest_descriptor(&manifest)
             .await
-            .unwrap_or_else(|error| panic!("{label}: legacy rejected the complete set: {error:?}"));
-        assert_eq!(legacy.snapshot_version, CHECKPOINT_VERSION, "{label}");
-        assert_eq!(active_paths(&legacy), expected_active_paths(), "{label}");
+            .expect_err("the deletion-vector gate runs after the load");
+        assert_eq!(error.code, QueryErrorCode::UnsupportedFeature, "{label}");
+        let reads = manifest.reads_by_path();
+        for object in &leftover_objects {
+            assert_eq!(
+                reads[&object.relative_path], 0,
+                "{label}: leftover {} must not be read",
+                object.relative_path
+            );
+        }
+        for object in &three {
+            assert!(
+                reads[&object.relative_path] >= 1,
+                "{label}: target {} must be read",
+                object.relative_path
+            );
+        }
     }
 }
 
@@ -416,38 +740,27 @@ async fn legacy_selection_matches_kernel_when_classic_and_multipart_compete() {
 }
 
 #[tokio::test]
-async fn kernel_checkpoint_hints_are_not_selection_authority() {
-    // `_last_checkpoint` is stored for the staged input but never registered as a log object, so
-    // a hint naming a leftover set, a smaller complete set, or no set must not change selection.
-    for hint_parts in [None, Some(2), Some(3), Some(4), Some(5)] {
-        let mut hint = json!({"version": CHECKPOINT_VERSION, "size": 1});
-        if let Some(parts) = hint_parts {
-            hint["parts"] = json!(parts);
-        }
-        let mut objects = complete_three_part_set();
-        objects.push(LogObject::current(
-            checkpoint_part_path(1, 4),
-            fixture_part(1),
-        ));
-        objects.push(LogObject::current(
-            "_delta_log/_last_checkpoint",
-            hint.to_string().into_bytes(),
-        ));
-
-        let (version, kernel) = kernel_open_rows(&objects)
-            .await
-            .unwrap_or_else(|error| panic!("hint {hint_parts:?}: {error:?}"));
-        assert_eq!(version, CHECKPOINT_VERSION as u64, "hint {hint_parts:?}");
-        assert_eq!(kernel, oracle_rows(), "hint {hint_parts:?}");
-    }
-}
-
-#[tokio::test]
 async fn kernel_log_identity_mismatch_fails_before_the_capability_gate() {
     // Manifest identity is strong ETag plus size. A checkpoint part answered with a different ETag,
     // or with none, is stale and must fail with a typed protocol error. The gate for this table's
     // deletion vectors runs only after the identity check passes, so it must not be reached.
-    for served_etag in [Some("\"v2\""), None] {
+    // Each fixture accepts an explicit, identity-specific fragment per reader. Any other protocol
+    // error (size, sequence, transport) fails the fragment check, so it is not accepted by accident.
+    // The exact transport wording is owned by the transport task; these fragments are the contract.
+    for (label, served_etag, kernel_fragments, legacy_fragments) in [
+        (
+            "changed",
+            Some("\"v2\""),
+            &["identity"][..],
+            &["expected ETag"][..],
+        ),
+        (
+            "missing",
+            None,
+            &["identity"][..],
+            &["exposed ETag header"][..],
+        ),
+    ] {
         let mut objects = complete_three_part_set();
         objects[1].served_etag = served_etag;
         let manifest = serve(&objects);
@@ -455,26 +768,12 @@ async fn kernel_log_identity_mismatch_fails_before_the_capability_gate() {
         let kernel = kernel_manifest_descriptor(&manifest)
             .await
             .expect_err("a changed log identity must not produce a snapshot");
-        assert_eq!(
-            kernel.code,
-            QueryErrorCode::ObjectStoreProtocol,
-            "{served_etag:?}"
-        );
-        assert!(
-            kernel.message.contains("identity or size changed"),
-            "{served_etag:?}: {}",
-            kernel.message
-        );
-        assert!(kernel.fallback_reason.is_none(), "{served_etag:?}");
+        assert_identity_rejection(&kernel, kernel_fragments, &format!("kernel {label}"));
 
         let legacy = legacy_manifest_descriptor(&manifest)
             .await
             .expect_err("legacy must reject the same changed identity");
-        assert_eq!(
-            legacy.code,
-            QueryErrorCode::ObjectStoreProtocol,
-            "{served_etag:?}"
-        );
+        assert_identity_rejection(&legacy, legacy_fragments, &format!("legacy {label}"));
     }
 }
 
