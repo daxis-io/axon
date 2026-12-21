@@ -6054,13 +6054,9 @@ fn decimal_scan_schema(
             || column.type_precision() != i32::from(*precision)
             || column.type_scale() != i32::from(*scale)
             || !match (column.logical_type_ref(), column.converted_type()) {
-                (
-                    Some(RawParquetLogicalType::Decimal {
-                        precision: p,
-                        scale: s,
-                    }),
-                    _,
-                ) => *p == i32::from(*precision) && *s == i32::from(*scale),
+                (Some(RawParquetLogicalType::Decimal(decimal)), _) => {
+                    decimal.precision == i32::from(*precision) && decimal.scale == i32::from(*scale)
+                }
                 (None, RawParquetConvertedType::DECIMAL) => true,
                 _ => false,
             }
@@ -6149,11 +6145,12 @@ fn signed_integer_stats_column(metadata: &ParquetMetaData, name: &str) -> Option
         (Physical::INT32, Converted::INT_32) => 32,
         (Physical::INT64, Converted::INT_64) => 64,
         (Physical::INT32 | Physical::INT64, Converted::NONE) => match column.logical_type_ref() {
-            Some(RawParquetLogicalType::Integer {
-                bit_width,
-                is_signed: true,
-            }) if column.physical_type() == Physical::INT32 && matches!(bit_width, 8 | 16 | 32) => {
-                *bit_width
+            Some(RawParquetLogicalType::Integer(integer))
+                if integer.is_signed
+                    && column.physical_type() == Physical::INT32
+                    && matches!(integer.bit_width, 8 | 16 | 32) =>
+            {
+                integer.bit_width
             }
             None if column.physical_type() == Physical::INT32 => 32,
             _ => 64,
@@ -6162,7 +6159,7 @@ fn signed_integer_stats_column(metadata: &ParquetMetaData, name: &str) -> Option
     };
     if column.logical_type_ref().is_some()
         && !matches!(column.logical_type_ref(),
-            Some(RawParquetLogicalType::Integer { bit_width, is_signed: true }) if *bit_width == width)
+            Some(RawParquetLogicalType::Integer(integer)) if integer.is_signed && integer.bit_width == width)
     {
         return None;
     }
@@ -6296,48 +6293,40 @@ fn parquet_logical_type(logical_type: &RawParquetLogicalType) -> ParquetLogicalT
         RawParquetLogicalType::Map => ParquetLogicalType::Map,
         RawParquetLogicalType::List => ParquetLogicalType::List,
         RawParquetLogicalType::Enum => ParquetLogicalType::Enum,
-        RawParquetLogicalType::Decimal { scale, precision } => ParquetLogicalType::Decimal {
-            scale: *scale,
-            precision: *precision,
+        RawParquetLogicalType::Decimal(value) => ParquetLogicalType::Decimal {
+            scale: value.scale,
+            precision: value.precision,
         },
         RawParquetLogicalType::Date => ParquetLogicalType::Date,
-        RawParquetLogicalType::Time {
-            is_adjusted_to_u_t_c,
-            unit,
-        } => ParquetLogicalType::Time {
-            is_adjusted_to_utc: *is_adjusted_to_u_t_c,
-            unit: parquet_time_unit(unit),
+        RawParquetLogicalType::Time(value) => ParquetLogicalType::Time {
+            is_adjusted_to_utc: value.is_adjusted_to_u_t_c,
+            unit: parquet_time_unit(&value.unit),
         },
-        RawParquetLogicalType::Timestamp {
-            is_adjusted_to_u_t_c,
-            unit,
-        } => ParquetLogicalType::Timestamp {
-            is_adjusted_to_utc: *is_adjusted_to_u_t_c,
-            unit: parquet_time_unit(unit),
+        RawParquetLogicalType::Timestamp(value) => ParquetLogicalType::Timestamp {
+            is_adjusted_to_utc: value.is_adjusted_to_u_t_c,
+            unit: parquet_time_unit(&value.unit),
         },
-        RawParquetLogicalType::Integer {
-            bit_width,
-            is_signed,
-        } => ParquetLogicalType::Integer {
-            bit_width: *bit_width,
-            is_signed: *is_signed,
+        RawParquetLogicalType::Integer(value) => ParquetLogicalType::Integer {
+            bit_width: value.bit_width,
+            is_signed: value.is_signed,
         },
         RawParquetLogicalType::Unknown => ParquetLogicalType::Unknown,
         RawParquetLogicalType::Json => ParquetLogicalType::Json,
         RawParquetLogicalType::Bson => ParquetLogicalType::Bson,
         RawParquetLogicalType::Uuid => ParquetLogicalType::Uuid,
         RawParquetLogicalType::Float16 => ParquetLogicalType::Float16,
-        RawParquetLogicalType::Variant {
-            specification_version,
-        } => ParquetLogicalType::Variant {
-            specification_version: *specification_version,
+        RawParquetLogicalType::Variant(value) => ParquetLogicalType::Variant {
+            specification_version: value.specification_version,
         },
-        RawParquetLogicalType::Geometry { crs } => {
-            ParquetLogicalType::Geometry { crs: crs.clone() }
-        }
-        RawParquetLogicalType::Geography { crs, algorithm } => ParquetLogicalType::Geography {
-            crs: crs.clone(),
-            algorithm: algorithm.as_ref().map(parquet_edge_interpolation_algorithm),
+        RawParquetLogicalType::Geometry(value) => ParquetLogicalType::Geometry {
+            crs: value.crs.clone(),
+        },
+        RawParquetLogicalType::Geography(value) => ParquetLogicalType::Geography {
+            crs: value.crs.clone(),
+            algorithm: value
+                .algorithm
+                .as_ref()
+                .map(parquet_edge_interpolation_algorithm),
         },
         RawParquetLogicalType::_Unknown { field_id } => ParquetLogicalType::Unrecognized {
             field_id: *field_id,

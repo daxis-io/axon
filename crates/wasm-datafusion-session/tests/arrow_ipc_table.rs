@@ -232,6 +232,17 @@ fn malformed_oversized_and_duplicate_input_leave_no_partial_table_and_no_clobber
                 .await
                 .expect_err("snapshot aliases must not clobber the local table");
             assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+            let checkpoint = session
+                .open_canonical_checkpoint_table(
+                    alias.to_owned(),
+                    "https://example.invalid/checkpoint/".to_owned(),
+                    None,
+                    "[]",
+                )
+                .await
+                .expect_err("checkpoint opens must refuse the occupied name before staging");
+            assert_eq!(checkpoint.code, QueryErrorCode::InvalidRequest);
+            assert!(checkpoint.message.contains("already has a table named"));
         }
         session
             .open_parquet_dataset("PUBLIC.alias", empty_snapshot())

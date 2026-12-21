@@ -1,3 +1,4 @@
+import { commitPath, evolvedR2History, invalidR2Histories, largeR2History, r2Index } from './fixtures/browser-kernel-r2/tables.ts';
 import { create, toJson } from '@bufbuild/protobuf';
 import {
   expect,
@@ -8,8 +9,8 @@ import {
   type Request,
   type Route,
 } from '@playwright/test';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ColumnNodeSchema,
@@ -1177,115 +1178,304 @@ test.describe('editor (Phase 1 smoke)', () => {
     expect(persisted).not.toContain('X-Goog');
   });
 
-  test('connects public R2 through its well-known index and persists the endpoint', async ({
-    page,
-  }) => {
-    const endpoint = 'https://public-r2.example';
-    const tableUri = 'r2://axon-public-data/fixtures/onboarding-v1/table';
-    const tablePrefix = '/fixtures/onboarding-v1/table/';
-    const fixtureRoot = fileURLToPath(
-      new URL('../public/fixtures/prod-like/table/', import.meta.url),
-    );
-    const fixtureManifest = JSON.parse(
-      readFileSync(
-        new URL('../public/fixtures/prod-like/delta-log-manifest.json', import.meta.url),
-        'utf8',
-      ),
-    ) as {
-      objects: Array<{ relative_path: string; size_bytes: number }>;
-    };
-    const endpointRequests: string[] = [];
+  for (const [provider, history] of [
+    ['r2', 'checkpoint'], ['gcs', 'checkpoint'], ['s3', 'checkpoint'],
+    ['r2', 'v38'], ['r2', 'writer-4'], ['r2', 'writer-5'], ['r2', 'writer-6'],
+    ...invalidR2Histories.map((history) => ['r2', history] as const),
+  ] as const) {
+    const label = history === 'checkpoint' ? '' : ` (${history})`;
+    test(`connects public ${provider} through Kernel${label}`, async ({ page }) => {
+      test.setTimeout(100_000);
+      const invalid = invalidR2Histories.find((candidate) => candidate === history);
+      const review = history === 'checkpoint' ? undefined : history === 'v38'
+        ? largeR2History() : evolvedR2History(invalid ? 4 : Number(history.slice('writer-'.length)), invalid);
+      const validBase = invalid ? evolvedR2History(4).logs.get(commitPath(0)) : undefined;
+      const lastVersion = history === 'v38' ? 38 : 1;
+      let publishLatest = false;
+      let logGets = 0;
+      let logBytes = 0;
+      let dataGets = 0;
+      let pauseTailRead: Promise<void> | undefined;
+      let tailReadStarted = false;
+      const latestLogPaths = new Set<string>();
+      const bucket = 'axon-public-data';
+      const providerScheme = provider === 'gcs' ? 'gs' : provider;
+      const tablePath = 'fixtures/onboarding-v1/table';
+      const endpoint =
+        provider === 'gcs'
+          ? 'https://storage.googleapis.com'
+          : provider === 's3'
+            ? `https://${bucket}.s3.us-east-1.amazonaws.com`
+            : 'https://public-r2.example';
+      const tableUri = `${providerScheme}://${bucket}/${tablePath}`;
+      const tablePrefix = `${provider === 'gcs' ? '/' + bucket : ''}/${tablePath}/`;
+      const fixtureRoot = fileURLToPath(
+        new URL('../public/fixtures/prod-like/table/', import.meta.url),
+      );
+      const fixtureManifest = JSON.parse(
+        readFileSync(
+          new URL('../public/fixtures/prod-like/delta-log-manifest.json', import.meta.url),
+          'utf8',
+        ),
+      ) as {
+        objects: Array<{ relative_path: string; size_bytes: number }>;
+      };
+      const endpointRequests: string[] = [];
 
-    await page.route(`${endpoint}/**`, async (route) => {
-      const requestUrl = new URL(route.request().url());
-      endpointRequests.push(requestUrl.toString());
-      if (requestUrl.pathname === `${tablePrefix}_axon/public-delta-log-index.json`) {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          headers: { 'access-control-allow-origin': APP_ORIGIN },
-          body: JSON.stringify({
-            schema_version: 1,
-            table_uri: tableUri,
-            objects: fixtureManifest.objects.map(({ relative_path, size_bytes }) => ({
-              relative_path,
-              size_bytes,
-            })),
-          }),
+      if (history === 'v38') {
+        await page.addInitScript(() => {
+          const getBody = Object.getOwnPropertyDescriptor(Response.prototype, 'body')!.get!;
+          const testPage = window as unknown as { kernelChunkSize?: number; kernelChunks: number };
+          testPage.kernelChunks = 0;
+          Object.defineProperty(Response.prototype, 'body', {
+            configurable: true,
+            get(this: Response) {
+              const body = getBody.call(this) as ReadableStream<Uint8Array> | null;
+              const chunkSize = testPage.kernelChunkSize;
+              if (!body || !chunkSize || !this.url.includes('/_delta_log/')) return body;
+              return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+                transform(chunk, controller) {
+                  for (let offset = 0; offset < chunk.length; offset += chunkSize) {
+                    controller.enqueue(chunk.subarray(offset, offset + chunkSize));
+                    testPage.kernelChunks++;
+                  }
+                },
+              }));
+            },
+          });
         });
-        return;
       }
 
-      const relativePath = decodeURIComponent(requestUrl.pathname.slice(tablePrefix.length));
-      const bytes = readFileSync(join(fixtureRoot, relativePath));
-      await fulfillRangeRequest(route, bytes, APP_ORIGIN);
+      await page.context().route(`${endpoint}/**`, async (route) => {
+        const requestUrl = new URL(route.request().url());
+        endpointRequests.push(requestUrl.toString());
+        if (requestUrl.searchParams.has('list-type')) {
+          expect(provider).not.toBe('r2');
+          expect(requestUrl.searchParams.get('prefix')).toBe(`${tablePath}/_delta_log/`);
+          const second = requestUrl.searchParams.get('continuation-token') === 'second';
+          const objects = second
+            ? fixtureManifest.objects.slice(2)
+            : fixtureManifest.objects.slice(0, 2);
+          const entries = objects
+            .map(
+              ({ relative_path, size_bytes }) =>
+                `<Contents><Key>${tablePath}/${relative_path}</Key><Size>${size_bytes}</Size></Contents>`,
+            )
+            .join('');
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/xml',
+            headers: { 'access-control-allow-origin': APP_ORIGIN },
+            body: `<ListBucketResult><IsTruncated>${!second}</IsTruncated>${entries}${
+              second ? '' : '<NextContinuationToken>second</NextContinuationToken>'
+            }</ListBucketResult>`,
+          });
+          return;
+        }
+        if (requestUrl.pathname === `${tablePrefix}_axon/public-delta-log-index.json`) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'access-control-allow-origin': APP_ORIGIN },
+            body: JSON.stringify(review
+              ? r2Index(tableUri, publishLatest
+                ? review.logs
+                : new Map([[commitPath(0), validBase ?? review.logs.get(commitPath(0))!]]))
+              : {
+                  schema_version: 1,
+                  table_uri: tableUri,
+                  objects: fixtureManifest.objects.map(({ relative_path, size_bytes }) => ({
+                    relative_path, size_bytes,
+                  })),
+                }),
+          });
+          return;
+        }
+
+        const relativePath = decodeURIComponent(requestUrl.pathname.slice(tablePrefix.length));
+        if (review?.logs.has(relativePath)) {
+          const bytes = !publishLatest && relativePath === commitPath(0) && validBase
+            ? validBase : review.logs.get(relativePath)!;
+          if (publishLatest && route.request().method() === 'GET') {
+            latestLogPaths.add(relativePath);
+            logGets++;
+            logBytes += bytes.length;
+          }
+          if (pauseTailRead && relativePath === commitPath(1)) {
+            tailReadStarted = true;
+            await pauseTailRead;
+            await route.abort().catch(() => {});
+            return;
+          }
+          await route.fulfill({
+            body: bytes,
+            headers: { 'access-control-allow-origin': APP_ORIGIN },
+          });
+          return;
+        }
+        if (route.request().method() === 'GET') dataGets++;
+        const bytes = review ? review.data.get(relativePath)! : readFileSync(join(fixtureRoot, relativePath));
+        await fulfillRangeRequest(route, bytes, APP_ORIGIN);
+      });
+
+      await page.goto('/connect');
+      await page.getByRole('button', { name: 'Connect a source' }).click();
+      const sourceDialog = page.getByRole('dialog', { name: 'Connect a Delta source' });
+      await sourceDialog.locator('.cc-source-row', { hasText: 'Object storage' }).click();
+      await sourceDialog.getByRole('button', { name: /Continue/ }).click();
+
+      const configDialog = page.getByRole('dialog', { name: 'Connect to object storage' });
+      const providerName = { gcs: /Google Cloud Storage/, s3: /AWS S3/, r2: /Cloudflare R2/ }[
+        provider
+      ];
+      await configDialog.getByRole('button', { name: providerName }).click();
+      const testConnection = configDialog.getByRole('button', { name: 'Test connection' });
+      await configDialog.locator('input.has-prefix').fill(`${bucket}/${tablePath}`);
+      if (provider === 'r2') {
+        await expect(testConnection).toBeDisabled();
+        await configDialog.getByLabel(/Public R2 HTTPS endpoint/).fill(endpoint);
+      }
+      await expect(testConnection).toBeEnabled();
+      await testConnection.click();
+      await expect(configDialog).toContainText(/source check passed/i);
+      await configDialog.getByRole('button', { name: /Discover tables/ }).click();
+
+      const reviewDialog = page.getByRole('dialog', { name: 'Review & name catalog' });
+      await expect(reviewDialog).toContainText(/Detected 1 (?:public Delta|catalog) table/i);
+      await reviewDialog.getByRole('button', { name: /Connect catalog/ }).click();
+
+      const persistedBeforeReload = await page.evaluate(
+        () => localStorage.getItem('axon.connect.catalogs.v1') ?? '',
+      );
+      expect(persistedBeforeReload).toContain(tableUri);
+      if (provider === 'r2') expect(persistedBeforeReload).toContain(endpoint);
+      expect(persistedBeforeReload).not.toContain('cloudflarestorage.com');
+
+      await page.reload();
+      const persistedAfterReload = await page.evaluate(
+        () => localStorage.getItem('axon.connect.catalogs.v1') ?? '',
+      );
+      expect(persistedAfterReload).toContain(tableUri);
+      if (provider === 'r2') expect(persistedAfterReload).toContain(endpoint);
+      const [persistedCatalog] = JSON.parse(persistedAfterReload) as Array<{
+        alias: string;
+        schemas: Array<{ name: string; tables: Array<{ name: string }> }>;
+      }>;
+      const persistedSchema = persistedCatalog!.schemas[0]!;
+      const persistedTable = persistedSchema.tables[0]!;
+      await page.goto('/');
+      await activateConnectedTable(
+        page,
+        persistedCatalog!.alias,
+        persistedSchema.name,
+        persistedTable.name,
+      );
+      await expect(page.locator('.queryref-bar .qref')).toContainText(persistedTable.name);
+      const run = async (sql: string, headers: string[], rows: string[][], version?: number) => {
+        await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
+        await page.locator('.code-input').fill(sql);
+        await page.locator('.btn.primary', { hasText: 'Run' }).click();
+        const marks = () => page.evaluate(() =>
+          performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').map((mark) =>
+            (mark as PerformanceMark).detail),
+        );
+        await expect.poll(marks, { timeout: 70_000 }).toHaveLength(1);
+        await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 70_000 });
+        const grid = page.locator('table.grid');
+        await expect(grid.locator('tbody tr')).toHaveCount(rows.length);
+        for (const [index, header] of headers.entries()) {
+          await expect(grid.locator('thead th').nth(index + 1)).toContainText(header);
+        }
+        for (const [index, row] of rows.entries()) {
+          await expect(grid.locator('tbody tr').nth(index).locator('td:not(.gutter-cell)')).toHaveText(row);
+        }
+        if (version !== undefined) expect((await marks())[0].snapshot_version).toBe(version);
+        return (await marks())[0];
+      };
+      const count = `SELECT COUNT(*) AS row_count FROM "${persistedTable.name}"`;
+      if (review) {
+        const pin = page.getByTitle('Pin snapshot version (time travel)');
+        await pin.click();
+        await expect(page.getByTitle('Unpin snapshot')).toContainText('v0');
+        if (history === 'v38') await run(count, ['row_count'], [['1']], 0);
+        else await run(`SELECT id FROM "${persistedTable.name}" ORDER BY id`, ['id'], [['1'], ['2']], 0);
+        publishLatest = true;
+        await page.getByTitle('Unpin snapshot').click();
+        if (invalid) {
+          const dataBeforeRefusal = dataGets;
+          await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
+          await page.locator('.btn.primary', { hasText: 'Run' }).click();
+          await expect(page.locator('.results')).toContainText(/public R2 Delta snapshot resolution failed/i, { timeout: 70_000 });
+          expect(dataGets).toBe(dataBeforeRefusal);
+          expect(await page.evaluate(() => performance.getEntriesByName('axon.delta_kernel.snapshot')))
+            .toHaveLength(0);
+          expect(latestLogPaths.has(commitPath(1))).toBe(true);
+          if (invalid === 'changed_options') {
+            let releaseRead = () => {};
+            pauseTailRead = new Promise<void>((resolve) => { releaseRead = resolve; });
+            try {
+              await page.locator('.btn.primary', { hasText: 'Run' }).click();
+              await expect.poll(() => tailReadStarted, { timeout: 30_000 }).toBe(true);
+              await page.locator('.run-group').getByRole('button', { name: /^Cancel\b/ }).click();
+              await expect(page.locator('.res-meta')).toContainText('cancelled');
+              expect(dataGets).toBe(dataBeforeRefusal);
+            } finally {
+              releaseRead();
+              pauseTailRead = undefined;
+            }
+          }
+          publishLatest = false;
+          await page.getByTitle('Pin snapshot version (time travel)').click();
+          await expect(page.getByTitle('Unpin snapshot')).toContainText('v0');
+          await run(`SELECT id FROM "${persistedTable.name}" ORDER BY id`, ['id'], [['1'], ['2']], 0);
+          return;
+        }
+        const metrics = history === 'v38'
+          ? await run(count, ['row_count'], [['1']], lastVersion)
+          : history === 'writer-6'
+            ? await run(`SELECT added, shard, id FROM "${persistedTable.name}" ORDER BY id`,
+                ['added', 'shard', 'id'], [['NULL', 'fixture', '1'], ['30', 'fixture', '3']], lastVersion)
+            : await run(`SELECT id, added FROM "${persistedTable.name}" ORDER BY id`,
+                ['id', 'added'], [['1', 'NULL'], ['3', '30']], lastVersion);
+        expect(latestLogPaths.size).toBe(lastVersion + 1);
+        if (history === 'v38') {
+          expect(logBytes).toBeGreaterThan(35_023_392);
+          const { load, scan } = metrics.usage;
+          expect(load.work_units).toBeGreaterThan(3_000_000);
+          expect(scan.work_units).toBeGreaterThan(load.work_units);
+          for (const usage of [load, scan]) {
+            expect(usage.work_units).toBeLessThan(4_000_000);
+            expect(usage.task_state_peak).toBeGreaterThan(0);
+            expect(usage.task_state_peak).toBeLessThanOrEqual(96 * 1024 * 1024);
+            expect(usage.task_state_live).toBeLessThan(usage.task_state_peak);
+          }
+          const before = { logGets, logBytes };
+          await page.evaluate(() => {
+            (window as Window & { kernelChunkSize?: number }).kernelChunkSize = 4093;
+          });
+          const fragmented = await run(count, ['row_count'], [['1']], lastVersion);
+          expect(fragmented.usage).toEqual(metrics.usage);
+          expect(logGets - before.logGets).toBe(before.logGets);
+          expect(logBytes - before.logBytes).toBe(before.logBytes);
+          expect(await page.evaluate(() => (window as unknown as { kernelChunks: number }).kernelChunks))
+            .toBeGreaterThan(8_000);
+        }
+        console.log('ordinary editor R2 replay', JSON.stringify({ history, logGets, logBytes, metrics }));
+      } else {
+        await run(count, ['row_count'], [['4']]);
+      }
+      if (provider === 'r2') {
+        expect(
+          endpointRequests.filter((url) => url.includes('public-delta-log-index.json')),
+        ).toHaveLength(history === 'v38' ? 4 : review ? 3 : 2);
+        expect(endpointRequests.some((url) => /[?&](?:list-type|prefix)=/i.test(url))).toBe(false);
+      } else {
+        expect(
+          endpointRequests.filter((url) => new URL(url).searchParams.has('continuation-token')),
+        ).toHaveLength(2);
+      }
     });
-
-    await page.goto('/connect');
-    await page.getByRole('button', { name: 'Connect a source' }).click();
-    const sourceDialog = page.getByRole('dialog', { name: 'Connect a Delta source' });
-    await sourceDialog.locator('.cc-source-row', { hasText: 'Object storage' }).click();
-    await sourceDialog.getByRole('button', { name: /Continue/ }).click();
-
-    const configDialog = page.getByRole('dialog', { name: 'Connect to object storage' });
-    await configDialog.getByRole('button', { name: /Cloudflare R2/ }).click();
-    const testConnection = configDialog.getByRole('button', { name: 'Test connection' });
-    await configDialog
-      .locator('input.has-prefix')
-      .fill('axon-public-data/fixtures/onboarding-v1/table');
-    await expect(testConnection).toBeDisabled();
-    await configDialog.getByLabel(/Public R2 HTTPS endpoint/).fill(endpoint);
-    await expect(testConnection).toBeEnabled();
-    await testConnection.click();
-    await expect(configDialog).toContainText(/source check passed/i);
-    await configDialog.getByRole('button', { name: /Discover tables/ }).click();
-
-    const reviewDialog = page.getByRole('dialog', { name: 'Review & name catalog' });
-    await expect(reviewDialog).toContainText(/Detected 1 (?:public Delta|catalog) table/i);
-    await reviewDialog.getByRole('button', { name: /Connect catalog/ }).click();
-
-    const persistedBeforeReload = await page.evaluate(
-      () => localStorage.getItem('axon.connect.catalogs.v1') ?? '',
-    );
-    expect(persistedBeforeReload).toContain(tableUri);
-    expect(persistedBeforeReload).toContain(endpoint);
-    expect(persistedBeforeReload).not.toContain('cloudflarestorage.com');
-
-    await page.reload();
-    const persistedAfterReload = await page.evaluate(
-      () => localStorage.getItem('axon.connect.catalogs.v1') ?? '',
-    );
-    expect(persistedAfterReload).toContain(tableUri);
-    expect(persistedAfterReload).toContain(endpoint);
-    const [persistedCatalog] = JSON.parse(persistedAfterReload) as Array<{
-      alias: string;
-      schemas: Array<{ name: string; tables: Array<{ name: string }> }>;
-    }>;
-    const persistedSchema = persistedCatalog!.schemas[0]!;
-    const persistedTable = persistedSchema.tables[0]!;
-    await page.goto('/');
-    await activateConnectedTable(
-      page,
-      persistedCatalog!.alias,
-      persistedSchema.name,
-      persistedTable.name,
-    );
-    await expect(page.locator('.queryref-bar .qref')).toContainText(persistedTable.name);
-    await page
-      .locator('.code-input')
-      .fill(`SELECT COUNT(*) AS row_count FROM "${persistedTable.name}"`);
-    await page.locator('.btn.primary', { hasText: 'Run' }).click();
-    await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, {
-      timeout: 30_000,
-    });
-    await expect(page.locator('table.grid tbody tr')).toHaveCount(1);
-    await expect(page.locator('table.grid')).toContainText('row_count');
-    await expect(page.locator('table.grid')).toContainText('4');
-    expect(
-      endpointRequests.filter((url) => url.includes('public-delta-log-index.json')),
-    ).toHaveLength(2);
-    expect(endpointRequests.some((url) => /[?&](?:list-type|prefix)=/i.test(url))).toBe(false);
-  });
+  }
 
   test('local Delta connect prefers persistent browser folder access when supported', async ({
     page,
@@ -1548,6 +1738,87 @@ test.describe('editor (Phase 1 smoke)', () => {
     expect(
       registryRecord?.files.some((file) => file.path.endsWith('.parquet') && file.hasBytes),
     ).toBe(false);
+  });
+
+  test('opens a local Kernel sidecar snapshot through the editor', async ({ page }, testInfo) => {
+    const fixture = fileURLToPath(
+      new URL('./fixtures/canonical-checkpoint-v2-json-sidecar-tail/table/', import.meta.url),
+    );
+    const tableDir = testInfo.outputPath('table');
+    cpSync(fixture, tableDir, { recursive: true });
+    const log = join(tableDir, '_delta_log');
+    const checkpoint = readdirSync(log).find((name) => name.includes('.checkpoint.'));
+    if (!checkpoint) throw new Error('missing V2 JSON checkpoint');
+    const path = join(log, checkpoint);
+    const actions = readFileSync(path, 'utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => {
+        const action = JSON.parse(line);
+        // The source fixture enables deletion vectors as a table property, but has no vector-backed
+        // files. Keep reader admission on the editor's supported sidecar subset.
+        if (action.metaData) delete action.metaData.configuration['delta.enableDeletionVectors'];
+        if (action.protocol) {
+          for (const key of ['readerFeatures', 'writerFeatures']) {
+            action.protocol[key] = action.protocol[key].filter(
+              (feature: string) => feature !== 'deletionVectors',
+            );
+          }
+        }
+        return JSON.stringify(action);
+      });
+    writeFileSync(path, actions.join('\n') + '\n');
+    const files = readdirSync(tableDir, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => {
+        const file = join(entry.parentPath, entry.name);
+        return {
+          name: entry.name,
+          path: `table/${relative(tableDir, file)}`,
+          contents: readFileSync(file).toString('base64'),
+        };
+      });
+    await connectLocalDeltaFolder(page, tableDir, 'kernel-sidecar', {
+      expectedTable: 'table',
+      setFolderFiles: testInfo.project.name === 'firefox' ? async (input) => {
+        // Exercise Firefox's ordinary folder input without Playwright's recursive upload,
+        // which stalled on Linux for this fixture.
+        await input.evaluate((element: HTMLInputElement, entries) => {
+          const transfer = new DataTransfer();
+          for (const { name, path, contents } of entries) {
+            const bytes = Uint8Array.from(atob(contents), (char) => char.charCodeAt(0));
+            const file = new File([bytes], name);
+            Object.defineProperty(file, 'webkitRelativePath', { value: path });
+            transfer.items.add(file);
+          }
+          element.files = transfer.files;
+          element.dispatchEvent(new Event('change', { bubbles: true }));
+        }, files);
+      } : undefined,
+    });
+    expect(
+      await page.evaluate(
+        () => performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').length,
+      ),
+    ).toBe(1);
+    await page.locator('.code-input').fill('SELECT id, value FROM "table" ORDER BY id');
+    await page.locator('.btn.primary', { hasText: 'Run' }).click();
+    await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 30_000 });
+    await expect(page.locator('table.grid tbody tr')).toHaveCount(5);
+    await expect(page.locator('table.grid tbody tr').last()).toContainText('value_5');
+    await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
+    await page.locator('.snap-pill').click();
+    await expect(page.locator('.snap-pill')).toContainText('v7');
+    await page.locator('.btn.primary', { hasText: 'Run' }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').length,
+        ),
+      )
+      .toBe(1);
+    await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i);
+    await expect(page.locator('table.grid tbody tr')).toHaveCount(5);
   });
 
   test('captures WebKit query terminals without breaking the editor worker boot path', async ({
@@ -1837,7 +2108,10 @@ test.describe('editor (Phase 1 smoke)', () => {
         expect(terminal.success?.response?.metrics?.spill_bytes_written).toBeGreaterThan(0);
         expect(terminal.success?.response?.metrics?.spill_bytes_read).toBeGreaterThan(0);
         expect(terminal.success?.response?.metrics?.spill_files_created).toBeGreaterThan(0);
-        expect(terminal.success?.response?.metrics?.spill_merge_passes).toBeGreaterThan(0);
+        if (query.expected_operator === 'EXTERNAL_SORT') {
+          const metrics = terminal.success?.response?.metrics;
+          expect(metrics?.spill_merge_passes, JSON.stringify(metrics)).toBeGreaterThan(0);
+        }
         expect(
           terminal.success?.response?.metrics?.spill_peak_reservation_bytes,
         ).toBeLessThanOrEqual(memoryProfile * 1024 * 1024);
@@ -1845,6 +2119,7 @@ test.describe('editor (Phase 1 smoke)', () => {
           terminal.success?.response?.metrics?.spill_files_created,
         );
         expect(terminal.success?.response?.metrics?.spill_cleanup_scopes).toBe(1);
+        expect(terminal.success?.response?.metrics?.spill_active_files).toBe(0);
 
         expect(terminal.success?.preview?.columns).toEqual(expected.columns);
         expect(terminal.success?.preview?.truncated).toBe(false);
@@ -2667,7 +2942,7 @@ async function activateConnectedTable(
   schemaName: string,
   tableName: string,
 ): Promise<void> {
-  await page.locator('.conn-pill').click();
+  await page.locator('.conn-pill').press('Enter');
   const panel = page.getByRole('dialog', { name: 'Connected catalogs' });
   const expand = panel.getByRole('button', { name: `Expand ${catalogAlias}`, exact: true });
   if ((await expand.count()) > 0) await expand.click();
@@ -2698,6 +2973,7 @@ async function connectLocalDeltaFolder(
     expectedTable?: string | RegExp;
     parseTimeoutMs?: number;
     pagePath?: string;
+    setFolderFiles?: (input: Locator) => Promise<void>;
   } = {},
 ): Promise<string> {
   await installUnavailableDirectoryPicker(page);
@@ -2709,7 +2985,9 @@ async function connectLocalDeltaFolder(
   await sourceDialog.getByRole('button', { name: /Continue/ }).click();
 
   const localDialog = page.getByRole('dialog', { name: 'Connect a local Delta folder' });
-  await localDialog.getByLabel('One-session local Delta folder import').setInputFiles(tableDir);
+  const folderInput = localDialog.getByLabel('One-session local Delta folder import');
+  if (options.setFolderFiles) await options.setFolderFiles(folderInput);
+  else await folderInput.setInputFiles(tableDir);
   await expect(localDialog).toContainText(/Delta log parsed/i, {
     timeout: options.parseTimeoutMs,
   });

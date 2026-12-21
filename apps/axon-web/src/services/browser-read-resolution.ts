@@ -141,6 +141,7 @@ type BrowserReadResolutionDependencies = Readonly<{
       schemaName: string;
       tableName: string;
       snapshotVersion?: number;
+      signal?: AbortSignal;
     },
   ) => Promise<LocalDeltaResolutionRuntime>;
   loadPublicObjectStorageDescriptor?: (input: {
@@ -432,6 +433,7 @@ function localDeltaResolver(
             schemaName: source.schemaName,
             tableName: source.tableName,
             snapshotVersion: context.snapshotVersion,
+            signal: context.signal,
           },
         );
       } catch (error) {
