@@ -838,6 +838,30 @@ test('openUnityCatalogTable opens brokered Delta plans through the existing work
   });
 });
 
+test('Turntable authority cannot use the signed descriptor adapter', async () => {
+  const worker = new FakeWorker();
+  const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
+  const legacy = brokeredDeltaPlan();
+  const plan: BrokeredDeltaReadAccessPlan = {
+    ...legacy,
+    policyAuthority: { ...legacy.policyAuthority, authority: 'turntable' },
+  };
+  const adapter = () => {
+    throw new Error('Unexpected adapter call');
+  };
+  expect(() => snapshotFromBrokeredDeltaReadPlan(plan, brokeredSnapshot(), {})).toThrow(
+    'Turntable read plans require the preview proxy',
+  );
+  await expect(
+    client.openUnityCatalogTable('orders', {
+      fullName: plan.fullName,
+      resolveReadAccessPlan: async () => plan,
+      brokeredDelta: { resolveSnapshot: adapter, batchSign: adapter },
+    }),
+  ).rejects.toThrow('Turntable read plans require the preview proxy');
+  expect(worker.commands).toHaveLength(0);
+});
+
 test('openUnityCatalogTable opens delta_sharing plans without browser-owned UC credentials', async () => {
   const worker = new FakeWorker();
   const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
