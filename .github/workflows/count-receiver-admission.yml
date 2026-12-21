@@ -79,7 +79,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           REVIEWED_HEAD: 7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b
-          EXECUTION_CANDIDATE: 0a624e4985972638b36814fcf68b07f815807d8f
+          EXECUTION_CANDIDATE: c124e138b28d437fc7c884fbecfd42aa8b30b150
           STACK_BASE: 61099c57806cce9e97345b2bdd318b4acf1c9db2
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
@@ -297,6 +297,14 @@ jobs:
               and .results["capture-execution-dispatch"].beforeRestart.probe.leaf == 1
               and .results["capture-execution-dispatch"].beforeRestart.probe.native == 1
               and .results["capture-execution-output"].beforeRestart.probe.output == 1
+              and .results["capture-legacy-pending"].matchingBoot.capture.probe == 0
+              and .results["capture-legacy-pending"].status.generation.active == null
+              and .results["capture-legacy-stop"].matchingBoot.capture.probe == 0
+              and .results["capture-legacy-stop"].status.stop.installed
+              and .results["capture-legacy-stop"].status.generation.active == 1
+              and .results["capture-execution-legacy"].matchingBoot.capture.probe == 1
+              and .results["capture-execution-legacy"].matchingBoot.probe.proven == 0
+              and .results["capture-execution-legacy"].status.generation.active == 1
               and ($refused.finalJournal.execution | map(.bucket_attempted) == [1, 1, 1])
               and $refused.status.generation.active == null
               and $stop.finalJournal.execution[2].bucket_attempted == 0
