@@ -115,7 +115,8 @@ async function executionRelay(t, base, id, mode, held, barrier) {
     const wire = path === "/v1/count-store" ? JSON.parse(body) : null;
     if (wire?.op === "capture_begin") relay.nonce = wire.args.nonce;
     const stageCreate = wire?.op === "create" && wire.args.key === stage;
-    if (mode === "capture-execution-transport" && relay.stageSeen && wire?.op === "get") {
+    if (mode === "capture-execution-transport" && relay.stageSeen && wire?.op === "get" &&
+        req.headers["x-axon-count-execution-nonce"]) {
       res.writeHead(503).end();
       return;
     }
@@ -278,7 +279,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           profile_sha256: profileSha, reserved_table_read_bytes: caseCap,
         })),
       };
-      const boot = (port, fault) => new Miniflare(convertV4MiniflareOptions({
+      const boot = (port, fault, probeEnabled = executionProbe) => new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
         resourcePersistencePath: join(dir, "runtime"),
         workers: [{
@@ -288,7 +289,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
             ...(markerMode && { COUNT_MARKER_OWNER: markerOwner }), COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
             COUNT_QUALIFICATION_FAULT: fault,
-            ...(executionProbe && { COUNT_EXECUTION_PROBE: "1" }),
+            ...(probeEnabled && { COUNT_EXECUTION_PROBE: "1" }),
             ...(captureMode && mode !== "capture-unpinned" && { COUNT_CAPTURE_IDENTITY: JSON.stringify(captureIdentity) }),
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
@@ -561,7 +562,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             assert.deepEqual(await read(stage), { observed: "absent" });
             assert.equal((await read(record)).provenance,
               beforeRestart.execution[mode === "capture-execution-stop" ? 1 : 2].operation_id);
-            assert.equal(beforeRestart.execution.every(effect => effect.identity === beforeRestart.capture.identity), true);
+            assert.ok(beforeRestart.execution.every(effect =>
+              effect.identity === beforeRestart.capture.identity && effect.key === root + record));
             assert.deepEqual(beforeRestart.execution.map(row => row.condition),
               ["*", beforeRestart.execution[0].etag, beforeRestart.execution[1].etag]);
             const closed = await getRecord();
@@ -603,6 +605,17 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               }
               await dispose();
               disposal = undefined;
+              if (!stopped) {
+                mf = boot(Number(new URL(base).port), "", false);
+                assert.equal(new URL(await mf.ready).href, new URL(base).href);
+                for (const op of ["capture_finish", "capture_release", "capture_abandon"]) {
+                  assert.deepEqual(await wire(op, grant), { status: "rejected", reason: "execution_probe_disabled" });
+                }
+                assert.equal((await read(slot)).text, markerOwner);
+                assert.equal((await lc("status")).generation.active, 1);
+                await dispose();
+                disposal = undefined;
+              }
               mf = boot(Number(new URL(base).port), "");
               assert.equal(new URL(await mf.ready).href, new URL(base).href);
               control = await mf.getR2Bucket("CONTROL", "receiver");

@@ -84,7 +84,9 @@ uncertainty. A recovery contract for that retained intent must establish that th
 write is settled, authorize cleanup for the stopped generation, and verify the released slot
 and exact marker absence before clearing generation ownership. A separate collision case
 leaves a foreign marker untouched and verifies the durable collision fence and retained owner.
-Lost DELETE and CAS acknowledgements are outside the tested fault coverage.
+Unresolved marker DELETE and owner-slot CAS acknowledgements can hold
+ownership indefinitely. The fixture fails closed on these effects and
+does not qualify their recovery.
 
 The default executable, Clippy, handoff tests and serialization golden run on the pristine
 branch head. Before #248 lands, only the scoped executable uses the exact `count_store.rs` blob from #248 at `baf8515476cfa2f648d6e06f3cca39b8e537cc50` as its
@@ -221,7 +223,9 @@ journal omits the capture nonce.
 The probe intentionally holds the marker and generation if it cannot
 prove the expected refusal or if any task or output request arrives. It
 also holds when the closure cannot be read back with its exact operation
-provenance. Abandon and expiry cannot bypass the hold. A lost final-CAS
+provenance. Incomplete, prepared, or refused execution effects can keep
+ownership held indefinitely. Abandon and expiry cannot bypass the hold.
+A lost final-CAS
 acknowledgement can settle after restart once the proven run's exact CAS
 is observed. The opt-in is persisted with the local capture grant so a
 restart without the flag cannot turn it into a capture-only release.

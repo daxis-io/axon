@@ -226,6 +226,11 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return result;
   }
 
+  #probeReleaseClear() {
+    return this.#capture()?.probe !== 1 ||
+      (this.env.COUNT_EXECUTION_PROBE === "1" && cleanProbe(probeJournal(this.ctx.storage.sql)));
+  }
+
   async #releaseCapture() {
     const { prefix, marker, slot, owner } = markerScope(this.env);
     // Resume only settled steps. A pending DELETE or CAS could still land.
@@ -242,7 +247,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         hex(released.bytes) !== this.#step(4).body_hex ||
         await this.env.CONTROL.head(prefix + "_ops/stop.json") !== null) return false;
     const state = this.status();
-    if (state.stop.installed || state.epoch !== epoch || !state.scope_bound) return false;
+    if (state.stop.installed || state.epoch !== epoch || !state.scope_bound || !this.#probeReleaseClear()) return false;
     if (state.generation.active === null) return true;
     const result = super.releaseGeneration({ epoch, generation });
     await this.ctx.storage.sync();
@@ -353,6 +358,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       seq, op, prefix + key, body_hex ?? null, condition, operation?.operation_id ?? null);
     await this.ctx.storage.sync();
 
+    if (captureRelease && !this.#probeReleaseClear()) return unknown;
     const bucket = env.CONTROL;
     const full = prefix + key;
     let result;
