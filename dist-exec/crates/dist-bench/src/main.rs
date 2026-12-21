@@ -25,7 +25,7 @@ use axon_front_door::{ManifestRefV1, PricingV1, UsageV1};
 use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::CommitStore;
 use axon_scan_task::v3::OutputRootV3;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{builder::ArgPredicate, Parser, Subcommand, ValueEnum};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::ObjectStore;
 
@@ -80,25 +80,31 @@ struct RunArgs {
     /// Submit one Cloudflare W1 query against the version-zero tiny tier.
     #[arg(long)]
     tiny_w1_smoke: bool,
+    /// Submit one Cloudflare 1g W2 export using the ID already pinned in the private Door.
+    #[arg(long, conflicts_with = "tiny_w1_smoke")]
+    pinned_w2_execution_id: Option<String>,
     #[arg(
         long,
         value_delimiter = ',',
         default_value = "W1,W2,W3,W4,J,B,S,O,K,R",
-        default_value_if("tiny_w1_smoke", "true", "W1")
+        default_value_if("tiny_w1_smoke", "true", "W1"),
+        default_value_if("pinned_w2_execution_id", ArgPredicate::IsPresent, "W2")
     )]
     workloads: Vec<String>,
     /// Warm-requested repetitions following the first batch at each concurrency.
     #[arg(
         long,
         default_value = "3",
-        default_value_if("tiny_w1_smoke", "true", "0")
+        default_value_if("tiny_w1_smoke", "true", "0"),
+        default_value_if("pinned_w2_execution_id", ArgPredicate::IsPresent, "0")
     )]
     reps: u32,
     #[arg(
         long,
         value_delimiter = ',',
         default_value = "1,8",
-        default_value_if("tiny_w1_smoke", "true", "1")
+        default_value_if("tiny_w1_smoke", "true", "1"),
+        default_value_if("pinned_w2_execution_id", ArgPredicate::IsPresent, "1")
     )]
     concurrency: Vec<u32>,
     #[arg(long, default_value_t = 600_000)]
@@ -117,7 +123,12 @@ struct RunArgs {
     #[arg(
         long,
         default_value = "LOCAL/DRY-RUN",
-        default_value_if("tiny_w1_smoke", "true", "CLOUDFLARE/TINY-W1-SMOKE")
+        default_value_if("tiny_w1_smoke", "true", "CLOUDFLARE/TINY-W1-SMOKE"),
+        default_value_if(
+            "pinned_w2_execution_id",
+            ArgPredicate::IsPresent,
+            "CLOUDFLARE/PINNED-W2-EXPORT"
+        )
     )]
     label: String,
     #[arg(long)]
@@ -142,6 +153,18 @@ struct RunArgs {
     stop_owner: Option<String>,
     #[arg(long, value_delimiter = ',')]
     bucket_allowlist: Vec<String>,
+}
+
+impl RunArgs {
+    fn single_submission_mode(&self) -> Option<&'static str> {
+        if self.tiny_w1_smoke {
+            Some(native::TINY_W1_SMOKE)
+        } else {
+            self.pinned_w2_execution_id
+                .as_ref()
+                .map(|_| "pinned-w2-export")
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -381,9 +404,9 @@ fn owned(
 
 /// The HTTP client: requests carry the coordinator and leaf secrets, so it never follows a
 /// redirect (a redirect could hand a secret to another host).
-fn client(tiny_w1_smoke: bool) -> Result<reqwest::Client, Error> {
+fn client(single_submission: bool) -> Result<reqwest::Client, Error> {
     let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    let builder = if tiny_w1_smoke {
+    let builder = if single_submission {
         builder.retry(reqwest::retry::never())
     } else {
         builder
@@ -405,6 +428,26 @@ fn validate_run(args: &RunArgs) -> Result<(), Error> {
             args.reps,
             args.fixture_prefix.as_deref(),
         );
+    }
+    if let Some(id) = &args.pinned_w2_execution_id {
+        if !axon_front_door::api::valid_execution_id(id) {
+            return Err("--pinned-w2-execution-id must be a valid Door execution ID".into());
+        }
+        if args.target != Target::Cloudflare
+            || args.workloads != ["W2"]
+            || args.concurrency != [1]
+            || args.reps != 0
+            || args.fixture_prefix.as_deref() != Some("1g/")
+        {
+            return Err("--pinned-w2-execution-id requires Cloudflare, W2, concurrency 1, zero warm reps and --fixture-prefix 1g/".into());
+        }
+        if args.deadline_ms > 600_000 || !args.metrics.is_empty() {
+            return Err("pinned W2 requires --deadline-ms at most 600000 and no --metrics".into());
+        }
+        if args.control_bucket.is_none() || args.control_bucket == bucket_of(&args.output_root) {
+            return Err("pinned W2 requires a separate --control-bucket".into());
+        }
+        return Ok(());
     }
     let known: Vec<&str> = workloads::matrix().iter().map(|w| w.id).collect();
     let unknown: Vec<&String> = args
@@ -467,12 +510,12 @@ impl Ctx {
         PathBuf::from(path)
     }
 
-    fn retain_submission(&self, id: &str) -> Result<(), Error> {
+    fn retain_submission(&self, id: &str, mode: &str) -> Result<(), Error> {
         let path = self.submission_path();
         let staged = native::stage_receipt(&path)?;
         let execution_root = axon_front_door::run::execution_root(&self.authorized, id)?;
         let receipt = serde_json::json!({
-            "mode": native::TINY_W1_SMOKE,
+            "mode": mode,
             "state": "may_have_submitted",
             "execution_id": id,
             "execution_root": execution_root.url(),
@@ -608,7 +651,12 @@ async fn run_batch(
     nonce: &str,
 ) -> Result<(Vec<RunRecord>, serde_json::Value), Error> {
     let ids: Vec<String> = (0..concurrency)
-        .map(|i| execution_id(workload.id, concurrency, rep, i, nonce))
+        .map(|i| {
+            ctx.args
+                .pinned_w2_execution_id
+                .clone()
+                .unwrap_or_else(|| execution_id(workload.id, concurrency, rep, i, nonce))
+        })
         .collect();
     // Every input carries the pinned snapshot version (estimates and executions alike).
     let requests: Vec<serde_json::Value> = ids
@@ -648,9 +696,9 @@ async fn run_batch(
     let estimate_started = Instant::now();
     let (estimate_usd, worst) = ctx.preflight(&requests[0], concurrency, &versions).await?;
     let estimate_ms = estimate_started.elapsed().as_millis() as u64;
-    if ctx.args.tiny_w1_smoke {
+    if let Some(mode) = ctx.args.single_submission_mode() {
         // A crash as POST starts leaves its identity available for reconciliation.
-        ctx.retain_submission(&ids[0])?;
+        ctx.retain_submission(&ids[0], mode)?;
     }
     let answers = futures::future::join_all(requests.iter().map(|request| async move {
         let started = Instant::now();
@@ -813,7 +861,7 @@ async fn run_batch(
         } else if record.error.is_none() {
             record.error = Some(format!("{status}: {body}"));
         }
-        if !ctx.args.tiny_w1_smoke
+        if ctx.args.single_submission_mode().is_none()
             && cleanup_allowed(
                 status,
                 settled_and_owned,
@@ -897,6 +945,13 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
     if args.tiny_w1_smoke {
         native::validate_tiny_pins(&pinned)?;
     }
+    if args.pinned_w2_execution_id.is_some()
+        && !pinned
+            .iter()
+            .any(|(name, _, version)| *name == "fact" && *version == 0)
+    {
+        return Err("pinned W2 requires the fact snapshot pin at version 0".into());
+    }
     let scratch = run_scratch()?;
     let oracle = oracle::Oracle::new(
         tables,
@@ -907,7 +962,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
     )
     .await?;
     let ctx = Ctx {
-        client: client(args.tiny_w1_smoke)?,
+        client: client(args.single_submission_mode().is_some())?,
         sources,
         coordinator_secret: env("COORDINATOR_SECRET")?,
         fixture_root: if args.target == Target::Cloudflare {
@@ -950,7 +1005,8 @@ async fn run_scorecard(
     nonce: &str,
 ) -> Result<bool, Error> {
     // Check and stage both new evidence files before any front-door request.
-    let evidence = if ctx.args.tiny_w1_smoke {
+    let mode = ctx.args.single_submission_mode();
+    let evidence = if mode.is_some() {
         if ctx.args.json == ctx.args.markdown {
             return Err("smoke scorecard requires distinct --json and --markdown files".into());
         }
@@ -1046,7 +1102,7 @@ async fn run_scorecard(
         summaries.push(summary);
     }
     let all_identical = stopped.is_none()
-        && (!ctx.args.tiny_w1_smoke || all_runs.len() == 1)
+        && (mode.is_none() || all_runs.len() == 1)
         && summaries.iter().all(|s| s.all_identical);
     let mut document = serde_json::json!({
         "schema": "axon-dist-scorecard-v2",
@@ -1085,11 +1141,19 @@ async fn run_scorecard(
         "verdict": {"all_identical": all_identical, "failures": summaries.iter().map(|s| s.failures).sum::<usize>(), "wall_s": started.elapsed().as_secs()},
     });
     let markdown = scorecard::markdown(&ctx.args.label, &summaries);
-    if let Some((json, md)) = evidence {
-        document["mode"] = serde_json::json!(native::TINY_W1_SMOKE);
+    if let (Some(mode), Some((json, md))) = (mode, evidence) {
+        document["mode"] = serde_json::json!(mode);
+        if let Some(id) = &ctx.args.pinned_w2_execution_id {
+            document["settings"]["pinned_w2_execution_id"] = serde_json::json!(id);
+        }
+        let title = if ctx.args.tiny_w1_smoke {
+            "Cloudflare tiny W1 smoke"
+        } else {
+            "Cloudflare pinned W2 export"
+        };
         let verdict = if all_identical { "PASS" } else { "FAIL" };
         let markdown = format!(
-            "## Cloudflare tiny W1 smoke — {verdict}\n\nQuery attempts: {}. Provider cache state: unverified.\n\n{markdown}",
+            "## {title} — {verdict}\n\nQuery attempts: {}. Provider cache state: unverified.\n\n{markdown}",
             all_runs.len(),
         );
         native::publish_receipt(json, &ctx.args.json, &serde_json::to_vec_pretty(&document)?)?;
@@ -1206,6 +1270,7 @@ mod tests {
             output_s3_endpoint: "http://127.0.0.1:9/cdn-cgi/local/r2/s3".into(),
             control_bucket: None,
             tiny_w1_smoke: false,
+            pinned_w2_execution_id: None,
             workloads: vec![],
             reps: 1,
             concurrency: vec![1],
@@ -1529,23 +1594,42 @@ mod tests {
 
     #[tokio::test]
     async fn cloudflare_smoke_http_submission_and_preflight_receipts() {
+        check_single_submission(None).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_w2_http_submission_and_preflight_receipts() {
+        check_single_submission(Some("W2-launch_01")).await;
+    }
+
+    async fn check_single_submission(pinned_id: Option<&str>) {
         use axon_front_door::{api::QueryRequestV1, run::RunContext, Catalog};
         use axon_object_commit::clock::{Clock, SystemClock};
         use serde_json::json;
         use tokio::io::AsyncWriteExt;
 
-        const ROOT: &str = "s3://fixtures/tiny/";
-        const CATALOG: &str = "fact=s3://fixtures/tiny/fact/,dim=s3://fixtures/tiny/dim/";
+        let (tier, workload, mode, label) = if pinned_id.is_some() {
+            (
+                "1g/",
+                "W2",
+                "pinned-w2-export",
+                "CLOUDFLARE/PINNED-W2-EXPORT",
+            )
+        } else {
+            ("tiny/", "W1", "tiny-w1-smoke", "CLOUDFLARE/TINY-W1-SMOKE")
+        };
+        let root = format!("r2://fixtures/{tier}");
+        let catalog = format!("fact={root}fact/,dim={root}dim/");
         let dir = tempfile::tempdir().unwrap();
-        fixtures::write_fact(&dir.path().join("tiny/fact"), 400, 1)
+        fixtures::write_fact(&dir.path().join(tier).join("fact"), 400, 1)
             .await
             .unwrap();
-        fixtures::write_dim(&dir.path().join("tiny/dim")).unwrap();
+        fixtures::write_dim(&dir.path().join(tier).join("dim")).unwrap();
         let tables: Arc<dyn ObjectStore> =
             Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
         let pinned = vec![
-            ("fact", format!("{ROOT}fact/"), 0),
-            ("dim", format!("{ROOT}dim/"), 0),
+            ("fact", format!("{root}fact/"), 0),
+            ("dim", format!("{root}dim/"), 0),
         ];
         let oracle = oracle::Oracle::new(
             tables.clone(),
@@ -1597,7 +1681,7 @@ mod tests {
             ),
         ] {
             let mut estimate = json!({
-                "fixture_root": ROOT, "within_limits": true,
+                "fixture_root": root, "within_limits": true,
                 "estimate": {"usd": 0.25, "worst_case_usd": 1.25, "snapshot_versions": [0]}
             });
             if let Some((pointer, value, _)) = &rejection {
@@ -1610,18 +1694,19 @@ mod tests {
             let preflight_refused = rejection.is_some();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let cli = Cli::try_parse_from([
+            let json_path = dir.path().join(format!("{name}.json"));
+            let markdown_path = dir.path().join(format!("{name}.md"));
+            let mut cli_args = vec![
                 "bench",
                 "run",
                 "--target",
                 "cloudflare",
-                "--tiny-w1-smoke",
                 "--front-door",
                 &url,
                 "--catalog",
-                CATALOG,
+                &catalog,
                 "--fixture-prefix",
-                "tiny/",
+                tier,
                 "--pricing",
                 "unused",
                 "--dataset",
@@ -1633,23 +1718,66 @@ mod tests {
                 "--spend-cap-usd",
                 "2",
                 "--json",
-                dir.path().join(format!("{name}.json")).to_str().unwrap(),
+                json_path.to_str().unwrap(),
                 "--markdown",
-                dir.path().join(format!("{name}.md")).to_str().unwrap(),
-            ])
-            .unwrap();
+                markdown_path.to_str().unwrap(),
+            ];
+            if let Some(id) = pinned_id {
+                cli_args.extend([
+                    "--pinned-w2-execution-id",
+                    id,
+                    "--control-bucket",
+                    "control",
+                ]);
+                for override_args in [
+                    ["--workloads", "W1"],
+                    ["--reps", "1"],
+                    ["--concurrency", "8"],
+                    ["--metrics", "door=front-door=http://127.0.0.1:1"],
+                    ["--deadline-ms", "600001"],
+                ] {
+                    let mut invalid = cli_args.clone();
+                    invalid.extend(override_args);
+                    let Command::Run(args) = Cli::try_parse_from(invalid).unwrap().command else {
+                        unreachable!()
+                    };
+                    assert!(validate_run(&args).is_err());
+                }
+                let mut incompatible = cli_args.clone();
+                incompatible.push("--tiny-w1-smoke");
+                assert!(Cli::try_parse_from(incompatible).is_err());
+            } else {
+                cli_args.push("--tiny-w1-smoke");
+            }
+            let cli = Cli::try_parse_from(cli_args).unwrap();
             let Command::Run(args) = cli.command else {
                 panic!("expected run command")
             };
             let mut args = *args;
-            assert_eq!(args.workloads, ["W1"]);
+            assert_eq!(args.workloads, [workload]);
             assert_eq!(args.concurrency, [1]);
             assert_eq!(args.reps, 0);
-            assert_eq!(args.label, "CLOUDFLARE/TINY-W1-SMOKE");
+            assert_eq!(args.label, label);
             args.reps = 1;
             assert!(validate_run(&args).is_err());
             args.reps = 0;
             validate_run(&args).unwrap();
+            if pinned_id.is_some() {
+                args.target = Target::Local;
+                assert!(validate_run(&args).is_err());
+                args.target = Target::Cloudflare;
+                for invalid_id in ["", "_reserved", "a/b", "a\n", &"a".repeat(65)] {
+                    args.pinned_w2_execution_id = Some(invalid_id.into());
+                    assert!(validate_run(&args).is_err());
+                }
+                args.pinned_w2_execution_id = pinned_id.map(str::to_owned);
+                args.fixture_prefix = Some("tiny/".into());
+                assert!(validate_run(&args).is_err());
+                args.fixture_prefix = Some(tier.into());
+                args.control_bucket = None;
+                assert!(validate_run(&args).is_err());
+                args.control_bucket = Some("control".into());
+            }
             let authorized = OutputRootV3::parse(&args.output_root).unwrap();
             let output = Arc::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
                 SystemClock,
@@ -1666,6 +1794,8 @@ mod tests {
                 scratch_root: None,
             };
             let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let server_root = root.clone();
+            let server_catalog = catalog.clone();
             let server = async move {
                 loop {
                     let (mut socket, _) = listener.accept().await.unwrap();
@@ -1675,11 +1805,21 @@ mod tests {
                         .lines()
                         .any(|l| l == "x-axon-coordinator-secret: coordinator"));
                     let request: QueryRequestV1 = serde_json::from_str(body).unwrap();
-                    assert_eq!(request.expected_fixture_root.as_deref(), Some(ROOT));
+                    assert_eq!(
+                        request.expected_fixture_root.as_deref(),
+                        Some(server_root.as_str())
+                    );
                     assert_eq!(request.query.inputs()[0].snapshot_version, Some(0));
                     assert!(axon_front_door::api::valid_execution_id(
                         &request.execution_id
                     ));
+                    if let Some(id) = pinned_id {
+                        assert_eq!(request.execution_id, id);
+                        assert!(
+                            matches!(&request.query, axon_front_door::api::QuerySpecV1::Export(export)
+                            if matches!(export.partitioning, axon_front_door::api::PartitioningV1::Single))
+                        );
+                    }
                     let path = head.split_whitespace().nth(1).unwrap();
                     seen.send((path.to_owned(), request.execution_id.clone()))
                         .unwrap();
@@ -1695,8 +1835,18 @@ mod tests {
                         let pending: serde_json::Value =
                             serde_json::from_slice(&std::fs::read(&server_submission).unwrap())
                                 .unwrap();
-                        assert_eq!(pending["execution_id"], request.execution_id);
-                        assert_eq!(pending["state"], "may_have_submitted");
+                        let root = axon_front_door::run::execution_root(
+                            &coordinator.authorized,
+                            &request.execution_id,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            pending,
+                            json!({
+                                "mode": mode, "execution_id": request.execution_id,
+                                "state": "may_have_submitted", "execution_root": root.url()
+                            })
+                        );
                     }
                     let (status, body) = match path {
                         "/v1/estimates" => ("200 OK", estimate.clone()),
@@ -1712,7 +1862,7 @@ mod tests {
                             let (plan, _) = axon_front_door::plan::plan(
                                 &request.query,
                                 id,
-                                &Catalog::parse(CATALOG).unwrap(),
+                                &Catalog::parse(&server_catalog).unwrap(),
                                 &coordinator.table_store,
                                 &root.url(),
                                 &Default::default(),
@@ -1741,7 +1891,7 @@ mod tests {
                     };
                     let body = body.to_string();
                     socket.write_all(format!(
-                        "HTTP/1.1 {status}\r\nx-axon-benchmark-worker-root: {ROOT}\r\nretry-after: 0\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nx-axon-benchmark-worker-root: {server_root}\r\nretry-after: 0\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     ).as_bytes()).await.unwrap();
                 }
@@ -1751,7 +1901,7 @@ mod tests {
                 client: client(true).unwrap(),
                 sources: vec![],
                 coordinator_secret: "coordinator".into(),
-                fixture_root: Some(ROOT.into()),
+                fixture_root: Some(root.clone()),
                 leaf_secret: "leaf".into(),
                 output,
                 authorized,
@@ -1779,17 +1929,21 @@ mod tests {
             assert_eq!(ok, status == 200);
             let (estimate, estimated_id) = requests.try_recv().unwrap();
             assert_eq!(estimate, "/v1/estimates");
-            assert_eq!(estimated_id, execution_id("W1", 1, 0, 0, nonce));
+            assert_eq!(
+                estimated_id,
+                pinned_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| execution_id(workload, 1, 0, 0, nonce))
+            );
             let card: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(card["mode"], "tiny-w1-smoke");
+            assert_eq!(card["mode"], mode);
+            if let Some(id) = pinned_id {
+                assert_eq!(card["settings"]["pinned_w2_execution_id"], id);
+            }
             assert_eq!(card["verdict"]["all_identical"], ok);
             if !race {
                 let markdown = std::fs::read_to_string(&ctx.args.markdown).unwrap();
-                assert!(markdown.contains(if ok {
-                    "smoke — PASS"
-                } else {
-                    "smoke — FAIL"
-                }));
+                assert!(markdown.contains(if ok { " — PASS" } else { " — FAIL" }));
                 if preflight_refused {
                     assert!(markdown.contains("Query attempts: 0"));
                 }
@@ -1830,12 +1984,16 @@ mod tests {
             let run = &card["runs"][0];
             assert_eq!(run["execution_id"], id);
             assert_eq!(run["status"], status);
+            assert_eq!(run["phase"], "cold_requested");
             assert_eq!(run["cache_state"], "unverified");
             assert_eq!(run["measured_usd"], 1.25);
             assert_eq!(run["retained"], true);
             if ok {
                 assert_eq!(run["actual_digest"], run["expected_digest"]);
                 assert!(run["publication_seal"].is_object());
+                if pinned_id.is_some() {
+                    assert_eq!(run["durable_export_parity"], "front_door_verified_only");
+                }
             } else {
                 assert!(run["error"].is_string());
                 assert_eq!(card["retained_for_reconciliation"], json!([id]));

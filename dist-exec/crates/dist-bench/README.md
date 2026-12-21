@@ -196,6 +196,35 @@ before sending the query. This receipt records the execution ID and root with
 scorecard is unavailable. It remains alongside the final scorecard. Both JSON files
 are create-only. A refused estimate writes a FAIL scorecard with zero query attempts.
 
+## Cloudflare pinned W2 export
+
+Add `--target cloudflare --pinned-w2-execution-id "$execution_id" --fixture-prefix 1g/`
+to the guarded `run` command. Use the same ID in the Door's
+`PRIVATE_EXPORT_EXECUTION_ID` before activating its bounded export profile. The ID
+must be 1–64 ASCII letters, digits, hyphens or underscores, with no leading
+underscore. Use the exact `1g/fact/` and `1g/dim/` catalog roots and the independently
+pinned 1 GiB fixture manifest, with the fact snapshot at version 0. Pass the
+authorized output root and the separate `--control-bucket` so the client can verify
+both the published record and its Parquet parts.
+
+The flag selects `--workloads W2 --concurrency 1 --reps 0`. It rejects other schedules,
+`--tiny-w1-smoke`, `--metrics`, and deadlines outside 1–600,000 ms. Use new, distinct
+paths for `--json` and `--markdown`. The client sends one estimate with the pinned ID
+and submits one query with the same ID after the tier, snapshot, query limits and
+spend checks pass. The request uses the normal W2 wide projection and single
+partition. Estimate and query requests have redirects and HTTP retries disabled.
+
+The scorecard and `<json-path>.submission.json` use mode `pinned-w2-export`.
+After the estimate passes, the client creates and syncs the submission receipt
+before the query POST. It contains `state: "may_have_submitted"`, the exact
+`execution_id` and its canonical `execution_root`. A refused estimate produces
+a FAIL scorecard with zero query attempts and no submission receipt. A transport
+failure without a response records status 0 and retains the ID for reconciliation.
+A pass requires the response, published execution record, seal and typed Parquet
+readback to agree. The client keeps all results, including verified publications.
+The launcher owns status reconciliation, the private export STOP request and
+its acknowledgement. See the [bounded private Door profile](../front-door/worker/PRIVATE.md#bounded-private-w2-export-profile).
+
 ## AWS baseline runbook (`--target aws-vm`)
 
 The matched single-node baseline runs on ONE pre-existing, stopped `temporary-native-baseline`
