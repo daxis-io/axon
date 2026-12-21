@@ -595,6 +595,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(object.customMetadata.operation, last.operation_id);
                 assert.equal(Buffer.from(await object.arrayBuffer()).toString("hex"), last.body_hex);
                 assert.equal(JSON.parse(Buffer.from(last.body_hex, "hex")).fence, 1);
+                assert.deepEqual(await replayEffect(last), { status: "unknown", attempted: true });
+                assert.deepEqual(await journal(), atStop);
               } else {
                 assert.equal(last.key, stageKey);
                 assert.equal(object, null);
@@ -608,6 +610,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             assert.deepEqual(result, [502, { error: "outcome_unknown" }], JSON.stringify({ beforeRestart, events, calls: probeRelay.calls.map(({ path, status, reply }) => ({ path, status, reply })) }));
             assert.equal(status.stop.installed, !successfulLeaf);
             assert.equal(status.publication.fenced, false);
+            assert.equal(status.provider.drained, false);
+            if (!successfulLeaf) assert.equal(status.stop.request_id, sha(mode));
             assert.equal(status.generation.active, 1);
             assert.equal(await control.head(stopKey), null);
             const expected = successfulLeaf
@@ -627,7 +631,14 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               assert.equal(row.operation_id, sha(JSON.stringify(["count-joined-dispatch-v1", row.identity,
                 probeRelay.nonce, row.seq, row.key, row.op, row.condition, bodyDigest])));
             }
-            const last = beforeRestart.execution.at(-1);
+            const submitted = beforeRestart.execution;
+            if (successfulLeaf || lost) {
+              for (const [index, previous] of [[2, 0], [5, 2], [7, 3]]) {
+                assert.equal(submitted[index].key, submitted[previous].key);
+                assert.equal(submitted[index].condition, submitted[previous].etag);
+              }
+            }
+            const last = submitted.at(-1);
             const leafCalls = probeRelay.calls.filter(call => call.path === "/probe-leaf/v3/count");
             assert.equal(leafCalls.length, successfulLeaf ? 1 : 0);
             let duplicateLeaf;
@@ -668,7 +679,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             assert.deepEqual((await replayEffect(beforeRestart.execution[0], false)).reason, "execution_transport");
             await checkReleaseClosed();
             await dispose();
-            mf = boot(base.port, "");
+            mf = boot(Number(new URL(base).port), "");
             disposal = undefined;
             await mf.ready;
             control = await mf.getR2Bucket("CONTROL", "receiver");
@@ -677,6 +688,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             assert.equal(replay.status, successfulLeaf ? "rejected" : "stopped");
             assert.deepEqual(await query(), [409, "execution_used"]);
             if (duplicateLeaf) {
+              const forged = await fetch(new URL(duplicateLeaf.path, base), {
+                method: "POST", headers: { ...duplicateLeaf.headers, "x-axon-count-signature-v1": "0".repeat(64) },
+                body: duplicateLeaf.body,
+              });
+              assert.equal(forged.status, 401);
               const duplicate = await fetch(new URL(duplicateLeaf.path, base), {
                 method: "POST", headers: duplicateLeaf.headers, body: duplicateLeaf.body,
               });
