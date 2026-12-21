@@ -1,7 +1,7 @@
 // Local receiver only. All owner/marker effects for this scope pass through one SQLite DO;
 // the read-only Store validates the request and no other writer is bound to these two keys.
 import { AdmissionLifecycle } from "./harness.mjs";
-import { executionClosed, executionEffect, executionJournal, executionKeys } from "./execution-probe.mjs";
+import { cleanProbe, executionClosed, executionEffect, executionJournal, probeJournal } from "./execution-probe.mjs";
 import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 
 const encoder = new TextEncoder();
@@ -45,8 +45,16 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       )`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS capture_grant (
         id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL, nonce TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('pending', 'closed', 'refused'))
+        state TEXT NOT NULL CHECK (state IN ('pending', 'closed', 'refused')),
+        probe INTEGER NOT NULL CHECK (probe IN (0, 1))
       )`);
+      if (env.COUNT_EXECUTION_PROBE !== "1") return;
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS execution_probe (
+        id INTEGER PRIMARY KEY CHECK (id = 1), refusals INTEGER NOT NULL DEFAULT 0,
+        leaf INTEGER NOT NULL DEFAULT 0, native INTEGER NOT NULL DEFAULT 0,
+        output INTEGER NOT NULL DEFAULT 0, proven INTEGER NOT NULL DEFAULT 0
+      )`);
+      ctx.storage.sql.exec("INSERT OR IGNORE INTO execution_probe (id) VALUES (1)");
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS execution_effects (
         seq INTEGER PRIMARY KEY, identity TEXT NOT NULL, key TEXT NOT NULL, op TEXT NOT NULL,
         condition TEXT NOT NULL, operation_id TEXT NOT NULL, body_hex TEXT NOT NULL,
@@ -63,7 +71,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       ...(this.env.COUNT_CAPTURE_IDENTITY && { capture: this.#capture() ?? null }),
       ...(this.env.COUNT_EXECUTION_PROBE === "1" && {
         execution: executionJournal(sql),
-        capture: sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0] ?? null,
+        probe: probeJournal(sql),
       }),
       collisions: sql.exec("SELECT * FROM collisions ORDER BY operation_id").toArray(),
     };
@@ -74,7 +82,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   #capture() {
-    return this.ctx.storage.sql.exec("SELECT identity, state FROM capture_grant WHERE id = 1").toArray()[0];
+    return this.ctx.storage.sql.exec("SELECT identity, state, probe FROM capture_grant WHERE id = 1").toArray()[0];
   }
 
   // This profile owns only admission, markers and a local read-only capture. The reservation
@@ -99,6 +107,13 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       held?.etag === first.etag && held && hex(held.bytes) === hex(encoder.encode(owner));
   }
 
+  taskArrival(role) {
+    if (this.env.COUNT_EXECUTION_PROBE !== "1") return;
+    const sql = this.ctx.storage.sql;
+    if (role === "leaf") sql.exec("UPDATE execution_probe SET leaf = leaf + 1 WHERE id = 1");
+    if (role === "native") sql.exec("UPDATE execution_probe SET native = native + 1 WHERE id = 1");
+  }
+
   async executionCall(nonce, wire) {
     const env = this.env;
     const scope = markerScope(env);
@@ -106,7 +121,10 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
     if (env.COUNT_EXECUTION_PROBE !== "1" || this.ctx.id.name !== scope.scope ||
         scope.scope !== env.COUNT_LIFECYCLE_SCOPE || grant?.nonce !== nonce ||
-        grant?.state !== "pending" || !await this.#heldMarker()) return rejected("execution_grant");
+        grant?.state !== "pending" || grant.probe !== 1 || !await this.#heldMarker()) return rejected("execution_grant");
+    const bind = await env.STORE_COORDINATOR.binding();
+    if (bind.status !== "bound" || bind.role !== "coordinator" ||
+        bind.root !== scope.prefix || bind.execution_id !== scope.execution) return rejected("execution_store_scope");
     const allowed = () => {
       const state = this.status();
       return state.scope_bound && state.epoch === epoch && state.generation.active === generation &&
@@ -125,7 +143,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         Object.keys(requested).length !== keys.length || !keys.every(key => requested[key] === pin[key])) {
       return rejected("capture_identity");
     }
-    const { scope, prefix, owner, execution } = markerScope(env);
+    const address = markerScope(env);
+    const { scope, prefix, owner, execution } = address;
+    const probing = env.COUNT_EXECUTION_PROBE === "1";
     if (this.ctx.id.name !== scope || scope !== env.COUNT_LIFECYCLE_SCOPE) return rejected("scope_mismatch");
     if (await env.CONTROL.head(prefix + "_ops/stop.json") !== null || this.status().stop.installed) {
       return { status: "stopped" };
@@ -139,18 +159,33 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const identity = JSON.stringify({ ...pin, scope, epoch, generation, execution, owner,
       reservation: reservation.operation_id, marker: create.operation_id, slot_etag: this.#step(1).etag });
     const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
+    // The persisted mode survives restart or accidentally missing fixture configuration.
+    if (grant && Boolean(grant.probe) !== probing) return rejected("execution_probe_disabled");
     const ok = { status: "ok", phase: op, identity: { ...pin, nonce } };
     if (op !== "capture_begin" && op !== "capture_abandon" &&
         (grant?.identity !== identity || grant.nonce !== nonce)) {
       return rejected("capture_grant_mismatch");
     }
     if (op === "capture_release") {
+      if (probing) {
+        const probe = probeJournal(sql);
+        if (!cleanProbe(probe) || (await env.OUTPUT.list({ limit: 1 })).objects.length) return unknown;
+        if (grant.state === "refused") {
+          if (executionJournal(sql).length || probe.refusals || probe.proven) return unknown;
+        } else if (grant.state !== "closed" || !probe.proven || probe.refusals !== 1 ||
+            !await executionClosed(env, sql, identity, address)) return unknown;
+      }
       return ["closed", "refused"].includes(grant.state) && await this.#releaseCapture() ? ok : unknown;
     }
     if (!await this.#heldMarker()) return rejected("marker_snapshot_changed");
 
-    if (op === "capture_finish" && env.COUNT_EXECUTION_PROBE === "1" &&
-        !await executionClosed(env, sql, identity, executionKeys(execution).record)) return unknown;
+    if (probing && ["capture_prove", "capture_finish"].includes(op)) {
+      const probe = probeJournal(sql);
+      if (!cleanProbe(probe) || probe.refusals !== 1 ||
+          (await env.OUTPUT.list({ limit: 1 })).objects.length) return unknown;
+      if (op === "capture_finish" && (!probe.proven ||
+          !await executionClosed(env, sql, identity, address))) return unknown;
+    }
 
     // The grant and lifecycle STOP are ordered by the same SQLite object.
     const result = this.ctx.storage.transactionSync(() => {
@@ -168,13 +203,20 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         }
         const refused = expired || op === "capture_abandon" ||
           env.COUNT_QUALIFICATION_FAULT === "refuse-capture-begin";
-        sql.exec("INSERT INTO capture_grant VALUES (1, ?, ?, ?)", identity, nonce, refused ? "refused" : "pending");
+        sql.exec("INSERT INTO capture_grant VALUES (1, ?, ?, ?, ?)", identity, nonce,
+          refused ? "refused" : "pending", probing ? 1 : 0);
         return refused && op === "capture_begin" ? { ...ok, status: "refused" } : ok;
       }
       if (op === "capture_check" && current?.state === "pending" && !expired) return ok;
+      if (op === "capture_prove" && probing && current?.state === "pending" && !expired) {
+        const probe = probeJournal(sql);
+        if (!cleanProbe(probe) || probe.refusals !== 1 || executionJournal(sql).length !== 3) return unknown;
+        sql.exec("UPDATE execution_probe SET proven = 1 WHERE id = 1");
+        return ok;
+      }
       if (op === "capture_finish" && ["pending", "closed"].includes(current?.state)) {
-        const effects = env.COUNT_EXECUTION_PROBE === "1" ? executionJournal(sql) : [];
-        if (effects.length && (effects.length !== 3 || effects.some(row => row.state !== "settled"))) return unknown;
+        if (probing && (!cleanProbe(probeJournal(sql)) ||
+            executionJournal(sql).some(row => row.state !== "settled"))) return unknown;
         if (current.state === "pending") sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
         return ok;
       }

@@ -21,15 +21,23 @@ export function executionJournal(sql) {
   return sql.exec("SELECT * FROM execution_effects ORDER BY seq").toArray();
 }
 
-export async function executionClosed(env, sql, identity, record) {
+export function probeJournal(sql) {
+  return sql.exec("SELECT refusals, leaf, native, output, proven FROM execution_probe WHERE id = 1").one();
+}
+
+export function cleanProbe(probe) {
+  return probe.leaf === 0 && probe.native === 0 && probe.output === 0;
+}
+
+export async function executionClosed(env, sql, identity, { execution, prefix }) {
+  const key = prefix + executionKeys(execution).record;
   const effects = executionJournal(sql);
-  if (!effects.length) return true;
   const last = effects.at(-1);
-  if (effects.length !== 3 || effects.some(row => row.identity !== identity) ||
+  if (effects.length !== 3 || effects.some(row => row.identity !== identity || row.key !== key) ||
       effects.slice(0, -1).some(row => row.state !== "settled") ||
       !["dispatched", "settled"].includes(last.state) ||
       (last.state === "dispatched" && env.COUNT_QUALIFICATION_FAULT === "lose-close-ack")) return false;
-  const object = await env.CONTROL.get(env.COUNT_STORE_ROOT + record);
+  const object = await env.CONTROL.get(key);
   if (object?.size !== last.body_hex.length / 2 || object.customMetadata?.operation !== last.operation_id ||
       hex(new Uint8Array(await object.arrayBuffer())) !== last.body_hex ||
       (last.etag !== null && object.etag !== last.etag)) return false;
@@ -43,6 +51,11 @@ export async function executionEffect(ctx, env, { execution, prefix }, grant, al
   const { record, stage } = executionKeys(execution);
   const { op, args } = wire ?? {};
   if (!hasFields(wire, "args,op") || !args) return reject("bad_execution_request");
+  const sql = ctx.storage.sql;
+  if (typeof args.key === "string" && args.key.startsWith(`x/${execution}/${execution}/`)) {
+    sql.exec("UPDATE execution_probe SET output = output + 1 WHERE id = 1");
+    return reject("execution_key_or_role");
+  }
   if (op === "get" && hasFields(args, "key") && args.key === record) {
     const result = await env.STORE_COORDINATOR.get(args);
     if (result.status !== "ok") return result;
@@ -57,7 +70,18 @@ export async function executionEffect(ctx, env, { execution, prefix }, grant, al
   const body = unhex(args.body_hex);
   const verdict = await env.STORE_COORDINATOR[op]({ key: args.key, body,
     ...(op === "cas" && { etag: args.etag }) });
-  if (args.key === stage || verdict.reason !== WRITE_REFUSED) return verdict;
+  if (args.key === stage) {
+    if (!allowed()) return { status: "stopped" };
+    const [opened, ...rest] = executionJournal(sql);
+    if (opened?.state !== "settled" || opened.identity !== grant.identity || rest.length) {
+      return reject("execution_stage_unavailable");
+    }
+    if (hasFields(verdict, "reason,status") && verdict.status === "rejected" && verdict.reason === WRITE_REFUSED) {
+      sql.exec("UPDATE execution_probe SET refusals = refusals + 1 WHERE id = 1");
+    }
+    return verdict;
+  }
+  if (verdict.status !== "rejected" || verdict.reason !== WRITE_REFUSED) return verdict;
   let doc;
   try { doc = JSON.parse(decoder.decode(body)); } catch { return reject("execution_document"); }
   const pin = JSON.parse(grant.identity);
@@ -65,7 +89,6 @@ export async function executionEffect(ctx, env, { execution, prefix }, grant, al
       doc.contract_version !== 3 || doc.execution_id !== execution || doc.deadline_at_ms !== pin.deadline_at_ms ||
       typeof doc.plan_digest !== "string" || !digest.test(doc.plan_digest) ||
       !Array.isArray(doc.stages) || doc.stages.length !== 0) return reject("execution_document");
-  const sql = ctx.storage.sql;
   const rows = executionJournal(sql);
   const prior = rows.at(-1);
   const seq = rows.length + 1;

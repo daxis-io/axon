@@ -202,16 +202,29 @@ is an implementation input to this slice.
 The feature build accepts `AXON_COUNT_QUALIFICATION_EXECUTION=1` with
 capture and a matching local fixture pin. The regular reduce driver uses
 the captured table. Both planning passes share the 16,384-byte meter.
-The separate signed leaf allowance is 16,932 bytes and both task client
-addresses are explicit loopback origins.
+The separate signed leaf allowance is 16,932 bytes. Both task clients
+address dedicated refusal routes on the loopback Workerd fixture. Each
+actual arrival is durably counted and the route rejects it without a
+task binding. Scoped requests into the exchange namespace are counted
+and rejected, and closure checks the dedicated output bucket is empty.
 
 The fixture authority admits an execution-record create and two
 ETag-matched cancellation CASes for a stage-free execution. The driver
 submits its real partial stage create to the pinned coordinator Store,
 which returns `durable_authority_required` on
-`x/<id>/_control/<id>/partial/_stage.json`. Cancellation then runs through
-the existing two-phase coordinator protocol. The journal captures the
-capture identity, exact conditions, and the operations reaching R2.
+`x/<id>/_control/<id>/partial/_stage.json`. The native client accepts
+only the decoded rejection for that exact create. The authority then
+requires one observed Store refusal, zero task and output arrivals and
+the fully reconciled two-phase cancellation before release. The exported
+journal omits the capture nonce.
+
+The probe intentionally holds the marker and generation if it cannot
+prove the expected refusal or if any task or output request arrives. It
+also holds when the closure cannot be read back with its exact operation
+provenance. Abandon and expiry cannot bypass the hold. A lost final-CAS
+acknowledgement can settle after restart once the proven run's exact CAS
+is observed. The opt-in is persisted with the local capture grant so a
+restart without the flag cannot turn it into a capture-only release.
 
 One fault holds the final cancellation CAS before dispatch so local
 lifecycle STOP can win. Another loses the CAS acknowledgement after the

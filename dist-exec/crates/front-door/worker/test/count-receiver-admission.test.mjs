@@ -104,6 +104,48 @@ async function scopeRelay(t, target) {
   return relay;
 }
 
+// Relay only inside the qualification harness. The grant nonce stays in test memory.
+async function executionRelay(t, base, id, mode, held, barrier) {
+  const stage = `x/${id}/_control/${id}/partial/_stage.json`;
+  const relay = { nonce: null, stageSeen: false };
+  relay.endpoint = (await server(t, async (req, res) => {
+    const path = new URL(req.url, base).pathname;
+    assert.ok(["/v1/count-store", "/probe-leaf/v3/count", "/probe-native/v3/tasks"].includes(path));
+    const body = await bodyOf(req);
+    const wire = path === "/v1/count-store" ? JSON.parse(body) : null;
+    if (wire?.op === "capture_begin") relay.nonce = wire.args.nonce;
+    const stageCreate = wire?.op === "create" && wire.args.key === stage;
+    if (mode === "capture-execution-transport" && relay.stageSeen && wire?.op === "get") {
+      res.writeHead(503).end();
+      return;
+    }
+    if (stageCreate && mode === "capture-execution-wrong-key") wire.args.key += ".foreign";
+    const headers = Object.fromEntries(Object.entries(req.headers)
+      .filter(([key]) => key === "content-type" || key.startsWith("x-axon-count-")));
+    const upstream = await fetch(new URL(path, base), {
+      method: "POST", headers, body: wire ? JSON.stringify(wire) : body,
+      signal: AbortSignal.timeout(5000),
+    });
+    let reply = await upstream.text();
+    if (stageCreate) {
+      relay.stageSeen = true;
+      if (mode === "capture-execution-malformed") reply = "{";
+      if (mode === "capture-execution-wrong-reason") reply = JSON.stringify({
+        status: "rejected", reason: "unrelated durable_authority_required",
+      });
+      if (mode === "capture-execution-unexpected-success") reply = JSON.stringify({
+        status: "created", etag: "f".repeat(32), size: wire.args.body_hex.length / 2,
+      });
+      if (mode === "capture-execution-dispatch" || mode === "capture-execution-output") {
+        held.push("/stage-reply");
+        await barrier.promise;
+      }
+    }
+    res.writeHead(upstream.status, { "content-type": "application/json" }).end(reply);
+  })) + "/v1/count-store";
+  return relay;
+}
+
 const refused = [503, "scoped_admission_refused"];
 const mismatch = [403, "scope_mismatch"];
 const refusals = [
@@ -186,7 +228,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     "capture-release", "capture-tampered", "capture-stop-restart", "capture-finish-stop-restart", "capture-begin-refused",
     "capture-finish-ack-lost", "capture-finish-unresolved", "capture-deadline-close", "capture-marker-replaced", "capture-plan-cap",
     "capture-plan-rejected", "capture-unpinned", "capture-execution-refusal",
-    "capture-execution-stop", "capture-execution-ack-lost"];
+    "capture-execution-stop", "capture-execution-ack-lost", "capture-execution-wrong-key",
+    "capture-execution-wrong-reason", "capture-execution-malformed", "capture-execution-transport",
+    "capture-execution-unexpected-success", "capture-execution-dispatch", "capture-execution-output"];
   if (defaultBin) modes.push("default");
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -198,6 +242,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       st.after(release);
       const captureMode = mode.startsWith("capture-");
       const executionProbe = mode.startsWith("capture-execution-");
+      const executionNegative = executionProbe &&
+        !["capture-execution-refusal", "capture-execution-stop", "capture-execution-ack-lost"].includes(mode);
       const markerMode = captureMode || mode.startsWith("marker-");
       const planRejected = mode === "capture-plan-rejected";
       const caseLog = planRejected
@@ -305,7 +351,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       await spies.selfCheck();
       const s3 = await directS3(st);
       const endpoint = new URL("/v1/count-store", base).href;
-      const relay = mode === "refusals" ? await scopeRelay(st, endpoint) : null;
+      const probeRelay = executionProbe ? await executionRelay(st, base, execution, mode, held, barrier) : null;
+      const relay = mode === "refusals" ? await scopeRelay(st, endpoint) : probeRelay;
       const config = fileURLToPath(new URL("../../config/", import.meta.url));
       const child = startBoundedChild(st, mode === "default" ? defaultBin : bin,
         ["--authorized-handoff", profileDir, profileSha], { env: {
@@ -313,8 +360,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           ...((executionProbe || mode === "default") && { AXON_COUNT_QUALIFICATION_EXECUTION: "1" }),
           ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwnerPin } : {}),
           ...((captureMode || mode === "default") && { AXON_COUNT_QUALIFICATION_CAPTURE: "1" }),
-          LEAF_ENDPOINTS: executionProbe ? new URL(spies.endpoints.leaf).origin : spies.endpoints.leaf,
-          NATIVE_ENDPOINTS: executionProbe ? new URL(spies.endpoints.native).origin : spies.endpoints.native,
+          LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
           TABLE_AWS_ENDPOINT: spies.endpoints.table,
           AWS_ENDPOINT_URL_S3: s3.endpoint, OUTPUT_AWS_ENDPOINT: s3.endpoint, CONTROL_AWS_ENDPOINT: s3.endpoint,
           AWS_ALLOW_HTTP: "true", AWS_ACCESS_KEY_ID: "local-access-key", AWS_SECRET_ACCESS_KEY: "local-test-key",
@@ -350,6 +396,13 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         if (mode !== "default") assert.deepEqual(s3.calls, []);
         const controlKeys = (await control.list()).objects.map(object => object.key);
         assert.deepEqual((await output.list()).objects, []);
+        if (executionProbe) {
+          const expectedArrivals = { leaf: 0, native: 0, output: 0 };
+          if (mode === "capture-execution-dispatch") expectedArrivals.leaf = expectedArrivals.native = 1;
+          if (mode === "capture-execution-output") expectedArrivals.output = 1;
+          const { leaf, native, output: outputArrivals } = (await admin("/marker-journal", {})).probe;
+          assert.deepEqual({ leaf, native, output: outputArrivals }, expectedArrivals);
+        }
         assert.deepEqual((await readdir(dir)).sort(), [...(staged ? ["absent-source"] : []), "profile.json", "runtime"]);
         const exit = await child.stop();
         assert.equal(exit.confirmed, true);
@@ -446,6 +499,21 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             const settle = [
               ["create", "settled", 1], ["cas", "settled", 1], ["cas", "settled", 1],
             ];
+            if (mode === "capture-execution-dispatch" || mode === "capture-execution-output") {
+              await waitUntil(() => held.includes("/stage-reply"));
+              if (mode === "capture-execution-dispatch") {
+                for (const path of ["/probe-leaf/v3/count", "/probe-native/v3/tasks"]) {
+                  const denied = await fetch(new URL(path, probeRelay.endpoint), { method: "POST", body: "{}" });
+                  assert.equal(denied.status, 403);
+                  assert.equal((await denied.json()).reason, "execution_dispatch_prohibited");
+                }
+              } else {
+                const denied = await wire("create", { key: `x/${execution}/${execution}/part`, body_hex: "00" },
+                  { "x-axon-count-execution-nonce": probeRelay.nonce });
+                assert.equal(denied.reason, "execution_key_or_role");
+              }
+              release();
+            }
             if (mode === "capture-execution-stop") {
               await waitUntil(() => held.length === 1);
               assert.deepEqual(held, ["/close-before-cas"]);
@@ -460,6 +528,33 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             const result = await pending;
             const beforeRestart = await journal();
             const transport = await evidence();
+            assert.equal(Object.hasOwn(beforeRestart.capture, "nonce"), false);
+            assert.ok(!JSON.stringify({ beforeRestart, transport }).includes(probeRelay.nonce));
+            const grant = { ...captureIdentity, nonce: probeRelay.nonce };
+            if (executionNegative) {
+              assert.deepEqual(result, [502, { error: "outcome_unknown" }]);
+              assert.equal(beforeRestart.probe.proven, 0);
+              assert.equal(beforeRestart.capture.state, "pending");
+              assert.equal((await lc("status")).generation.active, 1);
+              assert.equal((await read(slot)).text, markerOwner);
+              assert.equal((await read(marker)).observed, "present");
+              assert.deepEqual(await read(stage), { observed: "absent" });
+              assert.equal((await wire("capture_finish", grant)).status, "unknown");
+              assert.equal((await wire("capture_release", grant)).status, "unknown");
+              assert.equal((await wire("capture_abandon", grant)).reason, "capture_already_granted");
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              assert.deepEqual(await query(), [409, "execution_used"]);
+              if (mode === "capture-execution-transport") {
+                // Expiry of an unresolved grant does not authorize cleanup.
+                await delay(Math.max(0, captureDeadline - Date.now() + 10));
+                assert.equal((await wire("capture_finish", grant)).status, "unknown");
+                assert.equal((await wire("capture_release", grant)).status, "unknown");
+                assert.equal((await wire("capture_abandon", grant)).reason, "capture_already_granted");
+              }
+              assert.deepEqual(await journal(), beforeRestart);
+              await finish({ short, result, beforeRestart, status: await lc("status"), transport }, staged);
+              return;
+            }
             const stageCalls = transport.storeCalls.filter(call => call.key === stage);
             assert.deepEqual(stageCalls, [{ op: "create", key: stage,
               status: "rejected", reason: "durable_authority_required" }]);
@@ -481,7 +576,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               assert.equal((await read(slot)).text, `released:${markerOwner}`);
               assert.deepEqual(await read(marker), { observed: "absent" });
               assert.deepEqual([result[0], result[1].error], [503, "qualification_capture_settled"]);
-              assert.match(result[1].capture.execution_refusal, /durable_authority_required/);
+              assert.deepEqual(result[1].capture.execution_refusal,
+                { key: root + stage, reason: "durable_authority_required" });
               assert.ok(result[1].capture.planning_read_bytes <= 16384);
               assert.deepEqual(await query(), [409, "execution_used"]);
               assert.deepEqual(await journal(), beforeRestart);
@@ -495,6 +591,16 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               assert.equal(before.generation.active, 1);
               assert.equal((await read(slot)).text, markerOwner);
               assert.equal((await read(marker)).observed, "present");
+              if (!stopped) {
+                const replayHeaders = { "x-axon-count-execution-nonce": probeRelay.nonce };
+                const [open, , close] = beforeRestart.execution;
+                assert.equal((await wire("create", { key: record, body_hex: open.body_hex },
+                  replayHeaders)).reason, "execution_transition");
+                assert.equal((await wire("cas", { key: record, body_hex: close.body_hex, etag: close.condition },
+                  replayHeaders)).reason, "execution_transition");
+                assert.deepEqual(await query(), [409, "execution_used"]);
+                assert.deepEqual(await journal(), beforeRestart);
+              }
               await dispose();
               disposal = undefined;
               mf = boot(Number(new URL(base).port), "");
@@ -504,7 +610,6 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               assert.deepEqual(await journal(), beforeRestart);
               assert.deepEqual(await getRecord(), closed);
               assert.deepEqual(await lc("status"), before);
-              const grant = { ...captureIdentity, nonce: beforeRestart.capture.nonce };
               if (stopped) {
                 assert.deepEqual(await wire("capture_finish", grant), { status: "stopped" });
                 assert.deepEqual(await wire("capture_release", grant), { status: "stopped" });

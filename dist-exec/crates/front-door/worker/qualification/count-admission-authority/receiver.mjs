@@ -15,7 +15,7 @@ let admissionDispatches = 0;
 const captureCalls = [];
 const admin = new Set(["/lc/status", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
 const digest = /^[0-9a-f]{64}$/;
-const reply = value => Response.json(value, { headers: { "cache-control": "no-store" } });
+const reply = (value, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 
 async function create(env, store, request, text) {
   const key = reservationKey(env);
@@ -122,6 +122,12 @@ async function markerCall(env, store, { op, args, ...extra }) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (env.COUNT_EXECUTION_PROBE === "1" &&
+        ["/probe-leaf/v3/count", "/probe-native/v3/tasks"].includes(url.pathname)) {
+      const role = url.pathname.startsWith("/probe-leaf/") ? "leaf" : "native";
+      await lifecycleStub(env).taskArrival(role);
+      return reply({ status: "rejected", reason: "execution_dispatch_prohibited" }, 403);
+    }
     if (url.pathname === "/receiver-evidence" && request.method === "GET") {
       return reply({ arrivals, storeCalls, admissions, counts, admissionDispatches });
     }
@@ -195,7 +201,7 @@ export default {
         storeCalls.push({ op: wire.op, key: wire.args?.key ?? null, status: result.status, reason: result.reason });
         return reply(result);
       }
-      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_abandon", "capture_check", "capture_finish", "capture_release"].includes(wire?.op) &&
+      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_abandon", "capture_check", "capture_prove", "capture_finish", "capture_release"].includes(wire?.op) &&
           Object.keys(wire).sort().join() === "args,op") {
         const effect = (async () => {
           const fault = env.COUNT_QUALIFICATION_FAULT;

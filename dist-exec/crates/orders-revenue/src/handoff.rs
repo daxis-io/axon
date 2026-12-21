@@ -183,12 +183,16 @@ fn reservation_receipt(
     bytes: u64,
     planning_cap: u64,
 ) -> std::result::Result<Vec<u8>, Rejection> {
+    let leaf_bytes = bytes
+        .checked_sub(planning_cap)
+        .filter(|bytes| *bytes != 0)
+        .ok_or(Rejection::ReadLimitExceeded)?;
     serde_json::to_vec(&json!({
         "profile_sha256": profile_sha,
         "deadline_at_ms": deadline_at_ms,
         "reserved_table_read_bytes": bytes,
         "planning_read_bytes": planning_cap,
-        "leaf_read_bytes": bytes - planning_cap,
+        "leaf_read_bytes": leaf_bytes,
     }))
     .map_err(|_| Rejection::ExecutionFailed)
 }
