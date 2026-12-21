@@ -729,20 +729,7 @@ fn execute_plan_rejects_entity_tag_mismatches_between_bootstrap_and_execution() 
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
         .expect("default config should be supported");
     let fixture = TestTableFixture::create_partitioned();
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
+    let resolved = partitioned_fixture_descriptor(&fixture);
     let planning_server = RequestCapturingObjectServer::from_fixture_paths(
         &fixture,
         resolved.active_files.iter().map(|file| file.path.clone()),
@@ -1637,20 +1624,7 @@ fn runtime_prunes_files_from_delta_snapshot_before_opening_parquet() {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
         .expect("default config should be supported");
     let fixture = TestTableFixture::create_partitioned();
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
+    let resolved = partitioned_fixture_descriptor(&fixture);
     let server = RequestCapturingObjectServer::from_fixture_paths(
         &fixture,
         resolved.active_files.iter().map(|file| file.path.clone()),
@@ -1788,20 +1762,7 @@ fn runtime_fails_open_when_prebootstrap_partition_pruning_finds_zero_candidates(
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
         .expect("default config should be supported");
     let fixture = TestTableFixture::create_partitioned();
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
+    let resolved = partitioned_fixture_descriptor(&fixture);
     let server = RequestCapturingObjectServer::from_fixture_paths(
         &fixture,
         resolved.active_files.iter().map(|file| file.path.clone()),
@@ -2100,20 +2061,7 @@ fn runtime_executes_partition_group_by_from_local_delta_snapshot() {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
         .expect("default config should be supported");
     let fixture = TestTableFixture::create_partitioned();
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
+    let resolved = partitioned_fixture_descriptor(&fixture);
     let server = RequestCapturingObjectServer::from_fixture_paths(
         &fixture,
         resolved.active_files.iter().map(|file| file.path.clone()),
@@ -2172,20 +2120,7 @@ fn execute_plan_to_arrow_ipc_streams_supported_query_results() {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
         .expect("default config should be supported");
     let fixture = TestTableFixture::create_partitioned();
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
+    let resolved = partitioned_fixture_descriptor(&fixture);
     let server = RequestCapturingObjectServer::from_fixture_paths(
         &fixture,
         resolved.active_files.iter().map(|file| file.path.clone()),
@@ -2255,20 +2190,7 @@ fn runtime_stops_scanning_when_execution_future_is_cancelled() {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
         .expect("default config should be supported");
     let fixture = TestTableFixture::create_partitioned();
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
+    let resolved = partitioned_fixture_descriptor(&fixture);
     let planning_server = RequestCapturingObjectServer::from_fixture_paths(
         &fixture,
         resolved.active_files.iter().map(|file| file.path.clone()),
@@ -2337,20 +2259,7 @@ fn runtime_rejects_over_budget_queries_with_structured_fallback_before_scanning(
     })
     .expect("budgeted config should be supported");
     let fixture = TestTableFixture::create_partitioned();
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
+    let resolved = partitioned_fixture_descriptor(&fixture);
     let server = RequestCapturingObjectServer::from_fixture_paths(
         &fixture,
         resolved.active_files.iter().map(|file| file.path.clone()),
@@ -3920,6 +3829,75 @@ fn read_parquet_footer_preserves_http_range_reader_errors_from_the_footer_read()
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().expect("tokio runtime should be created for tests")
+}
+
+/// Delta file-stats JSON for the rows `TestTableFixture::create_partitioned` writes into
+/// each `category` partition.
+fn partition_delta_stats(category: &str) -> &'static str {
+    match category {
+        "A" => {
+            r#"{"numRecords":2,"minValues":{"id":1,"value":10},"maxValues":{"id":3,"value":30},"nullCount":{"id":0,"value":0}}"#
+        }
+        "B" => {
+            r#"{"numRecords":3,"minValues":{"id":2,"value":20},"maxValues":{"value":50,"id":5},"nullCount":{"id":0,"value":0}}"#
+        }
+        "C" => {
+            r#"{"numRecords":1,"minValues":{"id":6,"value":60},"maxValues":{"id":6,"value":60},"nullCount":{"id":0,"value":0}}"#
+        }
+        other => panic!("create_partitioned writes no rows for category {other:?}"),
+    }
+}
+
+/// Typed descriptor for `TestTableFixture::create_partitioned`, fed to the public
+/// `materialize_resolved_snapshot` entry point in place of a Delta log resolver.
+///
+/// Lists one active file per `category=<value>` partition directory, in path order,
+/// with its on-disk size, the partition value, and the Delta file stats the log records.
+fn partitioned_fixture_descriptor(fixture: &TestTableFixture) -> ResolvedSnapshotDescriptor {
+    let active_files = fixture
+        .data_file_paths()
+        .into_iter()
+        .map(|absolute_path| {
+            let relative = absolute_path
+                .strip_prefix(fixture.table_root())
+                .expect("fixture data files should live under the table root");
+            let components = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let [partition_dir, _file_name] = components.as_slice() else {
+                panic!(
+                    "partitioned fixture files should sit one level below the table root: {components:?}"
+                );
+            };
+            let category = partition_dir
+                .strip_prefix("category=")
+                .expect("partition directory should be named category=<value>");
+            ResolvedFileDescriptor {
+                path: components.join("/"),
+                size_bytes: std::fs::metadata(&absolute_path)
+                    .expect("fixture data file should have metadata")
+                    .len(),
+                partition_values: BTreeMap::from([(
+                    "category".to_string(),
+                    Some(category.to_string()),
+                )]),
+                stats: Some(partition_delta_stats(category).to_string()),
+            }
+        })
+        .collect();
+
+    ResolvedSnapshotDescriptor {
+        table_uri: fixture.raw_table_path(),
+        snapshot_version: 1,
+        partition_column_types: BTreeMap::from([(
+            "category".to_string(),
+            PartitionColumnType::String,
+        )]),
+        browser_compatibility: CapabilityReport::default(),
+        required_capabilities: CapabilityReport::default(),
+        active_files,
+    }
 }
 
 fn decode_arrow_ipc_rows(ipc_bytes: &[u8]) -> (Vec<String>, Vec<Vec<BrowserScalarValue>>) {
