@@ -135,8 +135,12 @@ An unresolved grant deliberately retains ownership.
 
 ### Fixture and source identity
 
-The build base is merged #298 at `c7bfb7776c9bc33719789c4df4d4b2addc3e4edc` and uses the
-merged #248 Rust client bytes. The existing workflow pins the #290 preflight and read-only
+The branch starts at merged #298, `c7bfb7776c9bc33719789c4df4d4b2addc3e4edc`, and
+incorporates main at `22c7518750915cf907e9ceb2c01528927648c6c0`. It uses the merged #248 Rust
+client bytes and the merged #241 settlement code from
+`082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6`. The same exact-head CI run exercises the
+front door's STOP after sealing and retains the running marker until a stopped execution is
+settled. Those Rust regressions use the existing local commit-store harness. The existing workflow pins the #290 preflight and read-only
 #247 Store fixture, including its #238 ancestry. The earlier checkout-only marker receipt is
 [run 50700009222](https://github.com/daxis-io/axon/actions/runs/50700009222) at
 `5a5a6c384d9807982a5caa3a5a926b1bc16137c2`.
@@ -168,5 +172,7 @@ over claims, execution state, or late seal writes.
 A joined execution needs one scoped writer contract covering the dispatch grant, leaf claim,
 exchange, seal and execution-record operations, and a settlement path that orders cancellation
 or completed fencing before owner release. #238 and #247 are open and the #247 fixture is
-read-only. #241 remains open for completed-fence settlement. #227 remains open for private
-hosted task transport. None of those open branches is an implementation input to this slice.
+read-only. #241 now supplies completed-fence settlement on main. The scoped qualification
+still needs writers and an authority observation that connects that settlement to its own
+generation. #227 remains open for private hosted task transport. None of the open branches
+is an implementation input to this slice.
