@@ -1244,7 +1244,8 @@ fn datafusion_delta_schema(
     let mut field_names = BTreeSet::new();
     let mut prefixes = BTreeMap::new();
 
-    if let Some(bootstrapped) = bootstrapped.filter(|snapshot| !snapshot.active_files().is_empty()) {
+    if let Some(bootstrapped) = bootstrapped.filter(|snapshot| !snapshot.active_files().is_empty())
+    {
         let partition_columns = descriptor_partition_columns(descriptor);
         let uniform = bootstrapped.validate_uniform_schema();
         let logical_fields = kernel_schema.map(|schema| {
@@ -2730,7 +2731,9 @@ mod tests {
         let initial_query = query("old_value");
         let next_query = query("new_value");
         let schema = |column| {
-            format!(r#"{{"type":"struct","fields":[{{"name":"{column}","type":"long","nullable":true,"metadata":{{}}}}]}}"#)
+            format!(
+                r#"{{"type":"struct","fields":[{{"name":"{column}","type":"long","nullable":true,"metadata":{{}}}}]}}"#
+            )
         };
         test_runtime().block_on(async {
             session
