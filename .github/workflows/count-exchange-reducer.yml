@@ -1,7 +1,7 @@
 name: Joined COUNT exchange and reducer qualification
 on:
   pull_request:
-    branches: [polly/qualify-count-stage-dispatch]
+    branches: [main]
     paths:
       - '.github/workflows/count-exchange-reducer.yml'
       - 'dist-exec/**'
@@ -12,13 +12,15 @@ permissions:
 
 jobs:
   joined-exchange:
+    if: github.event.pull_request.number == 305 || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       REVIEWED_PARENT: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
-      PINNED_SOURCE: a2060fcef365b17fd0cd81e66f75ea7d87580be1
+      PINNED_MAIN: a7f4315035af330a4e9a038928b326dd13f9854b
+      PINNED_SOURCE: d40fc42b972309c864f95f5a137433f70e2aee5b
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
     defaults:
@@ -44,8 +46,10 @@ jobs:
           receipts="$RUNNER_TEMP/count-exchange"
           mkdir -p "$receipts"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          test "${BASE:-$REVIEWED_PARENT}" = "$REVIEWED_PARENT"
-          git merge-base --is-ancestor "$REVIEWED_PARENT" HEAD
+          verified_base=${BASE:-$PINNED_MAIN}
+          test "$verified_base" = "$PINNED_MAIN"
+          git merge-base --is-ancestor "$REVIEWED_PARENT" "$verified_base"
+          git merge-base --is-ancestor "$verified_base" HEAD
           test -z "$(git status --porcelain)"
           cd "$(git rev-parse --show-toplevel)"
           git merge-base --is-ancestor "$PINNED_SOURCE" HEAD
@@ -56,8 +60,8 @@ jobs:
           git ls-tree -r "$REVIEWED_PARENT" -- "${workflows[@]}" dist-exec > "$receipts/parent-blobs.tsv"
           git ls-tree -r "$CANDIDATE" -- "${workflows[@]}" dist-exec > "$receipts/candidate-blobs.tsv"
           jq -n --arg parent "$REVIEWED_PARENT" --arg head "$CANDIDATE" \
-            --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg pinnedSource "$PINNED_SOURCE" \
-            '{reviewedParent:$parent, candidate:$head, candidateTree:$tree, pinnedSource:$pinnedSource,
+            --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg pinnedSource "$PINNED_SOURCE" --arg base "$verified_base" \
+            '{reviewedParent:$parent, candidate:$head, candidateTree:$tree, prBase:$base, pinnedSource:$pinnedSource,
               parentReceipt:{run:50721555946,job:156514781010,artifact:17405615579,
                 archiveSha256:"892f7f76390cda072674dca1f1ab7b0e29db46127538191bd376717db47c5379"}}' > "$receipts/provenance.json"
       - name: Build and check the coordinator and native reducer from the candidate
