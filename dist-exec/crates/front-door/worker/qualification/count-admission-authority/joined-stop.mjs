@@ -2,7 +2,6 @@
 import { executionJournal, executionKeys, executionUnknown } from "./execution-probe.mjs";
 import { dispatchOperation, submit } from "./joined-dispatch.mjs";
 import { bytes, exactSnapshot, exchangeEnabled, hex, parse, reject, sealKey, strongETag } from "./joined-exchange.mjs";
-import { WRITE_REFUSED } from "./gate.js";
 
 const encoder = new TextEncoder();
 const bodyOf = doc => hex(encoder.encode(JSON.stringify(doc)));
@@ -69,10 +68,8 @@ export async function fenceJoinedStop(ctx, env, scope, grant, stop, allowed) {
     const condition = predecessor?.etag ?? "*";
     const op = condition === "*" ? "create" : "cas";
     const body = encoder.encode(JSON.stringify(doc));
-    const verdict = await env.STORE_COORDINATOR[op]({ key: key.slice(scope.prefix.length), body,
-      ...(op === "cas" && { etag: condition }) });
-    if (verdict.status !== "rejected" || verdict.reason !== WRITE_REFUSED ||
-        !await exactSnapshot(env, scope, live)) return executionUnknown;
+    // The caller verified the scoped binding. Submit is the only mutation boundary.
+    if (!await exactSnapshot(env, scope, live)) return executionUnknown;
     const result = await submit(ctx, env, grant, allowed, live, env.CONTROL, key, op, condition, hex(body));
     if (result.status !== (op === "cas" ? "swapped" : "created")) return executionUnknown;
   }

@@ -319,3 +319,14 @@ does not claim provider drain, and a lifecycle STOP does not write a CONTROL STO
 The owner marker and generation remain held after local acknowledgement. Under STOP, new
 marker removal cannot register and resume cannot clear STOP with an active generation. The
 qualification exercises the release refusal and leaves those guards in place.
+
+Closure writes use the verified nonmutating Store binding and dispatch directly through the
+durable journal. The loopback regression boots a Store capable of applying the matching
+conditional write and traces its RPCs as well as actual R2 calls before side effects. It
+also changes only the ETag in a controlled read view, preserving the stored body and operation
+metadata. A missing R2 response leaves the expected ETag unset and the grant held. An R2 reply
+whose ETag was persisted before the caller acknowledgement was lost can be reconciled.
+
+A terminal record may already contain `Cancelled.fenced=true` while the settlement API still
+returns `unknown`. Readback completes the local STOP acknowledgement. The real lifecycle
+resume method refuses that acknowledged STOP while the original generation is active.

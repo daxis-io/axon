@@ -250,7 +250,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
           await env.CONTROL.head(scope.prefix + stopKey) === null && current(),
       };
       const result = await fenceJoinedStop(this.ctx, env, scope, grant, stop, allowed);
-      if (result.status !== "fenced" || !current()) return result;
+      if (result.status !== "fenced") return result;
+      if (!current()) return unknown;
       this.ctx.storage.transactionSync(() => {
         sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
         sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
