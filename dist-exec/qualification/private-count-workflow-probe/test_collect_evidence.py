@@ -59,7 +59,7 @@ class CollectorTest(unittest.TestCase):
         self.routes = {
             SCOPE.instance_target: [envelope({"status": "running"}), envelope(terminal())],
             SCOPE.step_target(STEP): [envelope({
-                "end": "2019-08-24T14:15:22Z", "status": "complete", "error": None,
+                "status": "complete", "error": None,
                 "output": '{"status":404,"error":"not_found"}', "name": STEP, "type": "step",
             })],
             WORKFLOW: [envelope({
@@ -164,6 +164,7 @@ class CollectorTest(unittest.TestCase):
         receipt = self.collector.recheck_versions()
         self.assertTrue(receipt["output_and_versions_match"])
         self.assertEqual(receipt["verdict"], "not_hosted_qualified")
+        self.assertEqual(receipt["full_step_output"]["response_shape"], "result_envelope")
         [(checkpoint, captured_raw)] = self.snapshot_at_step
         self.assertEqual(checkpoint["instance_output_preview"]["read"]["sequence"], 2)
         self.assertEqual(checkpoint["instance_terminal"]["observed_at_utc_ms"],
@@ -190,12 +191,15 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(receipt["full_step_output"]["status"], "exact")
         self.assertFalse(self.collector.recheck_versions()["output_and_versions_match"])
 
-    def test_status_shaped_step_without_end_stays_unresolved(self):
+    def test_flat_complete_step_without_end_records_exact_output(self):
         raw = b'{"status":"complete","error":null,"output":{"status":404,"error":"not_found"}}'
         self.routes[SCOPE.instance_target] = [envelope(terminal())]
         self.routes[SCOPE.step_target(STEP)] = [raw]
         receipt = self.collect()
-        self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "invalid_response")
+        step = receipt["full_step_output"]
+        self.assertEqual(step["response_shape"], "top_level")
+        self.assertEqual(step["status"], "exact")
+        self.assertEqual(step["typed_output"], {"status": 404, "error": "not_found"})
         self.assertEqual((self.directory / "full-step.raw.json").read_bytes(), raw)
         self.assertEqual(self.targets(), [SCOPE.instance_target, SCOPE.step_target(STEP)])
 
@@ -204,6 +208,17 @@ class CollectorTest(unittest.TestCase):
         self.routes[SCOPE.instance_target] = [envelope(terminal())]
         self.routes[SCOPE.step_target(STEP)] = [raw]
         self.assertEqual(self.collect()["collection_failure"]["status"], "full_step_not_complete")
+
+    def test_conflicting_step_envelope_stays_unresolved(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes[SCOPE.step_target(STEP)] = [json.dumps({
+            "success": True, "status": "complete", "output": {"status": 200},
+            "result": {"status": "complete", "error": None, "output": {"status": 404, "error": "not_found"}},
+        }).encode()]
+        receipt = self.collect()
+        self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "invalid_response")
+        self.assertNotIn("full_step_output", receipt)
+        self.assertEqual(self.targets(), [SCOPE.instance_target, SCOPE.step_target(STEP)])
 
     def test_step_event_echo_cannot_pass_as_step_output(self):
         self.routes[SCOPE.instance_target] = [envelope(terminal())]
@@ -251,6 +266,18 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(checks["dispatch"]["status"], "read_failed")
         self.assertEqual(checks["stand_in"]["status"], "read_failed")
         self.assertFalse(self.read_receipt()["output_and_versions_match"])
+
+    def test_missing_active_workflow_version_stays_unresolved(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes[WORKFLOW] = [envelope({
+            "id": SCOPE.workflow_id, "name": SCOPE.workflow_name,
+            "script_name": WORKERS["caller"]["name"], "class_name": "PrivateCountProbe",
+        })]
+        self.collect()
+        receipt = self.collector.recheck_versions()
+        self.assertEqual(receipt["active_version_rechecks"]["workflow"]["status"], "read_failed")
+        self.assertFalse(receipt["output_and_versions_match"])
+        self.assertNotIn(f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}", self.targets())
 
     def test_worker_identity_mismatch_never_reads_its_deployments(self):
         self.routes[SCOPE.instance_target] = [envelope(terminal())]
