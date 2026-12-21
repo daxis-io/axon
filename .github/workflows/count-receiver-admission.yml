@@ -83,6 +83,7 @@ jobs:
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
+          OPS_PIN: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           STORE: 239e58338ad329acca2726089ce5b34cfba4a987
           STORE_ANCESTOR: 7b52940adbe1e911296e5360b290cc5d7706e77f
           AUTHORITY: 4bb323a1dbe37656b664461f635598468c3932d7
@@ -102,7 +103,8 @@ jobs:
           ops=crates/object-commit/src/ops.rs
           git merge-base --is-ancestor "$CAPTURE_BASE" HEAD
           git merge-base --is-ancestor "$SETTLEMENT_BASE" HEAD
-          git show "$SETTLEMENT_BASE:dist-exec/$ops" | cmp - "$ops"
+          git merge-base --is-ancestor "$OPS_PIN" HEAD
+          git show "$OPS_PIN:dist-exec/$ops" | cmp - "$ops"
           # A retargeted base may have advanced, so retain its relationship to this head.
           base_ancestor=false
           if [[ -n "$PR_BASE" ]]; then
@@ -185,7 +187,9 @@ jobs:
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
-            --arg executionBase "$SCOPED_EXECUTION_BASE" --arg reviewedHead "$REVIEWED_HEAD" --arg captureBase "$CAPTURE_BASE" --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg executionBase "$SCOPED_EXECUTION_BASE" --arg reviewedHead "$REVIEWED_HEAD" --arg captureBase "$CAPTURE_BASE" \
+            --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg opsPin "$OPS_PIN" \
+            --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
             --arg store "$STORE" --arg storeAncestor "$STORE_ANCESTOR" \
             --arg markerOwner "$MARKER_OWNER" --arg scopedSource checkout \
             --arg checkoutClient "$checkout_client_hash" --arg restoredClient "$restored_client_hash" \
@@ -193,7 +197,9 @@ jobs:
             --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
             '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
-              executionBase:$executionBase, reviewedHead:$reviewedHead, captureBase:$captureBase, settlementBase:$settlementBase, mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
+              executionBase:$executionBase, reviewedHead:$reviewedHead, captureBase:$captureBase,
+              settlementBase:$settlementBase, mainPin:$mainPin, opsPin:$opsPin,
+              markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
               storeCommit:$store, storeAncestor:$storeAncestor, markerOwner:$markerOwner,
               pristineRustChecks:true, checkoutClientSha256:$checkoutClient, restoredClientSha256:$restoredClient,
               scopedSource:$scopedSource, defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"

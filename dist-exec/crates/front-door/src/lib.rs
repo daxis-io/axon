@@ -23,6 +23,7 @@ pub mod deploy;
 pub mod hosted;
 pub mod ops;
 pub mod plan;
+mod private_export;
 pub mod run;
 pub mod server;
 pub mod synthetic;
