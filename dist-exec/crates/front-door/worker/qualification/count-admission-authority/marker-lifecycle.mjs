@@ -9,6 +9,7 @@ import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet,
   exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal, stopKey, strongETag } from "./joined-exchange.mjs";
 
 import { fenceJoinedStop, settlementEnabled } from "./joined-stop.mjs";
+import { observeWriterExit, validWriter, validWriterExit, writerEnabled } from "./joined-writer.mjs";
 
 // The registered key of the lifecycle's trusted STOP acknowledgement mint (src/count-lifecycle.js). RPC
 // cannot address a symbol, so only this worker's settlement path can record the proof.
@@ -81,6 +82,12 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         refused_key TEXT, refused_bytes INTEGER, refused_sha256 TEXT
       )`);
       if (exchangeEnabled(env)) initializeExchange(sql);
+      if (writerEnabled(env)) {
+        sql.exec(`CREATE TABLE IF NOT EXISTS joined_writer (
+          id INTEGER PRIMARY KEY CHECK (id = 1), writer TEXT NOT NULL, reservation TEXT NOT NULL,
+          terminal_task TEXT, terminal_sha256 TEXT, proof TEXT
+        )`);
+      }
       if (settlementEnabled(env)) {
         sql.exec("CREATE TABLE IF NOT EXISTS joined_native_drain (task TEXT PRIMARY KEY)");
       }
@@ -131,7 +138,77 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       const reservation = this.env.COUNT_STORE_ROOT + reservationKey(this.env);
       if (op?.action === "publish" && op.key !== reservation) return { ok: false, error: "capture_only" };
     }
+    if (writerEnabled(this.env) && args?.operation?.action === "publish") {
+      return { ok: false, error: "writer_required" };
+    }
     return super.registerOperation(args);
+  }
+
+  #writer() {
+    return this.ctx.storage.sql.exec("SELECT * FROM joined_writer WHERE id = 1").toArray()[0];
+  }
+
+  // Called only over the receiver's lifecycle binding after the host Service authenticated the spawn.
+  registerWriterReservation(args, writer) {
+    const env = this.env;
+    const op = args?.operation;
+    if (!writerEnabled(env) || !validWriter(writer) || op?.action !== "publish" ||
+        op.key !== env.COUNT_STORE_ROOT + reservationKey(env) ||
+        op.record_sha256 !== JSON.parse(env.COUNT_CAPTURE_IDENTITY).receipt_sha256) {
+      return { ok: false, error: "writer_reservation" };
+    }
+    const sql = this.ctx.storage.sql;
+    const identity = JSON.stringify(writer);
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.#writer();
+      if (prior && (prior.writer !== identity || prior.reservation !== op.operation_id)) {
+        return { ok: false, error: "writer_conflict" };
+      }
+      const result = super.registerOperation(args);
+      if (result.disposition === "dispatch") {
+        sql.exec("INSERT INTO joined_writer (id, writer, reservation) VALUES (1, ?, ?)", identity, op.operation_id);
+      }
+      return result;
+    });
+  }
+
+  durableWriterReservation(operation) {
+    if (!writerEnabled(this.env)) return null;
+    const row = this.#writer();
+    return row?.reservation === operation.operation_id
+      ? { ...this.durableIdentity(operation), writer: JSON.parse(row.writer) }
+      : null;
+  }
+
+  #writerEvidence(exit, stopAck) {
+    const row = this.#writer();
+    const grant = this.#capture();
+    const native = this.#exchange();
+    if (!row || !grant || !native?.native_grant || !native.native_task ||
+        row.terminal_task !== native.native_task || !/^[0-9a-f]{64}$/.test(row.terminal_sha256 ?? "")) return null;
+    const writer = JSON.parse(row.writer);
+    const capture = JSON.parse(grant.identity);
+    if (!validWriter(writer) || !validWriterExit(exit, writer) || capture.writer_id !== writer.writer_id ||
+        capture.reservation !== row.reservation || capture.scope !== stopAck.scope ||
+        capture.generation !== stopAck.generation || capture.epoch !== stopAck.epoch ||
+        native.native_task !== stopAck.task) return null;
+    const reservation = this.durableIdentity({ operation_id: row.reservation });
+    if (!reservation.ok || reservation.state !== "settled" || reservation.collision ||
+        reservation.epoch !== capture.epoch || reservation.generation !== capture.generation ||
+        reservation.record_sha256 !== capture.receipt_sha256) return null;
+    return { writer, reservation, capture, native: { task: native.native_task, grant: native.native_grant,
+      terminal_sha256: row.terminal_sha256 }, exit, stopAck };
+  }
+
+  joinedWriterProof() {
+    const untrusted = { ok: true, trusted: false };
+    if (!writerEnabled(this.env)) return untrusted;
+    const stored = this.#writer()?.proof;
+    const stop = this.stopAck();
+    if (!stored || !stop.trusted || this.#capture()?.state !== "closed" || !this.#localWorkSettled()) return untrusted;
+    const proof = JSON.parse(stored);
+    const current = this.#writerEvidence(proof.exit, stop.ack);
+    return current && JSON.stringify(current) === stored ? { ok: true, trusted: true, proof } : untrusted;
   }
 
   async #heldMarker() {
@@ -181,8 +258,13 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return sql.exec("PRAGMA table_info(joined_exchange)").toArray().length ? exchangeJournal(sql) : null;
   }
 
-  exchangeLane() {
+  exchangeLane(writer) {
     if (!exchangeEnabled(this.env) || this.ctx.id.name !== markerScope(this.env).scope) return rejected("exchange_scope");
+    if (writerEnabled(this.env)) {
+      const row = this.#writer();
+      if (!validWriter(writer) || row && row.writer !== JSON.stringify(writer)) return rejected("writer_conflict");
+      if (!row && this.status().stop.installed) return { status: "stopped" };
+    }
     return { status: this.#capture() ? "used" : "ready" };
   }
 
@@ -203,10 +285,17 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return exchangePut(this.ctx, env, scope, grant, allowed, "final", scope.prefix + args.key, bytes(args.body_hex), submit);
   }
 
-  async recordNativeDrain(task) {
+  async recordNativeDrain(task, terminal) {
     const sql = this.ctx.storage.sql;
     if (!settlementEnabled(this.env) || this.#exchange()?.native_task !== task) return;
-    sql.exec("INSERT OR IGNORE INTO joined_native_drain VALUES (?)", task);
+    this.ctx.storage.transactionSync(() => {
+      if (writerEnabled(this.env)) {
+        if (!/^[0-9a-f]{64}$/.test(terminal ?? "")) return;
+        sql.exec("UPDATE joined_writer SET terminal_task = ?, terminal_sha256 = ? WHERE id = 1 AND terminal_task IS NULL",
+          task, terminal);
+      }
+      sql.exec("INSERT OR IGNORE INTO joined_native_drain VALUES (?)", task);
+    });
     await this.ctx.storage.sync();
   }
 
@@ -219,13 +308,15 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const status = this.status();
     const stop = status.stop;
     const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
+    if (grant && Boolean(JSON.parse(grant.identity).writer_id) !== writerEnabled(env)) return rejected("writer_profile");
+    let writerCurrent = () => true;
     const captureMatches = () => this.#capture()?.identity === grant?.identity &&
       (this.#capture()?.state === "pending" || this.#capture()?.state === "closed" && this.status().publication.fenced);
     const current = () => {
       const state = this.status();
       return this.ctx.id.name === scope.scope && state.scope_bound && state.generation.active === generation &&
         state.stop.installed && state.stop.epoch === epoch && state.stop.request_id === args.request_id &&
-        state.stop.seq === stop.seq && grant?.probe === 1 && captureMatches();
+        state.stop.seq === stop.seq && grant?.probe === 1 && captureMatches() && writerCurrent();
     };
     if (!current()) return rejected("stop_identity_or_capture");
     if (this.#settlingStop) return rejected("settlement_in_progress");
@@ -238,8 +329,24 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       const stored = sql.exec(
         "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
         epoch, args.request_id, stop.seq, generation).toArray()[0];
-      if (stored) return this.#replayStop(stored, scope, stop, args.request_id);
+      if (stored) {
+        if (writerEnabled(env) && !this.joinedWriterProof().trusted) return rejected("writer_proof_drift");
+        return this.#replayStop(stored, scope, stop, args.request_id);
+      }
       if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
+      const native = this.#exchange();
+      let exit;
+      if (writerEnabled(env)) {
+        const row = this.#writer();
+        if (!row || row.terminal_task !== native.native_task) return rejected("writer_terminal_unverified");
+        exit = await observeWriterExit(env, JSON.parse(row.writer));
+        if (!exit || !current()) return rejected("writer_exit_unverified");
+        const identity = { scope: scope.scope, epoch, generation, task: native.native_task };
+        const observed = this.#writerEvidence(exit, identity);
+        if (!observed) return rejected("writer_evidence_unverified");
+        const joined = JSON.stringify(observed);
+        writerCurrent = () => JSON.stringify(this.#writerEvidence(exit, identity)) === joined;
+      }
       const pin = JSON.parse(grant.identity);
       const configured = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
       const binding = await env.STORE_COORDINATOR.binding();
@@ -280,6 +387,11 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
           sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
           const recorded = this[mintStopAck](proof);
           if (!recorded.ok) throw new Error(recorded.error);
+          if (writerEnabled(env)) {
+            const joined = this.#writerEvidence(exit, this.stopAck().ack);
+            if (!joined) throw new Error("writer_proof_unverified");
+            sql.exec("UPDATE joined_writer SET proof = ? WHERE id = 1", JSON.stringify(joined));
+          }
         });
       } catch {
         return unknown;
@@ -423,7 +535,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       this.status().stop.installed ? 423 : 204;
   }
 
-  async capturePhase(op, args) {
+  async capturePhase(op, args, writer) {
     const env = this.env;
     if (!env.COUNT_CAPTURE_IDENTITY) return rejected("capture_disabled");
     const pin = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
@@ -447,8 +559,14 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       prefix + reservationKey(env), epoch, generation, pin.receipt_sha256).toArray()[0];
     const create = this.#step(2);
     if (!reservation || create?.state !== "settled") return rejected("admission_required");
+    if (writerEnabled(env)) {
+      const row = this.#writer();
+      if (!row || !validWriter(writer) || row.writer !== JSON.stringify(writer) ||
+          row.reservation !== reservation.operation_id) return rejected("writer_reservation");
+    }
     const identity = JSON.stringify({ ...pin, scope, epoch, generation, execution, owner,
-      reservation: reservation.operation_id, marker: create.operation_id, slot_etag: this.#step(1).etag });
+      reservation: reservation.operation_id, marker: create.operation_id, slot_etag: this.#step(1).etag,
+      ...(writerEnabled(env) && { writer_id: writer.writer_id }) });
     const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
     // The persisted mode survives restart or accidentally missing fixture configuration.
     if (grant && Boolean(grant.probe) !== probing) return rejected("execution_probe_disabled");

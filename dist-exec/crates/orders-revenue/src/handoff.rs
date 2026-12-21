@@ -985,6 +985,17 @@ fn load_ingress(
         ),
         Some(_) => return Err("invalid scoped COUNT execution probe opt-in".into()),
     };
+    #[cfg(feature = "count-admission-qualification")]
+    let writer_token = deployment("AXON_COUNT_QUALIFICATION_WRITER_TOKEN");
+    #[cfg(feature = "count-admission-qualification")]
+    if writer_token.is_some()
+        && (!scoped
+            .as_ref()
+            .is_some_and(|scoped| scoped.exchange_enabled())
+            || profile.readiness.is_none())
+    {
+        return Err("COUNT writer qualification requires scoped exchange and readiness".into());
+    }
     let hosted_profile = profile.hosted.as_ref();
     #[cfg(feature = "count-admission-qualification")]
     let hosted_profile = hosted_profile.filter(|_| scoped.is_none());
@@ -993,7 +1004,10 @@ fn load_ingress(
         .transpose()?;
     let count_ipc_bytes = encode_count(0)?.len() as u64;
     let readiness = if let Some(config) = profile.readiness.take() {
-        if hosted.is_none()
+        let readiness_enabled = hosted.is_some();
+        #[cfg(feature = "count-admission-qualification")]
+        let readiness_enabled = readiness_enabled || writer_token.is_some();
+        if !readiness_enabled
             || !synthetic::digest(&config.bearer_sha256)
             || config.bearer_sha256 == profile.bearer_sha256
             || !Uuid::parse_str(&config.launch_id).is_ok_and(|id| {
@@ -1018,6 +1032,13 @@ fn load_ingress(
         }))
     } else {
         None
+    };
+    #[cfg(feature = "count-admission-qualification")]
+    let scoped = match (scoped, writer_token, &readiness) {
+        (Some(scoped), Some(token), Some(ready)) => {
+            Some(scoped.with_writer(token, ready.boot.boot_id.clone())?)
+        }
+        (scoped, _, _) => scoped,
     };
     Ok(Ingress {
         profile,

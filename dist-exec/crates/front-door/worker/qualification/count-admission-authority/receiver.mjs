@@ -8,6 +8,8 @@ import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 import { exchangeEnabled, fields, same } from "./joined-exchange.mjs";
 import { settlementEnabled } from "./joined-stop.mjs";
 
+import { observeWriter, writerEnabled } from "./joined-writer.mjs";
+
 export { MarkerAdmissionLifecycle };
 export { CountDispatch } from "../../src/count-dispatch.js";
 
@@ -61,7 +63,7 @@ async function boundedBytes(request, cap) {
   return bytes;
 }
 
-async function create(env, store, request, text) {
+async function create(env, store, request, text, writer) {
   const key = reservationKey(env);
   const fields = ["deadline_at_ms", "leaf_read_bytes", "planning_read_bytes", "profile_sha256", "reserved_table_read_bytes"];
   const { op, args, ...extra } = JSON.parse(text);
@@ -89,6 +91,9 @@ async function create(env, store, request, text) {
       return reply({ status: "rejected", reason: "capture_identity" });
     }
   }
+  if (writer && receipt.profile_sha256 !== writer.profile_sha256) {
+    return reply({ status: "rejected", reason: "writer_profile" });
+  }
   const bound = await store.binding();
   if (bound.status !== "bound" || bound.role !== "coordinator" || bound.root !== env.COUNT_STORE_ROOT ||
       bound.execution_id !== env.COUNT_STORE_EXECUTION_ID ||
@@ -105,7 +110,7 @@ async function create(env, store, request, text) {
 
   storeCalls.push({ op: "create", key });
   const outcome = await admit(env, counts, {
-    key, body, epoch: 1, generation: 1,
+    key, body, epoch: 1, generation: 1, writer,
     fault: env.COUNT_QUALIFICATION_FAULT || null,
     beforePut: async () => {
       admissionDispatches++;
@@ -189,7 +194,8 @@ export default {
               if (fields(result, "contract_version,identity,outcome") && result.contract_version === 3 &&
                   same(result.identity, task.identity) &&
                   (fields(result.outcome, "Ok") || fields(result.outcome, "Err"))) {
-                await stub.recordNativeDrain(await sha256Hex(bytes));
+                await stub.recordNativeDrain(await sha256Hex(bytes),
+                  writerEnabled(env) ? await sha256Hex(body) : undefined);
               }
             }
             return new Response(body, { status: response.status, headers: response.headers });
@@ -243,6 +249,7 @@ export default {
             return reply({ status: "unknown", attempted: true });
           }
         }
+        if (url.pathname === "/lc/joinedWriterProof" && writerEnabled(env)) return reply(await stub.joinedWriterProof());
         if (url.pathname === "/lc/releaseGeneration") return reply(await stub.releaseGeneration(await request.json()));
       }
       return request.method === "POST" && !url.search && admin.has(url.pathname)
@@ -266,6 +273,8 @@ export default {
       return env.STORE_COORDINATOR[op](...args);
     }]));
     try {
+      const writer = writerEnabled(env) ? await observeWriter(env, request.headers) : null;
+      if (writerEnabled(env) && !writer) return reply({ status: "rejected", reason: "writer_unverified" });
       // The preflight already bounds reads. Bound the one extra wire request before parsing it.
       const reader = request.body?.getReader();
       if (!reader) return new Response(null, { status: 400 });
@@ -298,7 +307,7 @@ export default {
         return response;
       }
       if (wire?.op === "capture_lane" && exchangeEnabled(env) && fields(wire, "args,op") && fields(wire.args, "")) {
-        return reply(await lifecycleStub(env).exchangeLane());
+        return reply(await lifecycleStub(env).exchangeLane(writer));
       }
       const nonce = request.headers.get("x-axon-count-execution-nonce");
       if (nonce !== null) {
@@ -327,7 +336,7 @@ export default {
             captureCalls.push({ op: wire.op, status: "lost_before_authority", at_ms: Date.now() });
             return new Response("{");
           }
-          const result = await lifecycleStub(env).capturePhase(wire.op, wire.args);
+          const result = await lifecycleStub(env).capturePhase(wire.op, wire.args, writer);
           captureCalls.push({ op: wire.op, status: result.status, reason: result.reason, at_ms: Date.now() });
           if (result.status === "ok" && wire.op === "capture_begin" && fault === "hold-capture-ack") {
             await (await env.HOLD.fetch("http://hold/capture-ack")).arrayBuffer();
@@ -348,7 +357,7 @@ export default {
         ctx.waitUntil(effect.then(() => {}, () => {}));
         return await effect;
       }
-      const effect = create(env, store, request, text);
+      const effect = create(env, store, request, text, writer);
       if (env.COUNT_QUALIFICATION_FAULT === "hold-before-put") {
         // Keep the dispatched fixture write alive when the native HTTP client times out.
         ctx.waitUntil(effect.then(() => {}, () => {}));
