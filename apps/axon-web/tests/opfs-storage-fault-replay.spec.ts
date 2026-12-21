@@ -158,11 +158,17 @@ type OpenEvidence = {
 };
 
 type ObservedWasm = {
-  url: string;
-  status: number;
-  byte_length?: number;
-  response_sha256?: string;
-  error?: string;
+  method: 'forward_identical_dev_server_body';
+  requests: Array<{
+    url: string;
+    upstream_status?: number;
+    byte_length?: number;
+    forwarded_body_sha256?: string;
+    fulfilled?: boolean;
+    error?: string;
+  }>;
+  browser_responses: Array<{ url: string; status: number }>;
+  route_teardown_error?: string;
 };
 
 type RunEvidence = {
@@ -204,7 +210,7 @@ type RunEvidence = {
   };
   fresh_outcome?: QueryOutcome;
   context?: { initial_page_count: number; closed?: boolean };
-  wasm_responses?: Partial<Record<'quota' | 'fresh', ObservedWasm[]>>;
+  wasm_responses?: Partial<Record<'quota' | 'fresh', ObservedWasm>>;
   teardown_error?: string;
   probes: Array<SpillProbe & { phase: string; held: number }>;
   events: ScheduleEvent[];
@@ -530,8 +536,8 @@ async function writeRunEvidence(label: string, body: unknown): Promise<void> {
   await writeFile(new URL(`run-${label}.json`, EVIDENCE_DIR), `${JSON.stringify(body, null, 2)}\n`);
 }
 
-// Observe the browser's own WASM response around each worker open. The dev-server and
-// production-bundle files are independent hash references for the exact CI build.
+// Hash the upstream response to the browser's actual WASM request then fulfill that request
+// with the same bytes. Chromium's inspector cache evicts this response before body() can read it.
 async function openQuotaReplayClient(
   page: Page,
   label: string,
@@ -540,44 +546,83 @@ async function openQuotaReplayClient(
   runtime: StorageFaultRuntimeIdentity,
 ): Promise<OpenEvidence> {
   const context = page.context();
-  const responses: ObservedWasm[] = [];
-  (evidence.wasm_responses ??= {})[phase] = responses;
-  const reads: Promise<void>[] = [];
+  const wasmUrl = new URL(WASM_PATH, page.url()).href;
+  const receipt: ObservedWasm = {
+    method: 'forward_identical_dev_server_body',
+    requests: [],
+    browser_responses: [],
+  };
+  (evidence.wasm_responses ??= {})[phase] = receipt;
   const onResponse = (response: Response): void => {
-    if (response.url() !== new URL(WASM_PATH, page.url()).href) return;
-    const receipt: ObservedWasm = { url: response.url(), status: response.status() };
-    responses.push(receipt);
-    reads.push(
-      withDeadline(response.body(), PROBE_TIMEOUT_MS, 'read browser WASM response').then(
-        (bytes) => {
-          receipt.byte_length = bytes.byteLength;
-          receipt.response_sha256 = sha256Hex(bytes);
-          if (!bytes.subarray(0, 4).equals(Buffer.from([0, 97, 115, 109]))) {
-            receipt.error = 'missing WebAssembly magic bytes';
-          }
-        },
-        (error: unknown) => {
-          receipt.error = String(error);
-        },
-      ),
-    );
+    if (response.url() === wasmUrl) {
+      receipt.browser_responses.push({ url: response.url(), status: response.status() });
+    }
   };
   context.on('response', onResponse);
   let opened: OpenEvidence;
   try {
+    await withDeadline(
+      context.route(wasmUrl, async (route) => {
+        const entry: ObservedWasm['requests'][number] = { url: route.request().url() };
+        receipt.requests.push(entry);
+        const error = await settleTeardown(
+          'forward browser WASM response',
+          async () => {
+            const upstream = await route.fetch({
+              maxRedirects: 0,
+              timeout: ROUTE_CONTINUE_TIMEOUT_MS,
+              headers: { ...route.request().headers(), 'accept-encoding': 'identity' },
+            });
+            try {
+              entry.upstream_status = upstream.status();
+              const encoding = upstream.headers()['content-encoding'] ?? 'identity';
+              if (entry.upstream_status !== 200 || encoding !== 'identity') {
+                throw new Error(
+                  `expected an identity-encoded WASM response, got ${entry.upstream_status} ${encoding}`,
+                );
+              }
+              const bytes = await upstream.body();
+              if (!bytes.subarray(0, 4).equals(Buffer.from([0, 97, 115, 109]))) {
+                throw new Error('missing WebAssembly magic bytes');
+              }
+              entry.byte_length = bytes.byteLength;
+              entry.forwarded_body_sha256 = sha256Hex(bytes);
+              await route.fulfill({ response: upstream, body: bytes });
+              entry.fulfilled = true;
+            } finally {
+              await upstream.dispose();
+            }
+          },
+          OPEN_TIMEOUT_MS,
+        );
+        if (error !== undefined) {
+          entry.error = error;
+          await settleTeardown('abort browser WASM route', () => route.abort(), ABANDON_TIMEOUT_MS);
+        }
+      }),
+      ROUTE_CONTINUE_TIMEOUT_MS,
+      'install WASM observation route',
+    );
     opened = await openDeltaStoredClient(page, `${label}-${phase}`, phase === 'quota');
   } finally {
     context.off('response', onResponse);
-    await Promise.all(reads);
+    const error = await settleTeardown(
+      'remove WASM observation route',
+      () => context.unroute(wasmUrl),
+      ROUTE_CONTINUE_TIMEOUT_MS,
+    );
+    if (error !== undefined) receipt.route_teardown_error = error;
   }
-  expect(responses, `browser WASM response for ${phase}`).toHaveLength(1);
-  const receipt = responses[0];
-  expect(receipt.error).toBeUndefined();
-  expect(receipt.status).toBe(200);
-  expect(receipt.response_sha256).toMatch(/^[0-9a-f]{64}$/);
+  expect(receipt.route_teardown_error).toBeUndefined();
+  expect(receipt.browser_responses).toEqual([{ url: wasmUrl, status: 200 }]);
+  expect(receipt.requests).toHaveLength(1);
+  const request = receipt.requests[0];
+  expect(request.error).toBeUndefined();
+  expect(request).toMatchObject({ url: wasmUrl, upstream_status: 200, fulfilled: true });
+  expect(request.forwarded_body_sha256).toMatch(/^[0-9a-f]{64}$/);
   if (runtime.qualification === 'ci') {
-    expect(receipt.response_sha256).toBe(runtime.generated_wasm_sha256);
-    expect(receipt.response_sha256).toBe(runtime.dist_wasm?.sha256);
+    expect(request.forwarded_body_sha256).toBe(runtime.generated_wasm_sha256);
+    expect(request.forwarded_body_sha256).toBe(runtime.dist_wasm?.sha256);
   }
   return opened;
 }
