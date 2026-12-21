@@ -1006,6 +1006,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   assert.deepEqual(await lc("status"), proof.status);
                   assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
                   assert.ok(await control.head(root + marker));
+                  // An interrupted or lost-acknowledgement settlement mints no proof.
+                  proof.stopAck = await lc("stopAck", {});
+                  assert.deepEqual(proof.stopAck, { ok: true, trusted: false });
                   proof.receiverExit = await child.stop();
                   assert.ok(proof.receiverExit.confirmed && !proof.receiverExit.escalated);
                   results[mode] = proof;
@@ -1022,6 +1025,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   for (const refusal of [proof.absent, proof.foreign, proof.changed]) {
                     assert.deepEqual(refusal, { status: "rejected", reason: "settlement_unverified" });
                   }
+                  // Absent, foreign and changed objects mint no proof.
+                  proof.stopAck = await lc("stopAck", {});
+                  assert.deepEqual(proof.stopAck, { ok: true, trusted: false });
                   assert.deepEqual(await journal(), proof.journal);
                   assert.deepEqual(await lc("status"), proof.status);
                   assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
@@ -1059,6 +1065,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(await lc("status"), proof.status);
                 proof.etagEvidence = { persistedETag: part.etag, observed: mismatch,
                   trace: viewTrace, writableCAS, controlUnchanged: true };
+                // An ETag mismatch mints no acknowledgement proof.
+                proof.etagMismatchTrust = await lc("stopAck", {});
+                assert.deepEqual(proof.etagMismatchTrust, { ok: true, trusted: false });
 
                 await restart("lose-stop-fence-ack");
                 const closeStart = stopTrace.length;
@@ -1092,7 +1101,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   [...Array(19).fill("settled"), "dispatched"]);
                 assert.equal((await lc("status")).publication.fenced, false);
                 // A fence whose acknowledgement was lost mints no proof: nothing is trusted yet.
-                assert.deepEqual(await lc("stopAck", {}), { ok: true, trusted: false });
+                proof.stopAckFenceAckLost = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckFenceAckLost, { ok: true, trusted: false });
                 assert.equal(proof.fenceAckLost.capture.state, "pending");
                 assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
                 await restart("");
@@ -1137,6 +1147,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual([proof.stopAck.ack.epoch, proof.stopAck.ack.stop_request_id,
                   proof.stopAck.ack.stop_seq, proof.stopAck.ack.generation],
                 [stopArgs.epoch, stopArgs.request_id, proof.ack.stop.seq, 1]);
+                // Restart the lifecycle on the same persisted state: the exact proof is durable.
+                await restart("");
+                proof.stopAckAfterRestart = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckAfterRestart, proof.stopAck);
                 const ownerBeforeResume = await snapshot(control);
                 const resumeStart = stopTrace.length;
                 const resumeArgs = { epoch: stopArgs.epoch, stop_request_id: stopArgs.request_id,
@@ -1144,7 +1158,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 const resume = await lc("resume", resumeArgs);
                 assert.deepEqual(resume, { ok: false, error: "generation_active", generation: 1 });
                 // A refused resume while the generation is held neither mints nor changes the proof.
-                assert.deepEqual(await lc("stopAck", {}), proof.stopAck);
+                proof.stopAckAfterRefusedResume = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckAfterRefusedResume, proof.stopAck);
                 assert.deepEqual(traceSince(resumeStart), []);
                 assert.deepEqual(await snapshot(control), ownerBeforeResume);
                 assert.deepEqual(await journal(), proof.settled);
@@ -1159,7 +1174,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(await control.head(stopKey), null);
                 assert.deepEqual(await settleStop(), proof.ack);
                 // Replaying the acknowledgement writes no new proof and leaves the recorded one unchanged.
-                assert.deepEqual(await lc("stopAck", {}), proof.stopAck);
+                proof.stopAckAfterReplay = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckAfterReplay, proof.stopAck);
                 assert.deepEqual(await query(), [409, "execution_used"]);
                 assert.deepEqual(await journal(), proof.settled);
                 assert.deepEqual((await output.list()).objects.map(object => object.key), proof.outputKeys);
