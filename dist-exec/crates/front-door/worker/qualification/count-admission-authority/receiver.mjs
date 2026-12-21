@@ -5,7 +5,7 @@ import harness from "./harness.mjs";
 import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
 import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
-import { exchangeEnabled, fields } from "./joined-exchange.mjs";
+import { exchangeEnabled, fields, same } from "./joined-exchange.mjs";
 import { settlementEnabled } from "./joined-stop.mjs";
 
 export { MarkerAdmissionLifecycle };
@@ -180,7 +180,18 @@ export default {
           const drained = (async () => {
             const response = await native;
             const body = await boundedBytes(response, 8192);
-            await stub.recordNativeDrain(await sha256Hex(bytes));
+            if (response.status === 200) {
+              const decoder = new TextDecoder("utf-8", { fatal: true });
+              const result = JSON.parse(decoder.decode(body));
+              const task = JSON.parse(decoder.decode(bytes));
+              // Only a terminal v3 reply for this dispatch proves drain. An HTTP bridge error or
+              // a transport timeout can arrive while the native process still has work in flight.
+              if (fields(result, "contract_version,identity,outcome") && result.contract_version === 3 &&
+                  same(result.identity, task.identity) &&
+                  (fields(result.outcome, "Ok") || fields(result.outcome, "Err"))) {
+                await stub.recordNativeDrain(await sha256Hex(bytes));
+              }
+            }
             return new Response(body, { status: response.status, headers: response.headers });
           })();
           ctx.waitUntil(drained.then(() => {}, () => {}));

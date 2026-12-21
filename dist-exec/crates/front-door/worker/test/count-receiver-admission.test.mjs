@@ -322,7 +322,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     modes.splice(0, modes.length, "capture-joined-leaf", "capture-joined-exchange", "capture-joined-exchange-stop",
       "capture-joined-exchange-stop-before-native", "capture-joined-exchange-native-store-stop",
       "capture-joined-exchange-native-lifecycle-stop", "capture-joined-exchange-native-settlement",
-      "capture-joined-exchange-native-settlement-invalid");
+      "capture-joined-exchange-native-settlement-invalid", "capture-joined-exchange-native-settlement-interrupted");
     await t.test("native route requires literal true from the authority RPC", async st => {
       const entry = {
         type: "ESModule", path: join(worker, qual, "native-denial-test.mjs"), contents: `
@@ -377,6 +377,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const exchange = mode.startsWith("capture-joined-exchange");
       const settleNative = mode.startsWith("capture-joined-exchange-native-settlement");
       const invalidSettlement = mode.endsWith("-settlement-invalid");
+      const interruptedSettlement = mode.endsWith("-settlement-interrupted");
       const exchangeStop = mode === "capture-joined-exchange-stop";
       const stopBeforeNative = mode === "capture-joined-exchange-stop-before-native";
       const storeStopAtNative = mode === "capture-joined-exchange-native-store-stop";
@@ -473,7 +474,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               Object.assign(record, { bodySha256: sha(body), task: JSON.parse(body) });
               const reply = await fetch(new URL("/v3/tasks", nativeAddress), {
                 method: "POST", body, headers: request.headers, redirect: "error", signal: AbortSignal.timeout(5000),
+              }).catch(error => {
+                if (!interruptedSettlement) throw error;
+                record.transportLost = true;
+                return null;
               });
+              if (!reply) return Response.json({ error: "native_transport_lost" }, { status: 502 });
               const bytes = await reply.arrayBuffer();
               Object.assign(record, { complete: true, status: reply.status, result: JSON.parse(Buffer.from(bytes)),
                 metrics: JSON.parse(reply.headers.get("x-axon-export-metrics") ?? "null") });
@@ -526,6 +532,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "capture-joined-exchange-stop": "hold-exchange-ack",
         "capture-joined-exchange-native-settlement": "hold-native-part-ack",
         "capture-joined-exchange-native-settlement-invalid": "hold-native-part-ack",
+        "capture-joined-exchange-native-settlement-interrupted": "hold-native-part-ack",
       }[mode] ?? "", executionProbe, legacyModules);
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
@@ -823,6 +830,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               }
               if (settleNative) {
                 await waitUntil(() => held.includes("/native-part-ack"), 5500);
+                proof.stopObservedAtMs = Date.now();
+                assert.ok(proof.stopObservedAtMs < captureDeadline);
                 proof.installed = await lc("installStop", stopArgs);
                 assert.deepEqual(proof.installed, { ok: true, replayed: false, stop_epoch: 1,
                   request_id: stopArgs.request_id, seq: 1 });
@@ -848,6 +857,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
                 assert.deepEqual(await journal(), proof.atStop);
                 assert.equal(await control.head(stopKey), null);
+                if (interruptedSettlement) {
+                  assert.ok(reducer.child.kill("SIGKILL"));
+                  proof.reducerExit = await reducer.stop();
+                  assert.equal(proof.reducerExit.confirmed, true);
+                  assert.equal(proof.reducerExit.signal, "SIGKILL");
+                }
                 release();
               }
               if (exchangeStop) {
@@ -933,8 +948,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
                 assert.deepEqual(proof.journal, proof.atStop);
                 assert.equal(nativeCalls.length, 1);
-                assert.equal(nativeCalls[0].complete, true);
-                assert.equal(nativeStoreCalls.at(-1).status, "unknown");
+                assert.equal(nativeCalls[0].complete, !interruptedSettlement);
+                if (interruptedSettlement) assert.equal(nativeCalls[0].transportLost, true);
+                else assert.equal(nativeStoreCalls.at(-1).status, "unknown");
                 assert.equal(proof.journal.capture.state, "pending");
                 assert.equal(proof.status.generation.active, 1);
                 assert.equal(published.length, 0);
@@ -953,6 +969,18 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(Buffer.from(await (await output.get(part.key)).arrayBuffer()).toString("hex"), part.body_hex);
                 proof.wrongStop = await settleStop({ ...stopArgs, request_id: sha("foreign STOP") });
                 assert.deepEqual(proof.wrongStop, { status: "rejected", reason: "stop_identity_or_capture" });
+                if (interruptedSettlement) {
+                  proof.interrupted = await settleStop();
+                  assert.deepEqual(proof.interrupted, { status: "rejected", reason: "local_work_unsettled" });
+                  assert.deepEqual(await journal(), proof.journal);
+                  assert.deepEqual(await lc("status"), proof.status);
+                  assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+                  assert.ok(await control.head(root + marker));
+                  proof.receiverExit = await child.stop();
+                  assert.ok(proof.receiverExit.confirmed && !proof.receiverExit.escalated);
+                  results[mode] = proof;
+                  return;
+                }
                 if (invalidSettlement) {
                   // These fixture-only mutations run on a separate execution from positive recovery.
                   await output.delete(part.key);
