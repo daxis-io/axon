@@ -1,0 +1,90 @@
+name: Ballista private Worker bridge width-one fixture
+
+on:
+  pull_request:
+    types: [labeled]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ballista-width-one-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  joined-linux:
+    if: >-
+      github.repository == 'daxis-io/axon' && github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'qualification/ballista-width-one-bridge' &&
+      github.event.label.name == format('baw1-{0}', github.event.pull_request.head.sha) &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the exact reviewed head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check activation, platform, scratch, and sealed inputs
+        env:
+          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+          umask 077
+          q=qualification/ballista-width-one-bridge
+          scratch="$RUNNER_TEMP/ballista-width-one"
+          mkdir "$scratch" "$scratch/report" "$scratch/work"
+          [[ "$REVIEW_HEAD" =~ ^[a-f0-9]{40}$ && "$REVIEW_LABEL" == "baw1-$REVIEW_HEAD" ]]
+          [[ "$(git rev-parse HEAD)" == "$REVIEW_HEAD" && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          test "$(uname -sm)" = "Linux x86_64"
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          df -Pk "$scratch/work" > "$scratch/report/disk.txt"
+          test "$(awk 'END {print $4}' "$scratch/report/disk.txt")" -ge 4194304
+          sha256sum -c "$q/INPUTS.sha256"
+          (cd "$q/setup" && sha256sum -c SHA256SUMS)
+      - name: Prepare the pinned Node runtime
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '25.4.0'
+      - name: Check the relay policy and reviewed Worker deadlines without launching the fixture
+        run: |
+          set -euo pipefail
+          (cd qualification/ballista-width-one-bridge && python3 -B -m unittest -v)
+          node --test qualification/offline-width-one-worker-bridge/deadline.test.mjs
+      - name: Read the two existing artifacts
+        env:
+          PREP_ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/ballista-width-one"
+          timeout --kill-after=5s 180s python3 -B qualification/ballista-width-one-bridge/prepare.py "$scratch/work" "$scratch/report"
+      - name: Install only lockfile-pinned Worker runtime modules
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ballista-width-one/work"
+          cd "$work/tools"
+          timeout --kill-after=5s 120s npm ci --ignore-scripts --no-audit --no-fund --cache "$work/npm-cache"
+      - name: Run one query on isolated native Linux
+        env:
+          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          bash qualification/ballista-width-one-bridge/run.sh "$RUNNER_TEMP/ballista-width-one" "$REVIEW_HEAD"
+      - name: Retain only bounded qualification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ballista-width-one-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ballista-width-one/report/prep.json
+            ${{ runner.temp }}/ballista-width-one/report/joined.json
+            ${{ runner.temp }}/ballista-width-one/report/namespace.txt
+            ${{ runner.temp }}/ballista-width-one/report/disk.txt
+          if-no-files-found: warn
+          retention-days: 7
