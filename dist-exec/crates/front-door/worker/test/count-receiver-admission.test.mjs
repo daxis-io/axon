@@ -365,7 +365,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           "x-axon-count-root": root, "x-axon-count-execution": execution, "x-axon-count-owner": owner,
           "x-axon-count-marker-owner": markerOwner, "x-axon-count-output-root": outputRoot,
           "x-axon-count-control": controlBucket,
-          ...(captureMode && { "x-axon-count-capture": "1" }),
+          ...(captureMode && { "x-axon-count-capture": "1", "x-axon-count-capture-manifest": caseManifestSha }),
         };
         const wire = async (op, args, changed = {}) => {
           const response = await mf.dispatchFetch(endpoint, { method: "POST", headers: { ...headers, ...changed },

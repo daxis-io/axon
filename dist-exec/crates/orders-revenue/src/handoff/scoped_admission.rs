@@ -13,6 +13,7 @@ pub(super) struct ScopedAdmission {
     pub(super) bytes: u64,
     planning_cap: u64,
     capture_prefix: Option<String>,
+    manifest_sha256: String,
     endpoint: LoopbackEndpoint,
     scope: ScopeBinding,
     root: OutputRootV3,
@@ -48,6 +49,7 @@ impl ScopedAdmission {
         Ok(Self {
             bytes,
             capture_prefix: capture.then_some(prefix),
+            manifest_sha256: profile.binding.manifest_sha256.clone(),
             planning_cap: hosted.planning_read_bytes,
             endpoint: LoopbackEndpoint::parse(endpoint)?,
             scope: ScopeBinding::new(
@@ -158,12 +160,26 @@ impl ScopedAdmission {
                 &ingress.profile_sha, deadline_at_ms, self.bytes, self.planning_cap,
             )?),
         });
-        let begun = tokio::time::timeout_at(deadline, async {
-            self.mark(&store, owner).await?;
-            self.capture_phase("capture_begin", &identity).await
-        })
-        .await
-        .map_err(|_| Rejection::OutcomeUnknown)??;
+        tokio::time::timeout_at(deadline, self.mark(&store, owner))
+            .await
+            .map_err(|_| Rejection::OutcomeUnknown)??;
+        if tokio::time::Instant::now() >= deadline || now_ms() >= deadline_at_ms {
+            self.reconcile("capture_abandon", &identity).await?;
+            self.reconcile("capture_release", &identity).await?;
+            return Err(Rejection::DeadlineExceeded);
+        }
+        let begun =
+            match tokio::time::timeout_at(deadline, self.capture_phase("capture_begin", &identity))
+                .await
+            {
+                Ok(Ok(begun)) => begun,
+                _ => {
+                    // Reconciliation may observe a durable refusal. An absent or pending row
+                    // cannot authorize release after an ambiguous begin.
+                    self.reconcile("capture_release", &identity).await?;
+                    return Err(Rejection::ScopedAdmissionRefused);
+                }
+            };
         if !begun {
             self.reconcile("capture_release", &identity).await?;
             return Err(Rejection::ScopedAdmissionRefused);
@@ -404,7 +420,9 @@ impl ScopedAdmission {
             .header("x-axon-count-owner", &self.owner)
             .body(body);
         if self.capture_enabled() {
-            request = request.header("x-axon-count-capture", "1");
+            request = request
+                .header("x-axon-count-capture", "1")
+                .header("x-axon-count-capture-manifest", &self.manifest_sha256);
         }
         if let Some(owner) = &self.marker_owner {
             request = request

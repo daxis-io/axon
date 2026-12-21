@@ -114,7 +114,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       reservation: reservation.operation_id, marker: create.operation_id, slot_etag: this.#step(1).etag });
     const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
     const ok = { status: "ok", phase: op, identity: { ...pin, nonce } };
-    if (op !== "capture_begin" && (grant?.identity !== identity || grant.nonce !== nonce)) {
+    if (op !== "capture_begin" && op !== "capture_abandon" &&
+        (grant?.identity !== identity || grant.nonce !== nonce)) {
       return rejected("capture_grant_mismatch");
     }
     if (op === "capture_release") {
@@ -130,11 +131,16 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
           this.#step(3)) return rejected("capture_unavailable");
       const current = this.#capture();
       const expired = Date.now() >= pin.deadline_at_ms;
-      if (op === "capture_begin") {
-        if (current) return rejected("capture_already_granted");
-        const refused = expired || env.COUNT_QUALIFICATION_FAULT === "refuse-capture-begin";
+      if (op === "capture_begin" || op === "capture_abandon") {
+        if (current) {
+          if (op === "capture_abandon" && current.state === "refused" &&
+              grant?.identity === identity && grant.nonce === nonce) return ok;
+          return rejected("capture_already_granted");
+        }
+        const refused = expired || op === "capture_abandon" ||
+          env.COUNT_QUALIFICATION_FAULT === "refuse-capture-begin";
         sql.exec("INSERT INTO capture_grant VALUES (1, ?, ?, ?)", identity, nonce, refused ? "refused" : "pending");
-        return refused ? { ...ok, status: "refused" } : ok;
+        return refused && op === "capture_begin" ? { ...ok, status: "refused" } : ok;
       }
       if (op === "capture_check" && current?.state === "pending" && !expired) return ok;
       if (op === "capture_finish" && ["pending", "closed"].includes(current?.state)) {
@@ -159,13 +165,11 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     }
     const observed = await bounded(this.env.CONTROL, prefix + marker, maxMarker);
     const released = await bounded(this.env.CONTROL, prefix + slot, maxMarker);
-    const state = this.status();
     if (observed || !released || released.etag !== this.#step(4).etag ||
-        hex(released.bytes) !== this.#step(4).body_hex || state.stop.installed ||
-        state.epoch !== epoch || !state.scope_bound ||
+        hex(released.bytes) !== this.#step(4).body_hex ||
         await this.env.CONTROL.head(prefix + "_ops/stop.json") !== null) return false;
-    // Recheck lifecycle STOP after the last bucket await.
-    if (this.status().stop.installed) return false;
+    const state = this.status();
+    if (state.stop.installed || state.epoch !== epoch || !state.scope_bound) return false;
     if (state.generation.active === null) return true;
     const result = super.releaseGeneration({ epoch, generation });
     await this.ctx.storage.sync();

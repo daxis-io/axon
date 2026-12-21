@@ -39,9 +39,11 @@ async function create(env, store, request, text) {
       receipt.reserved_table_read_bytes !== receipt.planning_read_bytes + receipt.leaf_read_bytes) {
     return reply({ status: "rejected", reason: "bad_receipt" });
   }
-  if (env.COUNT_CAPTURE_IDENTITY &&
-      await sha256Hex(bytes) !== JSON.parse(env.COUNT_CAPTURE_IDENTITY).receipt_sha256) {
-    return reply({ status: "rejected", reason: "capture_identity" });
+  if (env.COUNT_CAPTURE_IDENTITY) {
+    const pin = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
+    if (receipt.deadline_at_ms !== pin.deadline_at_ms || await sha256Hex(bytes) !== pin.receipt_sha256) {
+      return reply({ status: "rejected", reason: "capture_identity" });
+    }
   }
   const bound = await store.binding();
   if (bound.status !== "bound" || bound.role !== "coordinator" || bound.root !== env.COUNT_STORE_ROOT ||
@@ -138,6 +140,14 @@ export default {
     if ((request.headers.get("x-axon-count-capture") === "1") !== Boolean(env.COUNT_CAPTURE_IDENTITY)) {
       return reply({ status: "rejected", reason: "capture_pin_required" });
     }
+    if (env.COUNT_CAPTURE_IDENTITY) {
+      const pin = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
+      if (!digest.test(pin.receipt_sha256) || !digest.test(pin.manifest_sha256) ||
+          !Number.isSafeInteger(pin.deadline_at_ms) || pin.deadline_at_ms <= 0 ||
+          request.headers.get("x-axon-count-capture-manifest") !== pin.manifest_sha256) {
+        return reply({ status: "rejected", reason: "capture_identity" });
+      }
+    }
     const store = Object.fromEntries(["binding", "head", "get"].map(op => [op, (...args) => {
       storeCalls.push({ op, key: args[0]?.key ?? null });
       return env.STORE_COORDINATOR[op](...args);
@@ -174,7 +184,7 @@ export default {
         }
         return response;
       }
-      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_check", "capture_finish", "capture_release"].includes(wire?.op) &&
+      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_abandon", "capture_check", "capture_finish", "capture_release"].includes(wire?.op) &&
           Object.keys(wire).sort().join() === "args,op") {
         const effect = (async () => {
           const fault = env.COUNT_QUALIFICATION_FAULT;
