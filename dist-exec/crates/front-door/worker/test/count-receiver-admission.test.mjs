@@ -134,6 +134,7 @@ async function executionRelay(t, base, id, mode, held, barrier) {
     const headers = Object.fromEntries(Object.entries(req.headers)
       .filter(([key]) => key === "content-type" || key === "x-leaf-shared-secret" || key.startsWith("x-axon-count-")));
     if (path === "/probe-leaf/v3/count") relay.leafRequest = { path, body, headers };
+    if (path === "/probe-native/v3/tasks") await relay.beforeNative?.(body, headers);
     const upstream = await fetch(new URL(path, base), {
       method: "POST", headers, body: wire ? JSON.stringify(wire) : body, redirect: "error",
       signal: AbortSignal.timeout(5000),
@@ -318,7 +319,49 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   if (leafBuild) modes.push("capture-joined-leaf", "capture-joined-stage-stop", "capture-joined-attempt-lost");
   if (reducerBin) {
     assert.ok(leafBuild && exchangeReceipts);
-    modes.splice(0, modes.length, "capture-joined-leaf", "capture-joined-exchange", "capture-joined-exchange-stop");
+    modes.splice(0, modes.length, "capture-joined-leaf", "capture-joined-exchange", "capture-joined-exchange-stop",
+      "capture-joined-exchange-stop-before-native", "capture-joined-exchange-native-store-stop",
+      "capture-joined-exchange-native-lifecycle-stop");
+    await t.test("native route requires literal true from the authority RPC", async st => {
+      const entry = {
+        type: "ESModule", path: join(worker, qual, "native-denial-test.mjs"), contents: `
+          import { DurableObject } from "cloudflare:workers";
+          export { default } from "./receiver.mjs";
+          export class DenialFixture extends DurableObject {
+            joinedNative(op, body) {
+              if (op !== "authorize") throw new Error("unexpected authorization operation");
+              return JSON.parse(new TextDecoder().decode(body));
+            }
+          }
+        `,
+      };
+      let upstreamCalls = 0;
+      const mf = new Miniflare(convertV4MiniflareOptions({
+        host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
+        modules: [entry, ...modules], modulesRoot: worker, compatibilityDate: "2026-11-01",
+        bindings: { COUNT_EXECUTION_PROBE: "1", COUNT_JOINED_DISPATCH: "1", COUNT_JOINED_EXCHANGE: "1",
+          COUNT_LIFECYCLE_SCOPE: "denial-fixture", LEAF_SHARED_SECRET: taskSecret },
+        durableObjects: { COUNT_LIFECYCLE: { className: "DenialFixture", useSQLite: true } },
+        serviceBindings: { COUNT_NATIVE: async request => {
+          upstreamCalls++;
+          assert.equal(await request.text(), "true");
+          return new Response(null, { status: 204 });
+        } },
+      }));
+      st.after(() => mf.dispose());
+      const request = body => mf.dispatchFetch(new URL("/probe-native/v3/tasks", base), {
+        method: "POST", headers: { "x-leaf-shared-secret": taskSecret }, body: JSON.stringify(body),
+      });
+      const base = await mf.ready;
+      for (const denial of [false, null, { status: "rejected", reason: "native_grant" },
+        { status: "unknown", attempted: true }, { allowed: true }, "true", 1]) {
+        const response = await request(denial);
+        assert.deepEqual([response.status, await response.json()], [403, { error: "native_grant" }]);
+        assert.equal(upstreamCalls, 0);
+      }
+      assert.equal((await request(true)).status, 204);
+      assert.equal(upstreamCalls, 1);
+    });
   }
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -332,6 +375,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const joined = mode.startsWith("capture-joined-");
       const exchange = mode.startsWith("capture-joined-exchange");
       const exchangeStop = mode === "capture-joined-exchange-stop";
+      const stopBeforeNative = mode === "capture-joined-exchange-stop-before-native";
+      const storeStopAtNative = mode === "capture-joined-exchange-native-store-stop";
+      const lifecycleStopAtNative = mode === "capture-joined-exchange-native-lifecycle-stop";
+      const stopAtNative = storeStopAtNative || lifecycleStopAtNative;
+      const nativeFixtureStop = JSON.stringify({ version: 1, stopped_by: "count-qualification",
+        reason: "hold before native STOP read", at_ms: 1 });
       const nativeCalls = [];
       const nativeStoreCalls = [];
       const reducerCaller = sha(`local reducer caller ${mode}`);
@@ -414,9 +463,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               COUNT_LEAF: { name: "leaf", entrypoint: "CountLeaf" },
             }),
             ...(exchange && { COUNT_NATIVE: async request => {
-              const body = await request.text();
-              const record = { bodySha256: sha(body), task: JSON.parse(body), complete: false };
+              const record = { complete: false };
               nativeCalls.push(record);
+              const body = await request.text();
+              Object.assign(record, { bodySha256: sha(body), task: JSON.parse(body) });
               const reply = await fetch(new URL("/v3/tasks", nativeAddress), {
                 method: "POST", body, headers: request.headers, redirect: "error", signal: AbortSignal.timeout(5000),
               });
@@ -486,11 +536,18 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           const wire = JSON.parse(body);
           const entry = { op: wire.op, key: wire.args.key, task: req.headers["x-axon-count-reducer-task"], complete: false };
           nativeStoreCalls.push(entry);
+          if (stopAtNative && nativeStoreCalls.length === 1) {
+            assert.deepEqual(wire, { op: "get", args: { key: "_ops/stop.json" } });
+            held.push("/native-stop-poll");
+            await barrier.promise;
+          }
           const upstream = await fetch(new URL("/reducer/v1/count-store", base), {
             method: "POST", body, headers: req.headers, redirect: "error", signal: AbortSignal.timeout(4000),
           });
           const reply = await upstream.text();
-          Object.assign(entry, { complete: true, status: JSON.parse(reply).status });
+          const observation = JSON.parse(reply);
+          Object.assign(entry, { complete: true, http: upstream.status, status: observation.status });
+          if (entry.key === "_ops/stop.json") entry.stop = observation;
           res.writeHead(upstream.status).end(reply);
         });
         reducer = startBoundedChild(st, reducerBin, [], { env: {
@@ -691,10 +748,61 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ]);
           }
           assert.deepEqual(events, []);
+          const proof = exchange ? { short, nativeCalls, nativeStoreCalls, events, authorizationDenials: [] } : null;
+          if (exchange && !exchangeStop) {
+            const nativeRoute = new URL("/probe-native/v3/tasks", base);
+            const denyNative = async (scenario, body, headers) => {
+              const res = await fetch(nativeRoute, { method: "POST", headers, body, signal: AbortSignal.timeout(2000) });
+              const reply = await res.json();
+              assert.deepEqual([res.status, reply], [403, { error: "native_grant" }]);
+              assert.deepEqual(nativeCalls, []);
+              assert.deepEqual(nativeStoreCalls, []);
+              proof.authorizationDenials.push({ scenario, http: res.status, reply, upstreamCalls: nativeCalls.length });
+            };
+            await denyNative("before-grant", "{}", { "x-leaf-shared-secret": taskSecret });
+            probeRelay.beforeNative = async (body, headers) => {
+              if (stopBeforeNative) {
+                proof.atStop = await journal();
+                assert.equal(proof.atStop.execution.length, 15);
+                assert.equal(proof.atStop.exchange.native_task, null);
+                assert.equal((await lc("installStop", { epoch: 1, request_id: sha(mode) })).ok, true);
+              } else if (!stopAtNative) {
+                const wrong = JSON.parse(body);
+                wrong.identity.execution_id = "b".repeat(64);
+                await denyNative("wrong-execution", JSON.stringify(wrong), headers);
+                const badStoreBinding = await fetch(new URL("/reducer/v1/count-store", base), {
+                  method: "POST", signal: AbortSignal.timeout(2000), body: JSON.stringify({ op: "get", args: { key: "_ops/stop.json" } }),
+                  headers: { "x-axon-count-reducer-caller": reducerCaller, "x-axon-count-reducer-task": sha(body),
+                    "x-axon-count-root": "foreign/", "x-axon-count-execution": execution },
+                });
+                const reply = await badStoreBinding.json();
+                assert.deepEqual([badStoreBinding.status, reply], [200, { status: "rejected", reason: "native_caller" }]);
+                proof.authorizationDenials.push({ scenario: "wrong-store-root", http: badStoreBinding.status, reply });
+              }
+            };
+          }
           const pending = requestCount();
           if (exchange) {
-            const proof = { short, nativeCalls, nativeStoreCalls, events };
             try {
+              if (stopAtNative) {
+                await waitUntil(() => held.includes("/native-stop-poll"), 5500);
+                proof.atStop = await journal();
+                assert.equal(proof.atStop.execution.length, 15);
+                assert.equal(nativeCalls.length, 1);
+                assert.equal(proof.atStop.exchange.native_task, nativeCalls[0].bodySha256);
+                assert.equal(proof.atStop.exchange.native_grant, proof.atStop.execution[14].operation_id);
+                assert.equal(nativeStoreCalls.length, 1);
+                assert.equal(nativeStoreCalls[0].complete, false);
+                assert.equal(await control.head(stopKey), null);
+                if (storeStopAtNative) {
+                  const object = await control.put(stopKey, nativeFixtureStop);
+                  proof.fixtureStoreStop = { etag: object.etag, size: Buffer.byteLength(nativeFixtureStop),
+                    body: Buffer.from(nativeFixtureStop).toString("hex") };
+                } else {
+                  assert.equal((await lc("installStop", { epoch: 1, request_id: sha(mode) })).ok, true);
+                }
+                release();
+              }
               if (exchangeStop) {
                 await waitUntil(() => held.includes("/exchange-ack"), 5500);
                 proof.atStop = await journal();
@@ -714,8 +822,14 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               proof.status = await lc("status");
               proof.transport = probeRelay.calls.map(({ path, body, status, reply }) => ({
                 path, ...(path === "/v1/count-store" && { op: JSON.parse(body).op, key: JSON.parse(body).args?.key }),
-                status, verdict: JSON.parse(reply).status,
+                status, verdict: JSON.parse(reply).status, error: JSON.parse(reply).error,
               }));
+              const reservation = await control.get(physical);
+              const reservationBody = await reservation.text();
+              assert.equal(sha(reservationBody), captureIdentity.receipt_sha256);
+              proof.reservation = JSON.parse(reservationBody);
+              assert.deepEqual([proof.reservation.planning_read_bytes, proof.reservation.leaf_read_bytes,
+                proof.reservation.reserved_table_read_bytes], [16384, 16932, 33316]);
               proof.controlKeys = (await control.list()).objects.map(object => object.key);
               proof.outputKeys = (await output.list()).objects.map(object => object.key);
               proof.externalArrivals = { s3: s3.calls.length, ...Object.fromEntries(
@@ -732,6 +846,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               assert.deepEqual(proof.externalArrivals, { s3: 0, leaf: 0, native: 0, table: 0 });
               assert.deepEqual(proof.journal.tableReads.map(row => [row.requested, row.returned, row.state]),
                 tableFixture.map(row => [row.requested, row.bytes, "complete"]));
+              proof.leafTableBytes = {
+                requested: proof.journal.tableReads.reduce((sum, row) => sum + row.requested, 0),
+                returned: proof.journal.tableReads.reduce((sum, row) => sum + row.returned, 0),
+              };
+              assert.deepEqual(proof.leafTableBytes, { requested: 16932, returned: 860 });
               assert.equal(probeRelay.calls.filter(call => call.path === "/probe-leaf/v3/count").length, 1);
               const published = proof.journal.execution.filter(row => row.key.endsWith("/_execution.json") &&
                 JSON.parse(Buffer.from(row.body_hex, "hex")).state.Published);
@@ -763,6 +882,42 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.ok(await control.head(root + marker));
                 const landed = proof.journal.execution.at(-1);
                 assert.equal((await output.head(landed.key)).customMetadata.operation, landed.operation_id);
+              } else if (stopBeforeNative || stopAtNative) {
+                assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
+                assert.deepEqual(proof.journal, proof.atStop);
+                assert.equal(proof.journal.capture.state, "pending");
+                assert.equal(proof.journal.effects.length, 2);
+                assert.ok(proof.journal.effects.every(row => row.state === "settled"));
+                assert.equal(proof.status.generation.active, 1);
+                assert.equal(proof.status.stop.installed, !storeStopAtNative);
+                assert.equal(proof.status.publication.fenced, false);
+                assert.equal(proof.status.provider.drained, false);
+                assert.ok(await control.head(root + marker));
+                assert.equal(published.length, 0);
+                assert.equal(proof.outputKeys.length, 4);
+                assert.ok(proof.outputKeys.every(key => !key.includes("/final/")));
+                assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+                const [dispatch] = proof.transport.filter(call => call.path === "/probe-native/v3/tasks");
+                assert.equal(proof.transport.filter(call => call.path === "/probe-native/v3/tasks").length, 1);
+                if (stopBeforeNative) {
+                  assert.deepEqual([dispatch.status, dispatch.error], [403, "native_grant"]);
+                  assert.deepEqual(nativeCalls, []);
+                  assert.deepEqual(nativeStoreCalls, []);
+                } else {
+                  const denied = storeStopAtNative ? "stopped" : "stop_unknown";
+                  assert.deepEqual([dispatch.status, dispatch.error], [503, denied]);
+                  assert.equal(nativeCalls.length, 1);
+                  assert.equal(nativeCalls[0].complete, true);
+                  assert.deepEqual([nativeCalls[0].status, nativeCalls[0].result.error], [503, denied]);
+                  assert.equal(nativeStoreCalls.length, 1);
+                  assert.deepEqual(nativeStoreCalls[0], {
+                    op: "get", key: "_ops/stop.json", task: nativeCalls[0].bodySha256, complete: true, http: 200,
+                    status: storeStopAtNative ? "ok" : "rejected",
+                    stop: storeStopAtNative ? { status: "ok", ...proof.fixtureStoreStop } :
+                      { status: "rejected", reason: "lifecycle_stopped" },
+                  });
+                }
+                assert.equal(await control.head(stopKey) !== null, storeStopAtNative);
               } else {
                 assert.equal(http, 200, JSON.stringify(proof.response));
                 assert.equal(responseHeaders["content-type"], "application/vnd.apache.arrow.stream");
@@ -774,14 +929,25 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(nativeCalls[0].status, 200);
                 assert.ok(nativeCalls[0].result.outcome.Ok);
                 assert.equal(proof.journal.exchange.native_task, nativeCalls[0].bodySha256);
-                assert.ok(nativeStoreCalls.every(call => call.complete && call.task === nativeCalls[0].bodySha256));
+                const executionRows = proof.journal.execution;
+                const stops = nativeStoreCalls.filter(call => call.key === "_ops/stop.json");
+                assert.equal(stops.length, 5);
+                assert.ok(stops.every(call => call.op === "get" && call.status === "absent" && call.stop.status === "absent"));
                 const nativeReads = proof.journal.exchangeReads.filter(read => read.role === "native");
-                assert.deepEqual(nativeReads.map(read => read.key), [13, 11, 10, 9].map(index => proof.journal.execution[index].key));
+                const inputKeys = [13, 11, 10, 9].map(index => executionRows[index].key);
+                assert.deepEqual(nativeReads.map(read => read.key), inputKeys);
+                const polled = ["get", "_ops/stop.json", "absent"];
+                assert.deepEqual(nativeStoreCalls.map(call => [call.op, call.key, call.status]), [
+                  polled, polled, ...inputKeys.map(key => ["get", key.slice(root.length), "ok"]),
+                  ...executionRows.slice(15, 18).flatMap(row => [polled, ["create", row.key.slice(root.length), "created"]]),
+                ]);
+                assert.ok(nativeStoreCalls.every(call => call.complete && call.http === 200 && call.task === nativeCalls[0].bodySha256));
                 assert.ok(nativeReads.every(read => read.state === "complete" && read.returned === read.requested));
                 assert.equal(proof.journal.capture.state, "closed");
                 assert.equal(proof.journal.execution.length, 21);
                 assert.ok(proof.journal.execution.every(row => row.state === "settled" && row.bucket_attempted === 1));
-                assert.ok(proof.journal.effects.every(row => row.state === "settled"));
+                assert.deepEqual(proof.journal.effects.map(row => [row.op, row.state]),
+                  [["create", "settled"], ["create", "settled"], ["remove", "settled"], ["cas", "settled"]]);
                 assert.equal(proof.status.generation.active, null);
                 assert.equal(await control.head(root + marker), null);
                 assert.equal(published.length, 1);

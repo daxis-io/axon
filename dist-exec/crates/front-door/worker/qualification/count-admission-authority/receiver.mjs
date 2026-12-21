@@ -171,7 +171,7 @@ export default {
           request.headers.get("x-leaf-shared-secret") === env.LEAF_SHARED_SECRET) {
         try {
           const bytes = await boundedBytes(request, 8192);
-          if (!await stub.joinedNative("authorize", bytes)) return reply({ error: "native_grant" }, 403);
+          if (await stub.joinedNative("authorize", bytes) !== true) return reply({ error: "native_grant" }, 403);
           return env.COUNT_NATIVE.fetch("http://native/v3/tasks", { method: "POST",
             headers: { "content-type": "application/json", "x-leaf-shared-secret": env.LEAF_SHARED_SECRET },
             body: bytes });

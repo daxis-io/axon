@@ -35,7 +35,10 @@ for log in sorted((root / "fixture" / "_delta_log").glob("*.json")):
 assert counts == [10, 20]
 
 published = json.loads(bytes.fromhex(rows[-1]["body_hex"]))["state"]["Published"]
-partial = proof["nativeCalls"][0]["task"]["task"]["RunPartition"]["inputs"][0]["seal"]
+native, = proof["nativeCalls"]
+assert native["complete"] and native["status"] == 200
+assert native["bodySha256"] == proof["journal"]["exchange"]["native_task"]
+partial = native["task"]["task"]["RunPartition"]["inputs"][0]["seal"]
 for stage, ref in [("partial", partial), ("final", published["seal"])]:
     seal = json.loads(verified(ref))
     assert seal["stage_id"] == stage
@@ -66,6 +69,7 @@ for stage, ref in [("partial", partial), ("final", published["seal"])]:
         assert final.to_pylist() == [{"row_count": 10}]
 
 arrow = (root / "result.arrow").read_bytes()
+assert digest(arrow) == "82db6865204309f5e22c7c4881791e3e20b7675d72128a28b514ebf925637024"
 table = pa.ipc.open_stream(arrow).read_all()
 assert table.schema == pa.schema([pa.field("row_count", pa.int64(), nullable=False)])
 assert table.to_pylist() == [{"row_count": counts[0]}]

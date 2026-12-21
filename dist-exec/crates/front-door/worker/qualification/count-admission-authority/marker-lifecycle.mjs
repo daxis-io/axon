@@ -6,7 +6,7 @@ import { authorizeLeaf, dispatchJournal, joinedEffect, leafPut, submit } from ".
 import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 
 import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet, exchangeJournal,
-  exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal } from "./joined-exchange.mjs";
+  exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal, stopKey, strongETag } from "./joined-exchange.mjs";
 
 const encoder = new TextEncoder();
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
@@ -187,17 +187,35 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   #dispatchGate(grant) {
     const env = this.env;
     const { scope, prefix } = markerScope(env);
-    const current = () => {
+    const ownerCurrent = () => {
       const state = this.status();
       return env.COUNT_JOINED_DISPATCH === "1" && this.ctx.id.name === scope && state.scope_bound &&
-        state.epoch === epoch && state.generation.active === generation && !state.stop.installed &&
+        state.epoch === epoch && state.generation.active === generation &&
         this.#capture()?.state === "pending" && this.#capture()?.identity === grant.identity &&
         Date.now() < JSON.parse(grant.identity).deadline_at_ms;
     };
+    const lifecycleStopped = () => this.status().stop.installed;
+    const current = () => ownerCurrent() && !lifecycleStopped();
     return {
       current,
       check: async () => current() && await this.#heldMarker() &&
-        await env.CONTROL.head(prefix + "_ops/stop.json") === null && current(),
+        await env.CONTROL.head(prefix + stopKey) === null && current(),
+      // The native STOP poll owns one bounded point read. Lifecycle STOP refuses that read.
+      readStop: async () => {
+        if (!ownerCurrent() || !await this.#heldMarker() || !ownerCurrent()) return rejected("native_grant");
+        if (lifecycleStopped()) return rejected("lifecycle_stopped");
+        let object;
+        try {
+          object = await bounded(env.CONTROL, prefix + stopKey, 4096);
+        } catch {
+          return rejected("stop_record_unreadable");
+        }
+        if (!ownerCurrent()) return rejected("native_grant");
+        if (lifecycleStopped()) return rejected("lifecycle_stopped");
+        if (object === null) return { status: "absent" };
+        if (!strongETag.test(object.etag) || object.bytes.byteLength > 4096) return rejected("stop_record_unreadable");
+        return { status: "ok", etag: object.etag, size: object.bytes.byteLength, body: hex(object.bytes) };
+      },
     };
   }
 

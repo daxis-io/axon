@@ -19,6 +19,7 @@ export function same(a, b) {
 
 export const reject = reason => ({ status: "rejected", reason });
 export const strongETag = /^[0-9a-f]{32}$/;
+export const stopKey = "_ops/stop.json";
 const digest = /^[0-9a-f]{64}$/;
 const stopped = { status: "stopped" };
 const readCap = 16_932;
@@ -243,15 +244,15 @@ export async function exchangeGet(ctx, env, scope, grant, allowed, wire, role) {
   const sql = ctx.storage.sql;
   const rows = executionJournal(sql);
   if (!fields(wire.args, "key") || typeof wire.args.key !== "string" ||
-      rows.some(row => row.identity !== grant.identity || row.state !== "settled") ||
-      !await allowed.check()) return executionUnknown;
+      rows.some(row => row.identity !== grant.identity || row.state !== "settled")) return executionUnknown;
   const key = scope.prefix + wire.args.key;
   if (role === "native") {
     if (rows.length < 15 || rows.length > 18 || exchangeJournal(sql)?.native_grant !== rows[14].operation_id ||
         Date.now() >= parse(rows[14].body_hex).lease_expires_at_ms) return reject("native_grant");
-    if (wire.args.key === "_ops/stop.json") return { status: "absent" };
+    if (wire.args.key === stopKey) return allowed.readStop();
     if (![9, 10, 11, 13].some(index => rows[index].key === key)) return reject("native_read_scope");
   }
+  if (!await allowed.check()) return executionUnknown;
   const row = rows.findLast(item => item.key === key && !item.key.includes("/_ops/count-read-v1/"));
   const absentSeal = role === "coordinator" &&
     ["partial", "final"].some(stage => wire.args.key === sealKey(scope.execution, stage));
