@@ -16,5 +16,6 @@ wasm-parquet-engine = { path = "../wasm-parquet-engine" }
 wasm-query-runtime = { path = "../wasm-query-runtime" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+arrow-ipc = { version = "=59.3.0", features = ["zstd"] }
 parquet = { version = "=59.3.0", default-features = false, features = ["zstd"] }
 tokio = { version = "=1.52.3", features = ["rt-multi-thread"] }

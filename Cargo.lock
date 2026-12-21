@@ -341,6 +341,7 @@ dependencies = [
  "arrow-schema 59.3.0",
  "arrow-select 59.3.0",
  "flatbuffers",
+ "zstd",
 ]
 
 [[package]]
