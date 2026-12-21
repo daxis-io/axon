@@ -383,3 +383,52 @@ test("the proof mint is not an RPC method name", async (t) => {
   assert.equal(response.status, 404);
   assert.deepEqual(await call(sess.mf, "proofRows"), []);
 });
+
+// Regression: a removed local binding is a ReferenceError that the receiver turns into an `unknown` reply, which
+// hid the first acknowledgement in the hosted native job (run 50897651167). Source checks need no native build.
+// The scan reads the proof path's adapter methods, strips comments and strings, and reports any member root
+// that the method neither declares nor receives as a parameter.
+const marker = await readFile(new URL("../qualification/count-admission-authority/marker-lifecycle.mjs", import.meta.url), "utf8");
+const SCOPE_GLOBALS = new Set(["this", "JSON", "Object", "Number", "Array", "Boolean", "String", "Math", "Symbol", "Error",
+  "Promise", "Uint8Array", "TextDecoder", "TextEncoder", "crypto", "console", "Date", "Reflect", "Map", "Set"]);
+function code(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ")
+    .replace(/"(?:[^"\\\n]|\\.)*"/g, '""').replace(/'(?:[^'\\\n]|\\.)*'/g, "''").replace(/`(?:[^`\\]|\\.)*`/g, "``");
+}
+function undeclaredRoots(raw, signature) {
+  const source = code(raw);
+  const start = source.indexOf(signature);
+  if (start < 0) throw new Error(`method not found: ${signature}`);
+  const rest = source.slice(start + signature.length);
+  const next = rest.search(/\n  (?:#?[A-Za-z_]\w*|\[[A-Za-z_]\w*\])\([^)]*\) \{\n/);
+  const body = next < 0 ? rest : rest.slice(0, next);
+  const declared = new Set();
+  const names = (text) => text.split(",").map(s => s.trim().replace(/^\.\.\./, "").split("=")[0].trim()).filter(Boolean);
+  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_]\w*)/g)) declared.add(m[1]);
+  for (const m of body.matchAll(/\b(?:const|let|var)\s*\[([^\]]*)\]/g)) names(m[1]).forEach(n => declared.add(n));
+  for (const m of body.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}/g)) names(m[1]).forEach(n => declared.add(n));
+  for (const m of body.matchAll(/\b(?:for\s*\(\s*)?(?:const|let)\s+([A-Za-z_]\w*)\s+of/g)) declared.add(m[1]);
+  for (const m of body.matchAll(/([A-Za-z_]\w*)\s*=>/g)) declared.add(m[1]);
+  for (const m of body.matchAll(/\(([^()]*)\)\s*=>/g)) names(m[1]).forEach(n => declared.add(n));
+  for (const n of names(signature.slice(signature.indexOf("(") + 1, signature.indexOf(")")))) declared.add(n);
+  const roots = new Set([...body.matchAll(/(?<![\w$.#])([A-Za-z_]\w*)(?=\s*(?:\?\.|\.))/g)].map(m => m[1]));
+  return [...roots].filter(r => !declared.has(r) && !SCOPE_GLOBALS.has(r) && !/^[A-Z]/.test(r)).sort();
+}
+
+test("the proof-path adapter methods use only names they declare or receive", () => {
+  for (const signature of ["  async settleJoinedStop(args) {", "  #localWorkSettled() {", "  #replayStop(stored, scope, stop, requestId) {", "  [stopAckWitness]() {"]) {
+    assert.deepEqual(undeclaredRoots(marker, signature), [], signature);
+  }
+});
+
+test("the scope scan catches the removed binding that failed the hosted job", () => {
+  const broken = `  async settleJoinedStop(args) {
+    try {
+      if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
+      const pin = JSON.parse(grant.identity);
+      const proof = { task: native.native_task };
+    } finally {}
+  }
+  #dispatchGate(grant) {}`;
+  assert.deepEqual(undeclaredRoots(broken, "  async settleJoinedStop(args) {"), ["grant", "native"]);
+});

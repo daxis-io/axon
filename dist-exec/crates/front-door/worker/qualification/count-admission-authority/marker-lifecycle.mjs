@@ -240,6 +240,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         epoch, args.request_id, stop.seq, generation).toArray()[0];
       if (stored) return this.#replayStop(stored, scope, stop, args.request_id);
       if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
+      const native = this.#exchange();
       const pin = JSON.parse(grant.identity);
       const configured = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
       const binding = await env.STORE_COORDINATOR.binding();
