@@ -28,7 +28,9 @@ export type ScheduleEventName =
   | 'release'
   | 'spill_probe'
   | 'terminate'
+  | 'release_failed'
   | 'abandon'
+  | 'abandon_failed'
   | 'reload';
 
 export interface ScheduleEvent {
@@ -47,6 +49,7 @@ export interface ScheduleEvent {
   count?: number;
   spill_files?: number;
   spill_bytes?: number;
+  detail?: string;
 }
 
 export interface PhaseStats {
@@ -135,6 +138,7 @@ export async function runGatedSteps<S extends GatedSample>(
   options: {
     startWatermark: number;
     stallTimeoutMs: number;
+    releaseTimeoutMs: number;
     sample: () => Promise<S>;
     onSample: (sample: S) => Promise<void> | void;
     stopWhen: (sample: S) => boolean;
@@ -150,7 +154,7 @@ export async function runGatedSteps<S extends GatedSample>(
     if (step === 'done') return { stopped: 'done', samples };
     if (options.stopWhen(sample)) return { stopped: 'predicate', samples };
     watermark = controller.arrivalCount();
-    await controller.releaseParkedSnapshot();
+    await controller.releaseParkedSnapshot(options.releaseTimeoutMs);
   }
 }
 
@@ -311,7 +315,9 @@ export class RangeScheduleController {
 
   // Answers exactly the requests parked when the release starts. Requests that arrive during the
   // release join the new empty queue and stay parked for the next probe.
-  async releaseParkedSnapshot(): Promise<number> {
+  // Answers exactly the snapshot taken here. Each continuation has its own deadline. A continuation that
+  // fails or never settles is recorded with the route's identity before the error is rethrown.
+  async releaseParkedSnapshot(continueTimeoutMs: number): Promise<number> {
     const snapshot = this.held;
     this.held = [];
     this.record({ event: 'release_snapshot', count: snapshot.length, held: 0 });
@@ -324,7 +330,24 @@ export class RangeScheduleController {
         occurrence: parked.occurrence,
         held: this.held.length,
       });
-      await parked.route.continue();
+      try {
+        await withDeadline(
+          parked.route.continue(),
+          continueTimeoutMs,
+          `continuing parked request ${parked.attempt} (${parked.object} ${String(parked.range)})`,
+        );
+      } catch (error) {
+        this.record({
+          event: 'release_failed',
+          attempt: parked.attempt,
+          object: parked.object,
+          range: parked.range,
+          occurrence: parked.occurrence,
+          held: this.held.length,
+          detail: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
     }
     return snapshot.length;
   }
@@ -347,12 +370,20 @@ export class RangeScheduleController {
   async abandonParked(timeoutMs: number): Promise<number> {
     const abandoned = this.held;
     this.held = [];
-    await withDeadline(
-      Promise.allSettled(abandoned.map((parked) => parked.route.abort('aborted'))),
-      timeoutMs,
-      'abandoning parked storage requests',
-    ).catch(() => undefined);
-    this.record({ event: 'abandon', count: abandoned.length });
+    try {
+      await withDeadline(
+        Promise.allSettled(abandoned.map((parked) => parked.route.abort('aborted'))),
+        timeoutMs,
+        'abandoning parked storage requests',
+      );
+      this.record({ event: 'abandon', count: abandoned.length });
+    } catch (error) {
+      this.record({
+        event: 'abandon_failed',
+        count: abandoned.length,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
     return abandoned.length;
   }
 
@@ -454,4 +485,58 @@ export function expectedSpillForcingRows(rowCount: number, unionSegments: number
       String,
     );
   });
+}
+
+// Runs one teardown step with a deadline and returns its failure text instead of throwing. A teardown
+// that fails or never settles therefore cannot replace the error that ended the replay.
+export async function settleTeardown(
+  label: string,
+  work: () => Promise<unknown>,
+  timeoutMs: number,
+): Promise<string | undefined> {
+  try {
+    await withDeadline(work(), timeoutMs, label);
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+export interface SpillFileStamp {
+  namespace: string;
+  file: string;
+  size: number;
+  last_modified: number;
+}
+
+// Scoped regression check. `forbidden` is the union of the interrupted query's spill files as observed at
+// the positive termination probe and after terminate. A file that disappears is allowed (stale removal).
+// Any observed file in a forbidden namespace must be a forbidden file, and where it is observed its size
+// and lastModified must match the latest forbidden stamp. No claim is made about OPFS reads or byte equality
+// beyond those sampled stamps.
+export function forbiddenSpillViolations(input: {
+  forbidden: SpillFileStamp[];
+  observed: Array<{ label: string; identities: SpillFileStamp[] }>;
+}): string[] {
+  const forbiddenNamespaces = new Set(input.forbidden.map((stamp) => stamp.namespace));
+  const violations: string[] = [];
+  for (const probe of input.observed) {
+    for (const identity of probe.identities) {
+      if (!forbiddenNamespaces.has(identity.namespace)) continue;
+      const stamps = input.forbidden.filter(
+        (stamp) => stamp.namespace === identity.namespace && stamp.file === identity.file,
+      );
+      const latest = stamps.at(-1);
+      if (latest === undefined) {
+        violations.push(
+          `${probe.label}: new spill file ${identity.file} appeared in a forbidden namespace`,
+        );
+      } else if (latest.size !== identity.size || latest.last_modified !== identity.last_modified) {
+        violations.push(
+          `${probe.label}: spill file ${identity.file} in a forbidden namespace changed (size ${latest.size} -> ${identity.size}, lastModified ${latest.last_modified} -> ${identity.last_modified})`,
+        );
+      }
+    }
+  }
+  return violations;
 }

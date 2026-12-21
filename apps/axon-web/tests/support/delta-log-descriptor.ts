@@ -75,20 +75,46 @@ export interface DescriptorInput {
   tableUri: string;
   objectUrl: string;
   objectSizeBytes: number;
-  requestedVersion: number | undefined;
+  requestedVersion: number;
   logVersion: number;
   commitText: string;
   partitionColumnTypes: Partial<Record<string, PartitionColumnType>>;
 }
 
+// A snapshot version must be stated explicitly and must equal the pinned version. An omitted version is
+// refused, so a caller that drops the SDK's version option cannot resolve an arbitrary snapshot.
+export function assertPinnedSnapshotVersion(requested: unknown, pinned: number): void {
+  if (requested === undefined || requested === null) {
+    throw new Error('snapshot version is required; the replay pins version ' + String(pinned));
+  }
+  if (typeof requested !== 'number' || !Number.isSafeInteger(requested)) {
+    throw new Error(`snapshot version must be an integer, got ${String(requested)}`);
+  }
+  if (requested !== pinned) {
+    throw new Error(`snapshot_version_not_found: requested ${requested}, pinned ${pinned}`);
+  }
+}
+
+// Verifies the SHA-256 of the raw fetched bytes before they are decoded, so the pin covers exactly the
+// bytes on the wire. Decoding is strict UTF-8; a byte order mark is removed by the decoder, not hashed away.
+export async function verifyPinnedBytes(
+  bytes: ArrayBuffer,
+  expectedSha256: string,
+): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const actual = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+  if (actual !== expectedSha256) {
+    throw new Error(`fixture sha256 ${actual} does not match the pin ${expectedSha256}`);
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
 // The snapshot a caller pins. A requested version that the log does not resolve to is refused, so
 // an open can only succeed for the exact version the test asked for.
 export function descriptorFromDeltaCommit(input: DescriptorInput): BrowserHttpSnapshotDescriptor {
-  if (input.requestedVersion !== undefined && input.requestedVersion !== input.logVersion) {
-    throw new Error(
-      `snapshot_version_not_found: requested ${input.requestedVersion}, log resolves ${input.logVersion}`,
-    );
-  }
+  assertPinnedSnapshotVersion(input.requestedVersion, input.logVersion);
   const parsed = parseDeltaCommit(input.commitText);
   const typedColumns = Object.keys(input.partitionColumnTypes).sort();
   const logColumns = [...parsed.partitionColumns].sort();

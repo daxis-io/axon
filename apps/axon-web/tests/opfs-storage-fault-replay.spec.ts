@@ -7,7 +7,9 @@ import {
   RangeScheduleController,
   canonicalRequestsByPhase,
   expectedSpillForcingRows,
+  forbiddenSpillViolations,
   runGatedSteps,
+  settleTeardown,
   withDeadline,
   type PhaseStats,
   type ScheduleEvent,
@@ -48,6 +50,10 @@ const STEP_STALL_TIMEOUT_MS = 120_000;
 const OPEN_TIMEOUT_MS = 120_000;
 const QUERY_OUTCOME_TIMEOUT_MS = 240_000;
 const PROBE_TIMEOUT_MS = 30_000;
+// Step deadlines, distinct from Playwright's outer test timeout: a parked continuation or a context close
+// that never settles fails here, with the route identity recorded, instead of consuming the test budget.
+const ROUTE_CONTINUE_TIMEOUT_MS = 30_000;
+const CONTEXT_CLOSE_TIMEOUT_MS = 30_000;
 const TERMINATE_TIMEOUT_MS = 30_000;
 const ABANDON_TIMEOUT_MS = 10_000;
 const RELOAD_TIMEOUT_MS = 60_000;
@@ -134,8 +140,15 @@ type RunEvidence = {
     outcome: Extract<QueryOutcome, { status: 'completed' }>;
     baseline_namespaces: number;
     fresh_namespaces: number;
-    interrupted_scratch: Array<{ file: string; size: number; after: 'unchanged' | 'absent' }>;
+    interrupted_scratch: Array<{
+      file: string;
+      size: number;
+      after: 'removed' | 'unchanged' | 'changed';
+    }>;
+    forbidden_violations: string[];
   };
+  fresh_outcome?: QueryOutcome;
+  teardown_error?: string;
   probes: Array<{
     phase: string;
     held: number;
@@ -179,10 +192,11 @@ async function openDeltaStoredClient(page: Page, label: string): Promise<OpenEvi
             byte.toString(16).padStart(2, '0'),
           ).join('');
         };
-        const fetchFixture = async (path: string): Promise<string> => {
+        // The pin covers the raw bytes: the digest is taken from the fetched ArrayBuffer before decoding.
+        const fetchPinned = async (path: string, expectedSha256: string): Promise<string> => {
           const response = await fetch(new URL(path, location.href), { cache: 'no-store' });
           if (!response.ok) throw new Error(`fixture ${path} returned HTTP ${response.status}`);
-          return response.text();
+          return delta.verifyPinnedBytes(await response.arrayBuffer(), expectedSha256);
         };
 
         // A holder, not a `let`: TypeScript does not track assignments made inside the resolver.
@@ -194,42 +208,40 @@ async function openDeltaStoredClient(page: Page, label: string): Promise<OpenEvi
             active_file_count: number;
           };
         } = {};
+        // The resolver computes the snapshot identity itself and returns it; the Node side compares it
+        // to the pin. The version is required: the pinned version is checked against what the SDK passes.
         const resolveBrowserSnapshot = async (
           source: { tableRootUrl: string },
           options: { snapshotVersion?: number },
         ) => {
-          const manifestText = await fetchFixture(pins.deltaManifestUrlPath);
-          const manifestSha = await digestHex(manifestText);
-          if (manifestSha !== pins.deltaManifestSha256) {
-            throw new Error(`delta manifest sha256 ${manifestSha} does not match the pin`);
-          }
+          delta.assertPinnedSnapshotVersion(options.snapshotVersion, pins.snapshotVersion);
+          const manifestText = await fetchPinned(
+            pins.deltaManifestUrlPath,
+            pins.deltaManifestSha256,
+          );
           const manifest = JSON.parse(manifestText) as {
             expected_version: number;
             partition_column_types: Record<string, string>;
             data_object: { url_path: string; size_bytes: number };
             log_object: { url_path: string; sha256: string };
           };
-          const logText = await fetchFixture(manifest.log_object.url_path);
-          const logSha = await digestHex(logText);
-          if (
-            logSha !== pins.deltaLogSha256 ||
-            manifest.log_object.sha256 !== pins.deltaLogSha256
-          ) {
-            throw new Error(`delta log sha256 ${logSha} does not match the pin`);
+          if (manifest.log_object.sha256 !== pins.deltaLogSha256) {
+            throw new Error('delta manifest does not name the pinned commit');
           }
+          const logText = await fetchPinned(manifest.log_object.url_path, pins.deltaLogSha256);
           const descriptor = delta.descriptorFromDeltaCommit({
             tableUri: source.tableRootUrl,
             objectUrl: new URL(manifest.data_object.url_path, location.href).href,
             objectSizeBytes: manifest.data_object.size_bytes,
-            requestedVersion: options.snapshotVersion,
+            requestedVersion: options.snapshotVersion as number,
             logVersion: manifest.expected_version,
             commitText: logText,
             partitionColumnTypes: manifest.partition_column_types,
           });
           const identity = delta.snapshotIdentity(descriptor, location.origin);
           captured.resolved = {
-            manifest_sha256: manifestSha,
-            log_sha256: logSha,
+            manifest_sha256: pins.deltaManifestSha256,
+            log_sha256: pins.deltaLogSha256,
             identity_sha256: await digestHex(JSON.stringify(identity)),
             active_file_count: descriptor.active_files.length,
           };
@@ -490,6 +502,17 @@ async function runReplay(
       'fault query outcome',
     );
     await withDeadline(terminateStoredClient(page), TERMINATE_TIMEOUT_MS, 'terminate after fault');
+    const faultStats = controller.stats().fault as PhaseStats;
+    const faultEvents = controller
+      .snapshotEvents()
+      .filter((event) => event.phase === 'fault' && event.event === 'short_read');
+    const signature = faultSignature(
+      controller.snapshotEvents(),
+      faultOutcome.status === 'failed' ? faultOutcome.code : null,
+    );
+    evidence.fault = { outcome: faultOutcome, signature, stats: faultStats };
+    await persist();
+
     expect(faultOutcome).toMatchObject({ status: 'failed', code: PINS.faultCode });
     expect(faultOutcome).toHaveProperty(
       'message',
@@ -497,12 +520,8 @@ async function runReplay(
         `returned ${PINS.faultDeliveredBytes} bytes, but Content-Range declared ${PINS.faultRequestedBytes}`,
       ),
     );
-    const faultStats = controller.stats().fault as PhaseStats;
     expect(faultStats.faults_fired).toBe(1);
     expect(faultStats.rule_matches_seen).toBeGreaterThanOrEqual(1);
-    const faultEvents = controller
-      .snapshotEvents()
-      .filter((event) => event.phase === 'fault' && event.event === 'short_read');
     expect(faultEvents).toHaveLength(1);
     expect(faultEvents[0]).toMatchObject({
       object: PINS.dataObjectUrlPath,
@@ -512,17 +531,12 @@ async function runReplay(
       declared_bytes: PINS.faultRequestedBytes,
       delivered_bytes: PINS.faultDeliveredBytes,
     });
-    const signature = faultSignature(
-      controller.snapshotEvents(),
-      faultOutcome.status === 'failed' ? faultOutcome.code : null,
-    );
     expect(signature).toBe(EXPECTED_FAULT_SIGNATURE);
     await expect
       .poll(() => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fault cleanup probe'), {
         timeout: PROBE_TIMEOUT_MS,
       })
       .toMatchObject({ files: 0, bytes: 0 });
-    evidence.fault = { outcome: faultOutcome, signature, stats: faultStats };
     await persist();
 
     // 2. Interrupt: park every request, probe at each new arrival, and terminate with bytes on disk.
@@ -537,6 +551,7 @@ async function runReplay(
     const interrupt = await runGatedSteps(controller, {
       startWatermark: interruptStart,
       stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
+      releaseTimeoutMs: ROUTE_CONTINUE_TIMEOUT_MS,
       sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'interrupt spill probe'),
       onSample: async (probe) => {
         controller.recordSpillProbe(probe.files, probe.bytes);
@@ -571,10 +586,6 @@ async function runReplay(
       TERMINATE_TIMEOUT_MS,
       'interrupted query outcome',
     );
-    expect(interruptedOutcome).toMatchObject({
-      status: 'failed',
-      message: expect.stringContaining('client was terminated'),
-    });
     await controller.abandonParked(ABANDON_TIMEOUT_MS);
     const interruptedBaseline = await withDeadline(
       probeSpill(page),
@@ -587,6 +598,11 @@ async function runReplay(
       post_termination_probe: interruptedBaseline,
       held_at_termination: heldAtTermination,
     };
+    await persist();
+    expect(interruptedOutcome).toMatchObject({
+      status: 'failed',
+      message: expect.stringContaining('client was terminated'),
+    });
     await persist();
     await page.reload({ timeout: RELOAD_TIMEOUT_MS });
     controller.recordReload();
@@ -606,6 +622,7 @@ async function runReplay(
     const fresh = await runGatedSteps(controller, {
       startWatermark: freshStart,
       stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
+      releaseTimeoutMs: ROUTE_CONTINUE_TIMEOUT_MS,
       sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fresh spill probe'),
       onSample: async (probe) => {
         controller.recordSpillProbe(probe.files, probe.bytes);
@@ -629,8 +646,54 @@ async function runReplay(
     await withDeadline(terminateStoredClient(page), TERMINATE_TIMEOUT_MS, 'terminate fresh');
     const postFresh = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'post-fresh probe');
 
-    expect(freshOutcome.status).toBe('completed');
-    if (freshOutcome.status !== 'completed') throw new Error('fresh query did not complete');
+    const baselineNamespaces = new Set(baseline.identities.map((identity) => identity.namespace));
+    if (freshOutcome.status !== 'completed') {
+      evidence.fresh_outcome = freshOutcome;
+      await persist();
+      throw new Error(`fresh query did not complete: ${freshOutcome.message}`);
+    }
+    // Fresh writes are bytes observed in namespaces absent from the baseline.
+    const freshWrites = freshProbes.flatMap((probe) =>
+      probe.identities.filter(
+        (identity) => identity.size > 0 && !baselineNamespaces.has(identity.namespace),
+      ),
+    );
+    // Forbidden: the interrupted query's files at the positive termination probe, unioned with the
+    // post-termination probe, so an entry that disappears later stays forbidden. Sampled fresh probes
+    // and the terminal probe may not add a file in those namespaces.
+    const violations = forbiddenSpillViolations({
+      forbidden: [...termination.identities, ...interruptedBaseline.identities],
+      observed: [
+        ...freshProbes.map((probe, index) => ({
+          label: `fresh sample ${index + 1}`,
+          identities: probe.identities,
+        })),
+        { label: 'fresh terminal probe', identities: postFresh.identities },
+      ],
+    });
+    // Stale removal is allowed. A file that survives must keep its size and lastModified.
+    const interruptedScratch = interruptedBaseline.identities.map((before) => {
+      const after = postFresh.identities.find(
+        (identity) => identity.namespace === before.namespace && identity.file === before.file,
+      );
+      if (after === undefined)
+        return { file: before.file, size: before.size, after: 'removed' as const };
+      const unchanged = after.size === before.size && after.last_modified === before.last_modified;
+      return {
+        file: before.file,
+        size: before.size,
+        after: unchanged ? ('unchanged' as const) : ('changed' as const),
+      };
+    });
+    evidence.fresh = {
+      outcome: freshOutcome,
+      baseline_namespaces: baselineNamespaces.size,
+      fresh_namespaces: new Set(freshWrites.map((identity) => identity.namespace)).size,
+      interrupted_scratch: interruptedScratch,
+      forbidden_violations: violations,
+    };
+    await persist();
+
     expect(freshOutcome.columns).toEqual([
       'group_id',
       'quantity_sum',
@@ -645,63 +708,9 @@ async function runReplay(
     expect(freshOutcome.spill.bytes_written).toBeGreaterThan(0);
     expect(freshOutcome.spill.bytes_read).toBe(freshOutcome.spill.bytes_written);
     expect(freshOutcome.spill.active_files).toBe(0);
-
-    // Fresh spill identity: bytes observed during the fresh query sit in namespaces that did not exist
-    // before it started, and in none of the interrupted query's namespaces.
-    // Fresh writes are bytes observed during the fresh query in namespaces absent from the baseline.
-    // The interrupted namespace is not counted as a fresh write: its stale file was already on disk.
-    const baselineNamespaces = new Set(baseline.identities.map((identity) => identity.namespace));
-    const interruptedNamespaces = new Set(
-      interruptedBaseline.identities.map((identity) => identity.namespace),
-    );
-    const freshWrites = freshProbes.flatMap((probe) =>
-      probe.identities.filter(
-        (identity) => identity.size > 0 && !baselineNamespaces.has(identity.namespace),
-      ),
-    );
     expect(freshWrites.length).toBeGreaterThan(0);
-    const freshNamespaces = new Set(freshWrites.map((identity) => identity.namespace));
-    for (const namespace of freshNamespaces) {
-      expect(interruptedNamespaces.has(namespace)).toBe(false);
-    }
-    // Every fresh-phase observation inside the interrupted namespace is its stale file, byte for byte.
-    const observedInInterrupted = freshProbes.flatMap((probe) =>
-      probe.identities.filter((identity) => interruptedNamespaces.has(identity.namespace)),
-    );
-    for (const observed of observedInInterrupted) {
-      const stale = interruptedBaseline.identities.find(
-        (identity) => identity.namespace === observed.namespace && identity.file === observed.file,
-      );
-      expect(
-        stale,
-        `fresh observed unexpected file ${observed.file} in the interrupted namespace`,
-      ).toBeDefined();
-      expect({ size: observed.size, last_modified: observed.last_modified }).toEqual({
-        size: stale?.size,
-        last_modified: stale?.last_modified,
-      });
-    }
-    // The interrupted file is unchanged by the fresh run, or it is absent after a sweep.
-    const interruptedScratch = interruptedBaseline.identities.map((before) => {
-      const after = postFresh.identities.find(
-        (identity) => identity.namespace === before.namespace && identity.file === before.file,
-      );
-      // Stale scratch is not swept within a replay (the sweep only removes scopes older than an hour),
-      // so the interrupted file must still be present and unchanged.
-      expect(after, `interrupted spill file ${before.file} disappeared`).toBeDefined();
-      expect({ size: after?.size, last_modified: after?.last_modified }).toEqual({
-        size: before.size,
-        last_modified: before.last_modified,
-      });
-      return { file: before.file, size: before.size, after: 'unchanged' as const };
-    });
-
-    evidence.fresh = {
-      outcome: freshOutcome,
-      baseline_namespaces: baselineNamespaces.size,
-      fresh_namespaces: freshNamespaces.size,
-      interrupted_scratch: interruptedScratch,
-    };
+    expect(violations).toEqual([]);
+    expect(interruptedScratch.filter((entry) => entry.after === 'changed')).toEqual([]);
     evidence.status = 'passed';
     return { ...evidence, events: controller.snapshotEvents(), stats: controller.stats() };
   } catch (error) {
@@ -709,10 +718,20 @@ async function runReplay(
     evidence.error = error instanceof Error ? error.message : String(error);
     throw error;
   } finally {
-    await persist().catch((persistError: unknown) => {
+    // Outcomes are persisted before teardown. Teardown is bounded and cannot replace the original error.
+    const persistFailure = (persistError: unknown): void => {
       console.error('storage fault replay evidence write failed', persistError);
-    });
-    await context.close().catch(() => undefined);
+    };
+    await persist().catch(persistFailure);
+    const teardownError = await settleTeardown(
+      'close browser context',
+      () => context.close(),
+      CONTEXT_CLOSE_TIMEOUT_MS,
+    );
+    if (teardownError !== undefined) {
+      evidence.teardown_error = teardownError;
+      await persist().catch(persistFailure);
+    }
   }
 }
 

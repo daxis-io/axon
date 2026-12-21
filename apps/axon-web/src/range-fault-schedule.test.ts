@@ -4,16 +4,20 @@ import { resolve } from 'node:path';
 import type { Route } from '@playwright/test';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  assertPinnedSnapshotVersion,
   descriptorFromDeltaCommit,
   parseDeltaCommit,
   snapshotIdentity,
+  verifyPinnedBytes,
 } from '../tests/support/delta-log-descriptor.ts';
 import {
   RangeScheduleController,
   canonicalRequestsByPhase,
   expectedSpillForcingRows,
+  forbiddenSpillViolations,
   parseSingleRange,
   runGatedSteps,
+  settleTeardown,
   shortReadResponse,
   withDeadline,
 } from '../tests/support/range-fault-schedule.ts';
@@ -139,7 +143,7 @@ describe('RangeScheduleController parked release', () => {
     await controller.handle(asRoute(a));
     await controller.handle(asRoute(b));
 
-    expect(await controller.releaseParkedSnapshot()).toBe(2);
+    expect(await controller.releaseParkedSnapshot(1_000)).toBe(2);
     expect(a.continue).toHaveBeenCalledTimes(1);
     expect(b.continue).toHaveBeenCalledTimes(1);
     expect(late.continue).not.toHaveBeenCalled();
@@ -157,7 +161,7 @@ describe('RangeScheduleController parked release', () => {
     await controller.handle(asRoute(mockRoute('bytes=0-9')));
     expect(await waiting).toBe('arrival');
 
-    await controller.releaseParkedSnapshot();
+    await controller.releaseParkedSnapshot(1_000);
     const done = controller.waitForArrivalAfter(controller.arrivalCount(), 1_000);
     controller.markQueryDone('query-current');
     expect(await done).toBe('done');
@@ -444,6 +448,7 @@ describe('runGatedSteps', () => {
     const result = await runGatedSteps(controller, {
       startWatermark: 0,
       stallTimeoutMs: 1_000,
+      releaseTimeoutMs: 1_000,
       sample: async () => ({ bytes: 0 }),
       onSample: () => undefined,
       stopWhen: () => false,
@@ -459,7 +464,7 @@ describe('runGatedSteps', () => {
     const controller = new RangeScheduleController(OBJECT);
     controller.beginPhase('interrupt', 'hold');
     await controller.handle(asRoute(mockRoute('bytes=0-9')));
-    await controller.releaseParkedSnapshot();
+    await controller.releaseParkedSnapshot(1_000);
 
     controller.beginPhase('fresh', 'hold');
     const sample = vi.fn(async () => ({ bytes: 0 }));
@@ -467,11 +472,186 @@ describe('runGatedSteps', () => {
       runGatedSteps(controller, {
         startWatermark: controller.arrivalCount(),
         stallTimeoutMs: 20,
+        releaseTimeoutMs: 1_000,
         sample,
         onSample: () => undefined,
         stopWhen: () => false,
       }),
     ).rejects.toThrow(/timed out after 20ms/);
     expect(sample).not.toHaveBeenCalled();
+  });
+});
+
+describe('pinned snapshot version and raw-byte pins', () => {
+  it('refuses an omitted, non-integer or mismatched version, and accepts the pinned one', () => {
+    expect(() => assertPinnedSnapshotVersion(undefined, 0)).toThrow(/snapshot version is required/);
+    expect(() => assertPinnedSnapshotVersion(null, 0)).toThrow(/snapshot version is required/);
+    expect(() => assertPinnedSnapshotVersion('0', 0)).toThrow(/must be an integer/);
+    expect(() => assertPinnedSnapshotVersion(1, 0)).toThrow(
+      /snapshot_version_not_found: requested 1, pinned 0/,
+    );
+    expect(() => assertPinnedSnapshotVersion(0, 0)).not.toThrow();
+  });
+
+  it('refuses an omitted version when resolving the descriptor from the pinned commit', () => {
+    const commit = readFileSync(
+      resolve(
+        import.meta.dirname,
+        '../public/fixtures/storage-fault-replay/_delta_log/00000000000000000000.json',
+      ),
+      'utf8',
+    );
+    const base = {
+      tableUri: 'https://127.0.0.1:5180/fixtures/storage-fault-replay/',
+      objectUrl: 'https://127.0.0.1:5180/fixtures/prod-like/page-index-ab/event-id.parquet',
+      objectSizeBytes: PINS.dataObjectBytes,
+      logVersion: 0,
+      commitText: commit,
+      partitionColumnTypes: { segment: 'int64' as const },
+    };
+    expect(() =>
+      descriptorFromDeltaCommit({ ...base, requestedVersion: undefined as unknown as number }),
+    ).toThrow(/snapshot version is required/);
+    expect(() => descriptorFromDeltaCommit({ ...base, requestedVersion: 2 })).toThrow(
+      /requested 2, pinned 0/,
+    );
+  });
+
+  it('hashes the raw fetched bytes, so a byte order mark that decoding drops is still covered by the pin', async () => {
+    const text = '{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}\n';
+    const raw = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]);
+    const rawSha = createHash('sha256').update(raw).digest('hex');
+    const decodedSha = createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
+    const arrayBuffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+
+    await expect(verifyPinnedBytes(arrayBuffer, rawSha)).resolves.toBe(text);
+    // Re-encoding the decoded text would hash differently; the pin does not accept that.
+    await expect(verifyPinnedBytes(arrayBuffer, decodedSha)).rejects.toThrow(
+      /does not match the pin/,
+    );
+  });
+});
+
+describe('forbiddenSpillViolations', () => {
+  const stale = { namespace: 'ns-old', file: 'spill-1', size: 8572128, last_modified: 100 };
+  const other = { namespace: 'ns-fresh', file: 'spill-1', size: 1024, last_modified: 200 };
+
+  it('allows a stale file to disappear, and a stale file that remains unchanged', () => {
+    expect(
+      forbiddenSpillViolations({
+        forbidden: [stale],
+        observed: [
+          { label: 'fresh sample 1', identities: [other] },
+          { label: 'fresh terminal probe', identities: [] },
+        ],
+      }),
+    ).toEqual([]);
+    expect(
+      forbiddenSpillViolations({
+        forbidden: [stale],
+        observed: [{ label: 'fresh terminal probe', identities: [stale] }],
+      }),
+    ).toEqual([]);
+  });
+
+  it('flags a new file that appears in a forbidden namespace, including after the stale file disappeared', () => {
+    const newFile = { namespace: 'ns-old', file: 'spill-2', size: 4096, last_modified: 300 };
+    expect(
+      forbiddenSpillViolations({
+        forbidden: [stale],
+        observed: [{ label: 'fresh sample 2', identities: [newFile] }],
+      }),
+    ).toEqual(['fresh sample 2: new spill file spill-2 appeared in a forbidden namespace']);
+  });
+
+  it('keeps a file forbidden after the post-termination probe drops it, so reuse is still caught', () => {
+    // The termination probe saw the stale file; the post-termination probe no longer lists it. A later
+    // fresh observation that reuses the same namespace and file name with a new mtime must be flagged.
+    const reused = { ...stale, last_modified: 999 };
+    expect(
+      forbiddenSpillViolations({
+        forbidden: [stale],
+        observed: [{ label: 'fresh terminal probe', identities: [reused] }],
+      }),
+    ).toEqual([
+      'fresh terminal probe: spill file spill-1 in a forbidden namespace changed (size 8572128 -> 8572128, lastModified 100 -> 999)',
+    ]);
+  });
+
+  it('compares against the latest forbidden stamp for a file seen twice', () => {
+    const grownAfterTermination = { ...stale, size: 9000000 };
+    expect(
+      forbiddenSpillViolations({
+        forbidden: [stale, grownAfterTermination],
+        observed: [{ label: 'fresh terminal probe', identities: [grownAfterTermination] }],
+      }),
+    ).toEqual([]);
+    expect(
+      forbiddenSpillViolations({
+        forbidden: [stale, grownAfterTermination],
+        observed: [{ label: 'fresh terminal probe', identities: [stale] }],
+      }),
+    ).toHaveLength(1);
+  });
+});
+
+describe('bounded continuation and teardown', () => {
+  it('records the timed-out route identity and rethrows when a parked continuation never settles', async () => {
+    const controller = new RangeScheduleController(OBJECT);
+    controller.beginPhase('interrupt', 'hold');
+    const stuck = mockRoute('bytes=10-19', OBJECT_PATH, () => new Promise<void>(() => undefined));
+    await controller.handle(asRoute(stuck));
+
+    await expect(controller.releaseParkedSnapshot(20)).rejects.toThrow(
+      /continuing parked request 1 .* exceeded 20ms/,
+    );
+    expect(controller.snapshotEvents().at(-1)).toMatchObject({
+      event: 'release_failed',
+      attempt: 1,
+      object: OBJECT_PATH,
+      range: 'bytes=10-19',
+      occurrence: 1,
+      held: 0,
+    });
+    // The snapshot is still fixed: nothing parked after it was released, and the watermark is unchanged.
+    expect(controller.heldCount()).toBe(0);
+  });
+
+  it('bounds a never-settling abort and records the failure without throwing', async () => {
+    const controller = new RangeScheduleController(OBJECT);
+    controller.beginPhase('interrupt', 'hold');
+    const route = mockRoute('bytes=0-9');
+    (route as unknown as { abort: () => Promise<void> }).abort = () =>
+      new Promise<void>(() => undefined);
+    await controller.handle(asRoute(route));
+
+    await expect(controller.abandonParked(20)).resolves.toBe(1);
+    expect(controller.snapshotEvents().at(-1)).toMatchObject({ event: 'abandon_failed', count: 1 });
+    expect(controller.heldCount()).toBe(0);
+  });
+
+  it('settles a teardown without throwing, whether it succeeds, rejects, throws synchronously, or never settles', async () => {
+    await expect(settleTeardown('ok step', async () => undefined, 50)).resolves.toBeUndefined();
+    await expect(
+      settleTeardown(
+        'reject step',
+        async () => {
+          throw new Error('boom');
+        },
+        50,
+      ),
+    ).resolves.toBe('boom');
+    await expect(
+      settleTeardown(
+        'sync step',
+        () => {
+          throw new Error('sync boom');
+        },
+        50,
+      ),
+    ).resolves.toBe('sync boom');
+    await expect(
+      settleTeardown('close browser context', () => new Promise(() => undefined), 20),
+    ).resolves.toBe('close browser context exceeded 20ms');
   });
 });
