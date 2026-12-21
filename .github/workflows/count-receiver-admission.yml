@@ -80,7 +80,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           APPROVED_PARENT: feebae403b1ac6b9d190606c80585fbbb2881250
-          PINNED_CHILD_CANDIDATE: 98b37865c7517b6ca6731254ae0473858c01d3d1
+          PINNED_CHILD_CANDIDATE: c6efc8694a9d813cefb654446e8661ff778c387d
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
