@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,6 +16,8 @@ const bin = process.env.AXON_COUNT_ADMISSION_RECEIVER_BIN;
 const defaultBin = process.env.AXON_COUNT_ADMISSION_DEFAULT_BIN;
 const provenancePath = process.env.AXON_COUNT_ADMISSION_PROVENANCE;
 const fixtureCommit = "38d1bc61fe2d29157341c344cb7467f9ac074e1c";
+const legacyCaptureCommit = "7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b";
+const legacyExecutionCommit = "a164c4acab1e35d1a9cbe3cc424c89c07416cfcc";
 const receiptPath = process.env.AXON_COUNT_ADMISSION_RECEIPT;
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const worker = fileURLToPath(new URL("..", import.meta.url));
@@ -179,6 +182,16 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   const modules = await Promise.all(files.map(async rel => ({
     type: "ESModule", path: join(worker, rel), contents: await readFile(join(worker, rel)),
   })));
+  const priorModules = (commit, names) => modules.map((module, index) => {
+    const rel = files[index];
+    return names.some(name => rel === `${qual}/${name}`) ? { ...module,
+      contents: execFileSync("git", ["show", `${commit}:dist-exec/crates/front-door/worker/${rel}`],
+        { cwd: worker }),
+    } : module;
+  });
+  const legacyCaptureModules = priorModules(legacyCaptureCommit, ["receiver.mjs", "marker-lifecycle.mjs"]);
+  const legacyExecutionModules = priorModules(legacyExecutionCommit,
+    ["receiver.mjs", "marker-lifecycle.mjs", "execution-probe.mjs"]);
   const fixture = new URL("../../../scan-leaf/tests/data/table-without-dv-small/", import.meta.url);
   const parquet = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
   const log0 = "_delta_log/00000000000000000000.json";
@@ -231,7 +244,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     "capture-plan-rejected", "capture-unpinned", "capture-execution-refusal",
     "capture-execution-stop", "capture-execution-ack-lost", "capture-execution-wrong-key",
     "capture-execution-wrong-reason", "capture-execution-malformed", "capture-execution-transport",
-    "capture-execution-unexpected-success", "capture-execution-dispatch", "capture-execution-output"];
+    "capture-execution-unexpected-success", "capture-execution-dispatch", "capture-execution-output",
+    "capture-legacy-pending", "capture-legacy-stop", "capture-execution-legacy"];
   if (defaultBin) modes.push("default");
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -243,7 +257,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       st.after(release);
       const captureMode = mode.startsWith("capture-");
       const executionProbe = mode.startsWith("capture-execution-");
-      const executionNegative = executionProbe &&
+      const legacyCapture = mode.startsWith("capture-legacy-");
+      const legacyExecution = mode === "capture-execution-legacy";
+      const legacyModules = legacyCapture ? legacyCaptureModules : legacyExecution ? legacyExecutionModules : modules;
+      const executionNegative = executionProbe && !legacyExecution &&
         !["capture-execution-refusal", "capture-execution-stop", "capture-execution-ack-lost"].includes(mode);
       const markerMode = captureMode || mode.startsWith("marker-");
       const planRejected = mode === "capture-plan-rejected";
@@ -279,11 +296,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           profile_sha256: profileSha, reserved_table_read_bytes: caseCap,
         })),
       };
-      const boot = (port, fault, probeEnabled = executionProbe) => new Miniflare(convertV4MiniflareOptions({
+      const boot = (port, fault, probeEnabled = executionProbe, bootModules = modules) => new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
         resourcePersistencePath: join(dir, "runtime"),
         workers: [{
-          name: "receiver", modules, modulesRoot: worker, compatibilityDate: "2026-11-01",
+          name: "receiver", modules: bootModules, modulesRoot: worker, compatibilityDate: "2026-11-01",
           bindings: {
             COUNT_LIFECYCLE_SCOPE: scope, COUNT_STORE_ENABLED: "1",
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
@@ -318,7 +335,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "capture-marker-replaced": "hold-capture-check",
         "capture-execution-stop": "hold-close-before-cas",
         "capture-execution-ack-lost": "lose-close-ack",
-      }[mode] ?? "");
+        "capture-legacy-pending": "hold-capture-ack",
+        "capture-legacy-stop": "hold-capture-ack",
+        "capture-execution-legacy": "lose-close-ack",
+      }[mode] ?? "", executionProbe, legacyModules);
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
       st.after(async () => {
@@ -352,7 +372,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       await spies.selfCheck();
       const s3 = await directS3(st);
       const endpoint = new URL("/v1/count-store", base).href;
-      const probeRelay = executionProbe ? await executionRelay(st, base, execution, mode, held, barrier) : null;
+      const probeRelay = executionProbe || legacyCapture
+        ? await executionRelay(st, base, execution, mode, held, barrier) : null;
       const relay = mode === "refusals" ? await scopeRelay(st, endpoint) : probeRelay;
       const config = fileURLToPath(new URL("../../config/", import.meta.url));
       const child = startBoundedChild(st, mode === "default" ? defaultBin : bin,
@@ -480,7 +501,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           assert.deepEqual((await control.list()).objects, []);
           assert.equal((await journal()).capture, null);
 
-          const staged = !["capture-stop-restart", "capture-begin-refused"].includes(mode);
+          const staged = !legacyCapture && !["capture-stop-restart", "capture-begin-refused"].includes(mode);
           if (staged) {
             await mkdir(join(profile.source_directory, "_delta_log"), { recursive: true });
             await Promise.all([
@@ -492,6 +513,87 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ]);
           }
           const pending = requestCount();
+          if (legacyCapture || legacyExecution) {
+            const stopped = mode === "capture-legacy-stop";
+            if (legacyCapture) {
+              await waitUntil(() => held.includes("/capture-ack"));
+              if (stopped) assert.equal((await lc("installStop", { epoch: 1, request_id: sha("legacy STOP") })).ok, true);
+            }
+            const before = legacyExecution ? await pending : null;
+            const oldJournal = await journal();
+            const { nonce: omittedNonce, ...oldGrant } = oldJournal.capture;
+            assert.equal(Object.hasOwn(oldGrant, "probe"), false);
+            assert.equal(oldGrant.state, "pending");
+            if (legacyExecution) assert.equal(omittedNonce, probeRelay.nonce);
+            const grant = { ...captureIdentity, nonce: probeRelay.nonce };
+            const oldStatus = await lc("status");
+            const oldSlot = await read(slot);
+            const oldMarker = await read(marker);
+            assert.equal(oldStatus.stop.installed, stopped);
+            assert.equal(oldStatus.generation.active, 1);
+            assert.equal(oldSlot.text, markerOwner);
+            assert.equal(oldMarker.observed, "present");
+            if (legacyExecution) {
+              assert.deepEqual(oldJournal.execution.map(row => [row.state, row.bucket_attempted]),
+                [["settled", 1], ["settled", 1], ["dispatched", 1]]);
+            }
+
+            if (legacyCapture) {
+              // The old actor never received its grant. Let it exit before any recovery call.
+              assert.deepEqual(await pending, [502, { error: "outcome_unknown" }]);
+              assert.equal((await phases()).some(call => call.op === "capture_check"), false);
+            }
+            const restart = async probeEnabled => {
+              await dispose();
+              release();
+              disposal = undefined;
+              mf = boot(Number(new URL(base).port), "", probeEnabled);
+              assert.equal(new URL(await mf.ready).href, new URL(base).href);
+              control = await mf.getR2Bucket("CONTROL", "receiver");
+              output = await mf.getR2Bucket("OUTPUT", "receiver");
+              const migrated = await journal();
+              assert.deepEqual(migrated.capture, { ...oldGrant, probe: Number(legacyExecution) });
+              assert.deepEqual(migrated.effects, oldJournal.effects);
+              assert.deepEqual(await lc("status"), oldStatus);
+              assert.deepEqual(await read(slot), oldSlot);
+              assert.deepEqual(await read(marker), oldMarker);
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              return migrated;
+            };
+            const mismatchBoot = await restart(legacyCapture);
+            const denial = stopped ? { status: "stopped" } : { status: "rejected", reason: "execution_probe_disabled" };
+            for (const op of ["capture_finish", "capture_release", "capture_abandon"]) {
+              assert.deepEqual(await wire(op, grant), denial);
+            }
+            if (legacyCapture) {
+              assert.deepEqual(mismatchBoot.execution, []);
+              assert.deepEqual(await wire("create", { key: `x/${execution}/_control/${execution}/_execution.json`,
+                body_hex: "7b7d" }, { "x-axon-count-execution-nonce": grant.nonce }),
+              { status: "rejected", reason: "execution_grant" });
+            }
+            const matchingBoot = await restart(legacyExecution);
+            assert.deepEqual(await wire("capture_release", grant), stopped ? denial : { status: "unknown", attempted: true });
+            if (legacyExecution) {
+              assert.deepEqual(before, [502, { error: "outcome_unknown" }]);
+              assert.deepEqual(matchingBoot.execution, oldJournal.execution);
+              assert.equal(matchingBoot.probe.proven, 0);
+              assert.equal((await wire("capture_prove", grant)).status, "unknown");
+              assert.equal((await wire("capture_finish", grant)).status, "unknown");
+              assert.equal((await lc("status")).generation.active, 1);
+            } else if (!stopped) {
+              assert.equal((await wire("capture_finish", grant)).status, "ok");
+              assert.equal((await wire("capture_release", grant)).status, "ok");
+              assert.equal((await lc("status")).generation.active, null);
+              assert.equal((await read(slot)).text, `released:${markerOwner}`);
+              assert.deepEqual(await read(marker), { observed: "absent" });
+            } else {
+              assert.deepEqual(await wire("capture_finish", grant), denial);
+              assert.equal((await lc("status")).generation.active, 1);
+            }
+            await finish({ short, legacyCommit: legacyCapture ? legacyCaptureCommit : legacyExecutionCommit,
+              oldGrant, oldStatus, mismatchBoot, matchingBoot, status: await lc("status") }, staged);
+            return;
+          }
           if (executionProbe) {
             const record = `x/${execution}/_control/${execution}/_execution.json`;
             const stage = `x/${execution}/_control/${execution}/partial/_stage.json`;

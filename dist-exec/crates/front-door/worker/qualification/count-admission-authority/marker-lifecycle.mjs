@@ -43,11 +43,20 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         body_hex TEXT, condition TEXT, operation_id TEXT,
         state TEXT NOT NULL, etag TEXT, observed_hex TEXT
       )`);
-      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS capture_grant (
-        id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL, nonce TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('pending', 'closed', 'refused')),
-        probe INTEGER NOT NULL CHECK (probe IN (0, 1))
-      )`);
+      const sql = ctx.storage.sql;
+      ctx.storage.transactionSync(() => {
+        sql.exec(`CREATE TABLE IF NOT EXISTS capture_grant (
+          id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL, nonce TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('pending', 'closed', 'refused')),
+          probe INTEGER NOT NULL DEFAULT 0 CHECK (probe IN (0, 1))
+        )`);
+        if (sql.exec("PRAGMA table_info(capture_grant)").toArray().some(column => column.name === "probe")) return;
+        sql.exec("ALTER TABLE capture_grant ADD COLUMN probe INTEGER NOT NULL DEFAULT 0 CHECK (probe IN (0, 1))");
+        // Early execution probes journaled effects before they recorded the grant mode.
+        if (sql.exec("PRAGMA table_info(execution_effects)").toArray().length) {
+          sql.exec("UPDATE capture_grant SET probe = 1 WHERE EXISTS (SELECT 1 FROM execution_effects)");
+        }
+      });
       if (env.COUNT_EXECUTION_PROBE !== "1") return;
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS execution_probe (
         id INTEGER PRIMARY KEY CHECK (id = 1), refusals INTEGER NOT NULL DEFAULT 0,
