@@ -524,8 +524,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             }
             if (!holdLegacyGrant) await pending;
             const oldJournal = await journal();
-            const { nonce: omittedNonce, ...oldGrant } = oldJournal.capture;
-            assert.equal(Object.hasOwn(oldGrant, "probe"), false);
+            const { identity, state, nonce: omittedNonce } = oldJournal.capture;
+            const oldGrant = { identity, state };
+            assert.equal(Object.hasOwn(oldJournal.capture, "probe"), false);
             assert.equal(oldGrant.state, "pending");
             if (legacyExecution) assert.equal(omittedNonce, probeRelay.nonce);
             const grant = { ...captureIdentity, nonce: probeRelay.nonce };
