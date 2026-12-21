@@ -239,7 +239,7 @@ def record_full_step_output(receipt, raw, scope, *, request_target, sequence, ob
             raise ValueError("expected a step object")
         if "result" in response:
             if response.get("success") is not True or any(
-                field in response for field in ("output", "end", "error")
+                field in response for field in ("status", "output", "end", "error")
             ):
                 raise ValueError("expected an unambiguous successful step envelope")
             fields, conflicts = _check_echoes(response, expected)
@@ -261,8 +261,8 @@ def record_full_step_output(receipt, raw, scope, *, request_target, sequence, ob
             return False
         if fields:
             echoes["step_object"] = fields
-        if type(result.get("end")) is not str or not result["end"]:
-            raise ValueError("expected a completed step")
+        if result.get("status") != "complete":
+            raise ValueError("expected step status complete")
         if ("error" in result and result["error"] is not None) or result.get("success") is False:
             status = "step_failed"
         else:

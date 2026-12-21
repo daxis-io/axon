@@ -42,7 +42,7 @@ def preview(receipt, **result):
 
 
 def step_body(value):
-    return {"name": STEP, "type": "step", "end": "2030-01-01T00:00:00Z", "error": None, "output": value}
+    return {"name": STEP, "type": "step", "status": "complete", "error": None, "output": value}
 
 
 def step_read(receipt, raw, *, target=SCOPE.step_target(STEP), sequence=1):
@@ -227,8 +227,9 @@ class OperatorEvidenceTest(unittest.TestCase):
         for raw in (b'{"success":true,', duplicate,
                     envelope(step_body('{"status":404,')),
                     envelope(step_body('{"status":200,"status":404,"error":"not_found"}')),
-                    envelope({**step_body(OUTPUT), "end": None}),
-                    envelope({"error": None, "end": "2030-01-01T00:00:00Z", "preview": OUTPUT}),
+                    envelope({**step_body(OUTPUT), "status": None}),
+                    envelope({"status": "complete", "output": OUTPUT}),
+                    envelope({"status": "complete", "error": None, "preview": OUTPUT}),
                     json.dumps({"success": True, "result": step_body(OUTPUT), "output": OUTPUT}).encode()):
             with self.subTest(raw=raw):
                 self.assertFalse(step_read(receipt, raw))
@@ -239,6 +240,22 @@ class OperatorEvidenceTest(unittest.TestCase):
         self.assertTrue(step_read(receipt, good, sequence=10))
         self.assertEqual(receipt["full_step_output"]["read"]["sequence"], 10)
         self.assertNotIn("full_step_read_conflict", receipt)
+
+    def test_full_step_completion_requires_exact_status_even_with_an_end_marker(self):
+        end_only = {"end": "2030-01-01T00:00:00Z", "error": None, "output": OUTPUT}
+        for fields in ({}, {"status": "running"}, {"status": "errored"}, {"status": "completed"}):
+            body = {**end_only, **fields}
+            for raw in (json.dumps(body).encode(), envelope(body)):
+                with self.subTest(fields=fields, raw=raw):
+                    receipt = {}
+                    preview(receipt, output=OUTPUT)
+                    self.assertFalse(step_read(receipt, raw))
+                    self.assertNotIn("full_step_output", receipt)
+        contradictory = {"success": True, "status": "running", "result": step_body(OUTPUT)}
+        receipt = {}
+        preview(receipt, output=OUTPUT)
+        self.assertFalse(step_read(receipt, json.dumps(contradictory).encode()))
+        self.assertNotIn("full_step_output", receipt)
 
     def test_full_step_is_bound_to_selected_owned_instance_and_exact_step_suffix(self):
         raw = envelope(step_body(OUTPUT))
@@ -272,14 +289,16 @@ class OperatorEvidenceTest(unittest.TestCase):
 
     def test_completed_step_failure_selects_nonpassing_evidence(self):
         for fields in ({"error": "synthetic step failure"}, {"success": False}):
-            with self.subTest(fields=fields):
-                receipt = {}
-                preview(receipt, output=OUTPUT)
-                self.assertTrue(step_read(receipt, envelope({**step_body(OUTPUT), **fields})))
-                self.assertFalse(full_step(receipt, OUTPUT, sequence=2))
-                self.assertEqual(receipt["full_step_output"]["status"], "step_failed")
-                self.assertNotIn("typed_output", receipt["full_step_output"])
-                self.assertNotIn("synthetic step failure", json.dumps(receipt))
+            body = {**step_body(OUTPUT), **fields}
+            for raw in (json.dumps(body).encode(), envelope(body)):
+                with self.subTest(fields=fields, raw=raw):
+                    receipt = {}
+                    preview(receipt, output=OUTPUT)
+                    self.assertTrue(step_read(receipt, raw))
+                    self.assertFalse(full_step(receipt, OUTPUT, sequence=2))
+                    self.assertEqual(receipt["full_step_output"]["status"], "step_failed")
+                    self.assertNotIn("typed_output", receipt["full_step_output"])
+                    self.assertNotIn("synthetic step failure", json.dumps(receipt))
 
     def test_full_step_exact_then_contradiction_stays_unresolved_with_bounded_diagnostics(self):
         receipt = {}
@@ -304,7 +323,7 @@ class OperatorEvidenceTest(unittest.TestCase):
         self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
 
     def test_provider_shapes_allow_missing_identity_echoes_and_record_endpoint_provenance(self):
-        no_echoes = {"end": "2030-01-01T00:00:00Z", "error": None, "output": OUTPUT}
+        no_echoes = {"status": "complete", "error": None, "output": OUTPUT}
         for raw in (json.dumps(no_echoes).encode(), envelope(no_echoes)):
             with self.subTest(raw=raw):
                 receipt = {}
