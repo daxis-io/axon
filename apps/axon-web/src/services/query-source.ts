@@ -11,6 +11,7 @@ import {
   createSampleFixtureCanonicalTable,
   sameCanonicalTableIdentity,
 } from './canonical-table-identity.ts';
+import type { FacadeOpen } from './facade-client.ts';
 import type {
   PublicObjectStorageDescriptorResolutionMetrics,
   PublicObjectStorageProvider,
@@ -71,6 +72,7 @@ export type BrokeredDeltaSource = Omit<
   'kind' | 'provider'
 > & {
   kind: 'brokered_delta';
+  mode?: FacadeOpen['mode'];
   fullName: string;
   tableId: string;
   snapshot: number;
@@ -83,7 +85,7 @@ export type QueryTableSource =
   | ObjectStoreTableRootQueryTableSource;
 
 export type QuerySourceIdentity =
-  | readonly ['brokered_delta', string, string, string, number]
+  | readonly ['brokered_delta', string, string, string, number, FacadeOpen['mode']?]
   | readonly ['manifest', string, string, string, string, string, string, number | null]
   | readonly ['local_delta', string, number | null]
   | readonly ['object_store_table_root', 'gcs' | 's3', string, string, number | null]
@@ -91,7 +93,14 @@ export type QuerySourceIdentity =
 
 export function querySourceIdentity(source: QueryTableSource): QuerySourceIdentity {
   if (source.kind === 'brokered_delta')
-    return [source.kind, source.fullName, source.tableId, source.tableUri, source.snapshot];
+    return [
+      source.kind,
+      source.fullName,
+      source.tableId,
+      source.tableUri,
+      source.snapshot,
+      ...(source.mode ? ([source.mode] as const) : ([] as const)),
+    ];
   if (source.kind === 'manifest') {
     return [
       'manifest',
@@ -373,7 +382,7 @@ function querySourceForTable(
     return undefined;
   }
   if (
-    catalog.kind === 'unity_catalog' &&
+    (catalog.kind === 'unity_catalog' || catalog.kind === 'turntable_preview') &&
     table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1'
   ) {
     const identity = table.logicalTable.resource.identity;
@@ -381,6 +390,7 @@ function querySourceForTable(
       return undefined;
     return {
       kind: 'brokered_delta',
+      ...(catalog.kind === 'turntable_preview' && { mode: 'turntable_preview' }),
       fullName: table.uri,
       tableId: identity.value,
       tableName: table.name,
@@ -458,7 +468,7 @@ function isQueryableTable(
   table: QueryCatalogCandidate['schemas'][number]['tables'][number],
 ): boolean {
   return (
-    (catalog.kind === 'unity_catalog' &&
+    ((catalog.kind === 'unity_catalog' || catalog.kind === 'turntable_preview') &&
       table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1') ||
     !!table.manifestUrl ||
     !!table.localRegistryId ||

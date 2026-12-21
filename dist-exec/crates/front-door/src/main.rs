@@ -54,6 +54,8 @@ struct Hosted {
 enum Command {
     /// Serve the coordinator.
     Serve {
+        #[arg(long, hide = true)]
+        private_export_bound: bool,
         #[command(flatten)]
         hosted: Hosted,
     },
@@ -152,8 +154,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     match cli.command {
-        Command::Serve { hosted } => {
-            let (mut config, reach) = deploy::from_env(&env)?;
+        Command::Serve {
+            hosted,
+            private_export_bound,
+        } => {
+            let (mut config, reach, private_export) = if private_export_bound {
+                let deadline: u64 = env("PRIVATE_EXPORT_DEADLINE_MS")
+                    .ok_or("missing private export launch deadline")?
+                    .parse()?;
+                let remaining = deadline.saturating_sub(now_ms());
+                if remaining == 0 || remaining > 900_000 {
+                    return Err("invalid private export launch deadline".into());
+                }
+                // A separate OS thread enforces process exit even if a Tokio task is stuck.
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(remaining));
+                    std::process::exit(0);
+                });
+                let (config, reach, profile) = deploy::for_private_export(&env, deadline)?;
+                (config, reach, Some(profile))
+            } else {
+                let (config, reach) = deploy::from_env(&env)?;
+                (config, reach, None)
+            };
             if let Some(g) = guard(&reach, &hosted)? {
                 // The hosted spend cap bounds the global ledger; the stop owner is recorded.
                 config.guard.global.max_usd = config.guard.global.max_usd.min(g.spend_cap_usd);
@@ -172,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config.max_queued,
                 config.stop_poll.as_millis()
             );
-            let door = FrontDoor::new(config);
+            let door = FrontDoor::with_private_export(config, private_export);
             tokio::spawn(door.clone().watch_stop());
             let shutdown = async {
                 #[cfg(unix)]
@@ -205,7 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let (root, store, reach) = deploy::output_only(&env)?;
             guard(&reach, &hosted)?;
-            let record = StopRecordV1::new(owner, reason, now_ms());
+            let record = StopRecordV1::new_install(owner, reason, now_ms());
             axon_object_commit::set_stop(store.as_ref(), &root, &record).await?;
             eprintln!("STOP set: {}", record.describe());
             // The fence: every execution marked running is closed before the acknowledgement.
@@ -232,11 +255,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            if axon_object_commit::read_stop(store.as_ref(), &root)
-                .await?
-                .as_ref()
-                != Some(&record)
-            {
+            if !record.is_current_install(store.as_ref(), &root).await? {
                 return Err(
                     "STOP changed during the fence; run stop again to acknowledge it".into(),
                 );

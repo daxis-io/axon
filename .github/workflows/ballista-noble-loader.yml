@@ -1,0 +1,80 @@
+name: Ballista Noble native loader self-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full lowercase main commit SHA approved for this one-shot
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: noble-loader
+  cancel-in-progress: false
+
+jobs:
+  noble-loader:
+    if: >-
+      github.repository == 'daxis-io/axon' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      inputs.reviewed_sha == github.sha
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out exact reviewed head without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify pins and prepare only approved inputs
+        env:
+          REVIEW_HEAD: ${{ github.sha }}
+          PREP_ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/noble-loader"
+          mkdir -m 0700 "$scratch"
+          mkdir -m 0700 "$scratch/report"
+          timeout --kill-after=5s 240s python3 -B qualification/ballista-noble-loader/prepare.py \
+            "$scratch/prep" "$scratch/report" "$GITHUB_EVENT_PATH" "$REVIEW_HEAD" "$(git rev-parse HEAD)"
+      - name: Loader list and exact self-check in isolated native namespace
+        env:
+          REVIEW_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          q=qualification/ballista-noble-loader
+          scratch="$RUNNER_TEMP/noble-loader"
+          test "$(git rev-parse HEAD)" = "$REVIEW_HEAD"
+          bash "$q/run.sh" "$scratch" "$REVIEW_HEAD"
+      - name: Note missing handled receipts without raw diagnostics
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/noble-loader/report"
+          mkdir -p "$report"
+          if [[ ! -s "$report/prep.json" ]]; then
+            printf '%s\n' '{"status":"fail","code":"NO_PREP_RECEIPT"}' > "$report/prep.json"
+          fi
+          if [[ ! -s "$report/smoke.json" ]]; then
+            printf '%s\n' '{"status":"not_qualified","code":"NO_SMOKE_RECEIPT"}' > "$report/smoke.json"
+          fi
+      - name: Retain only fixed-field evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: noble-loader-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/noble-loader/report/prep.json
+            ${{ runner.temp }}/noble-loader/report/smoke.json
+            ${{ runner.temp }}/noble-loader/report/cleanup.json
+            ${{ runner.temp }}/noble-loader/report/runner.json
+          if-no-files-found: error
+          retention-days: 7

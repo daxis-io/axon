@@ -196,6 +196,40 @@ before sending the query. This receipt records the execution ID and root with
 scorecard is unavailable. It remains alongside the final scorecard. Both JSON files
 are create-only. A refused estimate writes a FAIL scorecard with zero query attempts.
 
+## Cloudflare pinned W2 export
+
+Add `--target cloudflare --pinned-w2-execution-id "$execution_id" --fixture-prefix 1g/`
+to the guarded `run` command. Use the same ID in the Door's
+`PRIVATE_EXPORT_EXECUTION_ID` before activating its bounded export profile. The ID
+must be 1–64 ASCII letters, digits, hyphens or underscores, with no leading
+underscore. Use the exact `1g/fact/` and `1g/dim/` catalog roots in one bucket.
+Pass the independently approved 1 GiB fixture manifest and its separately retained
+`--fixture-sha256`. Before contacting the Door, the client checks the manifest hash,
+the exact catalog paths and object inventory, each object's size and hash, and
+version 0 for both snapshots. Pass the
+authorized output root and the separate `--control-bucket` so the client can verify
+both the published record and its Parquet parts.
+
+The flag selects `--workloads W2 --concurrency 1 --reps 0`. It rejects other schedules,
+`--tiny-w1-smoke`, `--metrics`, and deadlines outside 1–600,000 ms. Use new, distinct
+paths for `--json` and `--markdown`. The client sends one estimate with the pinned ID
+and submits one query with the same ID after the tier, snapshot, query limits and
+spend checks pass. The request uses the normal W2 wide projection and single
+partition. Estimate and query requests have redirects and HTTP retries disabled.
+
+The scorecard and `<json-path>.submission.json` use mode `pinned-w2-export`.
+After the estimate passes, the client creates and syncs the submission receipt
+before the query POST. It contains `state: "may_have_submitted"`, the exact
+`execution_id` and its canonical `execution_root`. A refused estimate produces
+a FAIL scorecard with zero query attempts and no submission receipt. A transport
+failure without a response records status 0 and retains the ID for reconciliation.
+A pass requires the client to read the published execution record and seal from
+the control bucket, verify the receipts, manifest pages and Parquet parts, then
+decode the Parquet and match its typed digest against the DataFusion SQL oracle.
+The client keeps all results, including verified publications.
+The launcher owns status reconciliation, the private export STOP request and
+its acknowledgement. See the [bounded private Door profile](../front-door/worker/PRIVATE.md#bounded-private-w2-export-profile).
+
 ## AWS baseline runbook (`--target aws-vm`)
 
 The matched single-node baseline runs on ONE pre-existing, stopped `temporary-native-baseline`
@@ -281,6 +315,53 @@ flags. Completion requires a smoke-mode summary with one complete W1 result,
 the exact SQL SHA-256, and the three Int64 columns in the multiset digest. The
 receipt records the expected mode in `benchmark_expected.mode`. The default
 `benchmark_mode` is `matrix`, which continues to require all ten workloads.
+
+### Retain native attempt timings
+
+Pass `--retain-attempts-bucket "$approved_bucket"` to keep the native `attempts.json`
+after a completed benchmark with a validated summary. Supply the existing private,
+block-public-access AWS staging bucket in `us-east-2` owned by `AWS_ACCOUNT_ID`. The
+instance profile needs its existing put access to `outputs/*` and an AWS CLI that
+supports conditional `put-object`. The runbook assigns a new private guest directory
+and checks the summary's path and lowercase SHA-256 before submitting the upload.
+On the timer's verified boot, the uploader checks that the file is a private
+regular file no larger than 4 MiB before reading it. This cap leaves room for the
+360-attempt matrix. The uploader verifies the native SHA-256 and requests SSE-S3
+encryption, SHA-256 verification, and conditional creation at
+`outputs/native-baseline/<run-id>/attempts.json`.
+
+The default omits the export and its receipt field. Failed benchmarks retain their
+bounded summary when available. Their raw reports can contain provider diagnostics.
+
+For an opted-in run, `attempts_retention` records the bucket and status.
+
+- `not-attempted` means the operator did not submit an uploader command. The key,
+  SHA-256 and command ID are null. Malformed or missing metadata makes the typed
+  summary invalid and exits 7 after stopping. A valid summary naming a different
+  run's file stays in `benchmark_result` and exits 9 after stopping with
+  `benchmark: "Success"`.
+- `unconfirmed` means submission was attempted without receipt of a verified
+  upload confirmation. It covers guest refusal (including the size cap), collisions,
+  upload failures, lost responses and interruption during or after submission.
+  The key and expected SHA-256 are recorded, with the SSM command ID when available.
+  The object may exist.
+- `retained` means SSM succeeded and returned a confirmation for the expected
+  checksum and encryption.
+
+A completed benchmark with incomplete retention exits 9 after stopping.
+Stop reconciliation, including exit 6 for an unconfirmed stop, takes precedence.
+
+To verify independently from an operator shell using approved AWS read access,
+set `bucket` and `key` from `attempts_retention` and `expected_sha256` from
+`benchmark_result.attempts_sha256`. Download to a new private directory and
+compare the file's SHA-256 to the native summary.
+
+```sh
+download_dir=$(mktemp -d)
+aws --region us-east-2 s3api get-object --bucket "$bucket" --key "$key" \
+  --expected-bucket-owner "$AWS_ACCOUNT_ID" "$download_dir/attempts.json" >/dev/null &&
+  printf '%s  %s\n' "$expected_sha256" "$download_dir/attempts.json" | shasum -a 256 -c -
+```
 
 ### Same-boot R2 credential handoff
 
@@ -371,3 +452,120 @@ to infer provider price, throughput, spill headroom or cold-start behavior.
 Credentials come from the environment only: `COORDINATOR_SECRET`, `LEAF_SHARED_SECRET` (for
 executor metrics), `BENCH_OUTPUT_ACCESS_KEY_ID` / `BENCH_OUTPUT_SECRET_ACCESS_KEY` (read the
 output and control buckets), and `AWS_*` for a hosted table store.
+
+## Matched scan Worker range-cap qualification
+
+This scorecard uses the real scan Worker WASM in local workerd with Miniflare R2.
+Both arms use the same native benchmark binary for Delta planning, the independent
+DataFusion oracle, and result verification. Only the Worker build changes. The
+runner requires PR #261 to be merged into Axon main and verifies both clean source
+checkouts. It pairs the landed commit with its first parent. A merge must name
+the reviewed head as its second parent and have the exact tree produced by a
+clean `git merge-tree --write-tree` of those parents. A single-parent landing
+must carry the full reviewed patch with identical pre- and post-image blobs. The runner rejects
+a rebase tail or a squash whose patch differs. Fetch PR #261's reviewed head
+before running so that the reviewed diff is available for squash validation.
+
+The existing tiny fixture is 250,000 physical rows and 12 fact Parquet files.
+The `fixtures` command fixes the generator seed at 42, and the runner records
+and verifies that seed in the pinned manifest. Its SHA-256 is
+`29f5fa0b90a83bba8e7d78d0126fce549235641cc35a5c9037d7a6241a69430b`.
+Both Delta snapshots are version 0. The measured task projects adjacent
+`id` and `bucket` INT64 chunks from row group 0 of `fact/part-00000.parquet`.
+The residual `id < 1024` keeps IPC output small and the oracle applies the same
+filter independently over the pinned Delta snapshot with deletion vectors.
+The Worker receives the identical v1 task at every cap except for the buffer cap.
+
+The default sweep executes five serial iterations of 128, 320, 448, 640 and
+16,384 KiB. The two uncompressed INT64 chunks total about 256 KiB for 16,384
+rows. Coalescing with copy-out needs roughly 512 KiB plus the retained bitmap
+for that step. The middle caps bracket the expected exact-read band and 640 KiB
+is a predicted coalesced candidate. The enforced high control is 16 MiB, where
+both arms must return the oracle result with matching GET attempts and completed
+body bytes. Every iteration also needs an avoided refusal at 320 or 448 KiB
+whose successful post attempt starts more GETs and reads at most as many complete
+body bytes as the high control. The scorecard records `qualification: "unmet"` when that signature
+is absent. Adjacent chunks can transfer equal bytes with different GET attempt
+counts and accounted peaks.
+
+From the harness checkout root, prepare the fixture and verify only its identity,
+plan and oracle with the following commands. The retained fixture inventory
+totals 84,229,321 bytes across 19 objects, plus the 4,056-byte manifest. Check
+physical availability on the evidence and resolved Cargo target volumes before
+starting the builds. If space is tight, choose a destination with room for the
+retained evidence or defer the run. Keep existing targets and evidence.
+
+```bash
+target=$(cargo shared metadata --locked --no-deps --format-version 1 \
+  --manifest-path dist-exec/Cargo.toml | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+df -h . "${target%/*}"
+cargo shared build --offline --locked --manifest-path dist-exec/Cargo.toml -p axon-dist-bench -j 1
+bench="$target/debug/axon-dist-bench"
+proof=$(mktemp -d "$PWD/.worker-range-cap.XXXXXX")
+mkdir "$proof/scratch"
+"$bench" fixtures --dir "$proof/fixture" --rows 250000 --files 12
+"$bench" worker-range-cap --tables-dir "$proof/fixture" --scratch "$proof/scratch" \
+  --receipt "$proof/inputs.jsonl"
+```
+
+After #261 lands, prepare clean detached worktrees for the landed revision and
+its first parent. Install the locked Worker tools in the harness checkout with
+`npm ci --prefix dist-exec/crates/scan-leaf-worker` and use the Worker build
+prerequisites documented in the [scan Worker README](../scan-leaf-worker/README.md).
+Keep Rust and Node toolchains fixed for the pair. The runner uses the existing
+`release-worker` profile with the `local-stop` scan-only harness. Use
+`worker-build` 0.9.0 and set `WASM_BINDGEN_BIN` to the pinned 0.2.130 executable
+if the default on PATH differs. The runner uses the locked npm esbuild binary by
+default and records any explicit `ESBUILD_BIN` override. Set the macOS wasm
+compiler and archiver variables as documented in the Worker README.
+
+```bash
+post=$(gh pr view 261 --repo daxis-io/axon --json state,mergeCommit \
+  --jq 'select(.state == "MERGED") | .mergeCommit.oid')
+test -n "$post"
+git fetch origin main
+git fetch origin refs/pull/261/head
+pre=$(git rev-parse "$post^1")
+git worktree add --detach "$proof/pre-source" "$pre"
+git worktree add --detach "$proof/post-source" "$post"
+df -h "$proof"
+node dist-exec/crates/dist-bench/scripts/worker-range-cap.mjs \
+  "$bench" "$proof/pre-source" "$proof/post-source" "$proof/fixture" "$proof/matched"
+```
+
+`run.json` identifies the host, exact tool versions, tool executables, npm lock,
+Cargo home config, and source pair. Each arm captures its source tree, Cargo
+lock, workspace/profile manifest, build invocation and loaded Worker module
+identities. The two worktrees build serially using the target directory returned
+by `cargo shared metadata`. Cargo may reuse fingerprinted dependencies in the
+shared target. Each arm keeps its own bundled JS/WASM, Miniflare persistence,
+oracle scratch, and receipts outside that target. The runner snapshots the
+native benchmark executable once and checks that both receipts identify it.
+These receipts identify the actual build inputs and artifacts for the pair.
+
+The runner records `df -Pk` before each Worker build for the shared Cargo target
+and the evidence destination. Its evidence preflight budgets the measured native
+executable size plus 168,458,642 bytes of object payload for the two retained R2
+copies, and rechecks each R2 copy budget after its Worker build. Allow additional
+space for Miniflare metadata, artifacts, scratch and any Cargo cache growth.
+Compile space depends on the existing target, including which fingerprints and
+artifacts are reusable. There is no portable deterministic build-space minimum.
+Defer the build when the resolved target volume cannot support it.
+
+All scans run against one local isolate per arm. `table_get_attempts` counts
+TABLES GETs started, even if a started read fails or is dropped.
+`table_completed_body_bytes` counts bytes from bodies read to completion by the
+binding. An admitted v1 task returns HTTP 200 with a typed `LeafResultV1`, including
+`outcome.Err.kind == "LimitExceeded"` for a budget refusal. The
+[Worker smoke test](../scan-leaf-worker/scripts/smoke.sh) checks this contract
+with an eight-byte trailer read. Each scorecard row requires HTTP 200, the exact
+matched request hash, matching response identity, and reconciliation of completed
+body bytes with `metrics.bytes_fetched`. HTTP errors, missing counts, and byte
+mismatches retain raw evidence and fail qualification.
+
+The leaf's accounted peak is present on success. Wall time covers local HTTP
+submission through response body receipt. The measurement covers local workerd
+and Miniflare R2, with Worker CPU time unmeasured. An avoided refusal requires a
+pre `LimitExceeded` and a post success whose digest, row count and column types
+agree with DataFusion. The runner retains both arms' JSONL receipts, including
+when `scorecard.json` records an unmet qualification.

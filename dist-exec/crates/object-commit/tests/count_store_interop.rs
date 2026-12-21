@@ -364,18 +364,36 @@ async fn roles_etags_races_and_bounds_against_the_real_worker() {
     }
     assert_eq!(swapped, 1);
 
-    // Running marker: created by the coordinator, deleted for drain, delete is idempotent; the
-    // marker directory cannot be listed through #238 (out_of_scope), which fence_running needs.
-    let marker = "axon/_ops/running/q-1";
+    // #238's legacy writes are exercised at its RPC boundary. The client only probes the key.
+    let marker = "_ops/running/q-1";
+    assert!(matches!(
+        h.raw(
+            "q-1",
+            "coordinator",
+            "create",
+            json!({"key":marker,"body_hex":"72"})
+        )
+        .await,
+        CountReply::Created { size: 1, .. }
+    ));
     assert_eq!(
-        co.put_if_absent(marker, b("r")).await,
-        Ok(PutIfAbsent::Created)
+        co.get(&format!("axon/{marker}"), 8)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes,
+        b("r")
     );
     assert!(
         matches!(co.list("axon/_ops/running/").await, Err(StoreError::Failed { message, .. }) if message.contains("out_of_scope"))
     );
-    assert_eq!(co.delete(marker).await, Ok(()));
-    assert_eq!(co.delete(marker).await, Ok(()));
+    for _ in 0..2 {
+        assert_eq!(
+            h.raw("q-1", "coordinator", "remove", json!({"key":marker}))
+                .await,
+            CountReply::Removed
+        );
+    }
 
     // Lists: one bounded page; 100 objects fit, a 101st makes it fail closed (no cursor).
     for i in 0..3 {
@@ -571,11 +589,17 @@ async fn unauthorized_work_claims_and_stop_reach_no_bucket() {
         .is_err());
     assert_eq!(co.get(&admit, 8).await.unwrap().unwrap().bytes, b("r1"));
 
-    // STOP: both roles read it; every create/cas fails with zero writes; drain still works.
-    assert_eq!(
-        co.put_if_absent("axon/_ops/running/q-1", b("r")).await,
-        Ok(PutIfAbsent::Created)
-    );
+    // STOP: both roles read it; every create/cas fails with zero writes; #238's raw drain still works.
+    assert!(matches!(
+        h.raw(
+            "q-1",
+            "coordinator",
+            "create",
+            json!({"key":"_ops/running/q-1","body_hex":"72"})
+        )
+        .await,
+        CountReply::Created { size: 1, .. }
+    ));
     let led = {
         co.put_if_absent("axon/_ops/ledger.json", b("1"))
             .await
@@ -611,8 +635,14 @@ async fn unauthorized_work_claims_and_stop_reach_no_bucket() {
         "reads stay open"
     );
     assert_eq!(
-        co.delete("axon/_ops/running/q-1").await,
-        Ok(()),
+        h.raw(
+            "q-1",
+            "coordinator",
+            "remove",
+            json!({"key":"_ops/running/q-1"})
+        )
+        .await,
+        CountReply::Removed,
         "drain stays possible"
     );
     assert!(co.get("axon/_ops/running/q-1", 8).await.unwrap().is_none());
@@ -909,7 +939,7 @@ async fn unknown_methods_are_refused_before_dispatch_and_rpc_throws_after_dispat
         .unwrap_err()
         .is_ambiguous());
     assert!(co
-        .delete("axon/_ops/running/q-1")
+        .delete("axon/_ops/running/q-1~owner")
         .await
         .unwrap_err()
         .is_ambiguous());

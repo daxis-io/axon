@@ -28,6 +28,13 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use tokio::sync::Notify;
+mod arrow_ipc_table;
+pub use arrow_ipc_table::{
+    ArrowIpcTableLimits, ArrowIpcTableSummary, DEFAULT_ARROW_IPC_TABLE_AGGREGATE_RETAINED_BYTES,
+    DEFAULT_ARROW_IPC_TABLE_MAX_INPUT_BYTES, DEFAULT_ARROW_IPC_TABLE_MAX_RETAINED_BYTES,
+    DEFAULT_ARROW_IPC_TABLE_MAX_ROWS,
+};
+
 pub use wasm_datafusion_poc::{
     ArrowIpcPhase, BrowserDataFusionMemoryMetrics, IpcCursorMetrics, IpcPreview, IpcStreamLimits,
     IpcTransportChunk, QueryTerminalStatus,
@@ -164,6 +171,9 @@ pub struct BrowserDataFusionSession {
     datafusion: WasmDataFusionEngine,
     cancellation: BrowserDataFusionCancellation,
     tables: BTreeMap<String, CachedDataFusionTable>,
+    // Caller-supplied Arrow IPC tables. Kept apart from `tables` so snapshot-cache eviction can
+    // never silently drop a table the caller registered and expects to keep until disposal.
+    arrow_ipc_tables: BTreeMap<String, ArrowIpcTableSummary>,
     max_cached_bytes: u64,
     next_access_millis: u64,
 }
@@ -404,6 +414,7 @@ impl BrowserDataFusionSession {
             },
             datafusion,
             tables: BTreeMap::new(),
+            arrow_ipc_tables: BTreeMap::new(),
             max_cached_bytes,
             next_access_millis: 0,
         })
@@ -444,6 +455,7 @@ impl BrowserDataFusionSession {
         self.tables.len()
     }
 
+    /// Returns whether the session has a snapshot-backed table with this name.
     pub fn contains_table(&self, name: &str) -> bool {
         self.tables.contains_key(name)
     }
@@ -483,6 +495,9 @@ impl BrowserDataFusionSession {
         materialized: MaterializedBrowserSnapshot,
         use_footer_admission: bool,
     ) -> Result<(), QueryError> {
+        // Snapshot opens replace a same-named table by deregistering it. Refuse to do that to an
+        // Arrow IPC table the caller still holds.
+        self.ensure_name_not_arrow_ipc_table(&name)?;
         let carried_prepared = self
             .tables
             .get(&name)
@@ -643,6 +658,54 @@ impl BrowserDataFusionSession {
         request: &QueryRequest,
         limits: IpcStreamLimits,
     ) -> Result<BrowserDataFusionIpcCursor, QueryError> {
+        if self.arrow_ipc_tables.contains_key(name) {
+            if request.table_uri != format!("axon-local:{name}")
+                || request.snapshot_version.is_some()
+            {
+                return Err(invalid_datafusion_sql(
+                    "query identity does not match the local Arrow IPC table",
+                ));
+            }
+            let started_at = BrowserRuntimeInstant::now();
+            validate_datafusion_sql_scope_inner(
+                name,
+                &request.sql,
+                request.parameters.len(),
+                true,
+            )?;
+            let paged_sql =
+                datafusion_sql_with_result_page(&request.sql, request.options.result_page)?;
+            let budget = datafusion_query_budget_for_request(
+                self.query_budget,
+                request.options.runtime_limits,
+            );
+            let cursor = self
+                .datafusion
+                .start_arrow_ipc_cursor_with_budget(
+                    paged_sql.sql.as_ref(),
+                    &request.parameters,
+                    limits,
+                    request.options.include_explain,
+                    budget.into(),
+                )
+                .await?;
+            return Ok(BrowserDataFusionIpcCursor {
+                cursor,
+                completion: Some(BrowserDataFusionCursorCompletion {
+                    capabilities: CapabilityReport::default(),
+                    fallback_file_count: 0,
+                    footer_reads: None,
+                    bootstrap_range_read_metrics: Default::default(),
+                    snapshot_bootstrap_duration_ms: None,
+                    access_mode: None,
+                    prebootstrap_pruning: Default::default(),
+                    files_pruned_after_bootstrap: 0,
+                    reuse_metrics: Default::default(),
+                    started_at,
+                }),
+                result_page_order: paged_sql.order,
+            });
+        }
         let execution_budget = self.runtime.config().execution_budget;
         let capabilities = {
             let table = self.touch_table(name)?;
@@ -907,7 +970,13 @@ impl BrowserDataFusionSession {
         removed
     }
 
+    /// Disposes a snapshot-backed or Arrow IPC table. Returns `false` when no table has this name,
+    /// and also when disposing an Arrow IPC table failed (use [`Self::dispose_arrow_ipc_table`] to
+    /// observe that error directly).
     pub fn dispose_table(&mut self, name: &str) -> bool {
+        if self.arrow_ipc_tables.contains_key(name) {
+            return self.dispose_arrow_ipc_table(name).unwrap_or(false);
+        }
         self.remove_table(name).is_some()
     }
 
@@ -1672,6 +1741,15 @@ fn validate_datafusion_sql_scope(
     sql: &str,
     parameter_count: usize,
 ) -> Result<(), QueryError> {
+    validate_datafusion_sql_scope_inner(table_name, sql, parameter_count, false)
+}
+
+fn validate_datafusion_sql_scope_inner(
+    table_name: &str,
+    sql: &str,
+    parameter_count: usize,
+    local_arrow: bool,
+) -> Result<(), QueryError> {
     let statements = Parser::parse_sql(&GenericDialect {}, sql)
         .map_err(|error| invalid_datafusion_sql(format!("invalid SQL: {error}")))?;
     if statements.len() != 1 {
@@ -1691,6 +1769,13 @@ fn validate_datafusion_sql_scope(
     };
 
     validate_datafusion_query_scope(table_name, query.as_ref())?;
+    if local_arrow
+        && query
+            .visit(&mut LocalArrowTableFactors(table_name))
+            .is_break()
+    {
+        return Err(wrong_datafusion_table_error(table_name));
+    }
     let mut positions = BTreeSet::new();
     let result = sqlparser::ast::visit_expressions(query.as_ref(), |expr| {
         if let SqlExpr::Value(value) = expr {
@@ -1713,6 +1798,34 @@ fn validate_datafusion_sql_scope(
         ));
     }
     Ok(())
+}
+
+struct LocalArrowTableFactors<'a>(&'a str);
+
+impl Visitor for LocalArrowTableFactors<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<Self::Break> {
+        match query.body.as_ref() {
+            SqlSetExpr::Select(select) if select.into.is_none() && query.with.is_none() => {
+                ControlFlow::Continue(())
+            }
+            SqlSetExpr::Query(_) if query.with.is_none() => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        }
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &SqlTableFactor) -> ControlFlow<Self::Break> {
+        match factor {
+            SqlTableFactor::Table {
+                name, args: None, ..
+            } if WasmDataFusionEngine::table_names_match(self.0, &name.to_string()) => {
+                ControlFlow::Continue(())
+            }
+            SqlTableFactor::Derived { .. } => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        }
+    }
 }
 
 fn validate_datafusion_query_scope(table_name: &str, query: &SqlQuery) -> Result<(), QueryError> {

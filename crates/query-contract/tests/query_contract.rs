@@ -1056,6 +1056,31 @@ fn brokered_delta_adapter_rejects_unconfirmed_policy_or_url_coverage_drift() {
     assert_eq!(missing_capability.code, QueryErrorCode::FallbackRequired);
 }
 
+#[test]
+fn turntable_authority_round_trips_and_cannot_adapt_direct_reads() {
+    let mut plan = brokered_delta_plan();
+    plan.policy_authority.authority = PolicyAuthorityKind::Turntable;
+    plan.policy_authority.direct_external_engine_read =
+        DirectExternalEngineReadSupport::NotConfirmed;
+    plan.object_access.batch_sign = false;
+    plan.object_access.proxy_range = true;
+    let wire = serde_json::to_value(ReadAccessPlan::BrokeredDelta(plan.clone())).unwrap();
+    assert_eq!(
+        wire["policyAuthority"],
+        json!({"authority": "turntable", "directExternalEngineRead": "not_confirmed"})
+    );
+    assert_eq!(
+        serde_json::from_value::<ReadAccessPlan>(wire).unwrap(),
+        ReadAccessPlan::BrokeredDelta(plan.clone())
+    );
+    plan.policy_authority.direct_external_engine_read = DirectExternalEngineReadSupport::Confirmed;
+    plan.object_access.batch_sign = true;
+    let error = plan
+        .to_browser_http_snapshot_descriptor(empty_resolved_snapshot(), &BTreeMap::new())
+        .expect_err("Turntable always requires the preview proxy");
+    assert_eq!(error.code, QueryErrorCode::FallbackRequired);
+}
+
 fn brokered_delta_plan() -> BrokeredDeltaReadPlan {
     BrokeredDeltaReadPlan {
         table_id: "tbl-123".to_string(),

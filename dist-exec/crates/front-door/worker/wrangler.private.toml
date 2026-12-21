@@ -114,3 +114,7 @@ class_name = "NativeExecutor"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Execution", "CoordinatorContainer", "NativeExecutor"]
+
+# The one-shot W2 transport profile is disabled here. A subsequent reviewed launch
+# uses an exclusive output prefix and fresh namespace with PRIVATE_EXPORT_BOUND,
+# PRIVATE_EXPORT_EXECUTION_ID and PRIVATE_EXPORT_DEADLINE_MS. See PRIVATE.md.

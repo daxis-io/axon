@@ -24,7 +24,10 @@ import {
   createPublicObjectStorageCanonicalTable,
   LOCAL_DELTA_PROVIDER_NAMESPACE,
 } from '../../services/canonical-table-identity.ts';
-import type { ConnectorFeatureFlags } from '../../services/connector-features.ts';
+import {
+  TURNTABLE_PREVIEW_TABLE,
+  type ConnectorFeatureFlags,
+} from '../../services/connector-features.ts';
 import {
   parsePublicObjectStorageTableRoot,
   publicObjectStorageConnectionId,
@@ -210,7 +213,9 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
               ? (t.uri ?? form.uri)
               : source === 'unity_catalog'
                 ? form.uc_full_name
-                : t.name,
+                : source === 'turntable_preview'
+                  ? TURNTABLE_PREVIEW_TABLE.fullName
+                  : t.name,
           manifestUrl: t.manifestUrl,
           descriptorResolutionMetrics:
             t.descriptorResolutionMetrics ??
@@ -940,7 +945,7 @@ function storageForResult(result: ConnectResult): string {
   if (source === 'delta_share') {
     return form.ds_mode === 'profile' ? form.ds_profile_name : form.ds_endpoint;
   }
-  return form.ucDiscovery?.metadata.storageLocation ?? '';
+  return form.brokeredDiscovery?.metadata.storageLocation ?? '';
 }
 
 function regionForResult(result: ConnectResult): string {
@@ -953,7 +958,7 @@ function regionForResult(result: ConnectResult): string {
     }
     return region || 'auto';
   }
-  if (source === 'unity_catalog') return 'brokered';
+  if (source === 'unity_catalog' || source === 'turntable_preview') return 'brokered';
   if (source === 'delta_share') return 'provider-vended';
   return 'browser-local';
 }

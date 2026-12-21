@@ -939,13 +939,32 @@ impl WasmDataFusionEngine {
         &self,
         sql: &str,
         parameters: &[QueryParameter],
+        limits: IpcStreamLimits,
+        include_physical_plan: bool,
+    ) -> Result<DataFusionIpcCursor, QueryError> {
+        self.start_arrow_ipc_cursor_with_budget(
+            sql,
+            parameters,
+            limits,
+            include_physical_plan,
+            self.query_budget(),
+        )
+        .await
+    }
+
+    /// Applies a request's limits without changing the engine defaults across planning awaits.
+    pub async fn start_arrow_ipc_cursor_with_budget(
+        &self,
+        sql: &str,
+        parameters: &[QueryParameter],
         mut limits: IpcStreamLimits,
         include_physical_plan: bool,
+        query_budget: BrowserQueryBudget,
     ) -> Result<DataFusionIpcCursor, QueryError> {
         validate_stream_limits(limits)?;
         limits.max_total_encoded_bytes = min_optional_u64(
             limits.max_total_encoded_bytes,
-            self.query_budget().max_output_ipc_bytes,
+            query_budget.max_output_ipc_bytes,
         );
         if let Some(max_total) = limits.max_total_encoded_bytes {
             limits.max_pending_encoded_batch_bytes = limits
@@ -960,7 +979,7 @@ impl WasmDataFusionEngine {
                 ));
             }
         }
-        if matches!(self.query_budget().max_batches_in_flight, Some(0)) {
+        if matches!(query_budget.max_batches_in_flight, Some(0)) {
             return Err(query_budget_exceeded_error_at(
                 "max_batches_in_flight",
                 1,
@@ -997,7 +1016,7 @@ impl WasmDataFusionEngine {
             .await
             .map_err(map_datafusion_error)?;
         validate_plan_partition_merges(&plan)?;
-        validate_query_budget_for_plan(&plan, self.query_budget())?;
+        validate_query_budget_for_plan(&plan, query_budget)?;
         let physical_plan = include_physical_plan.then(|| {
             format!(
                 "DataFusion physical plan\n{}",
@@ -1030,7 +1049,7 @@ impl WasmDataFusionEngine {
             writer: Some(writer),
             sink_faults: faults,
             limits,
-            query_budget: self.query_budget(),
+            query_budget,
             cancel_handle: QueryCancelHandle::new(),
             query_cancellation,
             pending: PendingLogicalChunk {

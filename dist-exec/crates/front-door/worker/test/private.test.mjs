@@ -515,3 +515,389 @@ test("the private bridge forwards only the door's exact method+path pairs and on
   assert.match(config, /^ip = "127\.0\.0\.1"$/m);
   assert.match(config, /^remote = true$/m);
 });
+
+const { relayExportR2 } = await import("../src/private-export.js");
+const boundedHost = `${ACCOUNT}.r2.cloudflarestorage.com`;
+const boundedEnv = (overrides = {}) => privateEnv({
+  PRIVATE_EXPORT_BOUND: "1",
+  PRIVATE_EXPORT_EXECUTION_ID: "w2-test",
+  PRIVATE_EXPORT_DEADLINE_MS: String(Date.now() + 800_000),
+  TABLES_S3_ENDPOINT: `https://${boundedHost}`,
+  OUTPUT_S3_ENDPOINT: `https://${boundedHost}`,
+  COORDINATOR: { idFromName: name => name },
+  ...overrides,
+});
+
+const boundedRequest = (path = "/v1/metrics", init = {}) => new Request(`https://door${path}`, {
+  ...init, headers: { "x-axon-coordinator-secret": "coordinator-secret" },
+});
+const boundedQuery = (path = "/v1/queries", deadlines = { deadline_ms: 600_000 }) => boundedRequest(path, {
+  method: "POST",
+  body: JSON.stringify({
+    execution_id: "w2-test", ...deadlines, expected_fixture_root: "r2://axon-dist-bench-fixtures/tiny/",
+    query: { kind: "export", spec: { input: { snapshot_version: 0 }, partitioning: { scheme: "single" } } },
+  }),
+});
+
+const STOP_ROUTE = "/v1/private-export/stop";
+const stopReceipt = () => Response.json({
+  execution_id: "w2-test", publication_fenced: true, fence: { failed: [] },
+});
+const requestStop = door => door.fetch(boundedRequest(STOP_ROUTE, { method: "POST" }));
+const requestReceipt = door => door.fetch(boundedRequest("/v1/private-export/receipt")).then(r => r.json());
+
+function boundedContext(stop = stopReceipt, readiness = () => new Response("axon-private-export-v1")) {
+  const calls = [];
+  const pending = [];
+  const records = new Map();
+  const storage = {
+    get: async key => records.get(key),
+    put: async (key, value) => { records.set(key, value); },
+    setAlarm: async at => { calls.push(["alarm", at]); },
+  };
+  let tx = Promise.resolve();
+  storage.transaction = fn => {
+    const result = tx.then(() => fn(storage));
+    tx = result.catch(() => {});
+    return result;
+  };
+  const container = {
+    running: false,
+    async interceptOutboundHttp(host) { calls.push(["http", host]); },
+    async interceptOutboundHttps(host) { calls.push(["https", host]); },
+    start(options) {
+      assert.equal(options.enableInternet, false);
+      assert.equal(options.entrypoint.at(-1), "--private-export-bound");
+      assert.equal(options.env.NATIVE_ENDPOINTS, "");
+      assert.equal(options.labels.axon_w2_launch, records.get("private-export-launch").label);
+      assert.ok(options.env.PRIVATE_EXPORT_DEADLINE_MS);
+      calls.push(["start"]);
+      this.running = true;
+    },
+    async destroy() { this.running = false; calls.push(["destroy"]); },
+    async setInactivityTimeout() {},
+    getTcpPort: () => ({
+      async fetch(url, init) {
+        const path = new URL(url).pathname;
+        calls.push(["port", path]);
+        if (path === "/healthz") return readiness();
+        if (path === STOP_ROUTE) return stop();
+        if (path === "/v1/queries" || path === "/v1/estimates") {
+          return Response.json(JSON.parse(new TextDecoder().decode(init.body)));
+        }
+        return Response.json({ state: "published" });
+      },
+    }),
+  };
+  const ctx = {
+    id: { name: "private-export" }, storage, container,
+    exports: { ExportLeafOutbound: {}, ExportR2Outbound: {} },
+    waitUntil: promise => pending.push(promise),
+  };
+  const drain = () => Promise.all(pending.splice(0));
+  return { ctx, calls, records, drain };
+}
+
+test("export launch refuses missing reservation and unavailable HTTPS before estimate or metrics starts", async () => {
+  for (const path of ["/v1/metrics", "/v1/estimates"]) {
+    const request = () => path === "/v1/metrics" ? boundedRequest() : boundedQuery(path);
+    for (const missing of ["deadline", "HTTPS", "write", "intercept"]) {
+      const { ctx, calls } = boundedContext();
+      const env = boundedEnv();
+      if (missing === "deadline") delete env.PRIVATE_EXPORT_DEADLINE_MS;
+      if (missing === "HTTPS") delete ctx.container.interceptOutboundHttps;
+      if (missing === "write") ctx.storage.put = async () => { throw new Error("write failed"); };
+      if (missing === "intercept") ctx.container.interceptOutboundHttps = async () => false;
+      assert.equal((await new CoordinatorContainer(ctx, env).fetch(request())).status, 503);
+      assert.equal(calls.filter(([event]) => ["start", "port"].includes(event)).length, 0);
+    }
+  }
+});
+
+test("export claims once and a warm query, alternate execution and DO restart do not forward", async () => {
+  const { ctx, calls, records } = boundedContext();
+  const env = boundedEnv();
+  const alternate = new CoordinatorContainer({ ...ctx, id: { name: "coordinator" } }, env);
+  assert.equal((await alternate.fetch(boundedRequest())).status, 503);
+  assert.equal(calls.length, 0);
+  const door = new CoordinatorContainer(ctx, env);
+  const [estimate, first, second] = await Promise.all([
+    door.fetch(boundedQuery("/v1/estimates")), door.fetch(boundedQuery()), door.fetch(boundedQuery()),
+  ]);
+  assert.deepEqual([estimate.status, first.status, second.status], [200, 200, 409]);
+  assert.deepEqual(calls.slice(0, 4).map(([event]) => event), ["alarm", "http", "https", "start"]);
+  assert.equal((await door.fetch(boundedRequest("/v1/queries/another-id"))).status, 404);
+  assert.equal((await new CoordinatorContainer(ctx, env).fetch(boundedRequest())).status, 503);
+  ctx.container.running = false;
+  assert.equal((await new CoordinatorContainer(ctx, env).fetch(boundedRequest())).status, 503);
+  assert.equal(calls.filter(([event]) => event === "start").length, 1);
+  assert.equal(calls.filter(([, path]) => path === "/v1/queries").length, 1);
+  assert.ok(records.get("private-export-launch"));
+  assert.equal(records.has("start_state"), false);
+  assert.equal(calls.filter(([event]) => event === "alarm").length, 1);
+  const native = new NativeExecutor(ctx, env);
+  assert.equal((await native.fetch(task("axon-native.internal", "/v3/tasks"))).status, 404);
+});
+
+test("private export carries its fixed endpoint through readiness and refuses an expired forward", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const env = boundedEnv({ PRIVATE_EXPORT_DEADLINE_MS: String(now + 660_000) });
+  const cutoff = now + 600_000;
+  const ready = () => {
+    now += 5_000;
+    return new Response("axon-private-export-v1");
+  };
+
+  const first = boundedContext(stopReceipt, ready);
+  const accepted = await new CoordinatorContainer(first.ctx, env).fetch(boundedQuery());
+  assert.equal(accepted.status, 200);
+  const forwarded = await accepted.json();
+  assert.equal(forwarded.deadline_ms, 600_000);
+  assert.equal(forwarded.deadline_at_ms, cutoff);
+  assert.ok(now + forwarded.deadline_ms > cutoff, "a relative deadline at port receipt would enter the STOP reserve");
+
+  const late = boundedContext(stopReceipt, ready);
+  const expired = await new CoordinatorContainer(late.ctx, env).fetch(
+    boundedQuery("/v1/queries", { deadline_ms: 60_000, deadline_at_ms: now + 2_000 }),
+  );
+  assert.equal(expired.status, 504);
+  assert.equal(late.calls.filter(([, path]) => path === "/v1/queries").length, 0);
+});
+
+test("private export bounds caller deadlines and requires at least one valid input", async (t) => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const env = boundedEnv({ PRIVATE_EXPORT_DEADLINE_MS: String(now + 360_000) });
+  for (const [supplied, relative, absolute] of [
+    [{ deadline_ms: 600_000, deadline_at_ms: now + 800_000 }, 600_000, now + 300_000],
+    [{ deadline_ms: 90_000, deadline_at_ms: now + 30_000 }, 90_000, now + 30_000],
+    [{ deadline_ms: 30_000, deadline_at_ms: now + 90_000 }, 30_000, now + 30_000],
+    [{ deadline_at_ms: now + 800_000 }, 300_000, now + 300_000],
+  ]) {
+    const { ctx } = boundedContext();
+    const reply = await new CoordinatorContainer(ctx, env).fetch(boundedQuery("/v1/estimates", supplied));
+    assert.equal(reply.status, 200, JSON.stringify(supplied));
+    const forwarded = await reply.json();
+    assert.equal(forwarded.deadline_ms, relative);
+    assert.equal(forwarded.deadline_at_ms, absolute);
+  }
+
+  for (const [supplied, status] of [
+    [{}, 409],
+    [{ deadline_ms: null, deadline_at_ms: now + 30_000 }, 409],
+    [{ deadline_ms: 30_000, deadline_at_ms: String(now + 25_000) }, 409],
+    [{ deadline_at_ms: now - 1 }, 504],
+  ]) {
+    const { ctx, calls } = boundedContext();
+    const reply = await new CoordinatorContainer(ctx, env).fetch(boundedQuery("/v1/queries", supplied));
+    assert.equal(reply.status, status, JSON.stringify(supplied));
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("private export starts the relative clock before the Worker-to-DO hop", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const arrived = now;
+  const { ctx } = boundedContext();
+  const env = boundedEnv();
+  const door = new CoordinatorContainer(ctx, env);
+  env.COORDINATOR.get = () => ({
+    fetch(request) {
+      now += 5_000;
+      return door.fetch(request);
+    },
+  });
+  const request = boundedQuery("/v1/queries", { deadline_ms: 30_000 });
+  request.headers.set("x-axon-private-export-arrived-at", String(now + 60_000));
+  const forwarded = await entry.default.fetch(request, env);
+  assert.equal(forwarded.status, 200);
+  assert.equal((await forwarded.json()).deadline_at_ms, arrived + 30_000);
+});
+
+test("only one STOP delivery runs and the verified receipt is replayed without a port call", async () => {
+  let release;
+  let entered;
+  const sending = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  const { ctx, calls, records } = boundedContext(async () => {
+    entered();
+    await held;
+    return stopReceipt();
+  });
+  const env = boundedEnv();
+  const door = new CoordinatorContainer(ctx, env);
+  for (let call = 0; call < 8; call++) assert.equal((await door.fetch(boundedRequest())).status, 200);
+  assert.equal((await door.fetch(boundedRequest())).status, 409);
+  const first = requestStop(door);
+  await sending;
+  const restarted = new CoordinatorContainer(ctx, env);
+  assert.equal((await requestStop(restarted)).status, 503);
+  assert.equal((await requestReceipt(restarted)).stop.confirmed, false);
+  release();
+  assert.equal((await first).status, 200);
+  assert.equal((await requestStop(restarted)).status, 200);
+  assert.equal(calls.filter(([, path]) => path === STOP_ROUTE).length, 1);
+  assert.equal((await requestReceipt(restarted)).stop.receipt.publication_fenced, true);
+  records.get("private-export-launch").deadline = Date.now() - 1;
+  await restarted.alarm();
+  assert.equal((await requestReceipt(restarted)).inactivity.observed_inactive, true);
+});
+
+for (const failure of ["before delivery", "after the fence lands"]) {
+  test(`STOP reconciles ${failure} across a DO restart and the scheduled cleanup tail`, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    let deliveries = 0;
+    let fenceWrites = 0;
+    const { ctx, calls, drain } = boundedContext(() => {
+      deliveries++;
+      if (deliveries === 1 && failure === "before delivery") throw new Error("port unavailable");
+      // Model the Rust receipt cache and idempotent fence. A second delivery must not repeat the effect.
+      if (!fenceWrites) fenceWrites++;
+      if (deliveries === 1) throw new Error("reply lost");
+      return stopReceipt();
+    });
+    const env = boundedEnv();
+    const deadline = Number(env.PRIVATE_EXPORT_DEADLINE_MS);
+    const door = new CoordinatorContainer(ctx, env);
+    assert.equal((await door.fetch(boundedRequest())).status, 200);
+    // The first manual STOP loses its outcome shortly before the scheduled alarm.
+    now = deadline - 61_000;
+    assert.equal((await requestStop(door)).status, 503);
+    assert.equal((await requestReceipt(door)).stop.receipt, undefined);
+    const restarted = new CoordinatorContainer(ctx, env);
+    assert.equal((await restarted.fetch(boundedRequest())).status, 503);
+    now = deadline - 60_000;
+    await restarted.alarm();
+    await drain();
+    assert.equal(deliveries, 1, "the alarm cannot overlap an ambiguous delivery lease");
+    now = calls.at(-1)[1];
+    await restarted.alarm();
+    await drain();
+    assert.equal(deliveries, 2);
+    assert.equal(fenceWrites, 1);
+    assert.equal((await requestReceipt(restarted)).stop.confirmed, true);
+    now = deadline;
+    await restarted.alarm();
+    assert.equal((await requestReceipt(restarted)).inactivity.observed_inactive, true);
+    assert.equal(calls.filter(([event]) => event === "start").length, 1);
+  });
+}
+
+test("an expired delivery lease across a DO restart cannot replace the receipt from reconciliation", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let deliveries = 0;
+  let release;
+  let entered;
+  const held = new Promise(resolve => { release = resolve; });
+  const sending = new Promise(resolve => { entered = resolve; });
+  const { ctx, calls, drain } = boundedContext(async () => {
+    const delivery = ++deliveries;
+    entered();
+    // Both deliveries join the same outstanding coordinator fence.
+    await held;
+    return Response.json({
+      execution_id: "w2-test", publication_fenced: true,
+      fence: { failed: [], terminal: [delivery === 1 ? "stale" : "w2-test"] },
+    });
+  });
+  const env = boundedEnv();
+  const deadline = Number(env.PRIVATE_EXPORT_DEADLINE_MS);
+  const door = new CoordinatorContainer(ctx, env);
+  assert.equal((await door.fetch(boundedRequest())).status, 200);
+  now = deadline - 61_000;
+  const first = requestStop(door);
+  await sending;
+  const restarted = new CoordinatorContainer(ctx, env);
+  now = deadline - 60_000;
+  await restarted.alarm();
+  await drain();
+  assert.equal(deliveries, 1);
+  now = calls.at(-1)[1];
+  await restarted.alarm();
+  release();
+  await drain();
+  assert.equal((await first).status, 503);
+  const stop = (await requestReceipt(restarted)).stop;
+  assert.equal(deliveries, 2);
+  assert.equal(stop.confirmed, true);
+  assert.deepEqual(stop.receipt.fence.terminal, ["w2-test"]);
+});
+
+test("manual STOP cannot consume the alarm delivery and unverified replies still lead to destruction", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let deliveries = 0;
+  let release;
+  let started;
+  const held = new Promise(resolve => { release = resolve; });
+  const sending = new Promise(resolve => { started = resolve; });
+  const { ctx, calls, drain } = boundedContext(async () => {
+    if (++deliveries === 3) {
+      started();
+      await held;
+    }
+    return Response.json({ execution_id: "other", publication_fenced: true, fence: { failed: [] } });
+  });
+  const env = boundedEnv();
+  const door = new CoordinatorContainer(ctx, env);
+  assert.equal((await door.fetch(boundedRequest())).status, 200);
+  assert.equal((await requestStop(door)).status, 503);
+  assert.equal((await requestStop(door)).status, 503);
+  assert.equal((await requestStop(door)).status, 503);
+  assert.equal(deliveries, 2);
+  now = Number(env.PRIVATE_EXPORT_DEADLINE_MS) - 60_000;
+  await door.alarm();
+  await sending;
+  assert.equal(deliveries, 3);
+  assert.equal((await requestReceipt(door)).stop.confirmed, false);
+  now = Number(env.PRIVATE_EXPORT_DEADLINE_MS);
+  await door.alarm();
+  assert.equal((await requestReceipt(door)).inactivity.observed_inactive, true);
+  assert.equal(calls.filter(([event]) => event === "destroy").length, 1);
+  release();
+  await drain();
+  assert.equal((await requestReceipt(door)).stop.confirmed, false);
+});
+
+test("scoped R2 relay passes signed inputs to one manual-redirect fetch and rejects alternate routing", async () => {
+  const env = boundedEnv();
+  const origin = `https://${boundedHost}`;
+  const path = "/axon-dist-bench-control/bench/x/w2-test/_control/w2-test/_execution.json";
+  let sends = 0;
+  const headers = { host: boundedHost, authorization: "dummy-signed-input",
+    "x-amz-content-sha256": "dummy-hash", "if-match": '"etag"', "content-type": "application/json" };
+  const write = request => relayExportR2(request, env, async forwarded => {
+    sends++;
+    assert.equal(forwarded.url, origin + path);
+    assert.equal(forwarded.method, "PUT");
+    assert.equal(forwarded.redirect, "manual");
+    assert.deepEqual(Object.fromEntries(forwarded.headers), headers);
+    assert.equal(await forwarded.text(), '{"updated":true}');
+    return new Response(null, { status: 503 });
+  });
+  const put = (url, h = headers) => new Request(url, { method: "PUT", headers: h, body: '{"updated":true}' });
+  for (const request of [
+    put(origin + path, { ...headers, host: "other.example" }),
+    put(`http://${boundedHost}${path}`),
+    put(origin + path.replaceAll("w2-test", "another-id")),
+    put(origin + path.replace("bench/", "bench%2F")),
+    put(origin + path + "?uploads"),
+    new Request(origin + "/axon-dist-bench-control/bench/_ops/stop.json", { method: "DELETE" }),
+    put(origin + path, { ...headers, "x-amz-copy-source": "other/source" }),
+  ]) assert.equal((await write(request)).status, 403);
+  assert.equal(sends, 0);
+  assert.equal((await write(put(origin + path))).status, 503);
+  assert.equal(sends, 1);
+
+  const leaf = new entry.ExportLeafOutbound({}, env);
+  for (const route of ["/scan", "/v3/count", "/v3/tasks?other=1"]) {
+    assert.equal((await leaf.fetch(task("axon-leaf.internal", route))).status, 403);
+  }
+  assert.equal(env.LEAF.calls.length, 0);
+  assert.equal((await leaf.fetch(task("axon-leaf.internal", "/v3/tasks"))).status, 200);
+  assert.equal(env.LEAF.calls.length, 1);
+});

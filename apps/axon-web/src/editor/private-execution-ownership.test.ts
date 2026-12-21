@@ -11,7 +11,8 @@ import {
   releaseActiveEditorExecution,
 } from './execution-ownership.ts';
 
-vi.mock('../services/connector-features.ts', () => ({
+vi.mock(import('../services/connector-features.ts'), async (importOriginal) => ({
+  ...(await importOriginal()),
   CONNECTOR_FEATURES: { bffAuthServiceConnectors: true },
 }));
 afterEach(() => vi.unstubAllGlobals());

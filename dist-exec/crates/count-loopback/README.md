@@ -149,20 +149,110 @@ handle. A start gate that rejects or never runs before any provider call does
 not consume the handle. The record is per isolate; a handle shared across isolates is not
 detected. A running Container is never adopted.
 
-There is no readiness wrapper in this slice. A later runtime-assembly gate must
-add a role-aware readiness consumer that has trustworthy launch identity,
-revalidates it at every admission, and never retires a launch it did not verify
-it started. The generic `readiness.js` idle step (stop a Container it does not
+The bootstrap itself has no readiness wrapper. The opt-in receiver startup below
+is the readiness consumer, and it never retires a launch it did not verify it
+started. The generic `readiness.js` idle step (stop a Container it does not
 own) does not meet that, so it is not used. The helper never destroys a
 Container; an external start during registration is refused and left alone.
 
-Trusted config must pin distinct `COUNT_COORDINATOR_CONTAINER_AUTHORITY` and
-`COUNT_EXECUTOR_CONTAINER_AUTHORITY` values, and the owner's `ctx.id.name` must
-equal its role's pin. A role's env must not bind the other role's services. This
-separates handles and registrations only. It cannot prove provider network
-namespaces are separate, even with real handles; an integrator must prove that.
+The optional fifth argument, `{ entrypoint: [argv...] }`, pins an exact start command. It is validated and copied once, and it is absent by default, which keeps
+the image's own command. The start options carry `entrypoint` only when it is given.
+
+## Opt-in receiver startup (unwired)
+
+`front-door/worker/src/count-receiver-startup.js` starts ONE coordinator receiver
+Container with the real receiver command, `axon-orders-revenue --authorized-handoff
+<profile> <sha256>`. The command is pinned as `entrypoint`, and the profile path is
+`/run/axon-count-receiver/profile.json`. Each step refuses before the next one runs:
+
+1. Pins and inputs, checked before any provider call. `COUNT_RECEIVER_STARTUP_ENABLED` must be
+   `1`. `COUNT_RECEIVER_IMAGE` must be a fully qualified, digest-pinned reference (OCI component
+   grammar), and it must equal the handle's image. If `COUNT_RECEIVER_PROFILE_SHA256` is configured,
+   it must equal the launch digest. The launch has a closed shape: a v4 launch id, a lowercase
+   profile digest, a readiness bearer digest, a port in 1 to 65535, and string-only receiver env,
+   copied once. The readiness bearer must not appear in env, and no proxy variable may be set.
+2. The launch id is burned before the first provider operation and is never released. A retry with
+   a fresh handle is refused, even after an ambiguous start, a lost registration or a failed
+   inspection. Burned ids are bounded per owner (`MAX_BURNED_LAUNCHES`), and at capacity the
+   launcher fails closed. Nothing here retries, stops or destroys a process.
+3. `startCountRoleContainer` registers the dispatch intercept, then the coordinator store intercept,
+   and then starts once with Internet disabled and a fresh launch label. Its optional `admit`
+   callback is asked before each provider operation, so a lost owner or an expired attempt runs
+   no later one. The image is pinned with `expectedImage`. The bootstrap reads `images.base` once,
+   and the start uses that one value, so a getter that changes later refuses and never starts the
+   later image.
+4. `inspectCountRoleLaunch` confirms that the provider reports this claim's image and label on the
+   captured handle.
+5. The readiness verifier probes the receiver's endpoint, and the boot id is pinned. Inspection runs
+   again, and only then is the launch published. Until that point, probes are refused.
+
+Ownership is live. `liveHandle` is the owner's reader of the handle it holds now, and it is read at
+every check. A caller's ctx is not proof of ownership. Every provider dispatch and every readiness
+dispatch is checked against it, and a swap at any await refuses the attempt. A readiness reply that
+arrives after a swap is never published.
+
+One attempt runs at a time. A start or probe is refused while an attempt is in flight, or while a
+readiness call is unsettled, and a refused call changes no state. Each start and probe has one
+monotonic budget (`ATTEMPT_BUDGET_MS`, `PROBE_BUDGET_MS`), set before its first provider call. The
+caller gets its refusal at the cutoff, even while a provider promise is held. The work keeps its fence
+(no second activation) until it settles. After the cutoff, the work runs no later provider or readiness
+operation, and a late result is refused. This is a refusal to the caller, not a claim that a held
+provider call was cancelled. A refused readiness reply leaves the launch for a later probe. A
+same-launch replacement is refused before any probe. Recovery needs a new launch id.
+
+**Profile bytes.** This worker never sees the profile file. The caller passes `profileSha256` as
+trusted owner input, and the start command carries it. The real receiver checks the bytes against
+that digest on load (`Profile::load`). The native test stand-in checks them as well. Staging the
+file is the separate supervisor PR's job. This module delivers nothing.
+
+The test `front-door/worker/test/count-receiver-startup.test.mjs` runs in two tiers. The stub tier
+always runs. It simulates the Container API and records the start command, and it covers ordering,
+refusals, option validation, busy refusal, budget expiry, burned ids and capacity. The native tier
+needs `AXON_ORDERS_REVENUE_TEST_BIN`. It launches the exact binary with the start argv and env, and
+it is refused, not skipped, under GitHub Actions. It also covers the pinned boot, a wrong launch id
+(expected to draw the receiver's 403), a same-launch replacement, a same-port replacement, handle
+and provider drift, an announcement failure with reaping, and expiry during readiness.
+
+Provider seams that the source does not supply, so this path is not deployable yet:
+
+- Delivering the mode-0600 profile file to `/run/axon-count-receiver/profile.json` inside a
+  mode-0700 directory owned by the receiver's user. The start options carry only the path.
+- The production control and exchange storage for the receiver. The receiver env is caller-supplied.
+- Running the loopback forwarder next to the receiver. A Container has one start command here.
+
+Residual limits: burned ids and the published launch live in one isolate's memory, so a Durable
+Object restart forgets them. This is a deployment seam. The inspection helper returns refused at its
+own 2 s deadline, while its provider call may still be pending. The launcher keeps the global fence
+up until that provider call settles (`inspectCountRoleLaunch(..., { track })`). A fresh handle or
+launch is refused in the meantime, and no second inspection starts. The helper's default timeout and
+its single-call limit are unchanged. The Container API, DNS, interception and network namespaces are simulated in
+the tests, and no provider call is made.
 
 ```sh
 AXON_COUNT_RUNTIME_PACKAGE=/path/to/scan-leaf-worker/package.json \
-  node --test dist-exec/crates/front-door/worker/test/count-role-bootstrap.test.mjs
+AXON_ORDERS_REVENUE_TEST_BIN=/absolute/path/from/cargo/axon-orders-revenue \
+  node --test dist-exec/crates/front-door/worker/test/count-receiver-startup.test.mjs
 ```
+
+## Optional pairing with the real scoped Store Worker
+
+`count-store-pair.test.mjs` pairs the same relay with the actual `CountCoordinatorStore`
+and `CountExecutorStore` entrypoints of the reviewed scoped Store Worker, with no stub
+Store. It skips on ordinary checkouts. Select it with `AXON_COUNT_STORE_PAIR=1`; then it
+fails, rather than skips, on a missing input, a source whose `src/count-store-entry.js`,
+`count-store.js` or `lib.js` differs from the pinned verified hashes, or a missing named
+binding. Point `AXON_COUNT_STORE_PAIR_SOURCE` at the `crates/front-door/worker` directory of
+a checkout or `git archive` of that Store, and `AXON_COUNT_BINDING_TEST_BIN` at the lib test
+executable built above.
+
+```sh
+AXON_COUNT_STORE_PAIR=1 AXON_COUNT_STORE_PAIR_SOURCE=/path/to/store/crates/front-door/worker \
+AXON_COUNT_BINDING_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-LIB_TEST_HASH \
+  node --test dist-exec/crates/front-door/worker/test/count-store-pair.test.mjs
+```
+
+The Store's `CONTROL` and `OUTPUT` bindings are counting doubles, so the test can assert
+zero bucket operations on the binding-only path, refused writes and selectors (and one
+positive control read that does count). Container DNS and interception remain simulated,
+and every Worker here is a separate namespace: the shared-namespace caveat above is not
+exercised.
