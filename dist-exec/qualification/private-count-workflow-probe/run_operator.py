@@ -29,6 +29,10 @@ class RequestNotSent(ReadFailure):
     """The adapter stopped before sending the named create request."""
 
 
+class CallerInstallRefused(ReadFailure):
+    """The adapter proved the refused caller install cannot leave a dependent Workflow."""
+
+
 class WorkflowWriteRefused(ReadFailure):
     """The provider explicitly rejected the Workflow write without applying it."""
 
@@ -243,7 +247,13 @@ def run_unsigned_count(
             guard(deadline)
             if role == "caller":
                 before_request("caller_activation", deadline)
-            pin = io.install(role, name, worker["id"], deadline)
+            try:
+                pin = io.install(role, name, worker["id"], deadline)
+            except CallerInstallRefused:
+                if role == "caller":
+                    receipt.pop("pending")
+                    receipt["caller_install_outcome"] = "refused"
+                raise
             _require(_identifier(pin), "invalid_worker_pin")
             if role == "caller":
                 receipt.pop("pending")

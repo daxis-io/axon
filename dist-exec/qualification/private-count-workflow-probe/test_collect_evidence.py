@@ -526,6 +526,8 @@ class CollectorTest(unittest.TestCase):
 
             def install(self, role, _name, worker_id, _deadline):
                 test.assertEqual(created[role], worker_id)
+                if role == "caller" and fault == "caller_refused":
+                    raise run_operator.CallerInstallRefused("authorization_denied")
                 if role == "caller" and fault == "caller_timeout":
                     created["workflow"] = SCOPE.workflow_id
                     raise TimeoutError
@@ -710,6 +712,16 @@ class CollectorTest(unittest.TestCase):
         self.assertIn(("dispatch", WORKERS["dispatch"]["name"], None), self.absence_reads)
         self.assertEqual(self.created, {"dispatch": WORKERS["dispatch"]["id"]})
         self.assertEqual(receipt["cleanup"]["stand_in"]["status"], "absent")
+
+    def test_operator_definite_caller_install_refusal_cleans_acknowledged_workers(self):
+        receipt = self.run_operator(fault="caller_refused")
+        self.assertEqual(receipt["caller_install_outcome"], "refused")
+        self.assertEqual(receipt["failure"], "authorization_denied")
+        self.assertNotIn("pending", receipt)
+        self.assertNotIn(("PUT", WORKFLOW), self.management)
+        self.assertEqual(self.created, {})
+        self.assertEqual(set(receipt["cleanup"]), set(WORKERS))
+        self.assertTrue(all(row["status"] == "absent" for row in receipt["cleanup"].values()))
 
     def test_operator_definite_workflow_refusal_cleans_acknowledged_workers(self):
         receipt = self.run_operator(fault="workflow_refused")
