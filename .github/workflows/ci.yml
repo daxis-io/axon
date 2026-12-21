@@ -417,6 +417,10 @@ jobs:
         working-directory: apps/axon-web
         run: npm run test:browser:production-bundle
 
+      - name: Replay storage faults on the shipped worker in Chromium
+        working-directory: apps/axon-web
+        run: npm run test:browser:storage-fault-replay
+
       - name: Run the ten-spill memory qualification
         working-directory: apps/axon-web
         run: npm run test:browser:external-memory:qualification

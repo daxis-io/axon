@@ -41,6 +41,7 @@
     "test:browser:public-r2-live": "playwright test --config=playwright.public-r2-live.config.ts",
     "test:browser:query-performance": "playwright test --config=playwright.browser-query-performance.config.ts",
     "test:browser:page-index-ab": "playwright test --config=playwright.page-index-ab.config.ts",
+    "test:browser:storage-fault-replay": "playwright test --config=playwright.storage-fault-replay.config.ts",
     "test:browser:external-memory:qualification": "AXON_BROWSER_EXTERNAL_MEMORY_FULL_PARITY=1 AXON_BROWSER_EXTERNAL_MEMORY_REPEAT_RUNS=10 playwright test --config=playwright.browser-external-memory.config.ts --grep \"spill-forcing aggregate\"",
     "test:page-index-adaptive-contract": "vitest run src/page-index-adaptive-experiment-contract.test.ts",
     "test:browser:worker-pool-compatibility": "playwright test --config=playwright.worker-pool-compatibility.config.ts",
