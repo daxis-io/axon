@@ -583,7 +583,7 @@ function boundedContext(stop = stopReceipt, readiness = () => new Response("axon
         const path = new URL(url).pathname;
         calls.push(["port", path]);
         if (path === "/healthz") return readiness();
-        if (path === STOP_ROUTE) return stop();
+        if (path === STOP_ROUTE) return stop(init);
         if (path === "/v1/queries" || path === "/v1/estimates") {
           return Response.json(JSON.parse(new TextDecoder().decode(init.body)));
         }
@@ -767,6 +767,41 @@ test("only one STOP delivery runs and the verified receipt is replayed without a
   records.get("private-export-launch").deadline = Date.now() - 1;
   await restarted.alarm();
   assert.equal((await requestReceipt(restarted)).inactivity.observed_inactive, true);
+});
+
+test("W2 STOP refuses a redirect receipt and reconciles through the alarm", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const modes = [];
+  const { ctx, drain } = boundedContext(({ redirect }) => {
+    modes.push(redirect);
+    const receipt = stopReceipt();
+    return modes.length === 1
+      ? new Response(receipt.body, { status: 307, headers: { location: "https://example.invalid" } })
+      : receipt;
+  });
+  const env = boundedEnv();
+  const door = new CoordinatorContainer(ctx, env);
+  assert.equal((await door.fetch(boundedRequest())).status, 200);
+  now = Number(env.PRIVATE_EXPORT_DEADLINE_MS) - 61_000;
+  const refused = await requestStop(door);
+  assert.equal(refused.status, 503);
+  assert.deepEqual(modes, ["manual"]);
+  const { stop } = await requestReceipt(door);
+  assert.equal(stop.status, 307);
+  assert.equal(stop.attempts, 1);
+  assert.equal(stop.confirmed, false);
+  assert.equal(stop.receipt, undefined);
+  assert.equal(stop.active_until, null);
+
+  now += 1_000;
+  await door.alarm();
+  await drain();
+  assert.deepEqual(modes, ["manual", "manual"]);
+  const reconciled = (await requestReceipt(door)).stop;
+  assert.equal(reconciled.attempts, 2);
+  assert.equal(reconciled.confirmed, true);
+  assert.deepEqual(reconciled.receipt, await stopReceipt().json());
 });
 
 for (const failure of ["before delivery", "after the fence lands"]) {
