@@ -228,7 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let (root, store, reach) = deploy::output_only(&env)?;
             guard(&reach, &hosted)?;
-            let record = StopRecordV1::new(owner, reason, now_ms());
+            let record = StopRecordV1::new_install(owner, reason, now_ms());
             axon_object_commit::set_stop(store.as_ref(), &root, &record).await?;
             eprintln!("STOP set: {}", record.describe());
             // The fence: every execution marked running is closed before the acknowledgement.
@@ -255,11 +255,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            if axon_object_commit::read_stop(store.as_ref(), &root)
-                .await?
-                .as_ref()
-                != Some(&record)
-            {
+            if !record.is_current_install(store.as_ref(), &root).await? {
                 return Err(
                     "STOP changed during the fence; run stop again to acknowledge it".into(),
                 );

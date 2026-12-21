@@ -120,6 +120,22 @@ suffix). Never act on a resource whose name is not in the reserved list recorded
    separate, explicitly authorized step. UNVERIFIED: whether a Worker referenced by a service binding, or a
    container application with a stale image, deletes cleanly; the order above is chosen to avoid both.
 
+## Offline COUNT marker settlement
+
+The unregistered lifecycle Durable Object has a read-only marker adapter seam. Its trusted binding pins
+the coordinator role, physical scope, R2 root, execution and non-reused owner. Create reconciliation
+requires the exact `RunningMarkerV1` bytes and active slot. Remove reconciliation requires a prior
+trusted pin of those bytes under the active owner, a matching `released:<owner>` slot, and definitive
+absence at the same owner-specific marker key. Both current observations must be coherent. Reconciliation
+records the observed state for the named intent. It cannot identify which dispatch caused the state.
+
+The Workerd test adapter uses local R2 with fixture-only writers and checks a revision guard spanning
+the pair of reads. A separate fixture bucket holds the prior pin copied from the live marker while its
+slot is held. This model covers owner-specific markers for one pinned execution without external or
+legacy writers. A live adapter needs to establish equivalent coherence and pin provenance across every
+writer before it can be used. Plain per-key reads are insufficient. The production marker adapter stays
+unset.
+
 ## Gates
 
 Local (this PR): `node --test` in `front-door/worker` (mocks plus pinned workerd via Miniflare for the

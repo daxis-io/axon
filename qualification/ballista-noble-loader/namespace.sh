@@ -9,8 +9,12 @@ shift 5
 /usr/bin/python3 -B "$probe" --namespace-probe "$1"
 /usr/bin/mount --make-rprivate /
 /usr/bin/mount --bind "$root" "$root"
-/usr/bin/mount --bind "$input" "$root/mnt"
-/usr/bin/mount -o remount,bind,ro,nosuid,nodev "$root/mnt"
+profile=image
+if [[ $input != - ]]; then
+    profile=bare
+    /usr/bin/mount --bind "$input" "$root/mnt"
+    /usr/bin/mount -o remount,bind,ro,nosuid,nodev "$root/mnt"
+fi
 /usr/bin/mount -t proc -o ro,nosuid,nodev,noexec proc "$root/proc"
 /usr/bin/mount -o remount,bind,ro,nosuid,nodev "$root"
 cd "$root"
@@ -19,4 +23,4 @@ cd "$root"
 cd /
 exec /usr/bin/setpriv --reuid 65532 --regid 65532 --clear-groups --bounding-set=-all \
     --inh-caps=-all --ambient-caps=-all --no-new-privs /usr/bin/env -i \
-    PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME=/nonexistent /bin/bash -Eeuo pipefail -c "$guest" guest "$expected" "$@"
+    PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME=/nonexistent /bin/bash -Eeuo pipefail -c "$guest" guest "$expected" "$@" "$profile"

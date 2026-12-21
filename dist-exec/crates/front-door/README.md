@@ -211,6 +211,20 @@ reserved segment no sink can write, so executors can read but never clear it.
 - Rehearsed locally by `bench-local.sh` (see the dry-run report) and tested in
   `tests/front_door.rs`.
 
+### Offline private COUNT lifecycle prototype
+
+An unresolved marker blocks **new publication dispatch for the same execution**. Another execution in
+the active generation can still register publication while STOP is clear. Exact replay of an already
+registered publication returns its tracked row before the new-dispatch checks, without another dispatch.
+Generation release requires every operation in the current epoch to be settled, across all executions.
+
+STOP installation, publication fence and provider drain are separate status fields. The existing resume
+verifier updates the fence and drain facts. Marker settlement leaves those facts alone and accepts verified
+pending intents while STOP holds new work. Marker settlement requests carry the registered operation
+identity and reject any caller `evidence` argument. A later removal leaves an earlier unresolved create
+holding the generation. The [offline storage model](worker/PRIVATE.md#offline-count-marker-settlement)
+defines what the trusted reader can establish. The prototype remains unwired.
+
 ## Control records apart from data
 
 With `CONTROL_BUCKET` set (`CONTROL_AWS_*`, each falling back to `OUTPUT_AWS_*`), every key with

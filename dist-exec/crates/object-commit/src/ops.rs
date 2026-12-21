@@ -54,6 +54,9 @@ pub struct StopRecordV1 {
     pub reason: String,
     /// Wall-clock milliseconds since the Unix epoch when it was set.
     pub at_ms: u64,
+    /// Per-install identity. Legacy STOP writers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
 }
 
 impl StopRecordV1 {
@@ -63,7 +66,30 @@ impl StopRecordV1 {
             stopped_by: stopped_by.into(),
             reason: reason.into(),
             at_ms,
+            generation: None,
         }
+    }
+
+    /// Construct a fresh record for a STOP command that will acknowledge its fence.
+    #[cfg(feature = "native")]
+    pub fn new_install(
+        stopped_by: impl Into<String>,
+        reason: impl Into<String>,
+        at_ms: u64,
+    ) -> Self {
+        Self {
+            generation: Some(crate::native::random_instance_id()),
+            ..Self::new(stopped_by, reason, at_ms)
+        }
+    }
+
+    /// Confirm that the installation this sweep fenced is still in effect.
+    pub async fn is_current_install<S: CommitStore + ?Sized>(
+        &self,
+        store: &S,
+        root: &OutputRootV3,
+    ) -> Result<bool, StoreError> {
+        Ok(self.generation.is_some() && read_stop(store, root).await?.as_ref() == Some(self))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -84,6 +110,11 @@ impl StopRecordV1 {
             || self.reason.chars().any(char::is_control)
         {
             return Err("stop record fields may not contain control characters".into());
+        }
+        if self.generation.as_ref().is_some_and(|generation| {
+            generation.len() != 32 || !generation.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err("stop generation must be 32 hex digits".into());
         }
         Ok(())
     }

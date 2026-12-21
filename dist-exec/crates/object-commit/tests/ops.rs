@@ -22,7 +22,16 @@ async fn the_stop_record_is_set_replaced_read_and_cleared_under_the_reserved_ops
     assert_eq!(stop_record_key(&root), "q/_ops/stop.json");
     assert_eq!(read_stop(&store, &root).await.unwrap(), None);
     let first = StopRecordV1::new("ops-oncall", "spend spike", 10);
-    set_stop(&store, &root, &first).await.unwrap();
+    store
+        .put_if_absent(
+            &stop_record_key(&root),
+            Bytes::from_static(
+                br#"{"version":1,"stopped_by":"ops-oncall","reason":"spend spike","at_ms":10}"#,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_current_install(&store, &root).await.unwrap());
     assert_eq!(read_stop(&store, &root).await.unwrap(), Some(first));
     let second = StopRecordV1::new("ops-oncall", "still investigating", 20);
     set_stop(&store, &root, &second).await.unwrap();
@@ -44,6 +53,12 @@ async fn an_unreadable_or_invalid_stop_record_fails_closed() {
         Bytes::from_static(b"\xff\xfe not utf-8"),
         Bytes::from_static(b"{\"version\":2,\"stopped_by\":\"x\",\"reason\":\"\",\"at_ms\":0}"),
         Bytes::from_static(b"{\"version\":1,\"stopped_by\":\"\",\"reason\":\"\",\"at_ms\":0}"),
+        Bytes::from_static(
+            br#"{"version":1,"stopped_by":"x","reason":"","at_ms":0,"unexpected":true}"#,
+        ),
+        Bytes::from_static(
+            br#"{"version":1,"stopped_by":"x","reason":"","at_ms":0,"generation":"invalid"}"#,
+        ),
         Bytes::from(vec![b' '; 8192]),
     ] {
         store.delete(&key).await.unwrap();
@@ -63,6 +78,41 @@ async fn an_unreadable_or_invalid_stop_record_fails_closed() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("owner"), "{error}");
+}
+
+#[tokio::test]
+async fn stop_acknowledges_only_the_installation_that_started_the_sweep() {
+    use support::{Pause, T0};
+
+    let clock = ManualClock::new(T0);
+    let root = OutputRootV3::parse("s3://exports/q/").unwrap();
+    for recreate in [false, true] {
+        let store = store();
+        let marker = marker(&root, "query");
+        mark_running(&store, &root, &marker).await.unwrap();
+        let stop = StopRecordV1::new_install("ops", "stop", T0);
+        set_stop(&store, &root, &stop).await.unwrap();
+
+        let key = running_marker_key(&root, &marker.execution_id);
+        let paused = Pause::new(&store, "get", &key, 0);
+        let mut sweep = Box::pin(fence_running(&paused, &root, &clock, "stop"));
+        assert!(futures::poll!(&mut sweep).is_pending());
+        assert!(paused.gate.is_reached());
+        if recreate {
+            clear_stop(&store, &root).await.unwrap();
+            let replacement = StopRecordV1::new_install("ops", "stop", T0);
+            set_stop(&store, &root, &replacement).await.unwrap();
+        }
+        paused.gate.release();
+
+        let report = sweep.await.unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.tombstoned, ["query"]);
+        assert_eq!(
+            stop.is_current_install(&store, &root).await.unwrap(),
+            !recreate
+        );
+    }
 }
 
 #[tokio::test]
@@ -171,6 +221,36 @@ fn owned_marker(root: &OutputRootV3, id: &str, owner: &str) -> RunningMarkerV1 {
         owner: owner.into(),
         at_ms: 1,
     }
+}
+
+#[tokio::test]
+async fn running_marker_storage_matches_the_shared_workerd_golden() {
+    let mut golden = include_str!("support/running-marker-v1.txt").lines();
+    let bucket = "r2://axon-dist-bench-exchange/";
+    let marker_key = golden.next().unwrap().strip_prefix(bucket).unwrap();
+    let slot_key = golden.next().unwrap().strip_prefix(bucket).unwrap();
+    let body = golden.next().unwrap();
+    let root = OutputRootV3::parse("r2://axon-dist-bench-exchange/bench/").unwrap();
+    let id = "c".repeat(64);
+    let owner = format!("r{}", "a".repeat(32));
+    let marker = RunningMarkerV1 {
+        at_ms: 123,
+        ..owned_marker(&root, &id, &owner)
+    };
+    let store = store();
+    mark_running(&store, &root, &marker).await.unwrap();
+    let stored_marker = store.get(marker_key, 4096).await.unwrap().unwrap();
+    assert_eq!(stored_marker.bytes.as_ref(), body.as_bytes());
+    let slot = store.get(slot_key, 4096).await.unwrap().unwrap();
+    assert_eq!(slot.bytes.as_ref(), owner.as_bytes());
+
+    assert!(unmark_running(&store, &root, &id, &owner).await.unwrap());
+    assert!(store.get(marker_key, 4096).await.unwrap().is_none());
+    let released = store.get(slot_key, 4096).await.unwrap().unwrap();
+    assert_eq!(
+        released.bytes.as_ref(),
+        format!("released:{owner}").as_bytes()
+    );
 }
 
 #[tokio::test]
