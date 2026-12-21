@@ -40,7 +40,7 @@ const storeCalls = [];
 const admissions = [];
 let admissionDispatches = 0;
 const captureCalls = [];
-const admin = new Set(["/lc/status", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
+const admin = new Set(["/lc/status", "/lc/stopAck", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
 const digest = /^[0-9a-f]{64}$/;
 const reply = (value, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 

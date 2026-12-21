@@ -1091,6 +1091,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(proof.fenceAckLost.execution.map(row => row.state),
                   [...Array(19).fill("settled"), "dispatched"]);
                 assert.equal((await lc("status")).publication.fenced, false);
+                // A fence whose acknowledgement was lost mints no proof: nothing is trusted yet.
+                assert.deepEqual(await lc("stopAck", {}), { ok: true, trusted: false });
                 assert.equal(proof.fenceAckLost.capture.state, "pending");
                 assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
                 await restart("");
@@ -1129,12 +1131,20 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(proof.settledStatus.publication.fenced, true);
                 assert.equal(proof.settledStatus.provider.drained, false);
                 assert.equal(proof.settledStatus.generation.active, 1);
+                // The trusted settlement minted the proof for this exact STOP installation, generation and task.
+                proof.stopAck = await lc("stopAck", {});
+                assert.equal(proof.stopAck.trusted, true, JSON.stringify(proof.stopAck));
+                assert.deepEqual([proof.stopAck.ack.epoch, proof.stopAck.ack.stop_request_id,
+                  proof.stopAck.ack.stop_seq, proof.stopAck.ack.generation],
+                [stopArgs.epoch, stopArgs.request_id, proof.ack.stop.seq, 1]);
                 const ownerBeforeResume = await snapshot(control);
                 const resumeStart = stopTrace.length;
                 const resumeArgs = { epoch: stopArgs.epoch, stop_request_id: stopArgs.request_id,
                   evidence: { fence: true, drain: true } };
                 const resume = await lc("resume", resumeArgs);
                 assert.deepEqual(resume, { ok: false, error: "generation_active", generation: 1 });
+                // A refused resume while the generation is held neither mints nor changes the proof.
+                assert.deepEqual(await lc("stopAck", {}), proof.stopAck);
                 assert.deepEqual(traceSince(resumeStart), []);
                 assert.deepEqual(await snapshot(control), ownerBeforeResume);
                 assert.deepEqual(await journal(), proof.settled);
@@ -1148,6 +1158,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.ok(await control.head(root + marker));
                 assert.equal(await control.head(stopKey), null);
                 assert.deepEqual(await settleStop(), proof.ack);
+                // Replaying the acknowledgement writes no new proof and leaves the recorded one unchanged.
+                assert.deepEqual(await lc("stopAck", {}), proof.stopAck);
                 assert.deepEqual(await query(), [409, "execution_used"]);
                 assert.deepEqual(await journal(), proof.settled);
                 assert.deepEqual((await output.list()).objects.map(object => object.key), proof.outputKeys);

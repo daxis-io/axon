@@ -82,7 +82,7 @@ export class AdmissionLifecycle extends CountLifecycle {
 // Mutation attempts that reached the bucket in this isolate (reset by a restart, which is a new isolate).
 const counts = { puts: 0, deletes: 0 };
 const METHODS = new Set(["status", "installStop", "acquireGeneration", "releaseGeneration",
-  "registerOperation", "settleOperation", "resume"]);
+  "registerOperation", "settleOperation", "resume", "stopAck"]);
 const json = (value, status = 200) => Response.json(value, { status });
 
 export default {

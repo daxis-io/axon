@@ -10,6 +10,9 @@ import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet,
 
 import { fenceJoinedStop, settlementEnabled } from "./joined-stop.mjs";
 
+// The registered key of the lifecycle's trusted STOP acknowledgement mint (src/count-lifecycle.js). RPC
+// cannot address a symbol, so only this worker's settlement path can record the proof.
+const mintStopAck = Symbol.for("axon.count-lifecycle.stop-ack-mint");
 const encoder = new TextEncoder();
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 const unhex = value => Uint8Array.from(value.match(/../g), b => Number.parseInt(b, 16));
@@ -18,6 +21,12 @@ const rejected = reason => ({ status: "rejected", reason });
 const epoch = 1;
 const generation = 1;
 const maxMarker = 4096;
+
+// Digest of the fence evidence fenceJoinedStop verified: the recovered partial part and the terminal record.
+const fenceEvidence = ({ part, terminal }) => sha256Hex(encoder.encode(JSON.stringify({
+  part: { key: part.key, etag: part.etag, operation_id: part.operation_id },
+  terminal: { key: terminal.key, etag: terminal.etag, operation_id: terminal.operation_id, body_hex: terminal.body_hex },
+})));
 
 export function markerScope(env) {
   const execution = env.COUNT_STORE_EXECUTION_ID;
@@ -251,11 +260,23 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       };
       const result = await fenceJoinedStop(this.ctx, env, scope, grant, stop, allowed);
       if (result.status !== "fenced") return result;
+      // The proof names the exact admitted task and the fence rows fenceJoinedStop just verified. It is
+      // computed before the synchronous commit below, which revalidates everything it names.
+      const proof = { owner: scope.owner, scope: scope.scope, epoch, stop_request_id: args.request_id,
+        stop_seq: stop.seq, generation, task: native.native_task, fence: await fenceEvidence(result) };
       if (!current()) return unknown;
-      this.ctx.storage.transactionSync(() => {
-        sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
-        sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
-      });
+      // One synchronous transaction: the capture closure, the fence and the proof commit together, or none does.
+      try {
+        this.ctx.storage.transactionSync(() => {
+          if (!current() || this.#exchange()?.native_task !== proof.task) throw new Error("stop_ack_stale");
+          sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
+          sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
+          const recorded = this[mintStopAck](proof);
+          if (!recorded.ok) throw new Error(recorded.error);
+        });
+      } catch {
+        return unknown;
+      }
       await this.ctx.storage.sync();
       return { status: "acknowledged", stop, scope: scope.scope, generation,
         local_drained: true, publication_fenced: true,

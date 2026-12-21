@@ -24,7 +24,7 @@ Point `AXON_COUNT_RUNTIME_PACKAGE` at another `package.json` to use a different 
 | `fixtures/count-store-239e5833/count-store.js` | `239e58338ad329acca2726089ce5b34cfba4a987` (verified #247 head) | `eafd389f1cda5321d72859fe46ab8b481bced70e8551490bfca08d3594250e2f` |
 | `fixtures/count-store-239e5833/lib.js` | same commit | `f4ab2e819336aaf8b00e677fce6e9a0695b327b7147d3217bb0be5f5d97d8928` |
 | `fixtures/count-store-239e5833/count-store-entry.js` | same commit | `85d63ac14a417db5f4639e575892756660f55956341947a8560b27302fb5b688` |
-| `src/count-lifecycle.js` (merged #249) | `main` at `3800fbfb22e270e158631bbb0283ad51f6e9fd28` | `88b2572e4ccdf1b30e7e21ee045065967e340ceaf0bb0900708c90ab11f4201b` |
+| `src/count-lifecycle.js` (merged #249, amended for STOP acknowledgement provenance) | `main` at `3800fbfb22e270e158631bbb0283ad51f6e9fd28`, amended on this branch | `460cdf3de97bc1caa5e7f02760e8dc6941217f5b32784715e686059af79835f6` (merged main lifecycle was `88b2572e4ccdf1b30e7e21ee045065967e340ceaf0bb0900708c90ab11f4201b`) |
 
 The three Store digests are the ones `test/count-store-pair.test.mjs` pins for the verified #247
 source. That file is on the #290 stack, not `main`; the admission test asserts the same digests locally. The fixtures are byte copies, not edits. Miniflare is the
@@ -134,8 +134,15 @@ Five controls were mutation-checked, each restored byte-identical afterwards:
   and the synthetic pre-bucket throw are exercised; the pre-bucket one makes no R2 call.
 - **Mappings and constants that production would replace:** the execution digest mapping, the test
   owner digest (`COUNT_STORE_OWNER_SHA256`), and the publish-action reuse for receipts.
-- **Unchanged in production.** `src/count-store.js` still refuses all mutations, the production Store
-  entry has no lifecycle binding, and `src/` has no diff from `main`. This PR adds qualification only.
+- **Unchanged in production.** `src/count-store.js` still refuses all mutations, and the production Store
+  entry has no lifecycle binding. The only `src/` change is the lifecycle's STOP-acknowledgement proof
+  (`stop_ack` table, symbol-keyed mint, read-only `stopAck()`), which no deployed config binds. The
+  qualification adapter's settlement mints that proof; the proof gates nothing in production.
+- **STOP acknowledgement proof (#307 adapter).** The joined settlement records the proof only when the
+  fence, capture closure and proof commit in one transaction. Its identity is exact (see RECEIVER.md).
+  The offline suite proves the authority rules (`test/count-stop-ack.test.mjs`). A joined native run is
+  required for the real acknowledgement path, which needs the native binaries
+  (`count-receiver-admission.test.mjs`).
 
 ## Next seam (not in this PR)
 

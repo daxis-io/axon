@@ -330,3 +330,13 @@ whose ETag was persisted before the caller acknowledgement was lost can be recon
 A terminal record may already contain `Cancelled.fenced=true` while the settlement API still
 returns `unknown`. Readback completes the local STOP acknowledgement. The real lifecycle
 resume method refuses that acknowledged STOP while the original generation is active.
+
+The acknowledgement has its own provenance, separate from `lifecycle.fenced`. In the same
+transaction that sets the fence, the settlement mints one `stop_ack` row. Its identity is the scope
+and owner, the STOP installation (epoch, request ID, install sequence), the active generation, the
+exact admitted native task, and a SHA-256 of the verified part and terminal fence rows. `stopAck()`
+reports trust only for that identity, while the STOP is installed, publication is fenced and the
+generation is held. A refused resume can set the fence flag from caller-observed evidence, but it
+never mints a proof. An object created before the table has no row and fails closed. Replaying the
+same identity writes nothing. A different identity for the same installation and generation is
+refused. Release and resume are unchanged and remain blocked while the generation is held.
