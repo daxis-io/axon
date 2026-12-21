@@ -1,7 +1,8 @@
 // STOP acknowledgement provenance for the unregistered COUNT lifecycle, under the pinned Miniflare/workerd
 // with SQLite storage. The test-only Worker entry is appended to the merged src/count-lifecycle.js; it is
 // never deployed. The joined native path that produces a real acknowledgement is covered by
-// test/count-receiver-admission.test.mjs (native binaries required); this file pins the authority rules.
+// test/count-receiver-admission.test.mjs (native binaries required). This file pins the authority rules:
+// exact proof, live witness drift, generic fail-closed, read-only trust, and refused resume.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -23,29 +24,56 @@ const STOP_B = sha("stop request B");
 const TASK = sha("admitted native task");
 const FENCE = sha("verified fence evidence");
 const OWNER = sha("marker owner");
+// The live durable witness the joined adapter would report: the exact journal rows, here a fixed string.
+const WITNESS = JSON.stringify([{ seq: 20, state: "settled", body_hex: "aa" }]);
+const LIVE = { owner: OWNER, task: TASK, witness: WITNESS };
 
 // The exact identity the joined settlement path would present for the current STOP and generation.
 const proofFor = (overrides = {}) => ({
   owner: OWNER, scope, epoch: 1, stop_request_id: STOP, stop_seq: 1, generation: 1,
-  task: TASK, fence: FENCE, ...overrides,
+  task: TASK, fence: FENCE, witness: WITNESS, ...overrides,
 });
+// What stopAck returns: the identity without the witness, which is compared live and never returned.
+const ackOf = (proof) => {
+  const { witness, ...identity } = proof;
+  return identity;
+};
 
-// Test-only seams, appended to the merged source. The verifier stands in for the resume evidence check.
+// Test-only seams, appended to the merged source. Probe methods are shared by both classes. The live
+// witness is a table the test sets the way the joined adapter's synchronous read would report it.
 const harness = `
-export class StopAckLifecycle extends CountLifecycle {
+const WRITES = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER"]);
+export class ProbeLifecycle extends CountLifecycle {
+  // Test verifier: resume evidence is the caller's booleans, as in the qualification harness.
   static verifier = {
     async settle() { return null; },
     async resume(identity, evidence) {
       return { publicationFenced: evidence.fence === true, providerDrained: evidence.drain === true };
     },
   };
+  #writes = 0;
 
-  // The joined settlement's atomic sequence: set the fence, then mint. A refusal rolls both back.
-  ackStop(proof, { fence = true } = {}) {
+  constructor(ctx, env) {
+    super(ctx, env);
+    const sql = ctx.storage.sql;
+    const exec = sql.exec.bind(sql);
+    sql.exec = (query, ...args) => {
+      if (WRITES.has(query.trim().split(" ")[0].toUpperCase())) this.#writes += 1;
+      return exec(query, ...args);
+    };
+    ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS witness_live (id INTEGER PRIMARY KEY CHECK (id = 1), owner TEXT, task TEXT, witness TEXT)");
+      ctx.storage.sql.exec("INSERT OR IGNORE INTO witness_live (id, owner, task, witness) VALUES (1, NULL, NULL, NULL)");
+    });
+  }
+
+  writeCount() { return { ok: true, sql: this.#writes }; }
+
+  ackStop(proof) {
     let refusal;
     try {
       return this.ctx.storage.transactionSync(() => {
-        if (fence) this.ctx.storage.sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
+        this.ctx.storage.sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
         const minted = this[mintStopAck](proof);
         if (!minted.ok) {
           refusal = minted;
@@ -58,17 +86,20 @@ export class StopAckLifecycle extends CountLifecycle {
     }
   }
 
-  // Direct mint with no fence write, as a caller that has not fenced would attempt it.
+  // Test-only: sets the publication flag directly, as a fence observation would, with the generation held.
+  fenceForTest() {
+    this.ctx.storage.transactionSync(() => this.ctx.storage.sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1"));
+    return { ok: true };
+  }
+
   mintDirect(proof) {
     return this.ctx.storage.transactionSync(() => this[mintStopAck](proof));
   }
 
   proofRows() {
-    return this.ctx.storage.sql.exec("SELECT epoch, stop_request_id, stop_seq, generation, identity FROM stop_ack ORDER BY epoch, stop_seq, generation").toArray();
+    return this.ctx.storage.sql.exec("SELECT epoch, stop_request_id, stop_seq, generation, identity, witness FROM stop_ack ORDER BY epoch, stop_seq, generation").toArray();
   }
 
-  // An object from before the proof table existed, holding a fence a refused resume could have written.
-  // Restart recreates the table empty; this is the migration case the proof must fail closed on.
   legacyState() {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DROP TABLE stop_ack");
@@ -78,17 +109,38 @@ export class StopAckLifecycle extends CountLifecycle {
   }
 }
 
+// The joined-adapter stand-in: its witness is whatever the test last set as live.
+export class StopAckLifecycle extends ProbeLifecycle {
+  [stopAckWitness]() {
+    const row = this.ctx.storage.sql.exec("SELECT owner, task, witness FROM witness_live WHERE id = 1").one();
+    return row.owner === null ? null : { owner: row.owner, task: row.task, witness: row.witness };
+  }
+
+  setLive(args) {
+    this.ctx.storage.transactionSync(() => this.ctx.storage.sql.exec(
+      "UPDATE witness_live SET owner = ?, task = ?, witness = ? WHERE id = 1", args.owner ?? null, args.task ?? null, args.witness ?? null));
+    return { ok: true };
+  }
+}
+
+// The generic base lifecycle: no joined adapter and therefore no witness.
+// The generic base has no verifier, so no resume is verifiable and none can fence it.
+export class GenericLifecycle extends ProbeLifecycle {
+  static verifier = null;
+}
+
 const METHODS = new Set(["status", "installStop", "acquireGeneration", "releaseGeneration", "resume",
-  "stopAck", "ackStop", "mintDirect", "proofRows", "legacyState"]);
+  "stopAck", "ackStop", "mintDirect", "proofRows", "legacyState", "writeCount", "setLive", "fenceForTest"]);
+const CLASSES = { lifecycle: "LIFECYCLE", generic: "GENERIC" };
 
 export default {
   async fetch(request, env) {
     const [, ns, name, method] = new URL(request.url).pathname.split("/");
-    if (request.method !== "POST" || ns !== "lifecycle" || !METHODS.has(method)) {
+    if (request.method !== "POST" || !(ns in CLASSES) || !METHODS.has(method)) {
       return Response.json({ error: "not_found" }, { status: 404 });
     }
     const args = await request.json();
-    return Response.json(await env.LIFECYCLE.getByName(name)[method](args));
+    return Response.json(await env[CLASSES[ns]].getByName(name)[method](args));
   },
 };`;
 
@@ -100,7 +152,10 @@ async function boot(persistRoot, bindings) {
       name: "stop-ack", modules: true, compatibilityDate: "2026-11-01",
       script: source + harness,
       bindings,
-      durableObjects: { LIFECYCLE: { className: "StopAckLifecycle", useSQLite: true } },
+      durableObjects: {
+        LIFECYCLE: { className: "StopAckLifecycle", useSQLite: true },
+        GENERIC: { className: "GenericLifecycle", useSQLite: true },
+      },
     }],
   }));
 }
@@ -124,15 +179,16 @@ async function session(t) {
   };
 }
 
-async function call(mf, method, args = {}) {
-  const response = await mf.dispatchFetch(`http://lifecycle.invalid/lifecycle/${scope}/${method}`, {
+async function call(mf, method, args = {}, ns = "lifecycle") {
+  const response = await mf.dispatchFetch(`http://lifecycle.invalid/${ns}/${scope}/${method}`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args),
   });
   return response.json();
 }
 
-// Installs a STOP while one generation is held, the order the joined path uses.
+// Installs a STOP while one generation is held, the order the joined path uses, with the live joined state set.
 async function stoppedWhileHeld(mf, request = STOP) {
+  assert.deepEqual(await call(mf, "setLive", LIVE), { ok: true });
   assert.deepEqual(await call(mf, "acquireGeneration", { epoch: 1 }), { ok: true, epoch: 1, generation: 1 });
   assert.equal((await call(mf, "installStop", { epoch: 1, request_id: request })).ok, true);
 }
@@ -144,13 +200,13 @@ test("a fenced joined acknowledgement mints one exact proof that stays trusted a
 
   assert.deepEqual(await call(sess.mf, "ackStop", proofFor()), { ok: true, disposition: "minted" });
   const trusted = await call(sess.mf, "stopAck");
-  assert.deepEqual(trusted, { ok: true, trusted: true, ack: proofFor() });
+  assert.deepEqual(trusted, { ok: true, trusted: true, ack: ackOf(proofFor()) });
 
   const mf = await sess.restart();
   assert.deepEqual(await call(mf, "stopAck"), trusted, "the exact proof is durable across restart");
   assert.equal((await call(mf, "status")).publication.fenced, true);
 
-  // Replaying the same acknowledgement after restart writes nothing new.
+  // Replaying the same acknowledgement after restart writes no new proof row.
   const rows = await call(mf, "proofRows");
   assert.deepEqual(await call(mf, "ackStop", proofFor()), { ok: true, disposition: "replayed" });
   assert.deepEqual(await call(mf, "proofRows"), rows);
@@ -198,7 +254,7 @@ test("a conflicting proof for the same STOP installation and generation is refus
   const conflicting = proofFor({ fence: sha("different fence evidence") });
   assert.deepEqual(await call(sess.mf, "ackStop", conflicting), { ok: false, error: "stop_ack_conflict" });
   assert.deepEqual(await call(sess.mf, "proofRows"), rows);
-  assert.deepEqual((await call(sess.mf, "stopAck")).ack, proofFor());
+  assert.deepEqual((await call(sess.mf, "stopAck")).ack, ackOf(proofFor()));
 });
 
 test("a refused resume sets the fence flag but never establishes a trusted acknowledgement", async (t) => {
@@ -212,7 +268,7 @@ test("a refused resume sets the fence flag but never establishes a trusted ackno
   assert.deepEqual(await call(bare.mf, "stopAck"), { ok: true, trusted: false });
   assert.deepEqual(await call(bare.mf, "proofRows"), []);
 
-  // With a proof, released: the refused resume must not change the proof or trust it.
+  // With a proof, while the generation is held: the refused resume neither mints nor changes the proof.
   const proven = await session(t);
   await stoppedWhileHeld(proven.mf);
   assert.equal((await call(proven.mf, "ackStop", proofFor())).disposition, "minted");
@@ -244,8 +300,68 @@ test("a resume that succeeds ends the installation's trust; a later epoch needs 
 
   const next = proofFor({ epoch: 2, stop_request_id: STOP_B, stop_seq: 2, generation: 2 });
   assert.deepEqual(await call(sess.mf, "ackStop", next), { ok: true, disposition: "minted" });
-  assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: true, ack: next });
+  assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: true, ack: ackOf(next) });
   assert.equal((await call(sess.mf, "proofRows")).length, 2);
+});
+
+test("live drift in the owner, the admitted task or the durable witness fails closed and mints nothing", async (t) => {
+  const sess = await session(t);
+  await stoppedWhileHeld(sess.mf);
+  assert.equal((await call(sess.mf, "ackStop", proofFor())).disposition, "minted");
+  const rows = await call(sess.mf, "proofRows");
+  const drifts = [
+    ["owner", { ...LIVE, owner: sha("a different owner") }],
+    ["task", { ...LIVE, task: sha("a different native task") }],
+    ["witness", { ...LIVE, witness: JSON.stringify([{ seq: 20, state: "dispatched", body_hex: "bb" }]) }],
+  ];
+  for (const [kind, live] of drifts) {
+    assert.deepEqual(await call(sess.mf, "setLive", live), { ok: true }, kind);
+    assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: false }, `${kind} drift untrusts the proof`);
+    // A replay that would otherwise be accepted is refused and writes nothing.
+    assert.deepEqual(await call(sess.mf, "ackStop", proofFor()), { ok: false, error: "stop_ack_witness_mismatch" }, kind);
+    assert.deepEqual(await call(sess.mf, "proofRows"), rows, `${kind} drift leaves the stored proof unchanged`);
+    // Restoring the exact live state restores trust, so the drift is the only cause.
+    assert.deepEqual(await call(sess.mf, "setLive", LIVE), { ok: true });
+    assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: true, ack: ackOf(proofFor()) }, kind);
+  }
+});
+
+test("a generic lifecycle cannot be fenced by a resume, and without a joined witness it never trusts or mints", async (t) => {
+  // No verifier: a resume on a released generation is refused before any flag write.
+  const closed = await session(t);
+  assert.deepEqual(await call(closed.mf, "acquireGeneration", { epoch: 1 }, "generic"), { ok: true, epoch: 1, generation: 1 });
+  assert.equal((await call(closed.mf, "installStop", { epoch: 1, request_id: STOP }, "generic")).ok, true);
+  assert.deepEqual(await call(closed.mf, "resume", { epoch: 1, stop_request_id: STOP, evidence: { fence: true, drain: true } }, "generic"),
+    { ok: false, error: "generation_active", generation: 1 }, "a held generation refuses resume before any verifier");
+  assert.deepEqual(await call(closed.mf, "releaseGeneration", { epoch: 1, generation: 1 }, "generic"), { ok: true, released: 1 });
+  assert.deepEqual(await call(closed.mf, "resume", { epoch: 1, stop_request_id: STOP, evidence: { fence: true, drain: true } }, "generic"),
+    { ok: false, error: "resume_closed" });
+  assert.equal((await call(closed.mf, "status", {}, "generic")).publication.fenced, false, "a closed resume writes no flag");
+
+  // Held generation with the flag set by a test-only fence: the witness is absent, so nothing is trusted or minted.
+  const held = await session(t);
+  assert.deepEqual(await call(held.mf, "acquireGeneration", { epoch: 1 }, "generic"), { ok: true, epoch: 1, generation: 1 });
+  assert.equal((await call(held.mf, "installStop", { epoch: 1, request_id: STOP }, "generic")).ok, true);
+  assert.deepEqual(await call(held.mf, "fenceForTest", {}, "generic"), { ok: true });
+  assert.equal((await call(held.mf, "status", {}, "generic")).publication.fenced, true);
+  assert.deepEqual(await call(held.mf, "stopAck", {}, "generic"), { ok: true, trusted: false });
+  assert.deepEqual(await call(held.mf, "ackStop", proofFor(), "generic"), { ok: false, error: "stop_ack_unwitnessed" });
+  assert.deepEqual(await call(held.mf, "proofRows", {}, "generic"), []);
+});
+
+test("stopAck is read-only: it issues no SQLite mutation, while a real mutation is counted", async (t) => {
+  const sess = await session(t);
+  await stoppedWhileHeld(sess.mf);
+  assert.equal((await call(sess.mf, "ackStop", proofFor())).disposition, "minted");
+  const before = await call(sess.mf, "writeCount");
+  assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: true, ack: ackOf(proofFor()) });
+  assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: true, ack: ackOf(proofFor()) });
+  assert.deepEqual(await call(sess.mf, "writeCount"), before, "reading trust is not a write");
+  // Positive control: the counter moves on a real mutation, so the zero above is meaningful.
+  assert.equal((await call(sess.mf, "acquireGeneration", { epoch: 1 })).ok, false);
+  assert.equal((await call(sess.mf, "installStop", { epoch: 1, request_id: STOP_B })).ok, false);
+  assert.equal((await call(sess.mf, "setLive", LIVE)).ok, true);
+  assert.ok((await call(sess.mf, "writeCount")).sql > before.sql, "setLive is counted as a mutation");
 });
 
 test("an object from before the proof table fails closed after the migration restart", async (t) => {

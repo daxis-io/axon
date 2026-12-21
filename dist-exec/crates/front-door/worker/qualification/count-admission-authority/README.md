@@ -24,7 +24,7 @@ Point `AXON_COUNT_RUNTIME_PACKAGE` at another `package.json` to use a different 
 | `fixtures/count-store-239e5833/count-store.js` | `239e58338ad329acca2726089ce5b34cfba4a987` (verified #247 head) | `eafd389f1cda5321d72859fe46ab8b481bced70e8551490bfca08d3594250e2f` |
 | `fixtures/count-store-239e5833/lib.js` | same commit | `f4ab2e819336aaf8b00e677fce6e9a0695b327b7147d3217bb0be5f5d97d8928` |
 | `fixtures/count-store-239e5833/count-store-entry.js` | same commit | `85d63ac14a417db5f4639e575892756660f55956341947a8560b27302fb5b688` |
-| `src/count-lifecycle.js` (merged #249, amended for STOP acknowledgement provenance) | `main` at `3800fbfb22e270e158631bbb0283ad51f6e9fd28`, amended on this branch | `460cdf3de97bc1caa5e7f02760e8dc6941217f5b32784715e686059af79835f6` (merged main lifecycle was `88b2572e4ccdf1b30e7e21ee045065967e340ceaf0bb0900708c90ab11f4201b`) |
+| `src/count-lifecycle.js` (merged #249, amended for STOP acknowledgement provenance) | `main` at `3800fbfb22e270e158631bbb0283ad51f6e9fd28`, amended on this branch | `c4424cba578e703ac258b737d965787fdfcc49d372153fc50e74fede91b290f1` (merged main lifecycle was `88b2572e4ccdf1b30e7e21ee045065967e340ceaf0bb0900708c90ab11f4201b`) |
 
 The three Store digests are the ones `test/count-store-pair.test.mjs` pins for the verified #247
 source. That file is on the #290 stack, not `main`; the admission test asserts the same digests locally. The fixtures are byte copies, not edits. Miniflare is the

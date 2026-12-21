@@ -1172,13 +1172,42 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(proof.markerReleaseAfterFence, { status: "rejected", reason: "capture_release_unsettled" });
                 assert.ok(await control.head(root + marker));
                 assert.equal(await control.head(stopKey), null);
+                const replayStart = stopTrace.length;
+                const replayBefore = await lc("writeCount", {});
                 assert.deepEqual(await settleStop(), proof.ack);
+                // Replay is read-only: no SQLite mutation, no durability sync and no bucket call happen.
+                proof.replay = { before: replayBefore, after: await lc("writeCount", {}), bucketTrace: traceSince(replayStart) };
+                assert.deepEqual(proof.replay.after, proof.replay.before, "a replayed settle issues no SQLite mutation or sync");
+                assert.deepEqual(proof.replay.bucketTrace, [], "a replayed settle issues no bucket call");
                 // Replaying the acknowledgement writes no new proof and leaves the recorded one unchanged.
                 proof.stopAckAfterReplay = await lc("stopAck", {});
                 assert.deepEqual(proof.stopAckAfterReplay, proof.stopAck);
                 assert.deepEqual(await query(), [409, "execution_used"]);
                 assert.deepEqual(await journal(), proof.settled);
                 assert.deepEqual((await output.list()).objects.map(object => object.key), proof.outputKeys);
+                // Live drift after the acknowledgement fails closed. Each drift is refused read-only and the
+                // exact original value restores trust. The injection is itself a counted mutation, which proves
+                // the counter observes writes in this run.
+                proof.drift = {};
+                for (const [kind, value] of [["stored-owner", sha("drifted owner")], ["live-task", sha("drifted task")],
+                  ["live-witness", "00"]]) {
+                  const before = await lc("writeCount", {});
+                  const drifted = await lc("driftForTest", { kind, value });
+                  assert.deepEqual(drifted.ok, true, kind);
+                  const afterDrift = await lc("writeCount", {});
+                  assert.ok(afterDrift.sql > before.sql, kind + ": the drift injection is a counted mutation");
+                  assert.deepEqual(await lc("stopAck", {}), { ok: true, trusted: false }, kind + ": drift untrusts the proof");
+                  const refusalStart = stopTrace.length;
+                  const refused = await settleStop();
+                  assert.deepEqual(refused, { status: "rejected", reason: "stop_ack_drift" }, kind);
+                  assert.deepEqual(await lc("writeCount", {}), afterDrift, kind + ": a refused settle issues no mutation or sync");
+                  assert.deepEqual(traceSince(refusalStart), [], kind + ": a refused settle issues no bucket call");
+                  assert.deepEqual(await journal(), proof.settled, kind + ": the durable journal is unchanged");
+                  proof.drift[kind] = { value, original: drifted.old, refused, untrusted: true };
+                  assert.deepEqual(await lc("driftForTest", { kind, value: drifted.old }), { ok: true, old: value }, kind);
+                  assert.deepEqual(await lc("stopAck", {}), proof.stopAck, kind + ": the exact original restores trust");
+                  assert.deepEqual(await settleStop(), proof.ack, kind + ": the exact original replays the acknowledgement");
+                }
               } else if (stopBeforeNative || stopAtNative) {
                 assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
                 assert.deepEqual(proof.journal, proof.atStop);
@@ -2159,5 +2188,6 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     joinedFixture: { manifest, tableUri: joinedBinding.table_uri, activeSnapshot: binding.active_snapshot_sha256,
       v1LogSha256: sha(v1), v1DataSha256: manifest[1].sha256 },
     manifest, role: "coordinator", root, owner, markerOwner: markerOwnerPin, execution, cap, results,
+    controlBucket, outputRoot,
   }, null, 2) + "\n");
 });

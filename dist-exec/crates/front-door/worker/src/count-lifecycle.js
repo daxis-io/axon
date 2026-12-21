@@ -43,10 +43,16 @@ const resumeIdentity = (s) => ({
 // reach it (RPC addresses only string names). Trusted in-worker settlement code reaches it through the
 // same registered symbol. It is deliberately not exported: a named export would become a Worker entrypoint.
 const mintStopAck = Symbol.for("axon.count-lifecycle.stop-ack-mint");
+// Live witness of the joined durable state. A subclass with a trusted joined adapter implements it
+// synchronously and returns { owner, task, witness } read from its own SQLite rows, or null. The base
+// class has no joined state, so it returns null: a generic lifecycle never trusts or mints an ack.
+const stopAckWitness = Symbol.for("axon.count-lifecycle.stop-ack-witness");
 const ownerOk = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+const WITNESS_MAX = 256 * 1024;
 
 // Exact identity of one joined STOP acknowledgement: scope and owner, the STOP installation (epoch,
-// request ID, install sequence), the active generation, the admitted task and the verified fence evidence.
+// request ID, install sequence), the active generation, the admitted task and the fence digest. The
+// witness (the exact durable rows the digest was computed from) is stored beside it and compared live.
 const stopAckIdentity = (p) => JSON.stringify({
   scope: p.scope, owner: p.owner, epoch: p.epoch, stop_request_id: p.stop_request_id,
   stop_seq: p.stop_seq, generation: p.generation, task: p.task, fence: p.fence,
@@ -175,6 +181,7 @@ export class CountLifecycle extends DurableObject {
         stop_seq INTEGER NOT NULL CHECK (stop_seq > 0),
         generation INTEGER NOT NULL CHECK (generation > 0),
         identity TEXT NOT NULL,
+        witness TEXT NOT NULL,
         PRIMARY KEY (epoch, stop_request_id, stop_seq, generation)
       )`);
       ctx.storage.sql.exec(
@@ -301,7 +308,8 @@ export class CountLifecycle extends DurableObject {
   [mintStopAck](proof) {
     if (!plain(proof) || !ownerOk(proof.owner) || typeof proof.scope !== "string" || !digest(proof.task) ||
         !digest(proof.fence) || !posInt(proof.epoch) || !digest(proof.stop_request_id) ||
-        !posInt(proof.stop_seq) || !posInt(proof.generation)) {
+        !posInt(proof.stop_seq) || !posInt(proof.generation) || typeof proof.witness !== "string" ||
+        proof.witness.length > WITNESS_MAX) {
       return refuse("invalid_stop_ack");
     }
     const denied = this.#authorize();
@@ -312,29 +320,49 @@ export class CountLifecycle extends DurableObject {
         proof.stop_seq !== s.stop_seq || proof.generation !== s.active_generation) {
       return refuse("stop_ack_identity_mismatch");
     }
+    // Without a joined witness (generic base lifecycle) nothing can be proven, so nothing is minted.
+    const live = this[stopAckWitness]();
+    if (!live) return refuse("stop_ack_unwitnessed");
+    if (live.owner !== proof.owner || live.task !== proof.task || live.witness !== proof.witness) {
+      return refuse("stop_ack_witness_mismatch");
+    }
     const identity = stopAckIdentity(proof);
     const existing = this.ctx.storage.sql.exec(
-      "SELECT identity FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
+      "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
       s.epoch, s.stop_request_id, s.stop_seq, s.active_generation).toArray()[0];
     if (existing) {
-      return existing.identity === identity ? { ok: true, disposition: "replayed" } : refuse("stop_ack_conflict");
+      return existing.identity === identity && existing.witness === proof.witness
+        ? { ok: true, disposition: "replayed" } : refuse("stop_ack_conflict");
     }
     this.ctx.storage.sql.exec(
-      "INSERT INTO stop_ack (epoch, stop_request_id, stop_seq, generation, identity) VALUES (?, ?, ?, ?, ?)",
-      s.epoch, s.stop_request_id, s.stop_seq, s.active_generation, identity);
+      "INSERT INTO stop_ack (epoch, stop_request_id, stop_seq, generation, identity, witness) VALUES (?, ?, ?, ?, ?, ?)",
+      s.epoch, s.stop_request_id, s.stop_seq, s.active_generation, identity, proof.witness);
     return { ok: true, disposition: "minted" };
   }
 
   // Read-only. Trusted only for the current STOP installation and active generation, while publication is
-  // fenced and the scope is pinned. A later resume, release, new epoch or an unfenced state is untrusted.
+  // fenced and the scope is pinned, and only when the stored proof still matches the live joined witness:
+  // owner, admitted task and the exact durable rows. Any drift, a generic lifecycle, a resume, a release or
+  // a new epoch is untrusted. It never writes.
   stopAck() {
     const pin = this.#pinned();
     const s = this.#row();
     const current = pin !== null && s.scope === pin && s.stopped === 1 && s.fenced === 1 && s.active_generation > 0;
-    const row = current ? this.ctx.storage.sql.exec(
-      "SELECT identity FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
-      s.epoch, s.stop_request_id, s.stop_seq, s.active_generation).toArray()[0] : undefined;
-    return row ? { ok: true, trusted: true, ack: JSON.parse(row.identity) } : { ok: true, trusted: false };
+    if (!current) return { ok: true, trusted: false };
+    const row = this.ctx.storage.sql.exec(
+      "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
+      s.epoch, s.stop_request_id, s.stop_seq, s.active_generation).toArray()[0];
+    if (!row) return { ok: true, trusted: false };
+    const stored = JSON.parse(row.identity);
+    const live = this[stopAckWitness]();
+    const exact = live !== null && stored.scope === s.scope && live.owner === stored.owner &&
+      live.task === stored.task && live.witness === row.witness;
+    return exact ? { ok: true, trusted: true, ack: stored } : { ok: true, trusted: false };
+  }
+
+  // Generic witness: no joined adapter, so no live durable state to prove anything against.
+  [stopAckWitness]() {
+    return null;
   }
 
   acquireGeneration({ epoch } = {}) {

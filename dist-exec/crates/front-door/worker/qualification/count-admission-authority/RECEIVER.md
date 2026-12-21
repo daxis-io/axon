@@ -339,4 +339,15 @@ reports trust only for that identity, while the STOP is installed, publication i
 generation is held. A refused resume can set the fence flag from caller-observed evidence, but it
 never mints a proof. An object created before the table has no row and fails closed. Replaying the
 same identity writes nothing. A different identity for the same installation and generation is
-refused. Release and resume are unchanged and remain blocked while the generation is held.
+refused.
+
+Each proof also stores a witness: the exact 20-row execution journal the fence was verified and hashed
+from. The acknowledgement is trusted only while the live owner, the admitted native task and that journal
+still equal the stored values. `stopAck()` recomputes them and never writes. A drift in any of them,
+a generic lifecycle with no joined witness, or a row that changed after the ack is untrusted. The
+settlement's final transaction recompares the live journal with the witness, not only the digest.
+
+Replay is decided before any binding RPC, verification or write. An exact stored proof answers
+read-only, with no SQLite mutation, no sync and no bucket call. Drift is refused as `stop_ack_drift`
+with no write. The qualification test counts mutations and syncs and checks the bucket trace around each
+replay and each refused drift. Release and resume are unchanged and remain blocked while the generation is held.

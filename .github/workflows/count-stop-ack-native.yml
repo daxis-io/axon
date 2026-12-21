@@ -118,7 +118,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/count-stop-ack"
-          find . -type f ! -name receipts.sha256 -print0 | sort -z | xargs -0 sha256sum > receipts.sha256
+          find . -type f ! -name receipts.sha256 -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/receipts.sha256"
+          mv "$RUNNER_TEMP/receipts.sha256" receipts.sha256
           sha256sum -c receipts.sha256
       - uses: actions/upload-artifact@v4
         if: always()
