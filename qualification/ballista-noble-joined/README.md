@@ -1,0 +1,25 @@
+# Joined width-one qualification from the exact Noble root
+
+This is a manual, no-build synthetic proof. It combines the unchanged Noble OCI manifest
+`sha256:2140be0697550cece940bb3679675ceee34f44b5d750a6caee35f8ef904d31d1` from
+[#294](https://github.com/daxis-io/axon/pull/294) with the width-one fixture already exercised
+on the Ubuntu host in [run 50812954429](https://github.com/daxis-io/axon/actions/runs/50812954429).
+Neither prior receipt tested the combination. This is a mounted image-root test, not a hosted
+Container run or an OCI engine compatibility test.
+
+The Ballista self-check, scheduler, executor and client run the image's ELF as UID/GID 65532.
+They use the exact read-only root and bindings and a separate 64 MiB private tmpfs. The reviewed
+relay and Workerd run unprivileged beside them in the same Linux network namespace and share
+the clock. Only loopback is present. No host libraries, additional binaries or credentials
+enter the native root. Artifact and locked tool preparation finish before the runtime starts.
+
+Require both actual scan partitions on the single registered executor, stock scheduler assignment
+and relay timing, the retained IPC digests and current native writer acceptance, terminal typed
+results including NULLs and both counts, and the Worker close and listener/unit teardown receipts.
+Measure unit memory peak and CPU, elapsed time, and sampled scratch usage with explicit tmpfs caps.
+These are synthetic observations, not a capacity or remote interruption claim.
+
+The workflow is held on this draft. After review, merge and separate approval for one run,
+use the exact landed main SHA as `reviewed_sha` and verify no previous dedicated attempt and
+both retained artifacts are available. No reruns or substitution after failure or expiry.
+The retained ELF expires on 2026-12-27 at 00:25:35 UTC.

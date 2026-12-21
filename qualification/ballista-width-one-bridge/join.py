@@ -57,13 +57,19 @@ def api(port, path):
         conn.close()
 
 
-def main(work, report, head):
+def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=None, assets=None):
     here = Path(__file__).resolve().parent
     work = work.resolve()
     gen = work / "generation"
     gen.mkdir(mode=0o700)
-    (work / "executor").mkdir(mode=0o700)
-    elf = work / "axon-ballista-spike"
+    if noble_root is None:
+        (work / "executor").mkdir(mode=0o700)
+    assets = assets or work
+    elf = assets / "axon-ballista-spike"
+    if noble_root is not None:
+        from noble_profile import identities, native_args
+
+        os.chown(gen, sidecar_uid, sidecar_gid)
     setup = here / "setup"
     scheduler, flight, grpc = ports()
     processes = {}
@@ -75,10 +81,21 @@ def main(work, report, head):
     resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 2**20, 16 * 2**20))
 
     def spawn(name, *args, worker=False, env=None):
+        if noble_root is not None:
+            if name in {"self_check", "scheduler", "executor", "query"}:
+                args = native_args(noble_root, args[1:])
+                env = dict(env or os.environ, HOME="/", TMPDIR="/tmp", PATH="/usr/bin:/bin")
+            else:
+                args = ("/usr/bin/setpriv", "--reuid", str(sidecar_uid), "--regid", str(sidecar_gid),
+                        "--clear-groups", "--bounding-set=-all", "--inh-caps=-all",
+                        "--ambient-caps=-all", "--no-new-privs", *args)
         if worker:
             proc = subprocess.Popen(args, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         else:
             with (work / f"{name}.log").open("xb") as out:
+                if noble_root is not None and name == "scheduler":
+                    os.fchown(out.fileno(), 0, sidecar_gid)
+                    os.fchmod(out.fileno(), 0o640)
                 proc = subprocess.Popen(args, cwd=work, stdout=out, stderr=subprocess.STDOUT, env=env)
         processes[name] = proc
         return proc
@@ -106,7 +123,7 @@ def main(work, report, head):
         spawn("self_check", elf, "self-check").wait(timeout=10)
         assert processes["self_check"].returncode == 0
         proc = spawn("worker", "node", here.parent / "offline-width-one-worker-bridge/launch.mjs",
-                     work / "tools", setup, work / "worker.zip", gen, worker=True)
+                     assets / "tools", setup, assets / "worker.zip", gen, worker=True)
         worker_thread = Thread(target=observe_worker, args=(proc,), daemon=True)
         worker_thread.start()
         ready = wait_for(lambda: next((e for e in worker_rows if e["event"] == "ready"), None))
@@ -145,6 +162,8 @@ def main(work, report, head):
                         (work / "executor.log").read_text(), json.loads((setup / "bindings.json").read_bytes()))
         result["clock"] = {"namespaces": namespace, "checkpoint": checkpoint, "finish": asdict(final_stamp)}
         result["worker_runtime"] = ready
+        if noble_root is not None:
+            result["native_root_roles"] = identities(noble_root, work)
     except Exception as error:
         fail.append({"phase": phase, "kind": type(error).__name__})
     finally:

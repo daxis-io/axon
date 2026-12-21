@@ -1,0 +1,105 @@
+name: Ballista exact Noble root width-one fixture
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full lowercase main commit SHA approved for this one-shot
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ballista-noble-joined
+  cancel-in-progress: false
+
+jobs:
+  joined-linux:
+    if: >-
+      github.repository == 'daxis-io/axon' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      inputs.reviewed_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the exact reviewed head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check activation, platform, scratch, and sealed inputs
+        env:
+          REVIEW_HEAD: ${{ github.sha }}
+          APPROVED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          q=qualification/ballista-width-one-bridge
+          scratch="$RUNNER_TEMP/ballista-noble-joined"
+          mkdir "$scratch" "$scratch/report" "$scratch/work"
+          [[ "$REVIEW_HEAD" =~ ^[a-f0-9]{40}$ && "$APPROVED_SHA" == "$REVIEW_HEAD" ]] || exit 1
+          [[ "$GITHUB_REPOSITORY" == daxis-io/axon && "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 1
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" == "$REVIEW_HEAD" && "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 1
+          [[ "$(git rev-parse HEAD)" == "$REVIEW_HEAD" ]] || exit 1
+          printf 'head=%s run=%s attempt=%s\n' "$REVIEW_HEAD" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$scratch/report/activation.txt"
+          test "$(uname -sm)" = "Linux x86_64"
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          df -Pk "$scratch/work" > "$scratch/report/disk.txt"
+          test "$(awk 'END {print $4}' "$scratch/report/disk.txt")" -ge 6291456
+          sha256sum -c "$q/INPUTS.sha256"
+          (cd "$q/setup" && sha256sum -c SHA256SUMS)
+      - name: Prepare the pinned Node runtime
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '25.4.0'
+      - name: Check the relay policy and reviewed Worker deadlines without launching the fixture
+        run: |
+          set -euo pipefail
+          (cd qualification/ballista-width-one-bridge && python3 -B -m unittest -v)
+          node --test qualification/offline-width-one-worker-bridge/deadline.test.mjs
+          python3 -B qualification/ballista-noble-joined/test_profile.py
+      - name: Read the two existing artifacts
+        env:
+          PREP_ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/ballista-noble-joined"
+          timeout --kill-after=5s 180s python3 -B qualification/ballista-width-one-bridge/prepare.py "$scratch/work" "$scratch/report" --exact-image
+      - name: Install only lockfile-pinned Worker runtime modules
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ballista-noble-joined/work"
+          cd "$work/tools"
+          timeout --kill-after=5s 120s npm ci --ignore-scripts --no-audit --no-fund --cache "$work/npm-cache"
+      - name: Recreate the pinned OCI without credentials
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/ballista-noble-joined"
+          timeout --kill-after=5s 150s python3 -B qualification/ballista-noble-loader/package_image.py assemble \
+            "$scratch/work" "$scratch/work/elf.tar.xz" "$scratch/oci" > "$scratch/report/image.json"
+      - name: Run one joined query from the exact Noble root
+        env:
+          REVIEW_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          bash qualification/ballista-noble-joined/run.sh "$RUNNER_TEMP/ballista-noble-joined" "$REVIEW_HEAD"
+      - name: Retain only bounded qualification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ballista-noble-joined-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ballista-noble-joined/report/activation.txt
+            ${{ runner.temp }}/ballista-noble-joined/report/prep.json
+            ${{ runner.temp }}/ballista-noble-joined/report/joined.json
+            ${{ runner.temp }}/ballista-noble-joined/report/image.json
+            ${{ runner.temp }}/ballista-noble-joined/report/resources.json
+            ${{ runner.temp }}/ballista-noble-joined/report/cleanup.json
+            ${{ runner.temp }}/ballista-noble-joined/report/namespace.txt
+            ${{ runner.temp }}/ballista-noble-joined/report/disk.txt
+          if-no-files-found: warn
+          retention-days: 7

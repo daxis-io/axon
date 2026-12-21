@@ -29,13 +29,17 @@ def tools(root):
             (target / name).write_bytes(archive.extractfile(item).read())
 
 
-def main(root, report):
+def main(root, report, exact_image=False):
     token = os.environ.pop("PREP_ACTIONS_TOKEN")
     stage = "elf"
     try:
         elf_expires = retained.artifact(root, token)
-        retained.unpack_artifact(root)
-        (root / "axon-ballista-spike").chmod(0o500)
+        retained.unpack_artifact(root, keep_archive=exact_image)
+        if exact_image:
+            stage = "noble"
+            retained.materials(root)
+        else:
+            (root / "axon-ballista-spike").chmod(0o500)
         stage = "worker"
         headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
         base = retained.GITHUB
@@ -56,7 +60,8 @@ def main(root, report):
             retained.stream(src, root / "worker.zip", WORKER[0], WORKER[0], WORKER[1])
         tools(root)
         retained.record(report, status="pass", elf=pins.ELF[1], elf_expires=elf_expires,
-                        worker_zip=WORKER[1], worker_expires=info["expires_at"])
+                        worker_zip=WORKER[1], worker_expires=info["expires_at"], **(
+                            {"noble_manifest": pins.MANIFEST[1]} if exact_image else {}))
     except Exception:
         retained.record(report, status="fail", stage=stage)
         return 1
@@ -64,4 +69,5 @@ def main(root, report):
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1]), Path(sys.argv[2])))
+    retained.require(sys.argv[3:] in ([], ["--exact-image"]), "PREP_ARGS")
+    sys.exit(main(Path(sys.argv[1]), Path(sys.argv[2]), len(sys.argv) == 4))
