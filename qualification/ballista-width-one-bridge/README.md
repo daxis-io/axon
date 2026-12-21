@@ -1,0 +1,16 @@
+# Ballista private Worker bridge width-one fixture
+
+This is a draft for one native Linux x64 loopback qualification. One unchanged Ballista executor processes the two retained synthetic row groups in sequence. Independent stock scheduler TRACE/DEBUG and the Running-stage REST task supply the assignment and pre-dispatch clock anchor. The relay holds the original POST for at most 250 ms, pins and reads back one assignment, and forwards without the fixture credential. The independently reviewed Worker bridge does its own deadline/STOP checks and injects its private leaf credential. The evidence checker joins actual request, Workerd read and settlement, typed IPC, native writer and terminal tasks, and checks the exact typed result including both counts. It records a bracket for admission, not a fabricated timestamp.
+
+## Provenance
+
+- The artifact-only #280 ELF comes from run 50558697070, artifact 17337754911. Stock Ballista 40a6197, DataFusion 56 and adapter 77c18ec are documented in the retained #280 qualification. No compilation, stripping, or linking.
+- The two preserved digests for the leaf are archive 16602725559 from exact run 48935764421 and the component pins in the reviewed bridge. Axon build source is 1f49645, while the artifact workflow head is 09245ca. The bridge runtime files are byte-identical to Axon local review commit 59a38de857133c5177389a90af7a8d545e1ad96d (tree 272c262cd1c5ad9fb6dada170863a4b7a37ba107). Runtime and fixture checks have independent SHA pins.
+- This first joined probe uses the native Ubuntu 24.04 runner, as #280 did. The exact Noble OCI loader/self-check from #294 remains separate evidence. This is not an OCI launch or a Cloudflare compatibility claim.
+- The only inputs are retained public build artifacts, the exact #280 npm lockfile with scripts disabled, and sealed synthetic fixture files. The Actions read token exists only in the separate preparation process. No production input, provider credentials, or environment is injected into the namespace.
+
+## Review and activation
+
+This is an unlabeled draft. Opening it does not opt in. After independent review and separate one-shot authorization, the operator would apply exactly `baw1-<full-reviewed-head-sha>` once on this unchanged same-repository draft. Compare live refs and artifact availability before activation. The workflow does not permit Actions reruns. A new label event is still possible and must not be used as an automatic retry. The binary artifact expires 2026-12-27 00:25:35 UTC. Abort on expired or mismatched bytes. No substitute release or artifact upload.
+
+Inside the disposable runner, network setup permits only loopback and the test drops privileges before starting the bridge, relay and native ELF. All children share the clock domain and the policy rejects drift beyond the 5 ms trial envelope. The actual Linux clock and timing remain first-shot gates. A PID namespace and explicit child STOP/teardown bound failures. A passing workflow requires both the joined receipt and final listener census. Only small fixed-scope receipts are retained. No custom scheduling, writer, retry or cancellation implementation, and no remote execution interruption or exactly-once claim.
