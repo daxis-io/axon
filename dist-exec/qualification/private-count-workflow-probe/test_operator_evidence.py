@@ -228,7 +228,6 @@ class OperatorEvidenceTest(unittest.TestCase):
                     envelope(step_body('{"status":404,')),
                     envelope(step_body('{"status":200,"status":404,"error":"not_found"}')),
                     envelope({**step_body(OUTPUT), "status": None}),
-                    envelope({"status": "complete", "output": OUTPUT}),
                     envelope({"status": "complete", "error": None, "preview": OUTPUT}),
                     json.dumps({"success": True, "result": step_body(OUTPUT), "output": OUTPUT}).encode()):
             with self.subTest(raw=raw):
@@ -256,6 +255,101 @@ class OperatorEvidenceTest(unittest.TestCase):
         preview(receipt, output=OUTPUT)
         self.assertFalse(step_read(receipt, json.dumps(contradictory).encode()))
         self.assertNotIn("full_step_output", receipt)
+
+    def test_later_full_step_status_claims_record_sticky_conflicts(self):
+        versions = {}
+        recheck(versions)
+        noncomplete = [
+            {**step_body(OUTPUT), "status": status, **legacy}
+            for status in ("running", "errored")
+            for legacy in ({}, {"end": "2030-01-01T00:00:00Z"})
+        ]
+        cases = [raw for body in noncomplete for raw in (json.dumps(body).encode(), envelope(body))]
+        cases.extend(json.dumps({"success": True, "status": outer, "result": {
+            **step_body(OUTPUT), "status": inner,
+        }}).encode() for outer, inner in (("complete", "errored"), ("running", "complete")))
+        for raw in cases:
+            with self.subTest(raw=raw):
+                receipt = versions.copy()
+                preview(receipt, output=OUTPUT)
+                self.assertFalse(step_read(receipt, raw))
+                self.assertNotIn("full_step_output", receipt)
+                self.assertNotIn("full_step_read_conflict", receipt)
+                self.assertTrue(full_step(receipt, OUTPUT, sequence=2))
+                selected = receipt["full_step_output"]
+                self.assertTrue(output_version_subchecks_match(receipt, SCOPE, PINS))
+                self.assertFalse(step_read(receipt, raw, sequence=3))
+                conflict = receipt["full_step_read_conflict"]
+                self.assertEqual(conflict["status"], "conflicting_status")
+                self.assertEqual(conflict["read"]["sequence"], 3)
+                self.assertFalse(full_step(receipt, OUTPUT, sequence=4))
+                self.assertIs(receipt["full_step_read_conflict"], conflict)
+                self.assertIs(receipt["full_step_output"], selected)
+                self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
+
+        receipt = versions.copy()
+        preview(receipt, output=OUTPUT)
+        self.assertTrue(full_step(receipt, OUTPUT))
+        other_step = {**step_body(OUTPUT), "status": "running", "name": "private-count-transport-other"}
+        self.assertFalse(step_read(receipt, envelope(other_step), sequence=2))
+        self.assertEqual(receipt["full_step_read_conflict"]["status"], "identity_mismatch")
+
+    def test_malformed_later_status_is_a_bounded_diagnostic_without_conflict(self):
+        receipt = {}
+        recheck(receipt)
+        preview(receipt, output=OUTPUT)
+        self.assertTrue(full_step(receipt, OUTPUT))
+        selected = receipt["full_step_output"]
+        for sequence, raw in enumerate((b'{"status":"running",', b'{"status":"running","status":"complete"}',
+                                        b'{"status":null}', b'{"status":7}'), start=2):
+            with self.subTest(raw=raw):
+                self.assertFalse(step_read(receipt, raw, sequence=sequence))
+                self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "invalid_response")
+                self.assertEqual(receipt["full_step_read_diagnostic"]["read"]["sequence"], sequence)
+                self.assertNotIn("full_step_read_conflict", receipt)
+                self.assertIs(receipt["full_step_output"], selected)
+                self.assertTrue(output_version_subchecks_match(receipt, SCOPE, PINS))
+
+    def test_complete_full_step_missing_error_is_nonpassing_before_and_after_selection(self):
+        versions = {}
+        recheck(versions)
+        for fields in ({}, {"output": OUTPUT}):
+            body = {"status": "complete", **fields}
+            for raw in (json.dumps(body).encode(), envelope(body)):
+                for already_selected in (False, True):
+                    with self.subTest(raw=raw, already_selected=already_selected):
+                        receipt = versions.copy()
+                        preview(receipt, output=OUTPUT)
+                        if already_selected:
+                            self.assertTrue(full_step(receipt, OUTPUT))
+                            selected = receipt["full_step_output"]
+                            self.assertFalse(step_read(receipt, raw, sequence=2))
+                            self.assertIs(receipt["full_step_output"], selected)
+                            self.assertEqual(receipt["full_step_read_conflict"]["observed_status"], "missing_error")
+                        else:
+                            self.assertTrue(step_read(receipt, raw))
+                            selected = receipt["full_step_output"]
+                            self.assertEqual(selected["status"], "missing_error")
+                            self.assertNotIn("typed_output", selected)
+                        self.assertFalse(full_step(receipt, OUTPUT, sequence=3))
+                        self.assertIs(receipt["full_step_output"], selected)
+                        self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
+
+    def test_complete_full_step_with_null_error_but_missing_output_is_incomplete(self):
+        receipt = {}
+        recheck(receipt)
+        preview(receipt, output=OUTPUT)
+        missing_output = envelope({"status": "complete", "error": None})
+        self.assertFalse(step_read(receipt, missing_output))
+        self.assertNotIn("full_step_output", receipt)
+        self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
+        self.assertTrue(full_step(receipt, OUTPUT, sequence=2))
+        selected = receipt["full_step_output"]
+        self.assertFalse(step_read(receipt, missing_output, sequence=3))
+        self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "invalid_response")
+        self.assertNotIn("full_step_read_conflict", receipt)
+        self.assertIs(receipt["full_step_output"], selected)
+        self.assertTrue(output_version_subchecks_match(receipt, SCOPE, PINS))
 
     def test_full_step_is_bound_to_selected_owned_instance_and_exact_step_suffix(self):
         raw = envelope(step_body(OUTPUT))

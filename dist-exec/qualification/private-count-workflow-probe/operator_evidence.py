@@ -232,15 +232,24 @@ def record_full_step_output(receipt, raw, scope, *, request_target, sequence, ob
         return False
     read["request_target"] = request_target
     expected = {**_owned_echo_expectations(scope), "name": step_name, "type": "step"}
+    selected = receipt.get("full_step_output")
     echoes = {}
     try:
         response = _decode_json(raw.decode("utf-8"))
         if type(response) is not dict:
             raise ValueError("expected a step object")
-        if "result" in response:
-            if response.get("success") is not True or any(
+        wrapped = "result" in response
+        result = response["result"] if wrapped else response
+        result_status = result.get("status") if type(result) is dict else None
+        status_conflict = selected is not None and any(
+            type(claim) is str and claim.strip() and claim != "complete"
+            for claim in (response.get("status"), result_status)
+        )
+        if wrapped:
+            # An ineligible envelope can still contradict a selected status after its echoes are checked.
+            if not status_conflict and (response.get("success") is not True or any(
                 field in response for field in ("status", "output", "end", "error")
-            ):
+            )):
                 raise ValueError("expected an unambiguous successful step envelope")
             fields, conflicts = _check_echoes(response, expected)
             if conflicts:
@@ -248,25 +257,26 @@ def record_full_step_output(receipt, raw, scope, *, request_target, sequence, ob
                 return False
             if fields:
                 echoes["envelope"] = fields
-            result = response["result"]
-            shape = "result_envelope"
-        else:
-            result = response
-            shape = "top_level"
+        if type(result) is dict:
+            fields, conflicts = _check_echoes(result, expected)
+            if conflicts:
+                _record_step_diagnostic(receipt, read, "identity_mismatch", conflict=True, fields=conflicts)
+                return False
+            if fields:
+                echoes["step_object"] = fields
+        if status_conflict:
+            _record_step_diagnostic(receipt, read, "conflicting_status", conflict=True)
+            return False
         if type(result) is not dict:
             raise ValueError("expected a step object")
-        fields, conflicts = _check_echoes(result, expected)
-        if conflicts:
-            _record_step_diagnostic(receipt, read, "identity_mismatch", conflict=True, fields=conflicts)
-            return False
-        if fields:
-            echoes["step_object"] = fields
-        if result.get("status") != "complete":
+        if result_status != "complete":
             raise ValueError("expected step status complete")
         if ("error" in result and result["error"] is not None) or result.get("success") is False:
             status = "step_failed"
+        elif "error" not in result:
+            status = "missing_error"
         else:
-            if "error" not in result or result.get("success", True) is not True or "output" not in result:
+            if result.get("success", True) is not True or "output" not in result:
                 raise ValueError("expected completed step output with null error")
             value = result["output"]
             if type(value) is str:
@@ -275,15 +285,15 @@ def record_full_step_output(receipt, raw, scope, *, request_target, sequence, ob
     except (ValueError, RecursionError):
         _record_step_diagnostic(receipt, read, "invalid_response")
         return False
-    selected = receipt.get("full_step_output")
     if selected is not None:
-        conflict = selected.get("status") != status or selected.get("read", {}).get("request_target") != request_target
+        conflict = (status == "missing_error" or selected.get("status") != status
+                    or selected.get("read", {}).get("request_target") != request_target)
         _record_step_diagnostic(receipt, read, "conflicting_output" if conflict else "repeated_output",
                                 conflict=conflict, observed_status=status)
         return False
     step = receipt["full_step_output"] = {
         "owned_identity": scope.identity(), "endpoint_step": step_name, "read": read,
-        "status": status, "response_shape": shape, "response_echoes": echoes,
+        "status": status, "response_shape": "result_envelope" if wrapped else "top_level", "response_echoes": echoes,
     }
     if status == "exact":
         step["typed_output"] = EXPECTED_OUTPUT.copy()
