@@ -366,11 +366,15 @@ async function resolveBrowserOwnedSnapshot(
     version,
     signal,
   );
-  const { snapshot_reader, kernel_replay_usage: _usage, ...selected } = JSON.parse(json) as ResolvedSnapshotDescriptor & {
+  const { snapshot_reader, ...selected } = JSON.parse(json) as ResolvedSnapshotDescriptor & {
     snapshot_reader?: string;
     kernel_replay_usage?: unknown;
     kernel_schema?: string;
+    partition_columns?: string[];
   };
+  // The query descriptor rejects resolver-only metadata.
+  delete selected.kernel_replay_usage;
+  delete selected.partition_columns;
   if (snapshot_reader !== 'delta_kernel') {
     throw queryError('execution_failed', 'browser snapshot was not resolved by Kernel');
   }

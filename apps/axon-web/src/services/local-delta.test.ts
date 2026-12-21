@@ -440,6 +440,33 @@ describe('local Delta registry persistence', () => {
     expect(runtime.catalogMetadata.columns).toMatchObject(columns);
   });
 
+  it.each([
+    ['unavailable', undefined, ['value']],
+    ['empty', [], []],
+  ])('materializes the catalog when Kernel partitions are %s', async (_case, ordered, expected) => {
+    mockKernelCatalogSchema('{"type":"struct","fields":[]}', ordered);
+    const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(['value']), {
+      registryId: 'session-only',
+    });
+    expect(runtime.catalogMetadata.columns).toEqual([]);
+    expect(runtime.catalogMetadata.partitionColumns).toEqual(expected);
+    expect(Object.keys(runtime.descriptor.partitionColumnTypes)).toEqual(expected);
+  });
+
+  it.each([
+    ['null', null],
+    ['object', { value: 'string' }],
+    ['invalid entry', ['value', 1]],
+  ])('rejects present Kernel partitions with %s', async (_case, ordered) => {
+    mockKernelCatalogSchema(undefined, ordered);
+    await expect(
+      openLocalDeltaTableFromFileList(deltaTableFiles(['value']), { registryId: 'session-only' }),
+    ).rejects.toMatchObject({
+      code: 'invalid_delta_log',
+      message: 'Resolved Delta snapshot reported invalid Kernel partition columns.',
+    });
+  });
+
   it('uses Kernel catalog columns and retains commit history through the pinned snapshot', async () => {
     mockKernelCatalogSchema(
       JSON.stringify({
@@ -619,7 +646,7 @@ describe('local Delta registry persistence', () => {
   });
 });
 
-function deltaTableFiles(): File[] {
+function deltaTableFiles(partitionColumns: string[] = []): File[] {
   return [
     fileWithBrowserPath(
       '_delta_log/00000000000000000000.json',
@@ -632,7 +659,7 @@ function deltaTableFiles(): File[] {
               type: 'struct',
               fields: [{ name: 'value', type: 'long', nullable: true, metadata: {} }],
             }),
-            partitionColumns: [],
+            partitionColumns,
             configuration: {},
           },
         }),
@@ -664,7 +691,7 @@ function mockResolvedCapabilities(capabilities: Record<string, string>): void {
   );
 }
 
-function mockKernelCatalogSchema(kernelSchema: unknown): void {
+function mockKernelCatalogSchema(kernelSchema: unknown, partitionColumns?: unknown): void {
   vi.mocked(resolve_delta_snapshot_from_manifest).mockImplementationOnce(
     async (_manifestJson, tableUri, version) =>
       JSON.stringify({
@@ -672,6 +699,7 @@ function mockKernelCatalogSchema(kernelSchema: unknown): void {
         snapshot_version: version ?? 0,
         snapshot_reader: 'delta_kernel',
         kernel_schema: kernelSchema,
+        partition_columns: partitionColumns,
         active_files: [],
       }),
   );

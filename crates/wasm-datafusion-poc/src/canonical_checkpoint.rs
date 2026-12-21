@@ -1075,7 +1075,15 @@ pub async fn resolve_kernel_snapshot(
     table_uri: String,
     version: Option<u64>,
     objects: Vec<ManifestLogObject>,
-) -> Result<(ResolvedSnapshotDescriptor, String, KernelReplayUsage), QueryError> {
+) -> Result<
+    (
+        ResolvedSnapshotDescriptor,
+        String,
+        Vec<String>,
+        KernelReplayUsage,
+    ),
+    QueryError,
+> {
     let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
     let session = datafusion::prelude::SessionContext::new_with_config(config);
     let registration = StagedAuthority::install_manifest(&session, objects)
@@ -1267,6 +1275,7 @@ pub async fn resolve_kernel_snapshot(
             active_files,
         },
         schema_json,
+        snapshot.partition_columns().to_vec(),
         KernelReplayUsage { load, scan },
     ))
 }

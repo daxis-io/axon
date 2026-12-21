@@ -7,6 +7,9 @@ const wasm = vi.hoisted(() => ({
   executionId: undefined as number | undefined,
   createSpillFile: false,
   terminal: {} as Record<string, unknown>,
+  openDeltaTable: vi
+    .fn<(name: string, descriptor: string, schema?: string) => Promise<string>>()
+    .mockResolvedValue(JSON.stringify({ cache_metrics: {} })),
 }));
 
 vi.mock('./wasm/axon_web_wasm', () => {
@@ -29,6 +32,8 @@ vi.mock('./wasm/axon_web_wasm', () => {
   }
 
   class SandboxQuerySession {
+    open_delta_table = wasm.openDeltaTable;
+
     cancellation() {
       return { cancel() {}, free() {} };
     }
@@ -59,6 +64,16 @@ vi.mock('./wasm/axon_web_wasm', () => {
     SandboxQuerySession,
     SandboxSqlStream,
     axon_spill_wake: () => undefined,
+    resolve_delta_snapshot_from_manifest: async (_manifest: string, tableUri: string) =>
+      JSON.stringify({
+        table_uri: tableUri,
+        snapshot_version: 3,
+        snapshot_reader: 'delta_kernel',
+        kernel_schema: '{"type":"struct","fields":[]}',
+        kernel_replay_usage: {},
+        partition_columns: [],
+        active_files: [],
+      }),
   };
 });
 
@@ -176,6 +191,9 @@ async function bootChild() {
   vi.resetModules();
   await import('./sandbox-query-child-worker.ts');
   return {
+    send(command: unknown): void {
+      listener!({ data: { kind: 'command', version: 1, command } });
+    },
     async query(queryId: string, options?: Record<string, unknown>): Promise<ChildMessage> {
       listener!({
         data: {
@@ -226,12 +244,39 @@ beforeEach(() => {
   wasm.executionId = undefined;
   wasm.createSpillFile = false;
   wasm.terminal = succeededTerminal();
+  wasm.openDeltaTable.mockClear();
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it('keeps ordered Kernel partitions out of the strict query descriptor', async () => {
+  const child = await bootChild();
+  const tableUri = 'browser-local://delta-table/events';
+  child.send({
+    open_delta_table: {
+      request_id: 'open-local',
+      name: 'events',
+      snapshot: {
+        table_uri: tableUri,
+        snapshot_selection: { version: 3 },
+        browser_source: { kind: 'local_files', files: [] },
+      },
+    },
+  });
+
+  await vi.waitFor(() => expect(wasm.openDeltaTable).toHaveBeenCalledTimes(1));
+  const [name, descriptor, schema] = wasm.openDeltaTable.mock.calls[0]!;
+  expect(name).toBe('events');
+  expect(JSON.parse(descriptor)).toEqual({
+    table_uri: tableUri,
+    snapshot_version: 3,
+    active_files: [],
+  });
+  expect(schema).toBe('{"type":"struct","fields":[]}');
 });
 
 describe('sandbox query child result page', () => {

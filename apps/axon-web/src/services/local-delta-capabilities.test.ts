@@ -11,7 +11,11 @@ vi.mock('../wasm/axon_web_wasm.js', async (importOriginal) => {
   actual.initSync({
     module: readWasm(new URL('../wasm/axon_web_wasm_bg.wasm', import.meta.url)),
   });
-  return { ...actual, default: vi.fn(async () => actual) };
+  return {
+    ...actual,
+    default: vi.fn(async () => actual),
+    resolve_delta_snapshot_from_manifest: vi.fn(actual.resolve_delta_snapshot_from_manifest),
+  };
 });
 
 import {
@@ -20,6 +24,7 @@ import {
   unregisterLocalDeltaRuntime,
 } from './local-delta.ts';
 import { PartitionColumnType } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
+import { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
 
 const DV_FIXTURE_ROOT = new URL(
   '../../tests/fixtures/delta-rs-table-with-deletion-logs/',
@@ -134,44 +139,100 @@ describe('local Delta folders with checkpoint-only capability evidence', () => {
     ).rejects.toMatchObject(DV_UNSUPPORTED);
   });
 
-  it('still opens a checkpoint-only table that needs no native-only capability', async () => {
-    const add = {
-      add: {
-        path: 'part-00000.parquet',
-        partitionValues: {},
-        size: 7,
-        modificationTime: 1_690_885_056_000,
-        dataChange: false,
-        stats: JSON.stringify({ numRecords: 1 }),
-      },
-    };
+  it.each([
+    {
+      name: 'checkpoint-only',
+      snapshotVersion: undefined,
+      partitionColumns: ['z_region', 'a_zone'],
+    },
+    {
+      name: 'pinned with stale JSON',
+      snapshotVersion: 3,
+      partitionColumns: ['z_region', 'a_zone'],
+    },
+    { name: 'unpartitioned and pinned with stale JSON', snapshotVersion: 3, partitionColumns: [] },
+  ])(
+    'uses the ordered Kernel partitions for $name',
+    async ({ snapshotVersion, partitionColumns }) => {
+      const protocol = { protocol: { minReaderVersion: 1, minWriterVersion: 2 } };
+      const metadata = tableMetadata({}, partitionColumns);
+      metadata.metaData.schemaString = JSON.stringify({
+        type: 'struct',
+        fields: [
+          { name: 'id', type: 'long', nullable: true, metadata: {} },
+          { name: 'a_zone', type: 'string', nullable: true, metadata: {} },
+          { name: 'z_region', type: 'string', nullable: true, metadata: {} },
+        ],
+      });
+      const add = {
+        add: {
+          path: 'part-00000.parquet',
+          partitionValues: Object.fromEntries(partitionColumns.map((name) => [name, 'east'])),
+          size: 7,
+          modificationTime: 1_690_885_056_000,
+          dataChange: false,
+          stats: JSON.stringify({ numRecords: 1 }),
+        },
+      };
 
-    const runtime = await openLocalDeltaTableFromFileList(
-      [
+      const files = [
         tableFile(
           `_delta_log/00000000000000000003.checkpoint.${V2_CHECKPOINT_UUID}.json`,
-          jsonLines(
-            { checkpointMetadata: { version: 3 } },
-            { protocol: { minReaderVersion: 1, minWriterVersion: 2 } },
-            tableMetadata({}),
-            add,
-          ),
+          jsonLines({ checkpointMetadata: { version: 3 } }, protocol, metadata, add),
         ),
         tableFile('_delta_log/_last_checkpoint', JSON.stringify({ version: 3, size: 4 })),
         tableFile('part-00000.parquet', new Uint8Array(7)),
-      ],
-      { registryId: 'checkpoint-only-plain' },
-    );
+      ];
+      if (snapshotVersion !== undefined) {
+        const stale = tableMetadata({}, ['old_region']);
+        stale.metaData.schemaString = JSON.stringify({
+          type: 'struct',
+          fields: [{ name: 'old_region', type: 'string', nullable: true, metadata: {} }],
+        });
+        files.push(
+          tableFile(
+            '_delta_log/00000000000000000000.json',
+            jsonLines(commitInfo('CREATE TABLE'), protocol, stale),
+          ),
+          tableFile('_delta_log/00000000000000000004.json', jsonLines(commitInfo('WRITE'))),
+        );
+      }
 
-    expect(runtime.descriptor.snapshotVersion).toBe(3n);
-    expect(runtime.descriptor.activeFiles.map((file) => file.path)).toEqual(['part-00000.parquet']);
-    expect(runtime.descriptor.requiredCapabilities?.capabilities).toEqual([]);
-    expect(runtime.descriptor.browserCompatibility?.capabilities).toEqual([]);
-    expect(runtime.catalogMetadata.columns).toMatchObject([
-      { name: 'id', type: 'long', nullable: true },
-    ]);
-    expect(runtime.commits).toEqual([]);
-  });
+      const registryId = 'checkpoint-ordered-partitions';
+      try {
+        const runtime = await openLocalDeltaTableFromFileList(files, {
+          registryId,
+          snapshotVersion,
+        });
+        expect(runtime.descriptor.snapshotVersion).toBe(3n);
+        expect(runtime.descriptor.activeFiles.map((file) => file.path)).toEqual([
+          'part-00000.parquet',
+        ]);
+        expect(runtime.descriptor.requiredCapabilities?.capabilities).toEqual([]);
+        expect(runtime.descriptor.browserCompatibility?.capabilities).toEqual([]);
+        expect(runtime.catalogMetadata.columns).toMatchObject([
+          { name: 'id', type: 'long', nullable: true },
+          { name: 'a_zone', type: 'string', nullable: true },
+          { name: 'z_region', type: 'string', nullable: true },
+        ]);
+        expect(runtime.catalogMetadata.partitionColumns).toEqual(partitionColumns);
+        expect(Object.keys(runtime.descriptor.partitionColumnTypes)).toEqual(
+          [...partitionColumns].sort(),
+        );
+        expect(runtime.commits.map(({ v }) => v)).toEqual(snapshotVersion === undefined ? [] : [0]);
+
+        const response = await vi.mocked(resolve_delta_snapshot_from_manifest).mock.results.at(-1)
+          ?.value;
+        expect(JSON.parse(response)).toMatchObject({
+          snapshot_reader: 'delta_kernel',
+          snapshot_version: 3,
+          partition_columns: partitionColumns,
+        });
+      } finally {
+        await unregisterLocalDeltaRuntime(registryId);
+      }
+    },
+  );
 });
 
 describe('local Delta folders with JSON-commit capability evidence', () => {

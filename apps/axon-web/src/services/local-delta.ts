@@ -119,6 +119,7 @@ type LocalDeltaRegistryRecord = LocalDeltaHandleStoreRecord<LocalFileSystemDirec
 type ResolvedSnapshot = {
   snapshot_reader?: string;
   kernel_schema?: string;
+  partition_columns?: string[];
   table_uri: string;
   snapshot_version: number;
   partition_column_types?: Partial<Record<string, ResolvedPartitionColumnType>>;
@@ -410,6 +411,7 @@ async function buildLocalDeltaRuntime(
   }
   throwIfLocalDeltaAborted(options.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
+  const kernelSnapshot = snapshot.snapshot_reader === 'delta_kernel' ? snapshot : undefined;
   const browserCompatibility = generatedCapabilityReport(
     snapshot.browser_compatibility,
     invalidResolvedCapabilities,
@@ -419,9 +421,13 @@ async function buildLocalDeltaRuntime(
     invalidResolvedCapabilities,
   );
   rejectNativeOnlyLocalCapabilities(snapshot);
+  const kernelPartitionColumns = kernelSnapshot?.partition_columns;
+  // Kernel omits the partition type map for unpartitioned snapshots.
   const partitionTypes =
     snapshot.partition_column_types ??
-    partitionTypesFromSchema(facts.schemaString, facts.partitionColumns);
+    (Array.isArray(kernelPartitionColumns) && kernelPartitionColumns.length === 0
+      ? {}
+      : partitionTypesFromSchema(facts.schemaString, facts.partitionColumns));
   const descriptor = create(BrowserHttpSnapshotDescriptorSchema, {
     tableUri: snapshot.table_uri,
     snapshotVersion: BigInt(snapshot.snapshot_version),
@@ -471,11 +477,7 @@ async function buildLocalDeltaRuntime(
     schemaName,
     storageLabel: `Local folder: ${table.tableRootName}`,
     descriptor,
-    catalogMetadata: catalogMetadataFromRuntimeFacts(
-      descriptor,
-      facts,
-      snapshot.snapshot_reader === 'delta_kernel' ? snapshot.kernel_schema : undefined,
-    ),
+    catalogMetadata: catalogMetadataFromRuntimeFacts(descriptor, facts, kernelSnapshot),
     commits: buildDeltaCommitHistory(facts.commitLogs, snapshot.snapshot_version),
   };
 }
@@ -969,7 +971,7 @@ function invalidResolvedCapabilities(): LocalDeltaError {
 function catalogMetadataFromRuntimeFacts(
   descriptor: BrowserHttpSnapshotDescriptor,
   facts: LocalLogFacts,
-  kernelSchema: string | undefined,
+  kernelSnapshot?: Pick<ResolvedSnapshot, 'kernel_schema' | 'partition_columns'>,
 ): TableMetadata {
   const rows = descriptor.activeFiles.reduce((total, file) => {
     const statsRows = rowsFromStats(file.stats);
@@ -983,6 +985,8 @@ function catalogMetadataFromRuntimeFacts(
     throw new LocalDeltaError('invalid_delta_log', 'Resolved Delta row count was invalid.');
   }
 
+  const { kernel_schema: kernelSchema, partition_columns: kernelPartitionColumns } =
+    kernelSnapshot ?? {};
   const fromKernel = kernelSchema !== undefined;
   const columns = catalogColumnsFromSchema(
     fromKernel ? kernelSchema : facts.schemaString,
@@ -994,10 +998,20 @@ function catalogMetadataFromRuntimeFacts(
       'Resolved Delta snapshot reported an invalid Kernel schema.',
     );
   }
+  if (
+    kernelPartitionColumns !== undefined &&
+    (!Array.isArray(kernelPartitionColumns) ||
+      kernelPartitionColumns.some((name: unknown) => typeof name !== 'string'))
+  ) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Resolved Delta snapshot reported invalid Kernel partition columns.',
+    );
+  }
 
   return create(TableMetadataSchema, {
     columns: columns ?? [],
-    partitionColumns: [...facts.partitionColumns],
+    partitionColumns: [...(kernelPartitionColumns ?? facts.partitionColumns)],
     rowCount: BigInt(rows),
     sizeBytes,
     fileCount: BigInt(descriptor.activeFiles.length),
