@@ -230,10 +230,11 @@ acknowledgement can settle after restart once the proven run's exact CAS
 is observed. The opt-in is persisted with the local capture grant so a
 restart without the flag cannot turn it into a capture-only release.
 When Workerd reopens a pre-probe capture journal, a SQLite transaction adds
-the grant mode with a capture-only default. An early execution journal
-with recorded effects is migrated as a probe and remains held without the
-required proof. The migration preserves the grant, markers, and lifecycle
-STOP as stored.
+the grant mode with a capture-only default. The early execution schema
+used the same journal table for capture-only and probe grants. Any grant
+from that ambiguous schema is migrated as probe-held, including one with
+an empty execution journal. The migration preserves the grant, markers,
+and lifecycle STOP as stored.
 
 One fault holds the final cancellation CAS before dispatch so local
 lifecycle STOP can win. Another loses the CAS acknowledgement after the

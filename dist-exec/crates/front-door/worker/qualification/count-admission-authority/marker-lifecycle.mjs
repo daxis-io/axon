@@ -52,9 +52,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         )`);
         if (sql.exec("PRAGMA table_info(capture_grant)").toArray().some(column => column.name === "probe")) return;
         sql.exec("ALTER TABLE capture_grant ADD COLUMN probe INTEGER NOT NULL DEFAULT 0 CHECK (probe IN (0, 1))");
-        // Early execution probes journaled effects before they recorded the grant mode.
+        // The early probe schema did not record the mode, even before its first effect.
         if (sql.exec("PRAGMA table_info(execution_effects)").toArray().length) {
-          sql.exec("UPDATE capture_grant SET probe = 1 WHERE EXISTS (SELECT 1 FROM execution_effects)");
+          sql.exec("UPDATE capture_grant SET probe = 1");
         }
       });
       if (env.COUNT_EXECUTION_PROBE !== "1") return;
