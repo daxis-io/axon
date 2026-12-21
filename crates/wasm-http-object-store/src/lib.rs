@@ -3202,6 +3202,11 @@ impl HttpRangeReader {
             }
             return Ok(result.bytes);
         }
+        if etag.is_some_and(|etag| !is_strong_log_etag(etag)) {
+            return Err(protocol_error(
+                "Delta log object identity requires a valid strong ETag in the manifest",
+            ));
+        }
         let response = self
             .strict_get(
                 &url,
@@ -3465,17 +3470,9 @@ impl BoundedLogRead<'_> {
             return Ok(());
         };
         let mut tags = headers.get_all(ETAG).iter();
-        let actual = tags.next().and_then(|tag| tag.to_str().ok()).filter(|tag| {
-            tag.strip_prefix('"')
-                .and_then(|opaque| opaque.strip_suffix('"'))
-                .is_some_and(|opaque| {
-                    !opaque.is_empty()
-                        && opaque
-                            .bytes()
-                            .all(|byte| matches!(byte, b'!' | b'#'..=b'~'))
-                })
-        });
-        let Some(actual) = actual.filter(|_| tags.next().is_none()) else {
+        let actual = tags.next().and_then(|tag| tag.to_str().ok());
+        let Some(actual) = actual.filter(|tag| is_strong_log_etag(tag) && tags.next().is_none())
+        else {
             return Err(protocol_error(BOUNDED_LOG_ETAG_UNAVAILABLE));
         };
         if actual != expected {
@@ -3485,6 +3482,17 @@ impl BoundedLogRead<'_> {
         }
         Ok(())
     }
+}
+
+fn is_strong_log_etag(tag: &str) -> bool {
+    tag.strip_prefix('"')
+        .and_then(|opaque| opaque.strip_suffix('"'))
+        .is_some_and(|opaque| {
+            !opaque.is_empty()
+                && opaque
+                    .bytes()
+                    .all(|byte| matches!(byte, b'!' | b'#'..=b'~'))
+        })
 }
 
 #[cfg(target_arch = "wasm32")]

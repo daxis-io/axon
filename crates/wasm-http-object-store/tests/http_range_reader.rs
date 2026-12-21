@@ -171,6 +171,55 @@ fn bounded_log_reads_keep_http_status_errors_distinct_from_log_drift() {
 }
 
 #[test]
+fn bounded_log_reads_reject_unexpected_success_without_consuming_the_body() {
+    for status in ["201 Created", "206 Partial Content"] {
+        let (url, requests, server) = spawn_test_server(move |_| TestResponse {
+            status_line: status,
+            headers: vec![("Content-Length".to_owned(), "16777216".to_owned())],
+            // A body read would fail on the truncated stream before status classification.
+            body: b"partial".to_vec(),
+        });
+        let error = runtime()
+            .block_on(HttpRangeReader::new().read_bounded_log_object(
+                &url,
+                4,
+                Some("\"v1\""),
+                Duration::from_secs(2),
+            ))
+            .unwrap_err();
+        let request = finish_request(server, requests);
+        assert_eq!(request.method, "GET");
+        assert_eq!(error.code, QueryErrorCode::ObjectStoreProtocol);
+        assert_eq!(
+            error.message,
+            format!("Delta log full-object request expected HTTP 200 OK, got {status}")
+        );
+        assert!(error.fallback_reason.is_none());
+    }
+}
+
+#[test]
+fn bounded_log_reads_refuse_malformed_listed_etags_before_fetching() {
+    let (url, requests, server) =
+        spawn_optional_test_server(|request| full_or_ranged_response(request, b"log!"));
+    let reader = HttpRangeReader::new();
+    let runtime = runtime();
+    for etag in ["\"\"", "W/\"v1\"", "\"bad tag\"", "\"v1\", \"v2\""] {
+        let error = runtime
+            .block_on(reader.read_bounded_log_object(&url, 4, Some(etag), Duration::from_secs(2)))
+            .unwrap_err();
+        if error.code != QueryErrorCode::ObjectStoreProtocol
+            || error.message
+                != "Delta log object identity requires a valid strong ETag in the manifest"
+            || error.fallback_reason.is_some()
+        {
+            panic!("unexpected error for malformed listed ETag {etag:?}: {error:?}");
+        }
+    }
+    assert!(finish_optional_request(server, requests).is_none());
+}
+
+#[test]
 fn full_reads_reject_cross_origin_redirects_without_contacting_the_target() {
     let (target_url, target_requests, target_server) = spawn_optional_test_server(|request| {
         assert_eq!(request.method, "GET");
