@@ -1086,7 +1086,7 @@ impl BrowserDataFusionSession {
             .tables
             .get(name)
             .and_then(|table| table.kernel_schema.as_ref());
-        let schema = datafusion_delta_schema(descriptor, bootstrapped, kernel_schema)?;
+        let (schema, prefixes) = datafusion_delta_schema(descriptor, bootstrapped, kernel_schema)?;
         let object_etags = bootstrapped_object_etags_by_path(bootstrapped);
         let delta_descriptor = DeltaTableDescriptor::from_browser_http_snapshot_with_object_etags(
             name.to_string(),
@@ -1096,7 +1096,9 @@ impl BrowserDataFusionSession {
         )?;
         self.datafusion.set_query_budget(query_budget.into());
         let _ = self.datafusion.deregister_table(name)?;
-        self.datafusion.open_delta_table(delta_descriptor).await
+        self.datafusion
+            .open_delta_table_with_file_schema_prefixes(delta_descriptor, prefixes)
+            .await
     }
 
     pub fn remove_table(&mut self, name: &str) -> Option<CachedDataFusionTable> {
@@ -1229,9 +1231,10 @@ fn datafusion_delta_schema(
     descriptor: &BrowserHttpSnapshotDescriptor,
     bootstrapped: Option<&BootstrappedBrowserSnapshot>,
     kernel_schema: Option<&DeltaTableSchema>,
-) -> Result<DeltaTableSchema, QueryError> {
+) -> Result<(DeltaTableSchema, BTreeMap<String, usize>), QueryError> {
     let mut fields = Vec::new();
     let mut field_names = BTreeSet::new();
+    let mut prefixes = BTreeMap::new();
 
     if let Some(bootstrapped) = bootstrapped {
         let partition_columns = descriptor_partition_columns(descriptor);
@@ -1285,6 +1288,19 @@ fn datafusion_delta_schema(
                         file.path()
                     )));
                 }
+                if physical.len() < logical_fields.len() {
+                    if file
+                        .object_etag()
+                        .and_then(strong_quoted_object_etag)
+                        .is_none()
+                    {
+                        return Err(session_execution_error(format!(
+                            "Parquet file '{}' requires a strong identity for missing Kernel columns",
+                            file.path()
+                        )));
+                    }
+                    prefixes.insert(file.path().to_string(), physical.len());
+                }
             }
             field_names.extend(logical_fields.iter().map(|field| field.name.clone()));
             fields = logical_fields;
@@ -1307,7 +1323,7 @@ fn datafusion_delta_schema(
         }
     }
 
-    Ok(DeltaTableSchema::new(fields))
+    Ok((DeltaTableSchema::new(fields), prefixes))
 }
 
 fn descriptor_partition_columns(descriptor: &BrowserHttpSnapshotDescriptor) -> Vec<String> {

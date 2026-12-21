@@ -791,6 +791,7 @@ function sameSessionResolution(
   return (
     candidate.contractDescriptor !== undefined &&
     contractDescriptor !== undefined &&
+    publicKernelSchemas.get(candidate.contractDescriptor) === publicKernelSchemas.get(contractDescriptor) &&
     equals(
       ContractBrowserHttpSnapshotDescriptorSchema,
       candidate.contractDescriptor,

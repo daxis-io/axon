@@ -30,7 +30,7 @@ use std::{
     },
 };
 
-use arrow_array::{Int32Array, RecordBatch, RecordBatchOptions, StringArray};
+use arrow_array::{new_null_array, Int32Array, RecordBatch, RecordBatchOptions, StringArray};
 use arrow_ipc::writer::StreamWriter;
 pub use arrow_schema::DataType as DeltaTableFieldDataType;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
@@ -579,6 +579,7 @@ struct AxonParquetScanMetrics {
 #[derive(Clone, Debug)]
 pub struct AxonDeltaTableProvider {
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     in_memory_partitions: Vec<Vec<RecordBatch>>,
     query_budget: BrowserQueryBudget,
     cancellation: BrowserQueryCancellation,
@@ -624,6 +625,7 @@ impl AxonDeltaTableProvider {
     ) -> Self {
         Self {
             descriptor: Arc::new(descriptor),
+            file_schema_prefixes: Arc::default(),
             in_memory_partitions,
             query_budget,
             cancellation,
@@ -726,6 +728,7 @@ impl TableProvider for AxonDeltaTableProvider {
             );
             scan.adaptive_page_index_state = adaptive_page_index_state;
             scan.page_index_memory_pressure = page_index_memory_pressure;
+            scan.file_schema_prefixes = Arc::clone(&self.file_schema_prefixes);
             Ok(Arc::new(scan) as Arc<dyn ExecutionPlan>)
         })
     }
@@ -753,6 +756,7 @@ impl TableProvider for AxonDeltaTableProvider {
 #[derive(Debug)]
 pub struct AxonParquetScanExec {
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     projected_schema: SchemaRef,
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
@@ -808,6 +812,7 @@ impl AxonParquetScanExec {
 
         Self {
             descriptor,
+            file_schema_prefixes: Arc::default(),
             projected_schema,
             projection,
             limit: plan.limit,
@@ -912,6 +917,7 @@ impl AxonParquetScanExec {
     fn execute_parquet_scan(&self) -> DataFusionResult<SendableRecordBatchStream> {
         let reader = HttpRangeReader::new();
         let descriptor = Arc::clone(&self.descriptor);
+        let file_schema_prefixes = Arc::clone(&self.file_schema_prefixes);
         let planned_file_indices = self.planned_file_indices.clone();
         let required_columns = self.required_columns();
         let partition_column_types = self.descriptor.partition_column_types.clone();
@@ -932,6 +938,7 @@ impl AxonParquetScanExec {
             stream_planned_scan_targets(
                 reader,
                 descriptor,
+                file_schema_prefixes,
                 planned_file_indices,
                 required_columns,
                 partition_column_types,
@@ -1758,6 +1765,7 @@ struct PlannedScanTargetBatchStream {
 struct PlannedScanTargetsState {
     reader: HttpRangeReader,
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     planned_file_indices: Vec<usize>,
     next_target_index: usize,
     current_batches: Option<BoxStream<'static, Result<RecordBatch, QueryError>>>,
@@ -1781,6 +1789,7 @@ struct PlannedScanTargetsState {
 async fn stream_planned_scan_targets(
     reader: HttpRangeReader,
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     planned_file_indices: Vec<usize>,
     required_columns: Vec<String>,
     partition_column_types: BTreeMap<String, PartitionColumnType>,
@@ -1799,6 +1808,7 @@ async fn stream_planned_scan_targets(
     let state = PlannedScanTargetsState {
         reader,
         descriptor,
+        file_schema_prefixes,
         planned_file_indices,
         next_target_index: 0,
         current_batches: None,
@@ -1898,12 +1908,72 @@ async fn stream_planned_scan_targets(
             record_scan_parquet_metrics(&state.metrics, metrics_snapshot.clone());
             validate_scan_budget_for_metrics(&metrics_snapshot, state.query_budget)?;
             state.current_metrics = Some(scan.metrics);
-            state.current_batches = Some(scan.batches);
+            state.current_batches = Some(match state.file_schema_prefixes.get(&target.path) {
+                Some(&physical_fields) => {
+                    let missing = state
+                        .descriptor
+                        .schema
+                        .fields()
+                        .iter()
+                        .filter(|field| !state.descriptor.partition_columns.contains(field.name()))
+                        .skip(physical_fields)
+                        .filter(|field| state.required_columns.contains(field.name()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    scan.batches
+                        .map(move |batch| fill_snapshot_columns(batch?, &missing))
+                        .boxed()
+                }
+                None => scan.batches,
+            });
         }
     })
     .boxed();
 
     Ok(PlannedScanTargetBatchStream { batches })
+}
+
+fn fill_snapshot_columns(
+    batch: RecordBatch,
+    missing: &[arrow_schema::FieldRef],
+) -> Result<RecordBatch, QueryError> {
+    if missing.is_empty() {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    if missing
+        .iter()
+        .any(|field| schema.field_with_name(field.name()).is_ok())
+    {
+        return Err(QueryError::new(
+            QueryErrorCode::ObjectStoreProtocol,
+            "Parquet schema changed after Kernel scan admission",
+            runtime_target(),
+        ));
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .chain(missing)
+        .cloned()
+        .collect::<Vec<_>>();
+    let columns = batch
+        .columns()
+        .iter()
+        .cloned()
+        .chain(
+            missing
+                .iter()
+                .map(|field| new_null_array(field.data_type(), batch.num_rows())),
+        )
+        .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(|error| {
+        QueryError::new(
+            QueryErrorCode::ExecutionFailed,
+            error.to_string(),
+            runtime_target(),
+        )
+    })
 }
 
 fn scan_target_for_planned_index(
@@ -2592,19 +2662,27 @@ impl WasmDataFusionEngine {
         &mut self,
         descriptor: DeltaTableDescriptor,
     ) -> Result<(), QueryError> {
+        self.open_delta_table_with_file_schema_prefixes(descriptor, BTreeMap::new())
+            .await
+    }
+
+    pub async fn open_delta_table_with_file_schema_prefixes(
+        &mut self,
+        descriptor: DeltaTableDescriptor,
+        file_schema_prefixes: BTreeMap<String, usize>,
+    ) -> Result<(), QueryError> {
         let table_name = descriptor.table_name.clone();
+        let mut provider = AxonDeltaTableProvider::with_query_controls_and_caches(
+            descriptor,
+            Vec::new(),
+            self.query_budget,
+            self.cancellation.clone(),
+            self.metadata_cache.clone(),
+            self.range_cache.clone(),
+        );
+        provider.file_schema_prefixes = Arc::new(file_schema_prefixes);
         self.ctx
-            .register_table(
-                table_name,
-                Arc::new(AxonDeltaTableProvider::with_query_controls_and_caches(
-                    descriptor,
-                    Vec::new(),
-                    self.query_budget,
-                    self.cancellation.clone(),
-                    self.metadata_cache.clone(),
-                    self.range_cache.clone(),
-                )),
-            )
+            .register_table(table_name, Arc::new(provider))
             .map_err(map_datafusion_error)?;
 
         Ok(())
@@ -3398,6 +3476,25 @@ fn query_error_to_js_value(error: QueryError) -> JsValue {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_missing_snapshot_column_preserves_row_count_and_type() {
+        let field = Arc::new(Field::new("added", DataType::Int64, true));
+        let empty_projection = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(2)),
+        )
+        .unwrap();
+        let filled = fill_snapshot_columns(empty_projection, &[Arc::clone(&field)]).unwrap();
+        assert_eq!(filled.num_rows(), 2);
+        assert_eq!(filled.column(0).data_type(), &DataType::Int64);
+        assert_eq!(filled.column(0).null_count(), 2);
+        assert_eq!(
+            fill_snapshot_columns(filled, &[field]).unwrap_err().code,
+            QueryErrorCode::ObjectStoreProtocol
+        );
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
@@ -3833,6 +3930,7 @@ mod tests {
             let stream = stream_planned_scan_targets(
                 HttpRangeReader::new(),
                 descriptor,
+                Arc::default(),
                 vec![0],
                 vec!["id".to_string(), "value".to_string()],
                 BTreeMap::new(),
@@ -3988,6 +4086,7 @@ mod tests {
             let mut stream = stream_planned_scan_targets(
                 HttpRangeReader::new(),
                 descriptor,
+                Arc::default(),
                 vec![0, 1],
                 vec!["id".to_string(), "value".to_string()],
                 BTreeMap::new(),

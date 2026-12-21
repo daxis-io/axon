@@ -1331,6 +1331,11 @@ test.describe('editor (Phase 1 smoke)', () => {
         await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
         await page.locator('.code-input').fill(sql);
         await page.locator('.btn.primary', { hasText: 'Run' }).click();
+        const marks = () => page.evaluate(() =>
+          performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').map((mark) =>
+            (mark as PerformanceMark).detail),
+        );
+        await expect.poll(marks, { timeout: 70_000 }).toHaveLength(1);
         await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 70_000 });
         const grid = page.locator('table.grid');
         await expect(grid.locator('tbody tr')).toHaveCount(rows.length);
@@ -1340,11 +1345,6 @@ test.describe('editor (Phase 1 smoke)', () => {
         for (const [index, row] of rows.entries()) {
           await expect(grid.locator('tbody tr').nth(index).locator('td:not(.gutter-cell)')).toHaveText(row);
         }
-        const marks = () => page.evaluate(() =>
-          performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').map((mark) =>
-            (mark as PerformanceMark).detail),
-        );
-        await expect.poll(marks, { timeout: 70_000 }).toHaveLength(1);
         if (version !== undefined) expect((await marks())[0].snapshot_version).toBe(version);
         return (await marks())[0];
       };
