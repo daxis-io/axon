@@ -5,7 +5,7 @@ ec00a92b03783b3ed227cb3f55d1a12012f1ddda4cb15009bf59a646e3687a5a  apps/axon-web/
 016d424983ffb3f67342751b9f5c05ed745966ac7278d037b414a875edef9d9f  apps/axon-web/examples/daxis-object-grant-adapter.ts
 1678fee6a967414d5f0bbbb7851bed52301c8d108f103270aa5c667a7bd0b372  apps/axon-web/examples/daxis-read-access-plan.ts
 f4cca5f612325edda7458eafceaaf624a9321d348dbb82b0deee1cfd61a59784  crates/query-contract/schemas/object-grants.openapi.json
-d406ca847afa0bb0360d340da1111a95e083f26573df49a3f5d0494326dac797  crates/query-contract/schemas/read-access-plan.schema.json
+196e9c7cd4b70ef390319fa51cddcd74c622ea416e821491d62b1af3304b8acb  crates/query-contract/schemas/read-access-plan.schema.json
 33c39d61f350c974f47477a0890a549c76b4b9449b43347d7d002009bc71ced6  docs/integrations/daxis/daxis-first-class-integration-examples/approved-axon-read-descriptor.saved-query.json
 66bc1b0c10ca2dd1e0d7849b252443745091e096a549c5c468c7ca3cf9202301  docs/integrations/daxis/daxis-first-class-integration-examples/object-grants.audit-event.range.json
 97f5f361a3c0da69503001b120880d5d94db0d95a351a7bcabd6dc728c515d7e  docs/integrations/daxis/daxis-first-class-integration-examples/object-grants.batch-sign-request.json
