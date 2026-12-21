@@ -1,12 +1,26 @@
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { expect, test, type Browser, type Page } from '@playwright/test';
+import {
+  expect,
+  test,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Response,
+} from '@playwright/test';
 import type {
+  AxonBrowserClient,
   BrowserSnapshotResolver,
   BrowserWorkerExternalMemoryMetrics,
   QueryError,
 } from '../src/axon-browser-sdk.ts';
+import {
+  assertStorageFaultRuntimeIdentity,
+  sha256Hex,
+  storageFaultRuntimeIdentity,
+  WASM_PATH,
+  type StorageFaultRuntimeIdentity,
+} from './support/storage-fault-runtime.ts';
 import { QUOTA_SAMPLE_PATH, type QuotaBoundary } from './support/opfs-quota-fault.ts';
 import { STORAGE_FAULT_REPLAY_PINS as PINS } from './support/storage-fault-replay-pins.ts';
 import {
@@ -143,6 +157,14 @@ type OpenEvidence = {
   active_file_count: number;
 };
 
+type ObservedWasm = {
+  url: string;
+  status: number;
+  byte_length?: number;
+  response_sha256?: string;
+  error?: string;
+};
+
 type RunEvidence = {
   label: string;
   status: 'running' | 'passed' | 'failed' | 'teardown_failed';
@@ -151,8 +173,14 @@ type RunEvidence = {
   quota?: {
     injection: 'simulated_native_write_quota';
     boundaries: QuotaBoundary[];
+    child_interceptions: number;
+    initial_probe?: SpillProbe;
+    removed_routes: string[];
+    client_terminated?: boolean;
+    teardown_errors: string[];
     boundary_probe?: SpillProbe;
     sample_error?: string;
+    route_errors: string[];
     post_failure_probe?: SpillProbe;
     outcome?: QueryOutcome;
   };
@@ -175,6 +203,8 @@ type RunEvidence = {
     forbidden_violations: string[];
   };
   fresh_outcome?: QueryOutcome;
+  context?: { initial_page_count: number; closed?: boolean };
+  wasm_responses?: Partial<Record<'quota' | 'fresh', ObservedWasm[]>>;
   teardown_error?: string;
   probes: Array<SpillProbe & { phase: string; held: number }>;
   events: ScheduleEvent[];
@@ -183,22 +213,22 @@ type RunEvidence = {
 
 // Page-side globals the replay reads and writes. They are set only by the functions below.
 interface FaultReplayGlobals {
-  __axonStorageFaultClient?: {
-    terminate(): void;
-    query(name: string, sql: string, options: Record<string, unknown>): Promise<unknown>;
-  };
+  __axonStorageFaultClient?: AxonBrowserClient;
+  __axonStorageFaultQueryId?: string;
   __axonStorageFaultPromise?: Promise<QueryOutcome>;
   __axonStorageFaultTerminated?: boolean;
   __axonStorageFaultSpill?: BrowserWorkerExternalMemoryMetrics;
   __axonStorageFaultQueryDone?: (requestId: string) => unknown;
 }
 
-const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
-
 // Opens the pinned snapshot through the shipping SDK path. The resolver runs in the page: it fetches
 // the pinned manifest and commit, verifies both SHA-256 pins, and builds the descriptor. Worker
 // dev-server sources are the coverage here.
-async function openDeltaStoredClient(page: Page, label: string): Promise<OpenEvidence> {
+async function openDeltaStoredClient(
+  page: Page,
+  label: string,
+  captureQuotaMetrics = false,
+): Promise<OpenEvidence> {
   return withDeadline(
     page.evaluate(
       async (input) => {
@@ -273,14 +303,27 @@ async function openDeltaStoredClient(page: Page, label: string): Promise<OpenEvi
         const workerUrl = new URL('/src/sandbox-query-worker.ts', location.href);
         workerUrl.searchParams.set('datafusion_memory_profile_mib', pins.memoryProfileMiB);
         globals.__axonStorageFaultTerminated = false;
-        const client = sdk.createAxonBrowserClient({
-          worker: new Worker(workerUrl, { type: 'module', name: `storage-fault-${input.label}` }),
-          onEvent: (event) => {
-            if ('owned_memory_metrics' in event) {
-              globals.__axonStorageFaultSpill = event.owned_memory_metrics.external_memory;
-            }
-          },
+        const worker = new Worker(workerUrl, {
+          type: 'module',
+          name: `storage-fault-${input.label}`,
         });
+        const client = input.captureQuotaMetrics
+          ? sdk.createAxonBrowserClient({
+              worker,
+              onEvent: (event) => {
+                if (
+                  'owned_memory_metrics' in event &&
+                  event.owned_memory_metrics.context.request_id ===
+                    globals.__axonStorageFaultQueryId
+                ) {
+                  globals.__axonStorageFaultSpill = event.owned_memory_metrics.external_memory;
+                }
+              },
+            })
+          : sdk.createAxonBrowserClient({ worker });
+        // Cleanup owns the client even if openDeltaLocation rejects or is still pending.
+        globals.__axonStorageFaultClient = client;
+        const requestId = `open-${input.label}`;
         const opened = await client.openDeltaLocation('spill_forcing_events', {
           source: {
             kind: 'cors_http_table',
@@ -289,11 +332,14 @@ async function openDeltaStoredClient(page: Page, label: string): Promise<OpenEvi
           },
           snapshotVersion: pins.snapshotVersion,
           resolveBrowserSnapshot,
-          requestId: `open-${input.label}`,
+          // On the pinned SDK the options object is the only place that accepts a request ID.
+          ...(input.captureQuotaMetrics ? { requestId } : {}),
         });
         const resolved = captured.resolved;
         if (resolved === undefined) throw new Error('snapshot resolver did not run');
-        globals.__axonStorageFaultClient = client;
+        if (input.captureQuotaMetrics && opened.request_id !== requestId) {
+          throw new Error('quota open did not preserve the SDK request ID');
+        }
         return {
           source_kind: opened.location.source_kind,
           resolution_mode: opened.location.resolution_mode,
@@ -302,7 +348,7 @@ async function openDeltaStoredClient(page: Page, label: string): Promise<OpenEvi
           ...resolved,
         };
       },
-      { label, pins: PINS },
+      { label, pins: PINS, captureQuotaMetrics },
     ),
     OPEN_TIMEOUT_MS,
     `open ${label}`,
@@ -324,6 +370,7 @@ async function startStoredQuery(
       const client = globals.__axonStorageFaultClient;
       if (client === undefined) throw new Error('no stored client to query');
       globals.__axonStorageFaultSpill = undefined;
+      globals.__axonStorageFaultQueryId = input.requestId;
       globals.__axonStorageFaultPromise = client
         .query('spill_forcing_events', input.sql, {
           requestId: input.requestId,
@@ -396,7 +443,9 @@ async function terminateStoredClient(page: Page): Promise<void> {
   await page.evaluate(async () => {
     const globals = window as unknown as FaultReplayGlobals;
     globals.__axonStorageFaultTerminated = true;
-    globals.__axonStorageFaultClient?.terminate();
+    const client = globals.__axonStorageFaultClient;
+    globals.__axonStorageFaultClient = undefined;
+    client?.terminate();
     await globals.__axonStorageFaultPromise;
   });
 }
@@ -481,117 +530,235 @@ async function writeRunEvidence(label: string, body: unknown): Promise<void> {
   await writeFile(new URL(`run-${label}.json`, EVIDENCE_DIR), `${JSON.stringify(body, null, 2)}\n`);
 }
 
+// Observe the browser's own WASM response around each worker open. The dev-server and
+// production-bundle files are independent hash references for the exact CI build.
+async function openQuotaReplayClient(
+  page: Page,
+  label: string,
+  phase: 'quota' | 'fresh',
+  evidence: RunEvidence,
+  runtime: StorageFaultRuntimeIdentity,
+): Promise<OpenEvidence> {
+  const context = page.context();
+  const responses: ObservedWasm[] = [];
+  (evidence.wasm_responses ??= {})[phase] = responses;
+  const reads: Promise<void>[] = [];
+  const onResponse = (response: Response): void => {
+    if (response.url() !== new URL(WASM_PATH, page.url()).href) return;
+    const receipt: ObservedWasm = { url: response.url(), status: response.status() };
+    responses.push(receipt);
+    reads.push(
+      withDeadline(response.body(), PROBE_TIMEOUT_MS, 'read browser WASM response').then(
+        (bytes) => {
+          receipt.byte_length = bytes.byteLength;
+          receipt.response_sha256 = sha256Hex(bytes);
+          if (!bytes.subarray(0, 4).equals(Buffer.from([0, 97, 115, 109]))) {
+            receipt.error = 'missing WebAssembly magic bytes';
+          }
+        },
+        (error: unknown) => {
+          receipt.error = String(error);
+        },
+      ),
+    );
+  };
+  context.on('response', onResponse);
+  let opened: OpenEvidence;
+  try {
+    opened = await openDeltaStoredClient(page, `${label}-${phase}`, phase === 'quota');
+  } finally {
+    context.off('response', onResponse);
+    await Promise.all(reads);
+  }
+  expect(responses, `browser WASM response for ${phase}`).toHaveLength(1);
+  const receipt = responses[0];
+  expect(receipt.error).toBeUndefined();
+  expect(receipt.status).toBe(200);
+  expect(receipt.response_sha256).toMatch(/^[0-9a-f]{64}$/);
+  if (runtime.qualification === 'ci') {
+    expect(receipt.response_sha256).toBe(runtime.generated_wasm_sha256);
+    expect(receipt.response_sha256).toBe(runtime.dist_wasm?.sha256);
+  }
+  return opened;
+}
+
 async function runQuotaFault(
   page: Page,
   controller: RangeScheduleController,
   label: string,
   evidence: RunEvidence,
   persist: () => Promise<void>,
+  runtime: StorageFaultRuntimeIdentity,
+  probeBoundary = probeSpill,
 ): Promise<QuotaBoundary> {
   const quota: NonNullable<RunEvidence['quota']> = {
     injection: 'simulated_native_write_quota',
     boundaries: [],
+    child_interceptions: 0,
+    route_errors: [],
+    removed_routes: [],
+    teardown_errors: [],
   };
   evidence.quota = quota;
   const sampleRoute = `**${QUOTA_SAMPLE_PATH}?*`;
-  const context = page.context();
-  await context.route(sampleRoute, async (route) => {
-    try {
-      const boundary = new URL(route.request().url()).searchParams.get('boundary');
-      if (boundary === null) throw new Error('quota boundary missing from sample request');
-      quota.boundaries.push(JSON.parse(boundary) as QuotaBoundary);
-      quota.boundary_probe = await withDeadline(
-        probeSpill(page),
-        ABANDON_TIMEOUT_MS,
-        'quota boundary spill probe',
-      );
-      await route.fulfill({ status: 204 });
-    } catch (error) {
-      quota.sample_error = String(error);
-      await route.abort();
-    }
-  });
-  // The existing external-memory test intercepts the same real child entry point.
   const childRoute = '**/src/sandbox-query-child-worker.ts*';
-  await context.route(childRoute, async (route) => {
-    const response = await route.fetch();
-    await route.fulfill({
-      response,
-      body:
-        "import { injectOpfsQuotaFault } from '/tests/support/opfs-quota-fault.ts';\n" +
-        `injectOpfsQuotaFault();\n${await response.text()}`,
+  const context = page.context();
+  let boundary: QuotaBoundary;
+  try {
+    quota.initial_probe = await withDeadline(
+      probeSpill(page),
+      PROBE_TIMEOUT_MS,
+      'new context spill probe',
+    );
+    expect(quota.initial_probe.namespaces).toEqual([]);
+    await persist();
+    await withDeadline(
+      context.route(sampleRoute, async (route) => {
+        try {
+          const boundary = new URL(route.request().url()).searchParams.get('boundary');
+          if (boundary === null) throw new Error('quota boundary missing from sample request');
+          quota.boundaries.push(JSON.parse(boundary) as QuotaBoundary);
+          quota.boundary_probe = await withDeadline(
+            probeBoundary(page),
+            ABANDON_TIMEOUT_MS,
+            'quota boundary spill probe',
+          );
+          await route.fulfill({ status: 204 });
+        } catch (error) {
+          quota.sample_error = String(error);
+          const abortError = await settleTeardown(
+            'abort quota sample route',
+            () => route.abort(),
+            ABANDON_TIMEOUT_MS,
+          );
+          if (abortError !== undefined) quota.route_errors.push(abortError);
+        }
+      }),
+      ROUTE_CONTINUE_TIMEOUT_MS,
+      'install quota sample route',
+    );
+    // The existing external-memory test intercepts the same real child entry point.
+    await withDeadline(
+      context.route(childRoute, async (route) => {
+        quota.child_interceptions += 1;
+        const error = await settleTeardown(
+          'serve the quota child route',
+          async () => {
+            const response = await route.fetch({ timeout: ABANDON_TIMEOUT_MS });
+            await route.fulfill({
+              response,
+              body:
+                "import { injectOpfsQuotaFault } from '/tests/support/opfs-quota-fault.ts';\n" +
+                `injectOpfsQuotaFault();\n${await response.text()}`,
+            });
+          },
+          ROUTE_CONTINUE_TIMEOUT_MS,
+        );
+        if (error !== undefined) {
+          quota.route_errors.push(error);
+          const abortError = await settleTeardown(
+            'abort quota child route',
+            () => route.abort(),
+            ABANDON_TIMEOUT_MS,
+          );
+          if (abortError !== undefined) quota.route_errors.push(abortError);
+        }
+      }),
+      ROUTE_CONTINUE_TIMEOUT_MS,
+      'install quota child route',
+    );
+
+    controller.beginPhase('quota-open', 'pass');
+    evidence.opens.quota = await openQuotaReplayClient(page, label, 'quota', evidence, runtime);
+    assertOpenPinned(evidence.opens.quota);
+    await persist();
+
+    controller.beginPhase('quota', 'hold');
+    const startWatermark = controller.arrivalCount();
+    await startStoredQuery(page, controller, `${label}-quota`);
+    await runGatedSteps(controller, {
+      startWatermark,
+      stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
+      releaseTimeoutMs: ROUTE_CONTINUE_TIMEOUT_MS,
+      sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'quota spill probe'),
+      onSample: async (probe) => {
+        controller.recordSpillProbe(probe.files, probe.bytes);
+        evidence.probes.push({ phase: 'quota', held: controller.heldCount(), ...probe });
+        await persist();
+      },
+      stopWhen: () => false,
     });
-  });
+    quota.outcome = await withDeadline(
+      awaitStoredQuery(page),
+      QUERY_OUTCOME_TIMEOUT_MS,
+      'quota query',
+    );
+    await controller.abandonParked(ABANDON_TIMEOUT_MS);
+    quota.post_failure_probe = await withDeadline(
+      probeSpill(page),
+      PROBE_TIMEOUT_MS,
+      'quota cleanup probe',
+    );
+    await persist();
 
-  controller.beginPhase('quota-open', 'pass');
-  evidence.opens.quota = await openDeltaStoredClient(page, `${label}-quota`);
-  assertOpenPinned(evidence.opens.quota);
-  await persist();
-
-  controller.beginPhase('quota', 'hold');
-  const startWatermark = controller.arrivalCount();
-  await startStoredQuery(page, controller, `${label}-quota`);
-  await runGatedSteps(controller, {
-    startWatermark,
-    stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
-    releaseTimeoutMs: ROUTE_CONTINUE_TIMEOUT_MS,
-    sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'quota spill probe'),
-    onSample: async (probe) => {
-      controller.recordSpillProbe(probe.files, probe.bytes);
-      evidence.probes.push({ phase: 'quota', held: controller.heldCount(), ...probe });
-      await persist();
-    },
-    stopWhen: () => false,
-  });
-  quota.outcome = await withDeadline(
-    awaitStoredQuery(page),
-    QUERY_OUTCOME_TIMEOUT_MS,
-    'quota query',
-  );
-  await controller.abandonParked(ABANDON_TIMEOUT_MS);
-  quota.post_failure_probe = await withDeadline(
-    probeSpill(page),
-    PROBE_TIMEOUT_MS,
-    'quota cleanup probe',
-  );
-  await persist();
-
-  expect(quota.outcome).toMatchObject({
-    status: 'failed',
-    name: 'AxonWorkerError',
-    code: 'resource_exhausted',
-    spill: { backend: 'opfs', error_reason: 'quota_exceeded', active_files: 0 },
-  });
-  expect(quota.outcome).toHaveProperty('query_error', {
-    code: 'resource_exhausted',
-    message: 'browser aggregate spill storage quota was exceeded',
-    target: 'browser_wasm',
-    resource_details: { resource: 'spill_storage', reason: 'quota_exceeded' },
-  });
-  expect(quota.outcome.spill?.bytes_written).toBeGreaterThan(0);
-  expect(quota.boundaries).toHaveLength(1);
-  const boundary = quota.boundaries[0];
-  expect(boundary.at).toBe(boundary.native_size_before);
-  expect(boundary.native_size_before).toBeGreaterThan(0);
-  expect(boundary.attempted_bytes).toBeGreaterThan(0);
-  expect(quota.boundary_probe?.identities).toContainEqual(
-    expect.objectContaining({
-      namespace: boundary.namespace,
-      file: boundary.file,
-      size: boundary.native_size_before,
-    }),
-  );
-  expect(quota.post_failure_probe.namespaces).not.toContain(boundary.namespace);
-  expect(quota.post_failure_probe.identities).toEqual([]);
-  await withDeadline(terminateStoredClient(page), TERMINATE_TIMEOUT_MS, 'terminate quota client');
-  await context.unroute(childRoute);
-  await context.unroute(sampleRoute);
+    if (quota.sample_error !== undefined)
+      throw new Error(`quota sample failed: ${quota.sample_error}`);
+    expect(quota.outcome).toMatchObject({
+      status: 'failed',
+      name: 'AxonWorkerError',
+      code: 'resource_exhausted',
+      query_error: {
+        code: 'resource_exhausted',
+        target: 'browser_wasm',
+        resource_details: { resource: 'spill_storage', reason: 'quota_exceeded' },
+      },
+      spill: { backend: 'opfs', error_reason: 'quota_exceeded', active_files: 0 },
+    });
+    expect(quota.outcome.spill?.bytes_written).toBeGreaterThan(0);
+    expect(quota.boundaries).toHaveLength(1);
+    boundary = quota.boundaries[0];
+    expect(boundary).toMatchObject({
+      operation: 'FileSystemSyncAccessHandle.write',
+      exception: 'QuotaExceededError',
+      at: boundary.native_size_before,
+    });
+    expect(quota.child_interceptions).toBe(1);
+    expect(quota.route_errors).toEqual([]);
+    expect(boundary.native_size_before).toBeGreaterThan(0);
+    expect(boundary.attempted_bytes).toBeGreaterThan(0);
+    expect(quota.boundary_probe?.identities).toContainEqual(
+      expect.objectContaining({
+        namespace: boundary.namespace,
+        file: boundary.file,
+        size: boundary.native_size_before,
+      }),
+    );
+    expect(quota.post_failure_probe.namespaces).not.toContain(boundary.namespace);
+    expect(quota.post_failure_probe.identities).toEqual([]);
+  } finally {
+    const clientError = await settleTeardown(
+      'terminate quota client',
+      () => terminateStoredClient(page),
+      TERMINATE_TIMEOUT_MS,
+    );
+    if (clientError !== undefined) quota.teardown_errors.push(clientError);
+    else quota.client_terminated = true;
+    await controller.abandonParked(ABANDON_TIMEOUT_MS);
+    for (const route of [childRoute, sampleRoute]) {
+      const error = await settleTeardown(
+        `remove quota route ${route}`,
+        () => context.unroute(route),
+        ROUTE_CONTINUE_TIMEOUT_MS,
+      );
+      if (error === undefined) quota.removed_routes.push(route);
+      else quota.teardown_errors.push(error);
+    }
+  }
+  if (quota.teardown_errors.length > 0) throw new Error(quota.teardown_errors.join('\n'));
   return boundary;
 }
 
 function quotaRuntimePins(browser: Browser) {
-  const wasm = new URL('../src/wasm/axon_web_wasm_bg.wasm', import.meta.url);
-  const manifest = new URL('../dist/axon-runtime-build.json', import.meta.url);
   const playwright = JSON.parse(
     readFileSync(new URL('../node_modules/@playwright/test/package.json', import.meta.url), 'utf8'),
   ) as { version: string };
@@ -599,9 +766,7 @@ function quotaRuntimePins(browser: Browser) {
     readFileSync(new URL('../node_modules/playwright-core/browsers.json', import.meta.url), 'utf8'),
   ) as { browsers: Array<{ name: string; revision: string; browserVersion: string }> };
   return {
-    workflow_commit: process.env.GITHUB_SHA ?? null,
-    build: existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) : null,
-    served_wasm_sha256: existsSync(wasm) ? sha256Hex(readFileSync(wasm)) : null,
+    ...storageFaultRuntimeIdentity(),
     playwright: playwright.version,
     chromium_pin: browsers.browsers.find((entry) => entry.name === 'chromium'),
     browser_version: browser.version(),
@@ -615,6 +780,7 @@ async function runReplay(
   label: string,
   pinnedObject: Buffer,
   quotaRuntime?: ReturnType<typeof quotaRuntimePins>,
+  probeBoundary?: typeof probeSpill,
 ): Promise<RunEvidence> {
   const controller = new RangeScheduleController(pinnedObject);
   const evidence: RunEvidence = {
@@ -634,10 +800,15 @@ async function runReplay(
       stats: controller.stats(),
     });
 
-  const context = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
-  const page = await context.newPage();
+  let context: BrowserContext | undefined;
+  let page: Page | undefined;
   try {
     await persist();
+    context = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+    evidence.context = { initial_page_count: context.pages().length };
+    expect(evidence.context.initial_page_count).toBe(0);
+    page = await context.newPage();
+    const runPage = page;
     await page.route(DATA_ROUTE, (route) => controller.handle(route));
     await page.exposeFunction('__axonStorageFaultQueryDone', (requestId: string) =>
       controller.markQueryDone(requestId),
@@ -648,7 +819,15 @@ async function runReplay(
     let failedQuotaNamespace: string | undefined;
     let interruptedScratchBefore: SpillIdentity[] = [];
     if (quotaRuntime) {
-      const boundary = await runQuotaFault(page, controller, label, evidence, persist);
+      const boundary = await runQuotaFault(
+        page,
+        controller,
+        label,
+        evidence,
+        persist,
+        quotaRuntime,
+        probeBoundary,
+      );
       failedQuotaNamespace = boundary.namespace;
       forbidden = evidence.quota?.boundary_probe?.identities ?? [];
     } else {
@@ -705,7 +884,7 @@ async function runReplay(
       });
       expect(signature).toBe(EXPECTED_FAULT_SIGNATURE);
       await expect
-        .poll(() => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fault cleanup probe'), {
+        .poll(() => withDeadline(probeSpill(runPage), PROBE_TIMEOUT_MS, 'fault cleanup probe'), {
           timeout: PROBE_TIMEOUT_MS,
         })
         .toMatchObject({ files: 0, bytes: 0 });
@@ -724,7 +903,7 @@ async function runReplay(
         startWatermark: interruptStart,
         stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
         releaseTimeoutMs: ROUTE_CONTINUE_TIMEOUT_MS,
-        sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'interrupt spill probe'),
+        sample: () => withDeadline(probeSpill(runPage), PROBE_TIMEOUT_MS, 'interrupt spill probe'),
         onSample: async (probe) => {
           controller.recordSpillProbe(probe.files, probe.bytes);
           evidence.probes.push({
@@ -785,7 +964,9 @@ async function runReplay(
     controller.beginPhase('fresh-open', 'pass');
     // Taken before the fresh worker starts, so every namespace it creates is absent from the baseline.
     const baseline = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'baseline spill probe');
-    evidence.opens.fresh = await openDeltaStoredClient(page, `${label}-fresh`);
+    evidence.opens.fresh = quotaRuntime
+      ? await openQuotaReplayClient(page, label, 'fresh', evidence, quotaRuntime)
+      : await openDeltaStoredClient(page, `${label}-fresh`);
     assertOpenPinned(evidence.opens.fresh);
     await persist();
 
@@ -796,7 +977,7 @@ async function runReplay(
       startWatermark: freshStart,
       stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
       releaseTimeoutMs: ROUTE_CONTINUE_TIMEOUT_MS,
-      sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fresh spill probe'),
+      sample: () => withDeadline(probeSpill(runPage), PROBE_TIMEOUT_MS, 'fresh spill probe'),
       onSample: async (probe) => {
         controller.recordSpillProbe(probe.files, probe.bytes);
         evidence.probes.push({
@@ -892,6 +1073,11 @@ async function runReplay(
     expect(freshOutcome.spill.active_files).toBe(0);
     expect(freshWrites.some((write) => !baselineNamespaces.has(write.namespace))).toBe(true);
     expect(violations).toEqual([]);
+    if (evidence.quota) {
+      expect(evidence.quota.child_interceptions).toBe(1);
+      expect(evidence.quota.boundaries).toHaveLength(1);
+      expect(evidence.quota.removed_routes).toHaveLength(2);
+    }
     expect(interruptedScratch.filter((entry) => entry.after === 'changed')).toEqual([]);
     evidence.status = 'passed';
     // The evidence object itself is returned, so a teardown failure recorded in `finally` is visible to the caller.
@@ -908,17 +1094,33 @@ async function runReplay(
       console.error('storage fault replay evidence write failed', persistError);
     };
     await persist().catch(persistFailure);
-    const teardownError = await settleTeardown(
-      'close browser context',
-      () => context.close(),
-      CONTEXT_CLOSE_TIMEOUT_MS,
-    );
-    if (teardownError !== undefined) {
-      evidence.teardown_error = teardownError;
-      // A teardown failure after a passing body is not a pass. A primary error keeps its own status.
-      if (evidence.status === 'passed') evidence.status = 'teardown_failed';
-      await persist().catch(persistFailure);
+    const errors: string[] = [];
+    if (page && !page.isClosed()) {
+      const runPage = page;
+      const error = await settleTeardown(
+        'terminate replay client',
+        () => terminateStoredClient(runPage),
+        TERMINATE_TIMEOUT_MS,
+      );
+      if (error !== undefined) errors.push(error);
     }
+    await controller.abandonParked(ABANDON_TIMEOUT_MS);
+    if (context) {
+      const runContext = context;
+      const error = await settleTeardown(
+        'close browser context',
+        () => runContext.close(),
+        CONTEXT_CLOSE_TIMEOUT_MS,
+      );
+      if (error !== undefined) errors.push(error);
+      if (evidence.context) evidence.context.closed = !browser.contexts().includes(runContext);
+      if (!evidence.context?.closed) errors.push('replay context remained open');
+    }
+    if (errors.length > 0) {
+      evidence.teardown_error = errors.join('\n');
+      if (evidence.status === 'passed') evidence.status = 'teardown_failed';
+    }
+    await persist().catch(persistFailure);
   }
 }
 
@@ -944,6 +1146,9 @@ function readPinnedObject(): Buffer {
 
   return pinnedObject;
 }
+
+// The quota interception, worker network observation and ordinary replay run in Chromium only.
+test.skip(({ browserName }) => browserName !== 'chromium', 'Chromium storage fault replay lane');
 
 test('a short Delta range read fails typed, and termination during an OPFS spill replays to the same fresh rows twice', async ({
   browser,
@@ -1021,14 +1226,7 @@ test('an injected OPFS append quota failure leaves a fresh Delta query correct t
   const runtime = quotaRuntimePins(browser);
   await writeRunEvidence('quota-runtime', { runtime, pins: PINS });
   expect(runtime.browser_version).toBe(runtime.chromium_pin?.browserVersion);
-  if (runtime.workflow_commit !== null) {
-    expect(runtime.build).toMatchObject({
-      source_commit: runtime.workflow_commit,
-      source_dirty: false,
-      browser_external_memory: true,
-    });
-    expect(runtime.served_wasm_sha256).toMatch(/^[0-9a-f]{64}$/);
-  }
+  assertStorageFaultRuntimeIdentity(runtime);
 
   const pinnedObject = readPinnedObject();
   const runs: RunEvidence[] = [];
@@ -1043,6 +1241,7 @@ test('an injected OPFS append quota failure leaves a fresh Delta query correct t
   if (errors.length > 0) throw new AggregateError(errors, errors.map(String).join('\n'));
   const [first, second] = runs;
   expect(runs.map((run) => run.status)).toEqual(['passed', 'passed']);
+  for (const run of runs) expect(run.context).toEqual({ initial_page_count: 0, closed: true });
   const boundarySignature = (run: RunEvidence) =>
     run.quota?.boundaries.map(
       ({ operation, exception, file, at, attempted_bytes, native_size_before }) => ({
@@ -1060,4 +1259,29 @@ test('an injected OPFS append quota failure leaves a fresh Delta query correct t
   });
   expect(second.fresh?.outcome.spill.bytes_written).toBe(first.fresh?.outcome.spill.bytes_written);
   expect(second.fresh?.outcome.spill.bytes_read).toBe(first.fresh?.outcome.spill.bytes_read);
+});
+
+test('a failed quota boundary probe records the primary failure and removes its routes and client', async ({
+  browser,
+  baseURL,
+}) => {
+  if (typeof baseURL !== 'string') throw new Error('Playwright baseURL is required');
+  const runtime = quotaRuntimePins(browser);
+  assertStorageFaultRuntimeIdentity(runtime);
+  const probeError = 'intentional quota sampler failure';
+  await expect(
+    runReplay(browser, baseURL, 'quota-probe-failure', readPinnedObject(), runtime, async () => {
+      throw new Error(probeError);
+    }),
+  ).rejects.toThrow(`quota sample failed: Error: ${probeError}`);
+  const evidence: RunEvidence = JSON.parse(
+    readFileSync(new URL('run-quota-probe-failure.json', EVIDENCE_DIR), 'utf8'),
+  );
+  expect(evidence).toMatchObject({
+    status: 'failed',
+    context: { initial_page_count: 0, closed: true },
+    quota: { sample_error: `Error: ${probeError}`, client_terminated: true, teardown_errors: [] },
+  });
+  expect(evidence.quota?.removed_routes).toHaveLength(2);
+  expect(evidence.quota?.boundaries).toHaveLength(1);
 });
