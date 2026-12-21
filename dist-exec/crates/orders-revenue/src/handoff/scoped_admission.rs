@@ -274,8 +274,9 @@ impl ScopedAdmission {
             let runtime = tokio::runtime::Handle::current();
             // The planner's future has the same Send limitation as in the front door.
             let planning_store = store.clone();
+            let planner_runtime = runtime.clone();
             let (planned, plan) = tokio::task::spawn_blocking(move || {
-                runtime.block_on(axon_front_door::plan::plan(
+                planner_runtime.block_on(axon_front_door::plan::plan(
                     &query,
                     &execution,
                     &catalog,
@@ -335,14 +336,18 @@ impl ScopedAdmission {
                     native_max_buffered_bytes: 16 << 20,
                     scratch_root: None,
                 };
-                let error = axon_front_door::run::run(
-                    &ctx,
-                    planned,
-                    axon_dist_harness::RunControl::default(),
-                    deadline_at_ms,
-                    0,
-                )
+                // The driver shares the front door actor's non-Send run future.
+                let error = tokio::task::spawn_blocking(move || {
+                    runtime.block_on(axon_front_door::run::run(
+                        &ctx,
+                        planned,
+                        axon_dist_harness::RunControl::default(),
+                        deadline_at_ms,
+                        0,
+                    ))
+                })
                 .await
+                .map_err(|_| Rejection::OutcomeUnknown)?
                 .err()
                 .ok_or(Rejection::OutcomeUnknown)?;
                 if ops

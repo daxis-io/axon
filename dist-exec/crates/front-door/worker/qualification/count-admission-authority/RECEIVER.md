@@ -196,3 +196,26 @@ read-only. #241 now supplies completed-fence settlement on main. The scoped qual
 still needs writers and an authority observation that connects that settlement to its own
 generation. #227 remains open for private hosted task transport. None of the open branches
 is an implementation input to this slice.
+
+### Scoped execution-record prerequisite
+
+The feature build accepts `AXON_COUNT_QUALIFICATION_EXECUTION=1` with
+capture and a matching local fixture pin. The regular reduce driver uses
+the captured table. Both planning passes share the 16,384-byte meter.
+The separate signed leaf allowance is 16,932 bytes and both task client
+addresses are explicit loopback origins.
+
+The fixture authority admits an execution-record create and two
+ETag-matched cancellation CASes for a stage-free execution. The driver
+submits its real partial stage create to the pinned coordinator Store,
+which returns `durable_authority_required` on
+`x/<id>/_control/<id>/partial/_stage.json`. Cancellation then runs through
+the existing two-phase coordinator protocol. The journal captures the
+capture identity, exact conditions, and the operations reaching R2.
+
+One fault holds the final cancellation CAS before dispatch so local
+lifecycle STOP can win. Another loses the CAS acknowledgement after the
+write, holding ownership until a fresh Workerd instance verifies exactly
+which operation landed. Joined COUNT execution remains open at the stage
+and attempt grants, WASM claim and exchange writes, reducer, publication,
+and independent seal and Arrow result verification.
