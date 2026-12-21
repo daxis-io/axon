@@ -1192,6 +1192,21 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         .await
     }
 
+    /// Cancels an execution, or completes fencing if an expiry already won the decision.
+    pub async fn cancel_or_finish_expiry(
+        &self,
+        execution_id: &str,
+        reason: &str,
+    ) -> Result<ExecutionRecordV3, CoordError> {
+        match self.cancel(execution_id, reason).await {
+            Err(CoordError::ExecutionTerminal(ExecutionStateV3::DeadlineExceeded {
+                fenced: false,
+                ..
+            })) => self.expire_deadline(execution_id).await,
+            result => result,
+        }
+    }
+
     /// Records `DeadlineExceeded` once the deadline has passed and fences like [`Self::cancel`].
     pub async fn expire_deadline(
         &self,
