@@ -40,7 +40,7 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
   const receipt = JSON.parse(readFileSync(resolve(packageDir, 'candidate.json'), 'utf8'));
   assert.equal(receipt.turntable_origin, origin);
   assert.equal(receipt.axon_commit, process.env.AXON_RUNTIME_BUILD_SOURCE_COMMIT);
-  assert.equal(receipt.editor_font_policy, 'system-fallback');
+  const benchmark = receipt.editor_font_policy === 'system-fallback';
   assert.equal(files.get(dataPath).bytes.length, 1374);
   assert.equal(digest(files.get(dataPath).bytes), oracle.parquet_sha256);
 
@@ -170,22 +170,26 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
   const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'block' });
   const unexpectedRequests = [];
   const offOriginAttempts = [];
-  let candidateOrigin;
-  context.on('request', (request) => {
-    if (candidateOrigin && new URL(request.url()).origin !== candidateOrigin) {
-      offOriginAttempts.push(request.url());
-    }
-  });
+  let expectedOrigin = alternate;
+  if (benchmark) {
+    context.on('request', (request) => {
+      if (new URL(request.url()).origin !== expectedOrigin) offOriginAttempts.push(request.url());
+    });
+  }
   const loopbackOrigins = [origin, alternate];
   await context.route('**/*', async (route) => {
     const { origin: target, pathname } = new URL(route.request().url());
-    if (!loopbackOrigins.includes(target) || pathname === '/_vercel/insights/script.js') {
+    if (
+      (!benchmark && target === 'https://fonts.googleapis.com' && pathname === '/css2') ||
+      (loopbackOrigins.includes(target) && pathname === '/_vercel/insights/script.js')
+    ) {
       await route.abort();
       return;
     }
     if (
-      ['/', '/connect', '/index.html', planPath].includes(pathname) ||
-      /^\/(assets|catalog|fixtures|object-grants)\//.test(pathname)
+      loopbackOrigins.includes(target) &&
+      (['/', '/connect', '/index.html', planPath].includes(pathname) ||
+        /^\/(assets|catalog|fixtures|object-grants)\//.test(pathname))
     ) {
       await route.continue();
     } else {
@@ -211,19 +215,20 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
   assert.ok(
     readdirSync(resolve(defaultDir, 'assets')).every((name) => !name.startsWith('delta-facade-')),
   );
-  const ordinary = await serve(defaultDir);
-  try {
-    await expectHidden(origin);
-  } finally {
-    await ordinary.close();
+  if (!benchmark) {
+    const ordinary = await serve(defaultDir);
+    try {
+      await expectHidden(origin);
+    } finally {
+      await ordinary.close();
+    }
   }
 
   const candidate = await serve(resolve(packageDir, 'static'));
   t.after(() => candidate.close());
-  candidateOrigin = alternate;
   await expectHidden(alternate);
   assert.deepEqual(requests, []);
-  candidateOrigin = origin;
+  expectedOrigin = origin;
   await page.goto(origin + '/connect');
   await previewLink.click();
   await page.getByRole('button', { name: 'Test connection' }).click();
@@ -339,8 +344,8 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
   }
   assert.deepEqual(fixtureErrors, []);
   assert.deepEqual(errors, []);
+  if (benchmark) assert.deepEqual(offOriginAttempts, []);
   assert.deepEqual(unexpectedRequests, []);
-  assert.deepEqual(offOriginAttempts, []);
   for (const path of [
     receipt.app_entry_path,
     receipt.worker_path,
@@ -350,6 +355,6 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
     assert.ok(assetRequests.has(path), 'browser requested packaged asset ' + path);
   }
   t.diagnostic(
-    `Chromium ${browser.version()}, ${offOriginAttempts.length} off-origin attempts, worker ${receipt.worker_path}, ${receipt.axon_commit}`,
+    `Chromium ${browser.version()}, ${benchmark ? `${offOriginAttempts.length} off-origin attempts` : 'ordinary fonts'}, worker ${receipt.worker_path}, ${receipt.axon_commit}`,
   );
 });

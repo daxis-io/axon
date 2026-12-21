@@ -371,6 +371,7 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   const defaultBuild = 'Build and verify the spill-capable browser artifact';
   const deps = 'Install verifier dependencies';
   const install = 'Install browsers for the production bundle and external-memory qualification';
+  const testEditor = 'Test the Turntable Preview editor against a loopback candidate';
   const testReader = 'Test the opt-in private reader';
   const upload = 'Upload the opt-in private-reader staging candidate';
   const focused = step(testReader);
@@ -405,6 +406,22 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
     );
   }
   assert.match(step(install), /playwright install --with-deps chromium/);
+  const editor = step(testEditor);
+  assert.match(editor, /github\.event_name == 'pull_request' \|\|/);
+  assert.match(
+    editor,
+    /github\.event_name == 'workflow_dispatch' && inputs\.private_reader_candidate &&\s+inputs\.turntable_benchmark_system_fonts && inputs\.turntable_preview_origin == 'https:\/\/127\.0\.0\.1:18443'/,
+  );
+  assert.doesNotMatch(editor, /AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS:/);
+  assert.match(
+    editor,
+    /AXON_TURNTABLE_EDITOR_CANDIDATE_DIR: .*'axon-web-turntable-editor-loopback' \|\| 'axon-web-private-reader-candidate'/,
+  );
+  assert.match(
+    editor,
+    /if \[\[ "\$GITHUB_EVENT_NAME" == pull_request \]\]; then\s+[^]*build-candidate[^]*\bfi\n/,
+  );
+  assert.match(editor, /--test tests\/private-delta\/turntable-editor\.test\.mjs/);
   assert.match(
     focused,
     /AXON_EXPECTED_TURNTABLE_PREVIEW_ORIGIN: \$\{\{ inputs\.turntable_preview_origin \}\}/,
@@ -431,7 +448,7 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
     uploadStep,
     /^\s*path: \$\{\{ runner\.temp \}\}\/axon-web-private-reader-candidate$/m,
   );
-  const steps = [deps, defaultBuild, buildCandidate, install, testReader, upload];
+  const steps = [deps, defaultBuild, buildCandidate, install, testEditor, testReader, upload];
   const positions = steps.map((name) => browser.indexOf('- name: ' + name + '\n'));
   assert(
     positions.every(
