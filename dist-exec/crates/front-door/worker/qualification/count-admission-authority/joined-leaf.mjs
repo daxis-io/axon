@@ -26,10 +26,14 @@ export class CountLeaf extends WorkerEntrypoint {
     if (!await env.AUTHORITY.authorize(bytes, allocation)) {
       return Response.json({ error: "count_attempt_unavailable" }, { status: 403 });
     }
+    const guard = env.COUNT_JOINED_EXCHANGE === "1" ? {
+      deadline: JSON.parse(new TextDecoder().decode(bytes)).deadline_at_ms,
+      verify: event => env.AUTHORITY.table(allocation, event),
+    } : null;
     const tables = new JoinedTables(env.TABLES, JSON.parse(env.COUNT_TABLE_FIXTURE),
       Number(allocation.split(":")[1]), event => env.TRACE.fetch("http://trace/table", {
         method: "POST", body: JSON.stringify(event),
-      }));
+      }), guard);
     const bindings = {
       LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
       TABLE_URI_PREFIX: env.TABLE_URI_PREFIX,

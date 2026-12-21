@@ -41,6 +41,8 @@ const bearer = "c".repeat(64);
 const cap = 33316;
 const leafBuild = process.env.AXON_COUNT_JOINED_LEAF_BUILD;
 const taskSecret = "local-task-secret";
+const reducerBin = process.env.AXON_COUNT_JOINED_REDUCER_BIN;
+const exchangeReceipts = process.env.AXON_COUNT_EXCHANGE_RECEIPTS;
 
 async function server(t, handle) {
   const listener = createServer((req, res) => {
@@ -234,7 +236,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   const files = [
     `${qual}/receiver.mjs`, `${qual}/marker-lifecycle.mjs`, `${qual}/execution-probe.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
     ...["count-store.js", "lib.js", "count-store-entry.js"].map(name => `${qual}/fixtures/count-store-239e5833/${name}`),
-    `${qual}/joined-dispatch.mjs`, "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js",
+    `${qual}/joined-dispatch.mjs`, `${qual}/joined-exchange.mjs`, "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js",
   ];
   const modules = await Promise.all(files.map(async rel => ({
     type: "ESModule", path: join(worker, rel), contents: await readFile(join(worker, rel)),
@@ -314,6 +316,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     "capture-legacy-pending", "capture-legacy-stop", "capture-execution-legacy", "capture-execution-legacy-empty"];
   if (defaultBin) modes.push("default");
   if (leafBuild) modes.push("capture-joined-leaf", "capture-joined-stage-stop", "capture-joined-attempt-lost");
+  if (reducerBin) {
+    assert.ok(leafBuild && exchangeReceipts);
+    modes.splice(0, modes.length, "capture-joined-exchange", "capture-joined-exchange-stop");
+  }
   for (const mode of modes) {
     await t.test(mode, async st => {
       const dir = await mkdtemp(join(tmpdir(), "axon-receiver-admission-"));
@@ -324,6 +330,13 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       st.after(release);
       const captureMode = mode.startsWith("capture-");
       const joined = mode.startsWith("capture-joined-");
+      const exchange = mode.startsWith("capture-joined-exchange");
+      const exchangeStop = mode === "capture-joined-exchange-stop";
+      const nativeCalls = [];
+      const nativeStoreCalls = [];
+      const reducerCaller = sha(`local reducer caller ${mode}`);
+      let nativeAddress;
+      let reducer;
       const events = [];
       const executionProbe = mode.startsWith("capture-execution-") || joined;
       const legacyCapture = mode.startsWith("capture-legacy-");
@@ -384,6 +397,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             COUNT_QUALIFICATION_FAULT: fault,
             ...(probeEnabled && { COUNT_EXECUTION_PROBE: "1" }),
             ...(joinedEnabled && { COUNT_JOINED_DISPATCH: "1" }),
+            ...(exchange && { COUNT_JOINED_EXCHANGE: "1", COUNT_REDUCER_CALLER: reducerCaller,
+              COUNT_JOINED_TABLE_READS: JSON.stringify(tableFixture.map((item, i) =>
+                ({ ...item, sha256: sha(i === 0 ? manifestJson : sourceBytes[1]) }))) }),
             ...(joined && { COUNT_QUALIFICATION_TABLE_URI: requestBinding.table_uri,
               COUNT_OWNER_SHA256: owner, COUNT_DISPATCH_HMAC_KEY: "a".repeat(64),
               LEAF_SHARED_SECRET: taskSecret, OUTPUT_URI_PREFIX: outputRoot }),
@@ -397,6 +413,18 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               COUNT_DISPATCH: { name: "receiver", entrypoint: "CountDispatch" },
               COUNT_LEAF: { name: "leaf", entrypoint: "CountLeaf" },
             }),
+            ...(exchange && { COUNT_NATIVE: async request => {
+              const body = await request.text();
+              const record = { bodySha256: sha(body), task: JSON.parse(body), complete: false };
+              nativeCalls.push(record);
+              const reply = await fetch(new URL("/v3/tasks", nativeAddress), {
+                method: "POST", body, headers: request.headers, redirect: "error", signal: AbortSignal.timeout(5000),
+              });
+              const bytes = await reply.arrayBuffer();
+              Object.assign(record, { complete: true, status: reply.status, result: JSON.parse(Buffer.from(bytes)),
+                metrics: JSON.parse(reply.headers.get("x-axon-export-metrics") ?? "null") });
+              return new Response(bytes, { status: reply.status, headers: reply.headers });
+            } }),
             HOLD: async request => {
               held.push(new URL(request.url).pathname);
               await barrier.promise;
@@ -407,6 +435,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           name: "leaf", modules: leafModules, modulesRoot: leafBuild, compatibilityDate: "2026-11-01",
           bindings: { LEAF_SHARED_SECRET: taskSecret, TABLE_URI_PREFIX: joinedBinding.table_uri,
             COUNT_TABLE_FIXTURE: JSON.stringify(tableFixture),
+            ...(exchange && { COUNT_JOINED_EXCHANGE: "1" }),
             OUTPUT_URI_PREFIX: outputRoot, MAX_CONCURRENT_SCANS: "1", MAX_BUFFERED_BYTES: "16777216" },
           r2Buckets: ["TABLES"],
           serviceBindings: {
@@ -440,6 +469,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "capture-joined-leaf": "hold-claim-before-put",
         "capture-joined-stage-stop": "hold-stage-before-put",
         "capture-joined-attempt-lost": "hold-attempt-ack",
+        "capture-joined-exchange-stop": "hold-exchange-ack",
       }[mode] ?? "", executionProbe, legacyModules);
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
@@ -449,6 +479,32 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         await rm(dir, { recursive: true, force: true });
       });
       const base = await mf.ready;
+      if (exchange) {
+        const nativeRelay = await server(st, async (req, res) => {
+          assert.equal(req.url, "/v1/count-store");
+          const body = await bodyOf(req);
+          const wire = JSON.parse(body);
+          const entry = { op: wire.op, key: wire.args.key, complete: false };
+          nativeStoreCalls.push(entry);
+          const upstream = await fetch(new URL("/reducer/v1/count-store", base), {
+            method: "POST", body, headers: req.headers, redirect: "error", signal: AbortSignal.timeout(4000),
+          });
+          const reply = await upstream.text();
+          Object.assign(entry, { complete: true, status: JSON.parse(reply).status });
+          res.writeHead(upstream.status).end(reply);
+        });
+        reducer = startBoundedChild(st, reducerBin, [], { env: {
+          LEAF_SHARED_SECRET: taskSecret, TABLE_URI_PREFIX: `file://${dir}/reducer-no-tables/`,
+          OUTPUT_URI_PREFIX: outputRoot, LISTEN_ADDR: "127.0.0.1:0", MAX_CONCURRENT_SCANS: "1",
+          MAX_BUFFERED_BYTES: "16777216", STOP_CHECK_MS: "0", REQUEST_TIMEOUT_MS: "10000",
+          SCRATCH_DIR: join(dir, "reducer-scratch"), AXON_COUNT_REDUCER_CALLER: reducerCaller,
+          AXON_COUNT_REDUCER_EXECUTION: execution, AXON_COUNT_REDUCER_STORE_ENDPOINT: nativeRelay + "/v1/count-store",
+        } });
+        nativeAddress = "http://" + await reducer.announce(line => {
+          assert.match(line, /^127\.0\.0\.1:[1-9][0-9]{0,4}$/);
+          return line;
+        });
+      }
       let control = await mf.getR2Bucket("CONTROL", "receiver");
       let output = await mf.getR2Bucket("OUTPUT", "receiver");
       if (joined) {
@@ -489,7 +545,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const child = startBoundedChild(st, mode === "default" ? defaultBin : bin,
         ["--authorized-handoff", profileDir, profileSha], { env: {
           AXON_COUNT_QUALIFICATION_STORE_ENDPOINT: relay?.endpoint ?? endpoint,
-          ...((executionProbe || mode === "default") && { AXON_COUNT_QUALIFICATION_EXECUTION: joined ? "dispatch" : "1" }),
+          ...((executionProbe || mode === "default") && { AXON_COUNT_QUALIFICATION_EXECUTION: exchange ? "exchange" : joined ? "dispatch" : "1" }),
           ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwnerPin } : {}),
           ...((captureMode || mode === "default") && { AXON_COUNT_QUALIFICATION_CAPTURE: "1" }),
           LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
@@ -514,6 +570,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             sql: "SELECT COUNT(*) AS row_count FROM axon_table" }),
           signal: AbortSignal.timeout(9000),
         });
+        if (exchange && response.status === 200) {
+          return [response.status, Buffer.from(await response.arrayBuffer()), Object.fromEntries(response.headers)];
+        }
         return [response.status, await response.json()];
       };
       const query = async (...args) => {
@@ -633,6 +692,99 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           }
           assert.deepEqual(events, []);
           const pending = requestCount();
+          if (exchange) {
+            const proof = { short, nativeCalls, nativeStoreCalls, events };
+            try {
+              if (exchangeStop) {
+                await waitUntil(() => held.includes("/exchange-ack"), 5500);
+                proof.atStop = await journal();
+                const last = proof.atStop.execution.at(-1);
+                assert.deepEqual([last.state, last.bucket_attempted], ["dispatched", 1]);
+                assert.match(last.key, /\.aggstate$/);
+                const object = await output.get(last.key);
+                assert.equal(object.customMetadata.operation, last.operation_id);
+                assert.equal(Buffer.from(await object.arrayBuffer()).toString("hex"), last.body_hex);
+                assert.equal((await lc("installStop", { epoch: 1, request_id: sha(mode) })).ok, true);
+                release();
+              }
+              const [http, result, responseHeaders] = await pending;
+              proof.http = http;
+              proof.response = responseHeaders ?? result;
+              proof.journal = await journal();
+              proof.status = await lc("status");
+              proof.transport = probeRelay.calls.map(({ path, body, status, reply }) => ({
+                path, ...(path === "/v1/count-store" && { op: JSON.parse(body).op, key: JSON.parse(body).args?.key }),
+                status, verdict: JSON.parse(reply).status,
+              }));
+              proof.controlKeys = (await control.list()).objects.map(object => object.key);
+              proof.outputKeys = (await output.list()).objects.map(object => object.key);
+              proof.externalArrivals = { s3: s3.calls.length, ...Object.fromEntries(
+                Object.entries(spies.counts).map(([name, requests]) => [name, requests.length])) };
+              const before = await evidence();
+              const counts = [probeRelay.calls.length, nativeCalls.length, nativeStoreCalls.length, events.length];
+              proof.replay = await query();
+              assert.deepEqual(proof.replay, [409, "execution_used"]);
+              assert.deepEqual([probeRelay.calls.length, nativeCalls.length, nativeStoreCalls.length, events.length],
+                [counts[0] + 1, ...counts.slice(1)]);
+              assert.equal(JSON.parse(probeRelay.calls.at(-1).body).op, "capture_lane");
+              assert.deepEqual((await evidence()).storeCalls, before.storeCalls);
+              assert.deepEqual(await journal(), proof.journal);
+              assert.deepEqual(proof.externalArrivals, { s3: 0, leaf: 0, native: 0, table: 0 });
+              assert.deepEqual(proof.journal.tableReads.map(row => [row.requested, row.returned, row.state]),
+                tableFixture.map(row => [row.requested, row.bytes, "complete"]));
+              assert.equal(probeRelay.calls.filter(call => call.path === "/probe-leaf/v3/count").length, 1);
+              const published = proof.journal.execution.filter(row => row.key.endsWith("/_execution.json") &&
+                JSON.parse(Buffer.from(row.body_hex, "hex")).state.Published);
+              if (exchangeStop) {
+                assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
+                assert.equal(proof.journal.capture.state, "pending");
+                assert.equal(proof.journal.execution.at(-1).state, "dispatched");
+                assert.equal(proof.status.stop.installed, true);
+                assert.equal(proof.status.publication.fenced, false);
+                assert.equal(proof.status.provider.drained, false);
+                assert.equal(await control.head(stopKey), null);
+                assert.equal(proof.status.generation.active, 1);
+                assert.ok(await control.head(root + marker));
+                assert.equal(published.length, 0);
+                assert.equal(nativeCalls.length, 0);
+                assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              } else {
+                assert.equal(http, 200, JSON.stringify(proof.response));
+                assert.equal(responseHeaders["content-type"], "application/vnd.apache.arrow.stream");
+                for (const [header, value] of Object.entries({ "snapshot-version": "0", "scan-bytes": "33316",
+                  "snapshot-files": "1", "leaf-invocations": "1", "native-invocations": "1" })) {
+                  assert.equal(responseHeaders["x-axon-" + header], value);
+                }
+                assert.equal(nativeCalls.length, 1);
+                assert.equal(nativeCalls[0].status, 200);
+                assert.ok(nativeCalls[0].result.outcome.Ok);
+                assert.equal(proof.journal.exchange.native_task, nativeCalls[0].bodySha256);
+                assert.equal(proof.journal.capture.state, "closed");
+                assert.equal(proof.journal.execution.length, 21);
+                assert.ok(proof.journal.execution.every(row => row.state === "settled" && row.bucket_attempted === 1));
+                assert.ok(proof.journal.effects.every(row => row.state === "settled"));
+                assert.equal(proof.status.generation.active, null);
+                assert.equal(await control.head(root + marker), null);
+                assert.equal(published.length, 1);
+                assert.equal(published[0].op, "cas");
+                assert.equal(published[0].condition, proof.journal.execution[5].etag);
+                await writeFile(join(exchangeReceipts, "result.arrow"), result);
+                for (const name of [log0, log1, parquet, "new-data.parquet"]) {
+                  await mkdir(join(exchangeReceipts, "fixture", "_delta_log"), { recursive: true });
+                  await writeFile(join(exchangeReceipts, "fixture", name), await readFile(join(profile.source_directory, name)));
+                }
+              }
+              proof.receiverExit = await child.stop();
+              proof.reducerExit = await reducer.stop();
+              for (const exit of [proof.receiverExit, proof.reducerExit]) assert.ok(exit.confirmed && !exit.escalated);
+              results[mode] = proof;
+            } finally {
+              proof.lastJournal = await journal().catch(() => null);
+              proof.lastTransport = probeRelay.calls.map(({ path, status, reply }) => ({ path, status, reply }));
+              await writeFile(join(exchangeReceipts, mode + ".json"), JSON.stringify(proof, null, 2));
+            }
+            return;
+          }
           if (joined) {
             const claimKey = root + `_ops/count-read-v1/${execution}`;
             const successfulLeaf = mode === "capture-joined-leaf";
@@ -1521,6 +1673,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   if (receiptPath) await writeFile(receiptPath, JSON.stringify({
     node: process.version, miniflare: require("miniflare/package.json").version, workerd: require("workerd/package.json").version,
     executableSha256, defaultExecutableSha256, provenance, sourceInputs, leafInputs,
+    ...(reducerBin && { reducerExecutableSha256: sha(await readFile(reducerBin)) }),
     joinedFixture: { manifest, tableUri: joinedBinding.table_uri, activeSnapshot: binding.active_snapshot_sha256,
       v1LogSha256: sha(v1), v1DataSha256: manifest[1].sha256 },
     manifest, role: "coordinator", root, owner, markerOwner: markerOwnerPin, execution, cap, results,

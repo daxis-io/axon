@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
+[features]
+count-exchange-qualification = ["dep:reqwest"]
+
 [dependencies]
 axon-scan-task = { path = "../scan-task" }
 axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
@@ -20,6 +23,7 @@ subtle = "2.6"
 futures.workspace = true
 bytes.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
+reqwest = { version = "0.13", default-features = false, optional = true }
 hyper-util = { version = "0.1", features = ["tokio", "service", "server-graceful"] }
 
 [target.'cfg(unix)'.dependencies]

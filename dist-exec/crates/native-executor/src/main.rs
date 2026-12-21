@@ -1,3 +1,6 @@
+#[cfg(feature = "count-exchange-qualification")]
+mod count_exchange;
+
 mod server;
 use axon_native_executor::{app, output_prefix_setting, validate_prefix, Config, OutputConfig};
 use axon_object_commit::native::ObjectStoreCommitStore;
@@ -84,6 +87,19 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, Box<dyn Er
 /// `OUTPUT_AWS_SECRET_ACCESS_KEY` and `OUTPUT_AWS_ALLOW_HTTP`, so the output can use its own
 /// read-write credentials while the tables stay read-only. With `ENABLE_TEST_LOCAL_STORE=1`,
 /// `OUTPUT_LOCAL_STORE_ROOT` maps the output bucket to a local directory.
+fn output_config_for_mode(table_prefix: &str) -> Result<Option<OutputConfig>, Box<dyn Error>> {
+    if let Some(endpoint) = env::var_os("AXON_COUNT_REDUCER_STORE_ENDPOINT") {
+        #[cfg(feature = "count-exchange-qualification")]
+        return count_exchange::configure(endpoint, table_prefix).map(Some);
+        #[cfg(not(feature = "count-exchange-qualification"))]
+        {
+            let _ = endpoint;
+            return Err("COUNT reducer Store qualification is disabled".into());
+        }
+    }
+    output_config(table_prefix)
+}
+
 fn output_config(table_prefix: &str) -> Result<Option<OutputConfig>, Box<dyn Error>> {
     let uri = env::var("OUTPUT_URI_PREFIX").ok();
     let allow_root = env::var("ALLOW_OUTPUT_ROOT_PREFIX").is_ok_and(|s| s == "1");
@@ -292,7 +308,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     // The output holds the STOP record. A configured but unusable output fails every task route
     // closed (503 stop_unknown); an executor with no output at all must say it is scan-only.
-    let output = output_config(&uri);
+    let output = output_config_for_mode(&uri);
     let scan_only = env::var("SCAN_ONLY").is_ok_and(|s| s == "1");
     let mut config = Config::new(secret, reader, uri);
     config.allow_root_prefix = allow_root;
@@ -372,6 +388,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )
     .await
     .map_err(|_| "listener bind failed")?;
+    #[cfg(feature = "count-exchange-qualification")]
+    if env::var_os("AXON_COUNT_REDUCER_STORE_ENDPOINT").is_some() {
+        let address = listener.local_addr()?;
+        if !address.ip().is_loopback() {
+            return Err("COUNT reducer qualification requires a loopback listener".into());
+        }
+        println!("{address}");
+    }
     let requested_connections: usize = setting("MAX_CONNECTIONS", 1024)?;
     let header_timeout: u64 = setting("HEADER_TIMEOUT_MS", 10_000)?;
     let drain_timeout: u64 = setting(
