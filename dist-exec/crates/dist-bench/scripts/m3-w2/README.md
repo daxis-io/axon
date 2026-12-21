@@ -93,9 +93,10 @@ provider management and registry secrets stay on the operator host.
 The campaign operator is the sole writer and sequences AWS and Cloudflare
 launches. A future M3 AWS launch through this operator must acquire the **same
 lock** and check the adjacent `.unresolved` marker before starting AWS. W2
-takes the lock, verifies the exact EC2 principal and stopped instance before
-writing the STOP seed, and keeps the lock through drain. This guarantee covers cooperating campaign
-launchers. Manual and external AWS starts are outside its scope.
+takes the lock, verifies the intended AWS account and exact stopped EC2
+instance before writing the STOP seed, and keeps the lock through drain. This
+guarantee covers cooperating campaign launchers. Manual and external AWS
+starts are outside its scope.
 
 The detached owner records activation and resume intent, seeds STOP once with
 `If-None-Match: *`, and compares the bytes before opening the fresh root. It
@@ -105,21 +106,35 @@ local monotonic timeout leave the separate STOP reserve intact. The controller
 makes one authenticated profile STOP delivery and checks the durable receipt,
 leaving alarm/fallback capacity available. The 60 seconds are reserved for
 the profile STOP and alarm. The detached owner bounds subsequent provider
-closeout independently to nine minutes after the absolute deadline. It
-attempts the pinned closed deployment and reads the serving version after each
-write, including a lost reply. It retries only when a read shows the closed
-version is still not serving. It also verifies the closed version's binding
-hash, public-off settings, and absent or explicitly disabled admission flags.
-Drain polling leaves time for emergency rollback if the final readback still
-cannot verify closure. A late rollback alone cannot certify that the prior
-drain was observed with closed admission.
+closeout independently to nine minutes after the absolute deadline. Rollback
+reads the account-scoped [Worker deployments API](https://developers.cloudflare.com/api/workers/deployments/methods/list/),
+whose first page includes the current deployment. The launcher identifies the
+unique newest deployment by provider creation time and requires it to route
+100% to the pinned closed version. It reapplies only the verified closed pin
+when serving state is unknown or shows a different deployment, then rereads
+before considering another write. Retries back off for up to one second and
+end at the phase deadline. The closed version must have the pinned bindings,
+public ingress off, and all admission flags absent. Drain polling leaves a
+separate emergency rollback window. A late rollback alone cannot certify that
+the prior drain was observed with closed admission.
 
 If needed after rollback and app drain, the pinned coordinator's guarded
 `stop --json` reconciles publication with the separate control-operator lease.
-Closeout reserves 75 seconds to attempt revocation of every approved R2 token,
-even if drain or other readbacks fail. The private closeout lists roles whose
-revocation could not be confirmed. Use the independent management credential
-and freshly authorized scoped R2 access to reconcile outstanding evidence.
+Closeout reserves 75 seconds for all seven DELETE attempts and a bounded
+readback. It records DELETE acknowledgements separately from confirmed
+revocation. Confirmation uses a complete, authenticated
+[account-token inventory](https://developers.cloudflare.com/api/accounts/tokens/methods/list/)
+and prior proof of visibility or an exact DELETE acknowledgement for that
+token. A lost reply can be resolved through absence of a previously verified
+token. Auth errors, incomplete pagination, or a token still in the inventory
+leave revocation unconfirmed. Use the independent management credential and
+freshly authorized scoped R2 access to reconcile outstanding evidence.
+
+Once the detached attempt owns the campaign lock, even a refused preflight
+can consume its temporary leases. Before a separately authorized new attempt,
+obtain fresh scoped tokens and update the approved lease pins and the uploaded
+Door secret bindings. Reconcile any unresolved marker and keep any ambiguous
+query on its original execution ID.
 
 A lost query reply never triggers a second submission. The execution ID stays
 in the retained evidence. An ambiguous query or unknown fence, drain, native placement, or
@@ -157,9 +172,12 @@ application cap does not establish a provider cost cap.
   [Scorecard schema](https://github.com/daxis-io/axon/blob/31210aabe5212545f852b2a07b7ba4d149bab59f/dist-exec/crates/dist-bench/src/main.rs#L1120-L1176).
 
 The source trace and offline tests leave provider behavior and live setup
-unverified. A live run still requires the approved exact-candidate artifacts,
-pre-uploaded versions and token bindings, provider readbacks, and the private
-runtime manifests described above.
+unverified. The local deadline bounds new attempts. It cannot cancel a write
+already accepted by the provider or establish data-plane convergence from a
+control-plane response. A stalled system resolver can also consume time
+before the socket timeout takes effect. A live run still requires the approved
+exact-candidate artifacts, pre-uploaded versions and token bindings, provider
+readbacks, and the private runtime manifests described above.
 
 Offline validation uses only Python's standard library. Run from the checkout root.
 

@@ -28,8 +28,11 @@ LIFETIME = 900
 DRAIN = 180
 CLOSEOUT = 540
 ROLLBACK_WINDOW = 210
+ROLLBACK_BACKOFF = 1
 EMERGENCY_ROLLBACK_RESERVE = 135
 REVOCATION_RESERVE = 75
+TOKEN_DELETE_TIMEOUT = 6
+TOKEN_READBACK_WINDOW = 24
 ADMISSION_FLAGS = ("ALLOW_HOSTED", "PRIVATE_M3", "PRIVATE_EXPORT_BOUND")
 MAX_JSON = 4 << 20
 MODE = "pinned-w2-export"
@@ -291,6 +294,7 @@ def http_json(host, path, headers, *, port=None, method="GET", data=None,
     try:
         started = time.monotonic()
         conn.connect()
+        require(time.monotonic() - started < timeout, "HTTP connection deadline")
         def interrupt(sock):
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -416,6 +420,7 @@ class Operator:
         self.seeded = False
         self.may_resume = False
         self.fresh_profile_verified = False
+        self.verified_leases: set[str] = set()
         self.started = now_ms()
 
     def retain(self, name, data):
@@ -438,12 +443,15 @@ class Operator:
         require(left > 0, "operator closeout deadline exhausted")
         return left
 
-    def cf(self, path, method="GET"):
+    def cf_document(self, path, method="GET", *, timeout=8):
         doc = http_json("api.cloudflare.com", "/client/v4" + self.account_path + path,
                         {"Authorization": f"Bearer {self.creds['management']}"},
-                        method=method, timeout=self.operation_timeout(8))
+                        method=method, timeout=self.operation_timeout(timeout))
         require(doc["success"] is True, "management API refused")
-        return doc["result"]
+        return doc
+
+    def cf(self, path, method="GET", *, timeout=8):
+        return self.cf_document(path, method, timeout=timeout)["result"]
 
     def wr(self, *args, timeout=12):
         return run_command([self.cfg["wrangler"], *args, "--config", str(self.dir / "bridge.json")],
@@ -461,7 +469,7 @@ class Operator:
         cmd = [self.cfg["aws_cli"], "--profile", pin["profile"], "--region", pin["region"],
                "--no-cli-pager", "--output", "json"]
         caller = run_command([*cmd, "sts", "get-caller-identity"], env, 12)
-        require(caller["Account"] == pin["account"], "EC2 principal mismatch")
+        require(caller["Account"] == pin["account"], "AWS account mismatch")
         doc = run_command([*cmd, "ec2", "describe-instances", "--instance-ids", pin["instance"]],
                           env, 12)
         reservation, = doc["Reservations"]
@@ -474,16 +482,31 @@ class Operator:
                 "region": pin["region"], "state": "stopped"}
 
     def serves(self, worker, version):
-        deployment = self.wr("deployments", "list", "--name", worker, "--json")[-1]
-        return deployment["versions"] == [{"version_id": version, "percentage": 100}]
+        # The provider's first page contains the current deployment. Identify it by
+        # creation time rather than relying on the order of a CLI's history output.
+        rows = self.cf(f"/workers/scripts/{worker}/deployments?page=1")["deployments"]
+        require(isinstance(rows, list) and rows, "empty Worker deployment feed")
+        ids = set()
+        by_time = []
+        for row in rows:
+            deployment_id = row["id"]
+            created = dt.datetime.fromisoformat(row["created_on"])
+            require(matches(deployment_id, UUID) and deployment_id not in ids and created.tzinfo is not None,
+                    "malformed Worker deployment identity")
+            ids.add(deployment_id)
+            by_time.append((created, row))
+        newest_at = max(created for created, _ in by_time)
+        newest = [row for created, row in by_time if created == newest_at]
+        require(len(newest) == 1, "ambiguous newest Worker deployment")
+        current = newest[0]
+        return (current["strategy"] == "percentage"
+                and current["versions"] == [{"version_id": version, "percentage": 100}])
 
-    def version(self, role):
+    def version(self, role, *, check_serving=True):
         cfg = self.cfg
         worker = cfg["leaf" if role == "leaf" else "door"]
         pin = cfg["versions"][role]
         path = f"/workers/scripts/{worker}"
-        if role != "active":
-            require(self.serves(worker, pin["id"]), "serving Worker version drift")
         doc = self.cf(f"{path}/versions/{pin['id']}")
         bindings = sorted(doc["resources"]["bindings"], key=lambda b: b["name"])
         require(doc["id"] == pin["id"] and len({b["name"] for b in bindings}) == len(bindings)
@@ -504,9 +527,7 @@ class Operator:
         if role == "closed":
             require(by_name["COORDINATOR"]["namespace_id"] == cfg["namespace"],
                     "closed version must use the same coordinator namespace")
-            require(all(flag not in by_name or
-                        (by_name[flag]["type"] == "plain_text" and by_name[flag].get("text") == "0")
-                        for flag in ADMISSION_FLAGS), "rollback version permits admission")
+            require(not by_name.keys() & set(ADMISSION_FLAGS), "closed version has admission flags")
         if role == "active":
             expected = {
                 "ALLOW_HOSTED": "1", "PRIVATE_M3": "1", "PRIVATE_EXPORT_BOUND": "1",
@@ -531,6 +552,8 @@ class Operator:
                     and by_name["LEAF"]["service"] == cfg["leaf"]
                     and by_name["CONTROL"]["bucket_name"] == cfg["control_bucket"],
                     "profile namespace or service binding mismatch")
+        if check_serving and role != "active":
+            require(self.serves(worker, pin["id"]), "serving Worker version drift")
         return pin["id"]
 
     def deploy(self, role):
@@ -747,30 +770,21 @@ class Operator:
     def rollback(self):
         worker = self.cfg["door"]
         closed = self.cfg["versions"]["closed"]["id"]
-        closeout_phase_end = self.phase_end
-        self.phase_end = min(closeout_phase_end, time.monotonic() + ROLLBACK_WINDOW)
-        try:
-            # Send the first rollback even if an ambiguous activation has not surfaced yet.
-            needs_deploy = True
-            for _ in range(3):
-                self.operation_timeout(1)
-                if needs_deploy:
-                    try:
-                        self.deploy("closed")
-                    except Exception:
-                        # A deploy failure can mean its response was lost after it committed.
-                        pass
-                needs_deploy = False
-                try:
-                    if self.serves(worker, closed):
-                        return self.version("closed")
-                    needs_deploy = True
-                except Exception:
-                    # Read again before deciding whether to issue another deployment.
-                    pass
-            raise Refused("pinned closed Worker version unconfirmed after rollback")
-        finally:
-            self.phase_end = closeout_phase_end
+        while time.monotonic() < self.phase_end:
+            try:
+                serving_closed = self.serves(worker, closed)
+            except Exception:
+                serving_closed = False
+            try:
+                if serving_closed:
+                    return self.version("closed")
+                self.version("closed", check_serving=False)
+                self.deploy("closed")
+            except Exception:
+                # Always reread first after a write whose response might have been lost.
+                pass
+            time.sleep(max(0, min(ROLLBACK_BACKOFF, self.phase_end - time.monotonic())))
+        raise Refused("pinned closed Worker version unconfirmed by rollback deadline")
 
     def stop_profile(self):
         last = None
@@ -826,6 +840,7 @@ class Operator:
                     and expiry(row["expires_on"]) == expiry(pair["expires_on"])
                     and hashlib.sha256(encode(row["policies"])).hexdigest() == pair["policies_sha256"],
                     "provider R2 lease differs from approved scope")
+            self.verified_leases.add(role)
             rows[role] = {"expires_on": row["expires_on"], "policies_sha256": pair["policies_sha256"]}
         return rows
 
@@ -849,15 +864,52 @@ class Operator:
                 "independent STOP fence refused")
         return reply
 
+    def visible_token_ids(self):
+        # Only a complete, successful account-scoped inventory can prove absence.
+        ids = set()
+        page = 1
+        total = None
+        while True:
+            doc = self.cf_document(f"/tokens?include_expired=true&per_page=50&page={page}")
+            rows = doc["result"]
+            info = doc["result_info"]
+            if total is None:
+                total = info["total_count"]
+            require(doc["errors"] == [] and isinstance(rows, list) and type(total) is int and total >= 0
+                    and info["page"] == page and info["per_page"] == 50
+                    and info["count"] == len(rows) == min(50, total - len(ids))
+                    and info["total_count"] == total, "incomplete account token inventory")
+            for row in rows:
+                token_id = row["id"]
+                require(matches(token_id, HEX32) and token_id not in ids, "ambiguous account token inventory")
+                ids.add(token_id)
+            if len(ids) == total:
+                return ids
+            page += 1
+
     def revoke(self):
-        result = {}
-        for role, pair in self.creds["scopes"].items():
+        scopes = self.creds["scopes"]
+        acknowledged = {}
+        for role, pair in scopes.items():
             try:
-                row = self.cf("/tokens/" + pair["id"], "DELETE")
-                result[role] = row["id"] == pair["id"]
+                row = self.cf("/tokens/" + pair["id"], "DELETE", timeout=TOKEN_DELETE_TIMEOUT)
+                acknowledged[role] = row["id"] == pair["id"]
             except Exception:
-                result[role] = False
-        return result
+                acknowledged[role] = False
+        self.attempt("revocation-delete-acknowledged", lambda: acknowledged)
+
+        closeout_end = self.phase_end
+        self.phase_end = min(closeout_end, time.monotonic() + TOKEN_READBACK_WINDOW)
+        try:
+            visible = self.visible_token_ids()
+        except Exception:
+            return dict.fromkeys(scopes, False)
+        finally:
+            self.phase_end = closeout_end
+        # A scoped list may omit tokens outside its visibility. Establish authority
+        # for each ID by prior exact token readback or an exact DELETE acknowledgement.
+        return {role: (acknowledged[role] or role in self.verified_leases)
+                and pair["id"] not in visible for role, pair in scopes.items()}
 
     def meter(self, profile, drain):
         cfg = self.cfg
@@ -947,7 +999,13 @@ class Operator:
                     try:
                         profile = self.attempt("profile-receipt", self.stop_profile)
                     finally:
-                        closed = self.attempt("closed-serving", self.rollback)
+                        cleanup_end = self.phase_end
+                        self.phase_end = min(cleanup_end - EMERGENCY_ROLLBACK_RESERVE,
+                                             time.monotonic() + ROLLBACK_WINDOW)
+                        try:
+                            closed = self.attempt("closed-serving", self.rollback)
+                        finally:
+                            self.phase_end = cleanup_end
                 listeners = self.attempt("listeners-drained", self.local_drain)
                 if self.may_activate:
                     cleanup_end = self.phase_end

@@ -130,7 +130,7 @@ class FakeOperator(launch.Operator):
     def verify_leases(self):
         return self.stage("leases", {})
 
-    def version(self, role):
+    def version(self, role, *, check_serving=True):
         if role == "closed" and "rollback" in self.calls:
             if self.failure == "rollback":
                 raise launch.Refused("still serving active")
@@ -324,43 +324,82 @@ class Closeout(unittest.TestCase):
         ]
         return op, version, provider
 
-    def deployments(self, version):
-        return [{"versions": [{"version_id": version, "percentage": 100}]}]
+    def deployment(self, version, sequence):
+        return {"id": f"{sequence:08x}-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "created_on": f"2026-01-01T00:00:{sequence:02d}Z", "strategy": "percentage",
+                "versions": [{"version_id": version, "percentage": 100}]}
 
-    def test_rollback_rereads_before_retrying_a_failed_write(self):
+    @contextlib.contextmanager
+    def rollback_provider(self, op, provider, reads, deploy):
+        now = time.monotonic()
+        events = []
+        closed_pin = op.cfg["versions"]["closed"]["id"]
+        versions_path = f"/workers/scripts/private-door/versions/{closed_pin}"
+        paths = dict(zip((versions_path, "/workers/scripts/private-door/subdomain",
+                          "/workers/services/private-door/environments/production/routes",
+                          "/workers/domains/records?service=private-door&environment=production"), provider))
+        history = Mock(side_effect=reads)
+
+        def cf(path):
+            if path == "/workers/scripts/private-door/deployments?page=1":
+                events.append("read")
+                return {"deployments": history()}
+            return paths[path]
+
+        def write(role):
+            events.append("deploy")
+            deploy(role)
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch.object(op, "cf", side_effect=cf), patch.object(op, "deploy", side_effect=write), \
+                patch.object(launch.time, "monotonic", side_effect=lambda: now), \
+                patch.object(launch.time, "sleep", side_effect=sleep):
+            yield events
+
+    def test_rollback_recovers_after_failed_writes_and_unavailable_reads(self):
         op, closed, provider = self.operator(Path("/"))
-        active = self.deployments("active")
-        restored = self.deployments(closed)
-        trace = Mock()
-        trace.deploy.side_effect = [OSError("first write failed"), None]
-        trace.wr.side_effect = [active, restored, restored]
-        with patch.object(op, "deploy", trace.deploy), patch.object(op, "wr", trace.wr), \
-                patch.object(op, "cf", side_effect=provider):
+        active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
+        restored = [self.deployment(closed, 2), *active]
+        writes = Mock(side_effect=[OSError("write failed")] * 3 + [None])
+        reads = [active, OSError("read unavailable"), active, active, restored, restored]
+        with self.rollback_provider(op, provider, reads, writes) as trace:
             self.assertEqual(op.rollback(), closed)
-        read = call.wr("deployments", "list", "--name", "private-door", "--json")
-        self.assertEqual(trace.mock_calls, [call.deploy("closed"), read, call.deploy("closed"), read, read])
+        self.assertEqual(trace, ["read", "deploy"] * 4 + ["read", "read"])
+        self.assertEqual(writes.call_args_list, [call("closed")] * 4)
 
     def test_rollback_confirms_ambiguous_committed_write_without_retry(self):
-        flags = [{"name": "PRIVATE_M3", "type": "plain_text", "text": "0"}]
-        op, closed, provider = self.operator(Path("/"), flags)
-        restored = self.deployments(closed)
-        with patch.object(op, "deploy", side_effect=OSError("response lost")) as deploy, \
-                patch.object(op, "wr", side_effect=[OSError("read lost"), restored, restored]), \
-                patch.object(op, "cf", side_effect=provider):
+        op, closed, provider = self.operator(Path("/"))
+        active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
+        restored = [*active, self.deployment(closed, 2)]
+        writes = Mock(side_effect=OSError("response lost"))
+        with self.rollback_provider(op, provider, [active, restored, restored], writes) as trace:
             self.assertEqual(op.rollback(), closed)
-        deploy.assert_called_once_with("closed")
+        self.assertEqual(trace, ["read", "deploy", "read", "read"])
+        writes.assert_called_once_with("closed")
 
-    def test_rollback_exhaustion_or_enabled_flags_never_verify_closed(self):
-        flags = [{"name": "ALLOW_HOSTED", "type": "plain_text", "text": "1"}]
-        for active in (True, False):
-            with self.subTest(active=active):
-                op, closed, provider = self.operator(Path("/"), flags)
-                with patch.object(op, "deploy", side_effect=OSError("write failed")) as deploy, \
-                        patch.object(op, "wr", return_value=self.deployments("active" if active else closed)), \
-                        patch.object(op, "cf", side_effect=provider * 3):
-                    with self.assertRaises(launch.Refused):
-                        op.rollback()
-                self.assertEqual(deploy.call_count, 3 if active else 1)
+    def test_repeated_rollback_failures_end_at_the_phase_deadline(self):
+        op, _, provider = self.operator(Path("/"))
+        op.phase_end = time.monotonic() + 4.5
+        unavailable = Mock(side_effect=OSError("read unavailable"))
+        writes = Mock(side_effect=OSError("write failed"))
+        with self.rollback_provider(op, provider, unavailable, writes) as trace:
+            with self.assertRaisesRegex(launch.Refused, "rollback deadline"):
+                op.rollback()
+        self.assertEqual(trace, ["read", "deploy"] * 5)
+
+    def test_closed_version_rejects_present_admission_flags_including_zero(self):
+        for flag in launch.ADMISSION_FLAGS:
+            for value in ("0", "1"):
+                with self.subTest(flag=flag, value=value):
+                    flags = [{"name": flag, "type": "plain_text", "text": value}]
+                    op, _, provider = self.operator(Path("/"), flags)
+                    with patch.object(op, "cf", side_effect=provider), self.assertRaisesRegex(
+                        launch.Refused, "closed version has admission flags",
+                    ):
+                        op.version("closed", check_serving=False)
 
     def test_exhausted_rollback_deadline_prevents_another_write(self):
         op, _, _ = self.operator(Path("/"))
@@ -369,15 +408,94 @@ class Closeout(unittest.TestCase):
             op.rollback()
         deploy.assert_not_called()
 
-    def test_revocation_attempts_all_roles_after_failures(self):
-        op, _, _ = self.operator(Path("/"))
-        op.creds["scopes"] = {role: {"id": f"{i:032x}"} for i, role in enumerate(launch.SCOPES)}
-        ids = [op.creds["scopes"][role]["id"] for role in launch.SCOPES]
-        replies = [OSError("lost response"), {"id": "wrong identity"}, *({"id": i} for i in ids[2:])]
-        with patch.object(op, "cf", side_effect=replies) as cf:
-            result = op.revoke()
-        self.assertEqual(cf.call_args_list, [call("/tokens/" + i, "DELETE") for i in ids])
-        self.assertEqual(list(result.values()), [False, False, *([True] * (len(ids) - 2))])
+    def test_serving_uses_newest_deployment_in_both_orders(self):
+        op, closed, _ = self.operator(Path("/"))
+        active = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        for latest, older in ((active, closed), (closed, active)):
+            history = [self.deployment(latest, 2), self.deployment(older, 1)]
+            for rows in (history, history[::-1]):
+                with self.subTest(latest=latest, rows=rows), patch.object(
+                    op, "cf", return_value={"deployments": rows},
+                ) as cf:
+                    self.assertEqual(op.serves("private-door", closed), latest == closed)
+                cf.assert_called_once_with("/workers/scripts/private-door/deployments?page=1")
+
+    def test_serving_rejects_ambiguous_timestamp_malformed_identity_and_split(self):
+        op, closed, _ = self.operator(Path("/"))
+        active = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        older = self.deployment(closed, 1)
+        latest = self.deployment(active, 2)
+        for broken in ({**latest, "created_on": older["created_on"]}, {**latest, "id": "bad"},
+                       {**latest, "id": older["id"]}, {**latest, "created_on": "2026-01-01T00:00:02"}):
+            with self.subTest(broken=broken), patch.object(
+                op, "cf", return_value={"deployments": [older, broken]},
+            ), self.assertRaises(launch.Refused):
+                op.serves("private-door", closed)
+        latest["versions"] = [{"version_id": closed, "percentage": 50},
+                              {"version_id": active, "percentage": 50}]
+        with patch.object(op, "cf", return_value={"deployments": [older, latest]}):
+            self.assertFalse(op.serves("private-door", closed))
+
+    def token_scope(self, op):
+        tokens = {role: f"{i:032x}" for i, role in enumerate(launch.SCOPES)}
+        op.creds["scopes"] = {role: {"id": i} for role, i in tokens.items()}
+        return tokens
+
+    def token_page(self, ids, page, total):
+        return {"success": True, "errors": [], "result": [{"id": i} for i in ids],
+                "result_info": {"count": len(ids), "page": page, "per_page": 50, "total_count": total}}
+
+    def test_revocation_checks_paginated_absence_after_all_seven_deletes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            op, _, _ = self.operator(Path(directory))
+            tokens = self.token_scope(op)
+            ids = list(tokens.values())
+            op.verified_leases.add(launch.SCOPES[0])
+            now = time.monotonic()
+            op.phase_end = now + launch.REVOCATION_RESERVE
+            token_path = f"/client/v4/accounts/{op.cfg['account']}/tokens"
+            events = []
+
+            def http(host, path, headers, *, method, timeout):
+                nonlocal now
+                self.assertEqual(headers["Authorization"], "Bearer offline")
+                events.append((method, path, timeout))
+                now += timeout
+                if method == "DELETE":
+                    index = ids.index(path.removeprefix(token_path + "/"))
+                    if index < 2:
+                        raise OSError("DELETE reply lost")
+                    return {"success": True, "result": {"id": ids[index]}}
+                if path.endswith("page=1"):
+                    return self.token_page([f"{i:032x}" for i in range(10, 60)], 1, 51)
+                return self.token_page([ids[2]], 2, 51)
+
+            with patch.object(launch, "http_json", side_effect=http), \
+                    patch.object(launch.time, "monotonic", side_effect=lambda: now):
+                result = op.revoke()
+            self.assertEqual(events[:7], [("DELETE", f"{token_path}/{i}", launch.TOKEN_DELETE_TIMEOUT)
+                                          for i in ids])
+            self.assertEqual([method for method, _, _ in events[7:]], ["GET", "GET"])
+            self.assertEqual(list(result.values()), [True, False, False, True, True, True, True])
+
+    def test_revocation_leaves_auth_failure_or_incomplete_inventory_unconfirmed(self):
+        failures = [
+            launch.Refused("HTTP 401"),
+            {"success": False, "errors": [{"code": 10000}], "result": None},
+            self.token_page([], 1, 1),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for index, failed_read in enumerate(failures):
+                with self.subTest(index=index):
+                    path = Path(directory) / str(index)
+                    path.mkdir()
+                    op, _, _ = self.operator(path)
+                    ids = list(self.token_scope(op).values())
+                    replies = [{"success": True, "result": {"id": i}} for i in ids] + [failed_read]
+                    with patch.object(launch, "http_json", side_effect=replies) as http:
+                        result = op.revoke()
+                    self.assertEqual(http.call_count, 8)
+                    self.assertFalse(any(result.values()))
 
 
 class Protocol(unittest.TestCase):
