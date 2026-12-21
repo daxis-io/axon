@@ -197,6 +197,14 @@ drain paginate the same dashboard inventory endpoint as
 They read both deployment and actor rows directly because
 [Wrangler's JSON view](https://github.com/cloudflare/workers-sdk/blob/wrangler%404.169.1/packages/wrangler/src/containers/instances.ts#L72-L98)
 joins the two and can omit unmatched deployments and actor assignment IDs.
+A page with no next cursor ends the read, including the fresh-app response
+with empty lists and `"result_info": {"per_page": 50}`. A nonblank next cursor
+continues the read even when that page has no rows. Optional page size and
+current-cursor echoes must match the request when present. The launcher
+rejects malformed or repeated cursors. See the pinned
+[pagination type](https://github.com/cloudflare/workers-sdk/blob/wrangler%404.169.1/packages/containers-shared/src/client/core/PaginatedResult.ts#L5-L13)
+and
+[terminal page fixture](https://github.com/cloudflare/workers-sdk/blob/wrangler%404.169.1/packages/wrangler/src/__tests__/containers/instances.test.ts#L376-L386).
 Historical coordinator actors can remain after drain when they have no
 deployment or placement reference and the app inventory has no deployments.
 Any native actor or deployment row defeats zero-native verification.

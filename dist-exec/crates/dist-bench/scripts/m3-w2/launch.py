@@ -479,7 +479,7 @@ class Operator:
         doc = http_json("api.cloudflare.com", "/client/v4" + self.account_path + path,
                         {"Authorization": f"Bearer {bearer}"},
                         method=method, timeout=self.operation_timeout(timeout))
-        require(doc["success"] is True, "Cloudflare API refused")
+        require(isinstance(doc, dict) and doc.get("success") is True, "Cloudflare API refused")
         return doc
 
     def cf(self, path):
@@ -646,21 +646,28 @@ class Operator:
         query: dict[str, Any] = {"per_page": 50}
         while True:
             doc = self.cf_document(f"{path}?{urlencode(query)}", bearer=self.creds["management"])
-            result, info = doc["result"], doc["result_info"]
-            require(doc["errors"] == [] and isinstance(info, dict) and isinstance(result, dict),
-                    "incomplete placement inventory")
-            instances = result["instances"]
+            result, info = doc.get("result"), doc.get("result_info")
+            if doc.get("errors") != [] or not isinstance(info, dict) or not isinstance(result, dict):
+                raise Refused("incomplete placement inventory")
+            per_page = info.get("per_page", query["per_page"])
+            page_token = query.get("page_token")
+            require(type(per_page) is int and per_page == query["per_page"]
+                    and info.get("page_token", page_token) == page_token,
+                    "placement inventory pagination mismatch")
+            instances = result.get("instances")
             actors = result.get("durable_objects", [])
-            require(isinstance(instances, list) and isinstance(actors, list), "incomplete placement inventory")
+            if not isinstance(instances, list) or not isinstance(actors, list):
+                raise Refused("incomplete placement inventory")
             for row in instances:
-                require(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"],
+                require(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip(),
                         "invalid container deployment row")
                 inventory["instances"].append(row["id"])
             for actor in actors:
                 require(isinstance(actor, dict) and matches(actor.get("id"), SHA),
                         "invalid container actor row")
                 deployment, placement = actor.get("deployment_id"), actor.get("placement_id")
-                require(all(ref is None or isinstance(ref, str) for ref in (deployment, placement)),
+                require(all(ref is None or (isinstance(ref, str) and ref.strip())
+                            for ref in (deployment, placement)),
                         "malformed container assignment")
                 inventory["durable_objects"].append({
                     "id": actor["id"], "deployment_id": deployment, "placement_id": placement
@@ -668,7 +675,7 @@ class Operator:
             cursor = info.get("next_page_token")
             if cursor is None:
                 return inventory
-            require(isinstance(cursor, str) and cursor and cursor not in cursors,
+            require(isinstance(cursor, str) and cursor.strip() and cursor not in cursors,
                     "invalid placement inventory cursor")
             cursors.add(cursor)
             query["page_token"] = cursor

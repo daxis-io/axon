@@ -747,6 +747,80 @@ class AppContract(unittest.TestCase):
                     patch.object(launch, "http_json", side_effect=self.inventory_http), self.assertRaises(launch.Refused):
                 self.op.apps()
 
+    def test_inventory_accepts_exact_empty_live_terminal_response(self):
+        # Keep the shape of the sanitized coordinator and native dashboard readbacks.
+        terminal = {"success": True, "errors": [], "messages": [],
+                    "result": {"instances": [], "durable_objects": []}, "result_info": {"per_page": 50}}
+        prefix = f"/client/v4/accounts/{self.op.cfg['account']}/containers/dash/applications"
+        for role, app in self.apps.items():
+            with self.subTest(role=role), patch.object(launch, "http_json", return_value=terminal) as http:
+                self.assertEqual(self.op.app_inventory(app["id"]), self.empty_inventory)
+                http.assert_called_once()
+                self.assertEqual(http.call_args.args, ("api.cloudflare.com",
+                    f"{prefix}/{app['id']}/instances?per_page=50", {"Authorization": "Bearer workers-bearer"}))
+                self.assertEqual(http.call_args.kwargs["method"], "GET")
+
+    def test_inventory_refuses_malformed_dashboard_pages_without_leaking_payload(self):
+        terminal = {"success": True, "errors": [], "result": self.empty_inventory,
+                    "result_info": {"per_page": 50}}
+        pin = self.apps["coordinator"]["id"]
+        actor = {"id": self.actor["id"]}
+        for name, response in (
+            ("non-object envelope", []),
+            ("missing success", {key: value for key, value in terminal.items() if key != "success"}),
+            ("false success", {**terminal, "success": False}),
+            ("non-boolean success", {**terminal, "success": 1}),
+            ("nonempty errors", {**terminal, "errors": [{"message": "workers-bearer tokens-bearer"}]}),
+            ("non-list errors", {**terminal, "errors": {}}),
+            ("missing errors", {key: value for key, value in terminal.items() if key != "errors"}),
+            ("missing result", {key: value for key, value in terminal.items() if key != "result"}),
+            ("non-object result", {**terminal, "result": []}),
+            ("missing pagination envelope", {key: value for key, value in terminal.items() if key != "result_info"}),
+            ("non-object pagination envelope", {**terminal, "result_info": []}),
+            ("missing deployments", {**terminal, "result": {"durable_objects": []}}),
+            ("non-list deployments", {**terminal, "result": {"instances": {}}}),
+            ("non-list actors", {**terminal, "result": {**self.empty_inventory, "durable_objects": None}}),
+            *((f"bad deployment {row!r}", {**terminal, "result": {"instances": [row]}})
+              for row in (None, {}, {"id": 1}, {"id": ""}, {"id": " "})),
+            *((f"bad actor {row!r}", {**terminal, "result": {"instances": [], "durable_objects": [row]}})
+              for row in (None, {}, {"id": "g" * 64}, {"id": "a" * 63}, {"id": 1},
+                          {**actor, "deployment_id": []}, {**actor, "placement_id": False},
+                          {**actor, "deployment_id": ""}, {**actor, "placement_id": " "})),
+            *((f"bad metadata {info!r}", {**terminal, "result_info": info})
+              for info in ({"per_page": value} for value in (None, 0, -1, True, 50.0, "50", 51))),
+            *((f"bad cursor {cursor!r}", {**terminal, "result_info": {"per_page": 50, "next_page_token": cursor}})
+              for cursor in (False, [], 1, "", " ")),
+            ("unexpected current cursor", {**terminal, "result_info": {"per_page": 50, "page_token": "other"}}),
+        ):
+            with self.subTest(name=name), patch.object(launch, "http_json", return_value=response) as http:
+                with self.assertRaises(launch.Refused) as refused:
+                    self.op.app_inventory(pin)
+                http.assert_called_once()
+                for secret in ("workers-bearer", "tokens-bearer"):
+                    self.assertNotIn(secret, str(refused.exception))
+
+    def test_inventory_follows_empty_page_and_rejects_conflicting_cursor_echo(self):
+        pin = self.apps["coordinator"]["id"]
+        terminal = {"success": True, "errors": [], "result": self.empty_inventory}
+        first = {**terminal, "result_info": {"per_page": 50, "next_page_token": "second"}}
+        for info, matches_request in (
+            ({"per_page": 50, "page_token": "second"}, True),
+            ({"next_page_token": None}, True),
+            ({"per_page": 50, "page_token": "other"}, False),
+            ({"per_page": 50, "page_token": None}, False),
+            ({"per_page": 50, "page_token": 1}, False),
+        ):
+            with self.subTest(info=info), patch.object(
+                launch, "http_json", side_effect=[first, {**terminal, "result_info": info}],
+            ) as http:
+                if matches_request:
+                    self.assertEqual(self.op.app_inventory(pin), self.empty_inventory)
+                else:
+                    with self.assertRaisesRegex(launch.Refused, "placement inventory pagination mismatch"):
+                        self.op.app_inventory(pin)
+                self.assertEqual(http.call_count, 2)
+                self.assertTrue(http.call_args.args[1].endswith("?per_page=50&page_token=second"))
+
     def test_inventory_keeps_deployments_from_later_pages(self):
         pin = self.apps["coordinator"]["id"]
         path = f"/client/v4/accounts/{self.op.cfg['account']}/containers/dash/applications/{pin}/instances"
