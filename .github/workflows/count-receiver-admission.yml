@@ -79,7 +79,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           REVIEWED_HEAD: 7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b
-          EXECUTION_CANDIDATE: c124e138b28d437fc7c884fbecfd42aa8b30b150
+          EXECUTION_CANDIDATE: 40e293a99775b8fb7777026943ae3c0e6814d330
           STACK_BASE: 61099c57806cce9e97345b2bdd318b4acf1c9db2
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
@@ -305,6 +305,9 @@ jobs:
               and .results["capture-execution-legacy"].matchingBoot.capture.probe == 1
               and .results["capture-execution-legacy"].matchingBoot.probe.proven == 0
               and .results["capture-execution-legacy"].status.generation.active == 1
+              and .results["capture-execution-legacy-empty"].matchingBoot.capture.probe == 1
+              and .results["capture-execution-legacy-empty"].matchingBoot.execution == []
+              and .results["capture-execution-legacy-empty"].status.generation.active == 1
               and ($refused.finalJournal.execution | map(.bucket_attempted) == [1, 1, 1])
               and $refused.status.generation.active == null
               and $stop.finalJournal.execution[2].bucket_attempted == 0
