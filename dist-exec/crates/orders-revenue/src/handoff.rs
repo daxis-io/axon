@@ -336,6 +336,8 @@ enum Rejection {
     QualificationAdmissionSettled,
     #[cfg(feature = "count-admission-qualification")]
     ScopedAdmissionRefused,
+    #[cfg(feature = "count-admission-qualification")]
+    QualificationCaptureSettled,
 }
 
 impl IntoResponse for Rejection {
@@ -349,9 +351,9 @@ impl IntoResponse for Rejection {
             Self::ExecutionFailed | Self::OutcomeUnknown => StatusCode::BAD_GATEWAY,
             Self::Stopped => StatusCode::SERVICE_UNAVAILABLE,
             #[cfg(feature = "count-admission-qualification")]
-            Self::QualificationAdmissionSettled | Self::ScopedAdmissionRefused => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::QualificationAdmissionSettled
+            | Self::QualificationCaptureSettled
+            | Self::ScopedAdmissionRefused => StatusCode::SERVICE_UNAVAILABLE,
         };
         (
             status,
@@ -532,6 +534,21 @@ async fn receive(
         .min(tokio::time::Instant::now() + Duration::from_millis(deadline_at_ms - now));
     #[cfg(feature = "count-admission-qualification")]
     if let Some(scoped) = &state.scoped {
+        if scoped.capture_enabled() {
+            let actor = tokio::spawn(async move {
+                let scoped = state
+                    .scoped
+                    .as_ref()
+                    .ok_or(Rejection::ScopedAdmissionRefused)?;
+                scoped
+                    .capture(&state, deadline_at_ms, request_deadline)
+                    .await
+            });
+            return tokio::time::timeout_at(request_deadline, actor)
+                .await
+                .map_err(|_| Rejection::OutcomeUnknown)?
+                .map_err(|_| Rejection::OutcomeUnknown)?;
+        }
         scoped
             .qualify(&state.profile_sha, deadline_at_ms, request_deadline)
             .await?;
@@ -649,6 +666,63 @@ struct CountResult {
     native_invocations: u64,
 }
 
+fn count_query(version: u64) -> QuerySpecV1 {
+    QuerySpecV1::Aggregate(AggregateQueryV1 {
+        input: InputV1 {
+            table: "orders".into(),
+            projection: vec!["value".into()],
+            snapshot_version: Some(version),
+            target_task_bytes: None,
+            predicate: Vec::new(),
+        },
+        group_by: Vec::new(),
+        aggregates: vec![AggregateV1 {
+            func: AggFuncV1::CountStar,
+            column: None,
+            alias: "row_count".into(),
+        }],
+        partitions: 1,
+    })
+}
+
+async fn capture_count(
+    profile: &Profile,
+    manifest: &[Entry],
+    deadline_at_ms: u64,
+    store: &CountingObjectStore,
+    table_ops: &TableOps,
+    frozen: Arc<dyn object_store::ObjectStore>,
+    p: u64,
+) -> std::result::Result<Value, Rejection> {
+    let binding = &profile.binding;
+    let mut remaining = p;
+    freeze(
+        &profile.source_directory,
+        binding.delta_version,
+        &binding.active_snapshot_sha256,
+        &binding.manifest_sha256,
+        frozen,
+        &mut remaining,
+        Some(ScopedBundle {
+            manifest,
+            meter: store,
+            deadline_at_ms: Some(deadline_at_ms),
+        }),
+    )
+    .await
+    .map_err(|e| {
+        if now_ms() >= deadline_at_ms {
+            Rejection::DeadlineExceeded
+        } else if table_ops.read_limit_exceeded.load(Ordering::Relaxed)
+            || matches!(e.downcast_ref::<Refusal>(), Some(Refusal("LIMIT_EXCEEDED")))
+        {
+            Rejection::ReadLimitExceeded
+        } else {
+            Rejection::SnapshotMismatch
+        }
+    })
+}
+
 async fn execute_count(
     profile: &Profile,
     manifest: &[Entry],
@@ -683,32 +757,16 @@ async fn execute_count(
             scan_cap,
         )
     };
-    let mut remaining = p;
-    let identity = freeze(
-        &profile.source_directory,
-        binding.delta_version,
-        &binding.active_snapshot_sha256,
-        &binding.manifest_sha256,
+    let identity = capture_count(
+        profile,
+        manifest,
+        deadline_at_ms,
+        &store,
+        &table_ops,
         frozen,
-        &mut remaining,
-        Some(ScopedBundle {
-            manifest,
-            meter: &store,
-            deadline_at_ms: Some(deadline_at_ms),
-        }),
+        p,
     )
-    .await
-    .map_err(|e| {
-        if now_ms() >= deadline_at_ms {
-            Rejection::DeadlineExceeded
-        } else if table_ops.read_limit_exceeded.load(Ordering::Relaxed)
-            || matches!(e.downcast_ref::<Refusal>(), Some(Refusal("LIMIT_EXCEEDED")))
-        {
-            Rejection::ReadLimitExceeded
-        } else {
-            Rejection::SnapshotMismatch
-        }
-    })?;
+    .await?;
     let remaining = scan_cap - table_ops.snapshot().bytes_read;
     let mut servers = tokio::task::JoinSet::new();
     let (door, secret, root, output) = if let Some(hosted) = hosted {
@@ -749,22 +807,7 @@ async fn execute_count(
             },
             |h| h.budget.clone(),
         )),
-        query: QuerySpecV1::Aggregate(AggregateQueryV1 {
-            input: InputV1 {
-                table: "orders".into(),
-                projection: vec!["value".into()],
-                snapshot_version: Some(binding.delta_version),
-                target_task_bytes: None,
-                predicate: Vec::new(),
-            },
-            group_by: Vec::new(),
-            aggregates: vec![AggregateV1 {
-                func: AggFuncV1::CountStar,
-                column: None,
-                alias: "row_count".into(),
-            }],
-            partitions: 1,
-        }),
+        query: count_query(binding.delta_version),
     };
     let response = reqwest::Client::builder()
         .no_proxy()
@@ -880,7 +923,19 @@ fn load_ingress(
     }
     let used_marker = parent.join(format!(".{}.used", profile.bearer_sha256));
     #[cfg(feature = "count-admission-qualification")]
-    let scoped = deployment("AXON_COUNT_QUALIFICATION_STORE_ENDPOINT")
+    let capture = match deployment("AXON_COUNT_QUALIFICATION_CAPTURE").as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(_) => return Err("invalid scoped COUNT capture opt-in".into()),
+    };
+    #[cfg(feature = "count-admission-qualification")]
+    let scoped_endpoint = deployment("AXON_COUNT_QUALIFICATION_STORE_ENDPOINT");
+    #[cfg(feature = "count-admission-qualification")]
+    if capture && scoped_endpoint.is_none() {
+        return Err("scoped COUNT capture requires the scoped Store endpoint".into());
+    }
+    #[cfg(feature = "count-admission-qualification")]
+    let scoped = scoped_endpoint
         .map(|endpoint| {
             let hosted = profile
                 .hosted
@@ -892,6 +947,7 @@ fn load_ingress(
                 &manifest,
                 &endpoint,
                 deployment("AXON_COUNT_QUALIFICATION_MARKER_OWNER"),
+                capture,
             )
         })
         .transpose()?;
@@ -992,6 +1048,9 @@ pub(super) async fn read_scoped_object(
     let directory = directory.to_path_buf();
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || -> Result<_> {
+        if deadline_at_ms.is_some_and(|deadline| now_ms() >= deadline) {
+            return Err(Refusal("DEADLINE_EXCEEDED").into());
+        }
         let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let dir_flags = file_flags | OFlags::DIRECTORY;
         let root = open(directory, dir_flags, Mode::empty())?;

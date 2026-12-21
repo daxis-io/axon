@@ -2,7 +2,7 @@
 import preflight from "./fixtures/count-scoped-preflight-38d1bc61.js";
 import harness from "./harness.mjs";
 import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
-import { admit, lifecycleStub, reservationKey } from "./gate.js";
+import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
 export { MarkerAdmissionLifecycle };
 export { AdmissionLifecycle, CountCoordinatorStore } from "./harness.mjs";
@@ -11,7 +11,8 @@ const counts = { puts: 0, deletes: 0 };
 const arrivals = [];
 const storeCalls = [];
 const admissions = [];
-let dispatches = 0;
+let admissionDispatches = 0;
+const captureCalls = [];
 const admin = new Set(["/lc/status", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
 const digest = /^[0-9a-f]{64}$/;
 const reply = value => Response.json(value, { headers: { "cache-control": "no-store" } });
@@ -38,6 +39,12 @@ async function create(env, store, request, text) {
       receipt.reserved_table_read_bytes !== receipt.planning_read_bytes + receipt.leaf_read_bytes) {
     return reply({ status: "rejected", reason: "bad_receipt" });
   }
+  if (env.COUNT_CAPTURE_IDENTITY) {
+    const pin = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
+    if (receipt.deadline_at_ms !== pin.deadline_at_ms || await sha256Hex(bytes) !== pin.receipt_sha256) {
+      return reply({ status: "rejected", reason: "capture_identity" });
+    }
+  }
   const bound = await store.binding();
   if (bound.status !== "bound" || bound.role !== "coordinator" || bound.root !== env.COUNT_STORE_ROOT ||
       bound.execution_id !== env.COUNT_STORE_EXECUTION_ID ||
@@ -57,7 +64,7 @@ async function create(env, store, request, text) {
     key, body, epoch: 1, generation: 1,
     fault: env.COUNT_QUALIFICATION_FAULT || null,
     beforePut: async () => {
-      dispatches++;
+      admissionDispatches++;
       if (env.COUNT_QUALIFICATION_FAULT === "hold-before-put") {
         await (await env.HOLD.fetch("http://hold/dispatch")).arrayBuffer();
       }
@@ -116,11 +123,12 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/receiver-evidence" && request.method === "GET") {
-      return reply({ arrivals, storeCalls, admissions, counts, dispatches });
+      return reply({ arrivals, storeCalls, admissions, counts, admissionDispatches });
     }
     if (url.pathname !== "/v1/count-store") {
       if (env.COUNT_MARKER_OWNER && request.method === "POST" && !url.search) {
         const stub = lifecycleStub(env);
+        if (url.pathname === "/capture-evidence") return reply(captureCalls);
         if (url.pathname === "/marker-journal") return reply(await stub.markerJournal());
         if (url.pathname === "/lc/releaseGeneration") return reply(await stub.releaseGeneration(await request.json()));
       }
@@ -129,6 +137,17 @@ export default {
     }
     arrivals.push(request.method);
     if (request.method !== "POST" || url.search) return new Response(null, { status: 404 });
+    if ((request.headers.get("x-axon-count-capture") === "1") !== Boolean(env.COUNT_CAPTURE_IDENTITY)) {
+      return reply({ status: "rejected", reason: "capture_pin_required" });
+    }
+    if (env.COUNT_CAPTURE_IDENTITY) {
+      const pin = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
+      if (!digest.test(pin.receipt_sha256) || !digest.test(pin.manifest_sha256) ||
+          !Number.isSafeInteger(pin.deadline_at_ms) || pin.deadline_at_ms <= 0 ||
+          request.headers.get("x-axon-count-capture-manifest") !== pin.manifest_sha256) {
+        return reply({ status: "rejected", reason: "capture_identity" });
+      }
+    }
     const store = Object.fromEntries(["binding", "head", "get"].map(op => [op, (...args) => {
       storeCalls.push({ op, key: args[0]?.key ?? null });
       return env.STORE_COORDINATOR[op](...args);
@@ -164,6 +183,34 @@ export default {
           await (await env.HOLD.fetch("http://hold/preflight")).arrayBuffer();
         }
         return response;
+      }
+      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_abandon", "capture_check", "capture_finish", "capture_release"].includes(wire?.op) &&
+          Object.keys(wire).sort().join() === "args,op") {
+        const effect = (async () => {
+          const fault = env.COUNT_QUALIFICATION_FAULT;
+          if (wire.op === "capture_check" && fault === "hold-capture-check" &&
+              captureCalls.some(call => call.op === "capture_check")) {
+            await (await env.HOLD.fetch("http://hold/capture-check")).arrayBuffer();
+          }
+          if (wire.op === "capture_finish" && fault === "lose-finish-before-do") {
+            captureCalls.push({ op: wire.op, status: "lost_before_authority", at_ms: Date.now() });
+            return new Response("{");
+          }
+          const result = await lifecycleStub(env).capturePhase(wire.op, wire.args);
+          captureCalls.push({ op: wire.op, status: result.status, reason: result.reason, at_ms: Date.now() });
+          if (result.status === "ok" && wire.op === "capture_begin" && fault === "hold-capture-ack") {
+            await (await env.HOLD.fetch("http://hold/capture-ack")).arrayBuffer();
+          }
+          if (result.status === "ok" && wire.op === "capture_finish" && fault === "hold-finish-ack") {
+            await (await env.HOLD.fetch("http://hold/finish-ack")).arrayBuffer();
+          }
+          if (result.status === "ok" && wire.op === "capture_finish" && fault === "lose-finish-ack") {
+            return new Response("{");
+          }
+          return reply(result);
+        })();
+        ctx.waitUntil(effect.then(() => {}, () => {}));
+        return await effect;
       }
       if (env.COUNT_MARKER_OWNER && (wire.op !== "create" || wire.args?.key !== reservationKey(env))) {
         const effect = markerCall(env, store, wire);
