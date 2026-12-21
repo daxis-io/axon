@@ -1290,9 +1290,37 @@ def host_mounts(root: Path, *, spill_devid="8:17", spill_fstype="ext4", spill_ro
         if link.is_symlink() or link.exists():
             link.unlink()
         link.symlink_to(target)
+    def topmost_identity(fd):
+        # Kernel view: the topmost mount on the path is the one an open descriptor lives on.
+        real = os.readlink(f"/proc/self/fd/{fd}")
+        best = None
+        for row in launch.mount_entries(str(table)):
+            if real == row["mount"] or real.startswith(row["mount"].rstrip("/") + "/"):
+                if best is None or len(row["mount"]) >= len(best["mount"]):
+                    best = row
+        major, minor = (int(part) for part in best["devid"].split(":"))
+        return best["id"], (major, minor)
+
     with patch.object(launch, "MOUNTINFO", str(table)), patch.object(launch, "SYS_BLOCK", str(sys_block)), \
+            patch.object(launch, "fd_mount_identity", side_effect=topmost_identity), \
             patch.object(launch.os, "statvfs", return_value=SimpleNamespace(f_bavail=free, f_frsize=1)):
         yield
+
+
+def backing_of(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return launch.verify_dedicated_backing(fd)
+    finally:
+        os.close(fd)
+
+
+def exec_mount_of(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return launch.verify_exec_mount(fd)
+    finally:
+        os.close(fd)
 
 
 def guest_prepare_transport(args, env, timeout=None, capture=True, payload=None):
@@ -1385,28 +1413,38 @@ class GuestLocalContract(unittest.TestCase):
             launch.validate_guest_local(base)
             self.assertEqual(launch.ENGINE_SPILL_BYTES, 4 << 30)
 
-    def test_mount_parser_longest_prefix_and_escapes(self):
+    def test_mount_entries_parse_ids_and_decode_escapes(self):
         with tempfile.TemporaryDirectory() as root:
             table = Path(root) / "mountinfo"
-            table.write_text(
-                "21 1 8:1 / / rw,relatime - ext4 /dev/root rw\n"
-                "30 21 0:30 / /mnt/archil rw - fuse.archil host rw\n"
-                "31 30 0:31 / /mnt/archil/with\\040space rw - ext4 /dev/scratch rw\n"
-            )
-            check = {"/home/operator": "ext4", "/mnt/archil/work": "fuse.archil",
-                     "/mnt/archil/with space/run": "ext4", "/mnt/archilx": "ext4"}
-            for path, expected in check.items():
-                with self.subTest(path=path):
-                    self.assertEqual(launch.fs_type(path, mountinfo=str(table)), expected)
+            table.write_text("21 1 8:1 / / rw,relatime - ext4 /dev/root rw\n"
+                             "31 21 8:2 / /mnt/with\\040space rw - ext4 /dev/scratch rw\n")
+            rows = launch.mount_entries(str(table))
+            self.assertEqual([(r["id"], r["mount"], r["devid"], r["fstype"]) for r in rows],
+                             [(21, "/", "8:1", "ext4"), (31, "/mnt/with space", "8:2", "ext4")])
 
+    def test_mount_identity_must_be_present_exactly_once_and_well_formed(self):
+        self.assertEqual(launch.parse_mnt_id("pos:\t0\nmnt_id:\t29\nflags:\t0\n"), 29)
+        for text in ("pos:\t0\n", "mnt_id:\t29\nmnt_id:\t30\n", "mnt_id:\tabc\n"):
+            with self.subTest(text=text), self.assertRaises(launch.Refused):
+                launch.parse_mnt_id(text)
+
+    def test_malformed_mount_table_row_refuses(self):
+        with tempfile.TemporaryDirectory() as root:
+            table = Path(root) / "mountinfo"
+            table.write_text("not a mount row\n")
+            with self.assertRaises(launch.Refused):
+                launch.mount_entries(str(table))
+
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
     def test_backing_accepts_exact_direct_virtio_disks(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
             (root_path / "spill").mkdir()
             with host_mounts(root_path):
-                evidence = launch.verify_dedicated_backing(root_path / "spill")
+                evidence = backing_of(root_path / "spill")
             self.assertEqual((evidence["disk"], evidence["root_disk"], evidence["devid"]), ("vdb", "vda", "8:17"))
 
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
     def test_backing_rejects_each_shared_or_unprovable_condition(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
@@ -1422,8 +1460,42 @@ class GuestLocalContract(unittest.TestCase):
             for name, kwargs in cases.items():
                 with self.subTest(case=name), host_mounts(root_path, **kwargs):
                     with self.assertRaises(launch.Refused):
-                        launch.verify_dedicated_backing(root_path / "spill")
+                        backing_of(root_path / "spill")
 
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
+    def test_stacked_equal_mount_paths_validate_the_visible_mount_not_the_hidden_one(self):
+        # Scratch on vdb is hidden under a root-backed bind mounted at the same path. Path lookup would see vdb first;
+        # the descriptor's own mount is the root-backed one, so admission must refuse.
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            overmount = f"300 29 8:1 / {root_path / 'spill'} rw,relatime - ext4 /dev/vda1 rw"
+            with host_mounts(root_path, extra=[overmount]), self.assertRaises(launch.Refused):
+                backing_of(root_path / "spill")
+            with host_mounts(root_path):
+                self.assertEqual(backing_of(root_path / "spill")["disk"], "vdb")
+
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
+    def test_two_partitions_on_the_same_disk_share_backing(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            part2 = root_path / "sys" / "devices" / "pci0000:00" / "0000:00:02.0" / "virtio0" / "block" / "vda" / "vda2"
+            part2.mkdir(parents=True)
+            (part2 / "partition").write_text("2\n")
+            with host_mounts(root_path, spill_devid="8:2", links={"8:2": part2}), self.assertRaises(launch.Refused):
+                backing_of(root_path / "spill")
+
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
+    def test_duplicate_mount_identity_in_the_table_refuses(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            with host_mounts(root_path, extra=["29 1 8:17 / /elsewhere rw - ext4 /dev/vdb1 rw"]), \
+                    self.assertRaises(launch.Refused):
+                backing_of(root_path / "spill")
+
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
     def test_scratch_on_a_thin_volume_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
@@ -1432,8 +1504,9 @@ class GuestLocalContract(unittest.TestCase):
             (thin / "dm").mkdir(parents=True)
             with host_mounts(root_path, spill_devid="8:51", links={"8:51": thin}):
                 with self.assertRaises(launch.Refused):
-                    launch.verify_dedicated_backing(root_path / "spill")
+                    backing_of(root_path / "spill")
 
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
     def test_two_thin_volumes_sharing_one_pool_are_refused_even_though_names_differ(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
@@ -1448,27 +1521,31 @@ class GuestLocalContract(unittest.TestCase):
             with host_mounts(root_path, spill_devid="8:52", root_devid="8:50",
                              links={"8:50": thin, "8:52": scratch}):
                 with self.assertRaises(launch.Refused):
-                    launch.verify_dedicated_backing(root_path / "spill")
+                    backing_of(root_path / "spill")
 
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
     def test_holders_on_a_direct_disk_refuse_the_backing(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
             (root_path / "spill").mkdir()
             with host_mounts(root_path):
-                holder = root_path / "sys" / "devices" / "pci0000:00" / "0000:00:02.0" / "virtio5" / "block" / "vdb" / "holders" / "dm-9"
+                holder = (root_path / "sys" / "devices" / "pci0000:00" / "0000:00:02.0" / "virtio5"
+                          / "block" / "vdb" / "holders" / "dm-9")
                 holder.mkdir(parents=True)
                 with self.assertRaises(launch.Refused):
-                    launch.verify_dedicated_backing(root_path / "spill")
+                    backing_of(root_path / "spill")
 
+    @unittest.skipUnless(LINUX, "descriptor mount identity needs /proc (Linux guest)")
     def test_noexec_mount_refuses_execution(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root).resolve()
-            (root_path / "spill").mkdir()
+            target = root_path / "anything"
+            target.write_bytes(b"x")
             with host_mounts(root_path, root_options="rw,relatime,noexec"):
                 with self.assertRaises(launch.Refused):
-                    launch.verify_exec_mount(str(root_path / "anything"))
+                    exec_mount_of(target)
             with host_mounts(root_path):
-                self.assertEqual(launch.verify_exec_mount(str(root_path / "anything")), "/")
+                self.assertEqual(exec_mount_of(target), "/")
 
     def test_frame_reader_rejects_truncation_trailing_bytes_and_long_headers(self):
         good = io.BytesIO(launch.encode({"name": "a", "state": "present", "size": 3,
@@ -1750,7 +1827,8 @@ class GuestReceipts(unittest.TestCase):
         self.assertTrue(result["final"] and result["complete"])
         self.assertEqual(sorted(p.name for p in evidence.iterdir() if p.name != "guest-receipt-manifest.json"),
                          ["score.json", "score.json.submission.json", "score.md"])
-        names = [header["name"] for header, _ in read_frames(self.op)]
+        with host_mounts(self.root):
+            names = [header["name"] for header, _ in read_frames(self.op)]
         self.assertEqual(names, [launch.GUEST_SUBMISSION, launch.GUEST_META, launch.GUEST_SCORE_JSON,
                                  launch.GUEST_SCORE_MD])
 

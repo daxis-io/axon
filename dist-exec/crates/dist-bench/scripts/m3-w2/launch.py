@@ -196,40 +196,49 @@ def validate_guest_local(guest):
             "guest scratch floor must cover the engine spill cap plus the non-engine reserve")
 
 
+def unescape_mount(value):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+
+
 def mount_entries(mountinfo=None):
     rows = []
     with open(mountinfo or MOUNTINFO, encoding="utf-8") as stream:
         for line in stream:
             left, _, right = line.partition(" - ")
             fields, tail = left.split(), right.split()
+            require(len(fields) >= 6 and len(tail) >= 2 and fields[0].isdigit()
+                    and re.fullmatch(r"\d+:\d+", fields[2]) is not None, "mount table row malformed")
             rows.append({
-                "devid": fields[2], "root": fields[3],
-                "mount": re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]),
+                "id": int(fields[0]), "devid": fields[2], "root": fields[3],
+                "mount": unescape_mount(fields[4]),
                 "options": set(fields[5].split(",")) | set(tail[2].split(",") if len(tail) > 2 else []),
                 "fstype": tail[0],
             })
     return rows
 
 
-def mount_row(path, mountinfo=None):
-    # Longest mount-point prefix wins.
-    target = os.path.realpath(path)
-    best = None
-    for row in mount_entries(mountinfo):
-        if target == row["mount"] or target.startswith(row["mount"].rstrip("/") + "/"):
-            if best is None or len(row["mount"]) > len(best["mount"]):
-                best = row
-    require(best is not None, "mount table has no matching filesystem")
-    return best
+def parse_mnt_id(text):
+    ids = re.findall(r"^mnt_id:\s*(\S+)\s*$", text, re.M)
+    require(len(ids) == 1 and ids[0].isdigit(), "fd mount identity missing, duplicate, or malformed")
+    return int(ids[0])
 
 
-def mount_of(path, mountinfo=None):
-    row = mount_row(path, mountinfo)
-    return row["mount"], row["fstype"]
+def fd_mount_identity(fd):
+    # The mount this descriptor lives on (kernel mnt_id) and the device fstat reports for it.
+    with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8") as stream:
+        mnt_id = parse_mnt_id(stream.read())
+    st = os.fstat(fd)
+    return mnt_id, (os.major(st.st_dev), os.minor(st.st_dev))
 
 
-def fs_type(path, mountinfo=None):
-    return mount_of(path, mountinfo)[1]
+def row_for_fd(fd, mountinfo=None):
+    # Path lookup cannot see stacked mounts, so admission identifies the mount from the open descriptor.
+    mnt_id, (major, minor) = fd_mount_identity(fd)
+    rows = [row for row in mount_entries(mountinfo) if row["id"] == mnt_id]
+    require(len(rows) == 1, "fd mount identity missing or duplicate in mount table")
+    require(tuple(int(part) for part in rows[0]["devid"].split(":")) == (major, minor),
+            "fd device does not match its mount row")
+    return rows[0]
 
 
 def direct_disk(devid):
@@ -255,23 +264,27 @@ def direct_disk(devid):
     return name
 
 
-def verify_dedicated_backing(path, mountinfo=None):
-    # The run parent must sit on a whole ext4 volume on a directly exposed disk, separate from the root disk.
-    row = mount_row(path, mountinfo)
-    root = mount_row("/", mountinfo)
+def verify_dedicated_backing(fd, mountinfo=None):
+    # The descriptor's own mount must be a whole ext4 volume on a directly exposed disk, separate from root's disk.
+    row = row_for_fd(fd, mountinfo)
+    root_fd = open_directory("/")
+    try:
+        root = row_for_fd(root_fd, mountinfo)
+    finally:
+        os.close(root_fd)
     require(row["root"] == "/", "run parent is a bind of a subtree, not a whole volume")
     require(row["fstype"] == "ext4", "run parent backing is not ext4")
     require(not [other for other in mount_entries(mountinfo)
-                 if other["devid"] == row["devid"] and other["mount"] != row["mount"]],
+                 if other["devid"] == row["devid"] and other["id"] != row["id"]],
             "backing device is also mounted elsewhere")
     spill_disk, root_disk = direct_disk(row["devid"]), direct_disk(root["devid"])
     require(row["devid"] != root["devid"] and spill_disk != root_disk, "backing shares the root disk")
-    return {"mount": row["mount"], "devid": row["devid"], "disk": spill_disk,
+    return {"mount": row["mount"], "mount_id": row["id"], "devid": row["devid"], "disk": spill_disk,
             "root_disk": root_disk, "fstype": row["fstype"]}
 
 
-def verify_exec_mount(path, mountinfo=None):
-    row = mount_row(path, mountinfo)
+def verify_exec_mount(fd, mountinfo=None):
+    row = row_for_fd(fd, mountinfo)
     require("noexec" not in row["options"], "mount forbids execution")
     return row["mount"]
 
@@ -296,15 +309,18 @@ def open_directory(path):
 
 
 def trusted_parent(path):
+    # Returns the open directory and the mount row its descriptor lives on.
     fd = open_directory(path)
     try:
         st = os.fstat(fd)
-        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o022 == 0
-                and fs_type(path) == "ext4", "run parent must be an owned private ext4 directory")
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o022 == 0,
+                "run parent must be an owned private directory")
+        row = row_for_fd(fd)
+        require(row["fstype"] == "ext4", "run parent must be on ext4")
     except BaseException:
         os.close(fd)
         raise
-    return fd
+    return fd, row
 
 
 def digest_fd(fd):
@@ -357,10 +373,10 @@ def probe_help(fd, role, argv0):
 
 
 def open_run(anchor):
-    # Re-establishes the run directory from its trusted parent and checks both recorded identities.
+    # Re-establishes the run directory from its trusted parent and checks the recorded identities and mount.
     require(isinstance(anchor, dict) and canonical_absolute(anchor.get("run_dir")), "run anchor missing")
     parent, name = posixpath.split(anchor["run_dir"])
-    pfd = trusted_parent(parent)
+    pfd, _ = trusted_parent(parent)
     try:
         require(identity(os.fstat(pfd)) == anchor["parent_identity"], "run parent identity drift")
         rfd = os.open(name, DIR_READ, dir_fd=pfd)
@@ -372,6 +388,7 @@ def open_run(anchor):
         st = os.fstat(rfd)
         require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700
                 and identity(st) == anchor["run_identity"], "run directory identity drift")
+        require(fd_mount_identity(rfd)[0] == anchor["mount_id"], "run directory mount drift")
     except BaseException:
         os.close(rfd)
         raise
@@ -380,7 +397,7 @@ def open_run(anchor):
 
 def anchor_of(run_dir):
     parent, name = posixpath.split(run_dir)
-    pfd = trusted_parent(parent)
+    pfd, prow = trusted_parent(parent)
     try:
         try:
             rfd = os.open(name, DIR_READ, dir_fd=pfd)
@@ -390,7 +407,9 @@ def anchor_of(run_dir):
             st = os.fstat(rfd)
             require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
                     and stat.S_IMODE(st.st_mode) == 0o700, "run directory must be a private directory")
-            return {"run_dir": run_dir, "parent_identity": identity(os.fstat(pfd)), "run_identity": identity(st)}
+            require(fd_mount_identity(rfd)[0] == prow["id"], "run directory mount drift")
+            return {"run_dir": run_dir, "parent_identity": identity(os.fstat(pfd)),
+                    "run_identity": identity(st), "mount_id": prow["id"]}
         finally:
             os.close(rfd)
     finally:
@@ -469,20 +488,20 @@ def prepare_guest(request):
     require(set(request["inputs"]) == set(GUEST_INPUT_ROLES), "guest input roles drift")
     require(type(request["min_free_bytes"]) is int and request["min_free_bytes"] >= GUEST_MIN_FREE,
             "guest scratch floor below contract")
-    pfd = trusted_parent(parent)
+    pfd, prow = trusted_parent(parent)
     try:
-        backing = verify_dedicated_backing(parent)
+        backing = verify_dedicated_backing(pfd)
+        # Every check below uses this descriptor, so they all describe the mount its statvfs and mkdir use.
         space = os.statvfs(pfd)
         require(space.f_bavail * space.f_frsize >= request["min_free_bytes"], "scratch below floor")
         digests, probes = {}, {}
         for role in GUEST_INPUT_ROLES:
             row = request["inputs"][role]
             executable = role in GUEST_EXECUTABLE_ROLES
-            if executable:
-                verify_exec_mount(row["path"])
             fd = open_verified_file(row["path"], row["sha256"], executable=executable)
             try:
                 if executable:
+                    verify_exec_mount(fd)
                     probes[role] = probe_help(fd, role, posixpath.basename(row["path"]))
             finally:
                 os.close(fd)
@@ -497,7 +516,9 @@ def prepare_guest(request):
             os.fchmod(rfd, 0o700)
             st = os.fstat(rfd)
             require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid(), "created run directory drift")
-            anchor = {"run_dir": run_dir, "parent_identity": identity(os.fstat(pfd)), "run_identity": identity(st)}
+            require(fd_mount_identity(rfd)[0] == prow["id"], "created run directory is on another mount")
+            anchor = {"run_dir": run_dir, "parent_identity": identity(os.fstat(pfd)),
+                      "run_identity": identity(st), "mount_id": prow["id"]}
         finally:
             os.close(rfd)
     finally:
