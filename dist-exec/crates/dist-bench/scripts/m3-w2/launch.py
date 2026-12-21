@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 REVISION = "fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c"
 WORK = 600
@@ -45,7 +46,7 @@ NAME = r"[a-z0-9][a-z0-9-]{0,62}"
 TOKEN = r"[!-~]{1,512}"
 SCOPES = ("fixture_reader", "result_reader", "control_operator", "w1_reader",
           "door_fixture", "door_exchange", "door_control")
-INSTANCE_RESOURCES = {"standard-1": (0.5, 4096, 8000), "standard-2": (1, 6144, 12000)}
+INSTANCE_RESOURCES = {"standard-1": (0.5, 4096, 8000, "8GB"), "standard-2": (1, 6144, 12000, "12GB")}
 RETIRE_REASON = "private export launch retired"
 GUEST_BOOTSTRAP = """import hashlib, sys
 path, digest, mode = sys.argv[1:]
@@ -221,13 +222,25 @@ def app_shape_matches(configuration, pinned_type):
         return (configuration["instance_type"] == pinned_type
                 and not {"vcpu", "memory_mib", "disk"}.intersection(configuration))
 
+    expected = INSTANCE_RESOURCES.get(pinned_type)
+    if expected is None:
+        return False
+    expected_vcpu, expected_memory, expected_size_mb, expected_size = expected
     vcpu = configuration.get("vcpu")
     memory = configuration.get("memory_mib")
     disk = configuration.get("disk")
-    return (type(vcpu) in (int, float) and type(memory) is int
-            and isinstance(disk, dict) and disk.keys() == {"size_mb"}
-            and type(disk["size_mb"]) is int
-            and (vcpu, memory, disk["size_mb"]) == INSTANCE_RESOURCES.get(pinned_type))
+    return (type(vcpu) in (int, float) and vcpu == expected_vcpu
+            and type(memory) is int and memory == expected_memory
+            and isinstance(disk, dict) and disk.keys() in ({"size_mb"}, {"size_mb", "size"})
+            and type(disk["size_mb"]) is int and disk["size_mb"] == expected_size_mb
+            and ("size" not in disk or disk["size"] == expected_size))
+
+
+def app_unplaced(inventory):
+    return not inventory["instances"] and all(
+        actor["deployment_id"] is None and actor["placement_id"] is None
+        for actor in inventory["durable_objects"]
+    )
 
 
 def credential_env(pair):
@@ -462,7 +475,7 @@ class Operator:
         require(left > 0, "operator closeout deadline exhausted")
         return left
 
-    def cf_document(self, path, bearer, method="GET", *, timeout=8):
+    def cf_document(self, path, *, bearer, method="GET", timeout=8):
         doc = http_json("api.cloudflare.com", "/client/v4" + self.account_path + path,
                         {"Authorization": f"Bearer {bearer}"},
                         method=method, timeout=self.operation_timeout(timeout))
@@ -470,7 +483,7 @@ class Operator:
         return doc
 
     def cf(self, path):
-        return self.cf_document(path, self.creds["management"])["result"]
+        return self.cf_document(path, bearer=self.creds["management"])["result"]
 
     def account_tokens(self, token_id=None, *, page=1, revoke=False):
         if token_id is None:
@@ -479,7 +492,7 @@ class Operator:
         else:
             require(matches(token_id, HEX32), "invalid account token ID")
             path = "/tokens/" + token_id
-        return self.cf_document(path, self.creds["provisioning"], "DELETE" if revoke else "GET",
+        return self.cf_document(path, bearer=self.creds["provisioning"], method="DELETE" if revoke else "GET",
                                 timeout=TOKEN_DELETE_TIMEOUT if revoke else 8)
 
     def wr(self, *args, timeout=12):
@@ -622,11 +635,43 @@ class Operator:
                                     "application/vnd.docker.distribution.manifest.v2+json"},
                                    method="HEAD", header="Docker-Content-Digest")
                 require(digest == "sha256:" + pin["digest"], "registry manifest digest drift")
-            rows[role] = self.wr("containers", "instances", pin["id"], "--json", "--search", "")
-            require(isinstance(rows[role], list)
-                    and all(matches(row["id"], SHA) and isinstance(row["state"], str) for row in rows[role]),
-                    "incomplete placement inventory")
+            rows[role] = self.app_inventory(pin["id"])
         return rows
+
+    def app_inventory(self, app_id):
+        # Wrangler's exact search filters rows, and its JSON join drops unmatched deployments.
+        path = f"/containers/dash/applications/{app_id}/instances"
+        inventory = {"instances": [], "durable_objects": []}
+        cursors = set()
+        query: dict[str, Any] = {"per_page": 50}
+        while True:
+            doc = self.cf_document(f"{path}?{urlencode(query)}", bearer=self.creds["management"])
+            result, info = doc["result"], doc["result_info"]
+            require(doc["errors"] == [] and isinstance(info, dict) and isinstance(result, dict),
+                    "incomplete placement inventory")
+            instances = result["instances"]
+            actors = result.get("durable_objects", [])
+            require(isinstance(instances, list) and isinstance(actors, list), "incomplete placement inventory")
+            for row in instances:
+                require(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"],
+                        "invalid container deployment row")
+                inventory["instances"].append(row["id"])
+            for actor in actors:
+                require(isinstance(actor, dict) and matches(actor.get("id"), SHA),
+                        "invalid container actor row")
+                deployment, placement = actor.get("deployment_id"), actor.get("placement_id")
+                require(all(ref is None or isinstance(ref, str) for ref in (deployment, placement)),
+                        "malformed container assignment")
+                inventory["durable_objects"].append({
+                    "id": actor["id"], "deployment_id": deployment, "placement_id": placement
+                })
+            cursor = info.get("next_page_token")
+            if cursor is None:
+                return inventory
+            require(isinstance(cursor, str) and cursor and cursor not in cursors,
+                    "invalid placement inventory cursor")
+            cursors.add(cursor)
+            query["page_token"] = cursor
 
     def fetch(self, scope, bucket, key, name):
         path = self.dir / name
@@ -764,7 +809,7 @@ class Operator:
 
     def drain(self, initial):
         end = time.monotonic() + DRAIN
-        seen = {"coordinator": set(), "native": set()}
+        seen = set()
         native = True
         while time.monotonic() < end:
             self.operation_timeout(2)
@@ -773,12 +818,11 @@ class Operator:
             except (OSError, ValueError, KeyError, http.client.HTTPException, Refused):
                 time.sleep(2)
                 continue
-            for role in rows:
-                seen[role].update(row["id"] for row in rows[role])
-            native &= not rows["native"]
-            if all(row["state"] == "inactive" for values in rows.values() for row in values):
+            seen.update(actor["id"] for actor in rows["coordinator"]["durable_objects"])
+            native &= not any(rows["native"].values())
+            if all(app_unplaced(inventory) for inventory in rows.values()):
                 return {"rows": rows, "observed_at_ms": now_ms(), "zero_native": native,
-                        "coordinator_ids": sorted(seen["coordinator"] - initial["coordinator"])}
+                        "coordinator_ids": sorted(seen - initial["coordinator"])}
             time.sleep(2)
         raise Refused("Cloudflare placements still active")
 
@@ -986,9 +1030,10 @@ class Operator:
             self.retain("leaf-before", self.version("leaf"))
             self.retain("active-before", self.version("active"))
             rows = self.apps(verify_images=True)
-            require(not rows["native"] and all(row["state"] == "inactive" for row in rows["coordinator"]),
+            require(not any(rows["native"].values()) and app_unplaced(rows["coordinator"]),
                     "applications already active")
-            initial = {role: {row["id"] for row in values} for role, values in rows.items()}
+            initial = {role: {actor["id"] for actor in inventory["durable_objects"]}
+                       for role, inventory in rows.items()}
             self.retain("apps-before", rows)
             self.retain("w1-before", self.w1("before"))
             self.verify_guest_listener(False)

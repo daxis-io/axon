@@ -22,7 +22,7 @@ for that merge.
 
 ## Private runtime inputs
 
-Use Python 3.11+, a pinned Wrangler installation, and AWS CLI v2 with conditional
+Use Python 3.11+, Wrangler 4.169.1, and AWS CLI v2 with conditional
 `PutObject` support. Run on Linux/amd64 or use the optional SSH route to a Linux
 guest. For SSH, mount the files and private evidence parent at identical paths,
 with the evidence parent writable and backed by storage that supports file and
@@ -71,13 +71,15 @@ respectively.
 
 ```json
 [
-  {"vcpu": 0.5, "memory_mib": 4096, "disk": {"size_mb": 8000}},
-  {"vcpu": 1, "memory_mib": 6144, "disk": {"size_mb": 12000}}
+  {"vcpu": 0.5, "memory_mib": 4096, "disk": {"size_mb": 8000, "size": "8GB"}},
+  {"vcpu": 1, "memory_mib": 6144, "disk": {"size_mb": 12000, "size": "12GB"}}
 ]
 ```
 
 A readback must use one representation. Mixed types and resources, incomplete
-tuples, and mismatched values fail preflight. Memory and disk are JSON integers.
+tuples, and mismatched values fail preflight. Memory and `disk.size_mb` are
+JSON integers. The optional `disk.size` display value must match the preset
+exactly. Extra disk fields fail preflight.
 The account, app ID, namespace, scheduling policy, instance limit, and image
 must still match their pins. See the
 [Cloudflare application schema](https://developers.cloudflare.com/api/containers/applications/methods/list/)
@@ -95,9 +97,14 @@ setting at startup, but pinned W2 disallows metrics and never uses that
 setting, so the runner supplies a literal placeholder. The independent fence
 command receives its separate result-reader and control-operator pairs. The
 management, provisioning, and registry secrets stay on the operator host.
-Only the host Wrangler process receives the management bearer in its
-environment. The launcher disables Wrangler disk logs and enables log
-sanitization.
+The launcher gives the management bearer to Wrangler only in the host
+process environment. Wrangler 4.169.1 uses `WRANGLER_WRITE_LOGS=false` to
+suppress its debug log file and `WRANGLER_LOG_SANITIZE=true` to omit sensitive
+debug fields. The launcher discards Wrangler stderr, captures JSON readback
+stdout privately, and discards stdout for deploy and dev. See the pinned
+[Wrangler logger](https://github.com/cloudflare/workers-sdk/blob/wrangler%404.169.1/packages/wrangler/src/logger.ts#L221-L225)
+and
+[sanitization setting](https://github.com/cloudflare/workers-sdk/blob/wrangler%404.169.1/packages/workers-utils/src/environment-variables/misc-variables.ts#L211-L219).
 
 - `fixture_reader` reads the pinned fixture. `result_reader` reads exchange and
   control for benchmark verification. `w1_reader` reads the old STOP only.
@@ -105,16 +112,18 @@ sanitization.
 - `door_fixture`, `door_exchange`, and `door_control` are the separately
   scoped runtime credentials installed on the bound version.
 - `management` is the Wrangler OAuth bearer for the private Workers' version
-  transition and readback, selected app inventory, and analytics. Keep it
-  available through emergency rollback and provider reconciliation.
+  transition, bridge, and readbacks, and for the two pinned apps' inventory.
+  Closeout also uses it to read the launch-attributed Container usage sample
+  through GraphQL for the billing owner's reserve reconciliation.
 - `provisioning` is the separate scoped `axon-m3-provisioning` OAuth bearer.
   The launcher uses it only for account-token detail, inventory, and deletion
   of the seven approved leases on the pinned account. It never creates
   tokens or changes provider permissions. Both bearers need to remain valid
   through closeout.
-- `registry` remains the private registry pull credential for Cloudflare
-  manifest digest readback. Use the existing separate registry role when
-  verifying the retained GHCR artifacts.
+- `registry` is the Cloudflare registry pull credential for the launcher's
+  manifest digest reads at `registry.cloudflare.com`. The artifact owner
+  verifies the retained GHCR artifacts separately before approving the
+  candidate.
 
 ## Campaign and closeout
 
@@ -153,10 +162,11 @@ If needed after rollback and app drain, the pinned coordinator's guarded
 `stop --json` reconciles publication with the separate control-operator lease.
 Before activation, the launcher uses the same provisioning bearer and account
 planned for closeout to read every inventory page with `include_expired=true`
-and `per_page=50`. It requires successful, complete pagination and visibility
-of all seven temporary token IDs, then verifies each token's status, expiry,
-and policy hash against its approved pin. It retains verified expiry and
-policy hashes without raw inventory or credentials.
+and `per_page=50`. The inventory must be complete and contain the seven
+distinct approved launch token IDs. Unrelated visible account tokens are
+allowed. The launcher reads each launch token individually and verifies its
+identity, status, expiry, and policy hash against its pin. It retains verified
+expiry and policy hashes without raw inventory or credentials.
 
 Closeout reserves 75 seconds for all seven DELETE attempts and a bounded
 readback. It records DELETE acknowledgements separately from confirmed
@@ -181,13 +191,20 @@ revocation leaves the campaign marker in place even after the bounded launcher
 exits. An operator must reconcile that exact launch under the lock before
 clearing the marker. A successful exit requires an independently verified
 publication, settled application ledger, closed admission, drained placements
-and listeners, W1 STOP identity, and scoped token revocation. Drain uses the
-exact inactive state even if the provider no longer returns live placement
-details. Any native instance row still defeats zero-native verification.
+and listeners, W1 STOP identity, and scoped token revocation. Preflight and
+drain paginate the same dashboard inventory endpoint as
+[Wrangler 4.169.1](https://github.com/cloudflare/workers-sdk/blob/wrangler%404.169.1/packages/containers-shared/src/client/services/ApplicationsService.ts#L574-L588).
+They read both deployment and actor rows directly because
+[Wrangler's JSON view](https://github.com/cloudflare/workers-sdk/blob/wrangler%404.169.1/packages/wrangler/src/containers/instances.ts#L72-L98)
+joins the two and can omit unmatched deployments and actor assignment IDs.
+Historical coordinator actors can remain after drain when they have no
+deployment or placement reference and the app inventory has no deployments.
+Any native actor or deployment row defeats zero-native verification.
+
 Successful closeout leaves the provider reserve held for the named billing
-owner. The post-drain sample
-uses the launch label, app and instances, and retains transmitted bytes and
-allocated resources. Billing lag, sampling, and missing placement data need
+owner. The post-drain usage sample filters by account, launch label, and time
+window. It retains transmitted bytes, allocated resources, and the observed
+coordinator actor IDs for reconciliation. Billing lag, sampling, and missing placement data need
 independent reconciliation before releasing the provider reserve. The
 application cap does not establish a provider cost cap.
 
