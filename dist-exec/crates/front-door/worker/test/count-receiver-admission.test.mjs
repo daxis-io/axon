@@ -183,7 +183,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
 
   const results = {};
   const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart", "marker-collision",
-    "capture-release", "capture-tampered", "capture-stop-restart", "capture-begin-refused",
+    "capture-release", "capture-tampered", "capture-stop-restart", "capture-finish-stop-restart", "capture-begin-refused",
     "capture-finish-ack-lost", "capture-finish-unresolved", "capture-deadline-close", "capture-marker-replaced", "capture-plan-cap",
     "capture-plan-rejected", "capture-unpinned"];
   if (defaultBin) modes.push("default");
@@ -260,6 +260,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "create-timeout": "hold-before-put",
         "marker-stop-restart": "hold-marker-ack",
         "capture-stop-restart": "hold-capture-ack",
+        "capture-finish-stop-restart": "hold-finish-ack",
         "capture-begin-refused": "refuse-capture-begin",
         "capture-finish-ack-lost": "lose-finish-ack",
         "capture-finish-unresolved": "lose-finish-before-do",
@@ -336,7 +337,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       };
       const evidence = () => admin("/receiver-evidence");
       const noWrites = { puts: 0, deletes: 0 };
-      const empty = { arrivals: [], storeCalls: [], admissions: [], counts: noWrites, dispatches: 0 };
+      const empty = { arrivals: [], storeCalls: [], admissions: [], counts: noWrites, admissionDispatches: 0 };
       const finish = async (result, staged = false) => {
         assert.equal(spies.total(), 0);
         if (mode !== "default") assert.deepEqual(s3.calls, []);
@@ -430,11 +431,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ]);
           }
           const pending = requestCount();
-          if (mode === "capture-stop-restart") {
+          if (mode.endsWith("stop-restart")) {
+            const finishHeld = mode === "capture-finish-stop-restart";
             await waitUntil(() => held.length === 1);
-            assert.deepEqual(held, ["/capture-ack"]);
+            assert.deepEqual(held, [finishHeld ? "/finish-ack" : "/capture-ack"]);
             const audited = await journal();
-            assert.equal(audited.capture.state, "pending");
+            assert.equal(audited.capture.state, finishHeld ? "closed" : "pending");
             assert.deepEqual(audited.effects.map(row => row.state), ["settled", "settled"]);
             const markerBefore = await read(marker);
             const slotBefore = await read(slot);
@@ -453,9 +455,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             assert.deepEqual(status.provider, { drained: false });
             assert.equal(status.generation.active, 1);
             const transport = await evidence();
-            assert.equal(transport.dispatches, 1);
+            assert.equal(transport.admissionDispatches, 1);
             const beforeRestart = await phases();
-            assert.equal(beforeRestart.some(call => call.op === "capture_check"), false);
+            assert.equal(beforeRestart.some(call => call.op === "capture_check"), finishHeld);
             await dispose();
             release();
             disposal = undefined;
@@ -472,8 +474,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
             assert.deepEqual(await read(marker), markerBefore);
             assert.deepEqual(await read(slot), slotBefore);
-            assert.equal((await evidence()).dispatches, 0);
-            await finish({ short, timedOut, audited, status, transport, installed, markerBefore, slotBefore });
+            assert.equal((await evidence()).admissionDispatches, 0);
+            await finish({ short, timedOut, audited, status, transport, installed, markerBefore, slotBefore }, staged);
             return;
           }
 
@@ -578,7 +580,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           const replay = mode === "capture-deadline-close" ? null : await query();
           if (replay) assert.deepEqual(replay, [409, "execution_used"]);
           assert.deepEqual(await journal(), audited);
-          assert.equal((await evidence()).dispatches, 1); // Single authority reservation PUT, no task dispatch.
+          assert.equal((await evidence()).admissionDispatches, 1); // Single authority reservation PUT, no task dispatch.
           await finish({ short, result, replay, audited, status, slotAfter, trace, transport: await evidence() }, staged);
           return;
         }
@@ -743,10 +745,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             execution_id: execution, ...mutation.bound }, name);
           const storeCalls = end.storeCalls.slice(start.storeCalls.length);
           assert.deepEqual(storeCalls.map(call => call.op), ops, name);
-          assert.deepEqual({ admissions: end.admissions, counts: end.counts, dispatches: end.dispatches },
-            { admissions: [], counts: noWrites, dispatches: 0 }, name);
+          assert.deepEqual({ admissions: end.admissions, counts: end.counts, admissionDispatches: end.admissionDispatches },
+            { admissions: [], counts: noWrites, admissionDispatches: 0 }, name);
           assert.deepEqual(await admin("/r2/get", { key: physical }), { observed: "absent" }, name);
-          cases.push({ name, response, replies, arrivals, storeCalls, counts: end.counts, dispatches: end.dispatches });
+          cases.push({ name, response, replies, arrivals, storeCalls, counts: end.counts, admissionDispatches: end.admissionDispatches });
         }
         await finish({ cases });
         return;
@@ -761,7 +763,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         assert.equal(timedOut.arrivals.length, effectful ? 3 : 1);
         assert.deepEqual(timedOut.storeCalls.map(call => call.op), effectful ? createOps : ["binding"]);
         assert.deepEqual(timedOut.counts, noWrites);
-        assert.equal(timedOut.dispatches, Number(effectful));
+        assert.equal(timedOut.admissionDispatches, Number(effectful));
         assert.deepEqual(timedOut.admissions, []);
         const timedOutLifecycle = await lc("status");
         assert.deepEqual(timedOutLifecycle.operations, { pending: Number(effectful), settled: 0, blocked: 0 });
@@ -790,7 +792,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         assert.equal(after.arrivals.length, 6);
         assert.deepEqual(after.storeCalls.map(call => call.op), [...createOps, ...createOps]);
         assert.equal(after.admissions[1].reason, "duplicate_action");
-        assert.equal(after.dispatches, 1);
+        assert.equal(after.admissionDispatches, 1);
         assert.deepEqual(after.counts, { puts: 1, deletes: 0 });
         assert.deepEqual(held, ["/dispatch"]);
         assert.deepEqual(await admin("/r2/get", { key: physical }), readback);
@@ -827,7 +829,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       assert.equal(first.storeCalls[2].key, key);
       const puts = ["normal", "collision", "lost-ack"].includes(mode) ? 1 : 0;
       assert.deepEqual(first.counts, { puts, deletes: 0 });
-      assert.equal(first.dispatches, puts);
+      assert.equal(first.admissionDispatches, puts);
       const [admission] = first.admissions;
       const readback = await admin("/r2/get", { key: physical });
       if (puts) {
@@ -860,7 +862,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const after = await evidence();
       assert.equal(after.arrivals.length, storeStop ? 4 : 6);
       assert.deepEqual(after.counts, { puts, deletes: 0 });
-      assert.equal(after.dispatches, puts);
+      assert.equal(after.admissionDispatches, puts);
       assert.deepEqual(after.storeCalls.slice(first.storeCalls.length).map(call => call.op), storeStop ? preflightOps : createOps);
       if (!storeStop) assert.equal(after.admissions.length, 2);
       if (puts) assert.equal(after.admissions[1].status, "tracked");

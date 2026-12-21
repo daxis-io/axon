@@ -188,7 +188,10 @@ impl ObjectStore for CountingObjectStore {
                 .range
                 .as_ref()
                 .map_or(Ok(0..meta.size), |r| r.as_range(meta.size))
-                .map_err(|source| object_store::Error::Range { source })?;
+                .map_err(|source| object_store::Error::Generic {
+                    store: "bounded capture",
+                    source: Box::new(source),
+                })?;
             self.reserve_read(range.end - range.start)?;
             self.ops.get.fetch_add(1, Ordering::Relaxed);
             return self.inner.get_opts(location, options).await;

@@ -230,6 +230,8 @@ jobs:
               and .results["capture-unpinned"].result[1] == "scoped_admission_refused"
               and .results["capture-stop-restart"].audited.capture.state == "pending"
               and .results["capture-stop-restart"].status.generation.active == 1
+              and .results["capture-finish-stop-restart"].audited.capture.state == "closed"
+              and .results["capture-finish-stop-restart"].status.generation.active == 1
               and .results["capture-stop-restart"].status.publication.fenced == false
               and (.results | has("default") and has("create-timeout") and has("refusals"))' \
             "$AXON_COUNT_ADMISSION_RECEIPT"

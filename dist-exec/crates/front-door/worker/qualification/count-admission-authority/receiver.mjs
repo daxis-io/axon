@@ -11,7 +11,7 @@ const counts = { puts: 0, deletes: 0 };
 const arrivals = [];
 const storeCalls = [];
 const admissions = [];
-let dispatches = 0;
+let admissionDispatches = 0;
 const captureCalls = [];
 const admin = new Set(["/lc/status", "/lc/acquireGeneration", "/lc/installStop", "/r2/get"]);
 const digest = /^[0-9a-f]{64}$/;
@@ -64,7 +64,7 @@ async function create(env, store, request, text) {
     key, body, epoch: 1, generation: 1,
     fault: env.COUNT_QUALIFICATION_FAULT || null,
     beforePut: async () => {
-      dispatches++;
+      admissionDispatches++;
       if (env.COUNT_QUALIFICATION_FAULT === "hold-before-put") {
         await (await env.HOLD.fetch("http://hold/dispatch")).arrayBuffer();
       }
@@ -123,7 +123,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/receiver-evidence" && request.method === "GET") {
-      return reply({ arrivals, storeCalls, admissions, counts, dispatches });
+      return reply({ arrivals, storeCalls, admissions, counts, admissionDispatches });
     }
     if (url.pathname !== "/v1/count-store") {
       if (env.COUNT_MARKER_OWNER && request.method === "POST" && !url.search) {
@@ -200,6 +200,9 @@ export default {
           captureCalls.push({ op: wire.op, status: result.status, reason: result.reason, at_ms: Date.now() });
           if (result.status === "ok" && wire.op === "capture_begin" && fault === "hold-capture-ack") {
             await (await env.HOLD.fetch("http://hold/capture-ack")).arrayBuffer();
+          }
+          if (result.status === "ok" && wire.op === "capture_finish" && fault === "hold-finish-ack") {
+            await (await env.HOLD.fetch("http://hold/finish-ack")).arrayBuffer();
           }
           if (result.status === "ok" && wire.op === "capture_finish" && fault === "lose-finish-ack") {
             return new Response("{");

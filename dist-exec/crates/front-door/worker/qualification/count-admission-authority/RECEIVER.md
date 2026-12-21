@@ -126,7 +126,9 @@ the underlying store to verify that an over-cap request issues no body read. The
 integration also exercises the planner with a lower budget and a projection rejected by Delta.
 
 A definitive begin refusal writes a durable `refused` row and permits cleanup of that unstarted
-capture. A lost grant reply leaves an unresolved capture and retained owner. An acknowledged
+capture. A receiver whose deadline elapses after a confirmed marker but before sending begin
+can record the same refusal without opening the source. Following a lost begin reply, an
+exact durable refusal is sufficient for cleanup. An absent or pending row retains the owner. An acknowledged
 grant runs in a native actor that joins each capture and planning future, including blocking
 work, before sending finish. A request timeout leaves that actor responsible for cleanup.
 Source and planning reads use the original absolute deadline. Finish and release each have
@@ -144,8 +146,8 @@ plan metadata. It verifies placement of one leaf scan and a plan with one reduce
 does not run either task or produce a COUNT result. The authority journal records the
 reservation PUT and marker effects. These writes do not represent task dispatch.
 
-The STOP fault holds the begin reply past timeout and restarts Workerd on the same SQLite and
-R2 storage. Lifecycle STOP, the pending grant and the held owner survive. Cleanup stays closed
+The STOP faults hold a begin or committed finish acknowledgement and restart Workerd on the
+same SQLite and R2 storage. Lifecycle STOP, the grant and the held owner survive. Cleanup stays closed
 and publication fencing and provider drain remain unacknowledged. Only the SQLite lifecycle
 installs STOP in this profile. The physical CONTROL read can refuse an already-present STOP
 object and provides no ordering guarantee for an out-of-band writer. The separate Rust cases
