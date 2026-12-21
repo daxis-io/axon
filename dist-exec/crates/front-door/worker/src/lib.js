@@ -1,6 +1,7 @@
 // Helpers of the front door Worker (src/index.js), kept out of the Worker's entry module:
 // workerd treats every export of the entry module as an entrypoint.
 
+export const PRIVATE_EXPORT_ARRIVED_HEADER = "x-axon-private-export-arrived-at";
 export const COORDINATOR_HEADER = "x-axon-coordinator-secret";
 export const LEAF_HEADER = "x-leaf-shared-secret";
 export const MAX_QUERY_BYTES = 64 * 1024;

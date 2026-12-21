@@ -1,4 +1,5 @@
 import { ENDPOINTS, prepareContainer, privateRefusal } from "./private-core.js";
+import { boundedExport, ExportLaunch, exportControlPath } from "./private-export.js";
 import { makeFrontDoor } from "./shared.js";
 
 // Real-port readiness for each private container (coordinator and native), see readiness.js. Health is
@@ -58,6 +59,9 @@ export const privateDoor = makeFrontDoor({
   internalNativeOnly: true,
   endpoints: ENDPOINTS,
   prepareContainer,
+  boundedExport,
+  exportControlPath,
+  exportLaunch: (ctx, env) => boundedExport(env) ? new ExportLaunch(ctx, env) : null,
   readiness: PRIVATE_READINESS,
   readinessDiagnostics: privateReadinessDiagnostics,
 });
