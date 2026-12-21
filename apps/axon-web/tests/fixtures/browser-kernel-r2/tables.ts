@@ -58,22 +58,34 @@ export function evolvedR2History(
   const data = new Map(['a', 'b', 'c'].map((name) =>
     [`${name}.parquet`, readFileSync(new URL(`${name}.parquet`, import.meta.url))],
   ));
-  const before = { metaData: metadata([field('id')]) };
-  const after = { metaData: metadata(
-    invalid === 'nonadditive' ? [field('id', 'string')] : [field('id'), field('added')],
+  const partitioned = writer === 6;
+  const baseFields = [field('id'), ...(partitioned ? [field('shard', 'string')] : [])];
+  const layout = (fields: ReturnType<typeof field>[], options?: Record<string, string>) => ({
+    ...metadata(fields, options),
+    partitionColumns: partitioned ? ['shard'] : [],
+  });
+  const addFile = (path: string) => {
+    const action = add(path, data.get(path)!);
+    return partitioned
+      ? { add: { ...action.add, partitionValues: { shard: 'fixture' } } }
+      : action;
+  };
+  const before = { metaData: layout(baseFields) };
+  const after = { metaData: layout(
+    invalid === 'nonadditive' ? [field('id', 'string')] : [...baseFields, field('added')],
     invalid === 'changed_options' ? { sample: 'changed' } : {},
   ) };
   const initial = json(
     { protocol: { minReaderVersion: 1, minWriterVersion: writer } },
     before,
     ...(invalid === 'duplicate_metadata' ? [before] : []),
-    add('a.parquet', data.get('a.parquet')!),
-    add('b.parquet', data.get('b.parquet')!),
+    addFile('a.parquet'),
+    addFile('b.parquet'),
   );
   let latest = json(
     after,
     { remove: { path: 'b.parquet', deletionTimestamp: 2, dataChange: true } },
-    add('c.parquet', data.get('c.parquet')!),
+    addFile('c.parquet'),
   );
   if (invalid === 'duplicate_options') {
     latest = Buffer.from(latest.toString().replace('"options":{}', '"options":{"a":"1","a":"2"}'));

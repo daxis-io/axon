@@ -1,4 +1,4 @@
-import { commitPath, evolvedR2History, largeR2History, r2Index } from './fixtures/browser-kernel-r2/tables.ts';
+import { commitPath, evolvedR2History, invalidR2Histories, largeR2History, r2Index } from './fixtures/browser-kernel-r2/tables.ts';
 import { create, toJson } from '@bufbuild/protobuf';
 import {
   expect,
@@ -1181,16 +1181,22 @@ test.describe('editor (Phase 1 smoke)', () => {
   for (const [provider, history] of [
     ['r2', 'checkpoint'], ['gcs', 'checkpoint'], ['s3', 'checkpoint'],
     ['r2', 'v38'], ['r2', 'writer-4'], ['r2', 'writer-5'], ['r2', 'writer-6'],
+    ...invalidR2Histories.map((history) => ['r2', history] as const),
   ] as const) {
     const label = history === 'checkpoint' ? '' : ` (${history})`;
     test(`connects public ${provider} through Kernel${label}`, async ({ page }) => {
       test.setTimeout(100_000);
+      const invalid = invalidR2Histories.find((candidate) => candidate === history);
       const review = history === 'checkpoint' ? undefined : history === 'v38'
-        ? largeR2History() : evolvedR2History(Number(history.slice('writer-'.length)));
+        ? largeR2History() : evolvedR2History(invalid ? 4 : Number(history.slice('writer-'.length)), invalid);
+      const validBase = invalid ? evolvedR2History(4).logs.get(commitPath(0)) : undefined;
       const lastVersion = history === 'v38' ? 38 : 1;
       let publishLatest = false;
       let logGets = 0;
       let logBytes = 0;
+      let dataGets = 0;
+      let pauseTailRead: Promise<void> | undefined;
+      let tailReadStarted = false;
       const latestLogPaths = new Set<string>();
       const bucket = 'axon-public-data';
       const providerScheme = provider === 'gcs' ? 'gs' : provider;
@@ -1215,6 +1221,30 @@ test.describe('editor (Phase 1 smoke)', () => {
         objects: Array<{ relative_path: string; size_bytes: number }>;
       };
       const endpointRequests: string[] = [];
+
+      if (history === 'v38') {
+        await page.addInitScript(() => {
+          const getBody = Object.getOwnPropertyDescriptor(Response.prototype, 'body')!.get!;
+          const testPage = window as unknown as { kernelChunkSize?: number; kernelChunks: number };
+          testPage.kernelChunks = 0;
+          Object.defineProperty(Response.prototype, 'body', {
+            configurable: true,
+            get(this: Response) {
+              const body = getBody.call(this) as ReadableStream<Uint8Array> | null;
+              const chunkSize = testPage.kernelChunkSize;
+              if (!body || !chunkSize || !this.url.includes('/_delta_log/')) return body;
+              return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+                transform(chunk, controller) {
+                  for (let offset = 0; offset < chunk.length; offset += chunkSize) {
+                    controller.enqueue(chunk.subarray(offset, offset + chunkSize));
+                    testPage.kernelChunks++;
+                  }
+                },
+              }));
+            },
+          });
+        });
+      }
 
       await page.context().route(`${endpoint}/**`, async (route) => {
         const requestUrl = new URL(route.request().url());
@@ -1250,7 +1280,7 @@ test.describe('editor (Phase 1 smoke)', () => {
             body: JSON.stringify(review
               ? r2Index(tableUri, publishLatest
                 ? review.logs
-                : new Map([[commitPath(0), review.logs.get(commitPath(0))!]]))
+                : new Map([[commitPath(0), validBase ?? review.logs.get(commitPath(0))!]]))
               : {
                   schema_version: 1,
                   table_uri: tableUri,
@@ -1264,11 +1294,18 @@ test.describe('editor (Phase 1 smoke)', () => {
 
         const relativePath = decodeURIComponent(requestUrl.pathname.slice(tablePrefix.length));
         if (review?.logs.has(relativePath)) {
-          const bytes = review.logs.get(relativePath)!;
+          const bytes = !publishLatest && relativePath === commitPath(0) && validBase
+            ? validBase : review.logs.get(relativePath)!;
           if (publishLatest && route.request().method() === 'GET') {
             latestLogPaths.add(relativePath);
             logGets++;
             logBytes += bytes.length;
+          }
+          if (pauseTailRead && relativePath === commitPath(1)) {
+            tailReadStarted = true;
+            await pauseTailRead;
+            await route.abort().catch(() => {});
+            return;
           }
           await route.fulfill({
             body: bytes,
@@ -1276,6 +1313,7 @@ test.describe('editor (Phase 1 smoke)', () => {
           });
           return;
         }
+        if (route.request().method() === 'GET') dataGets++;
         const bytes = review ? review.data.get(relativePath)! : readFileSync(join(fixtureRoot, relativePath));
         await fulfillRangeRequest(route, bytes, APP_ORIGIN);
       });
@@ -1363,12 +1401,65 @@ test.describe('editor (Phase 1 smoke)', () => {
         else await run(`SELECT id FROM "${persistedTable.name}" ORDER BY id`, ['id'], [['1'], ['2']], 0);
         publishLatest = true;
         await page.getByTitle('Unpin snapshot').click();
+        if (invalid) {
+          const dataBeforeRefusal = dataGets;
+          await page.evaluate(() => performance.clearMarks('axon.delta_kernel.snapshot'));
+          await page.locator('.btn.primary', { hasText: 'Run' }).click();
+          await expect(page.locator('.results')).toContainText(/public R2 Delta snapshot resolution failed/i, { timeout: 70_000 });
+          expect(dataGets).toBe(dataBeforeRefusal);
+          expect(await page.evaluate(() => performance.getEntriesByName('axon.delta_kernel.snapshot')))
+            .toHaveLength(0);
+          expect(latestLogPaths.has(commitPath(1))).toBe(true);
+          if (invalid === 'changed_options') {
+            let releaseRead = () => {};
+            pauseTailRead = new Promise<void>((resolve) => { releaseRead = resolve; });
+            try {
+              await page.locator('.btn.primary', { hasText: 'Run' }).click();
+              await expect.poll(() => tailReadStarted, { timeout: 30_000 }).toBe(true);
+              await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+              await expect(page.locator('.res-meta')).toContainText('cancelled');
+              expect(dataGets).toBe(dataBeforeRefusal);
+            } finally {
+              releaseRead();
+              pauseTailRead = undefined;
+            }
+          }
+          publishLatest = false;
+          await page.getByTitle('Pin snapshot version (time travel)').click();
+          await expect(page.getByTitle('Unpin snapshot')).toContainText('v0');
+          await run(`SELECT id FROM "${persistedTable.name}" ORDER BY id`, ['id'], [['1'], ['2']], 0);
+          return;
+        }
         const metrics = history === 'v38'
           ? await run(count, ['row_count'], [['1']], lastVersion)
-          : await run(`SELECT id, added FROM "${persistedTable.name}" ORDER BY id`,
-              ['id', 'added'], [['1', 'NULL'], ['3', '30']], lastVersion);
+          : history === 'writer-6'
+            ? await run(`SELECT added, shard, id FROM "${persistedTable.name}" ORDER BY id`,
+                ['added', 'shard', 'id'], [['NULL', 'fixture', '1'], ['30', 'fixture', '3']], lastVersion)
+            : await run(`SELECT id, added FROM "${persistedTable.name}" ORDER BY id`,
+                ['id', 'added'], [['1', 'NULL'], ['3', '30']], lastVersion);
         expect(latestLogPaths.size).toBe(lastVersion + 1);
-        if (history === 'v38') expect(logBytes).toBeGreaterThanOrEqual(35_023_392);
+        if (history === 'v38') {
+          expect(logBytes).toBeGreaterThan(35_023_392);
+          const { load, scan } = metrics.usage;
+          expect(load.work_units).toBeGreaterThan(3_000_000);
+          expect(scan.work_units).toBeGreaterThan(load.work_units);
+          for (const usage of [load, scan]) {
+            expect(usage.work_units).toBeLessThan(4_000_000);
+            expect(usage.task_state_peak).toBeGreaterThan(0);
+            expect(usage.task_state_peak).toBeLessThanOrEqual(96 * 1024 * 1024);
+            expect(usage.task_state_live).toBeLessThan(usage.task_state_peak);
+          }
+          const before = { logGets, logBytes };
+          await page.evaluate(() => {
+            (window as Window & { kernelChunkSize?: number }).kernelChunkSize = 4093;
+          });
+          const fragmented = await run(count, ['row_count'], [['1']], lastVersion);
+          expect(fragmented.usage).toEqual(metrics.usage);
+          expect(logGets - before.logGets).toBe(before.logGets);
+          expect(logBytes - before.logBytes).toBe(before.logBytes);
+          expect(await page.evaluate(() => (window as unknown as { kernelChunks: number }).kernelChunks))
+            .toBeGreaterThan(8_000);
+        }
         console.log('ordinary editor R2 replay', JSON.stringify({ history, logGets, logBytes, metrics }));
       } else {
         await run(count, ['row_count'], [['4']]);
@@ -1376,7 +1467,7 @@ test.describe('editor (Phase 1 smoke)', () => {
       if (provider === 'r2') {
         expect(
           endpointRequests.filter((url) => url.includes('public-delta-log-index.json')),
-        ).toHaveLength(review ? 3 : 2);
+        ).toHaveLength(history === 'v38' ? 4 : review ? 3 : 2);
         expect(endpointRequests.some((url) => /[?&](?:list-type|prefix)=/i.test(url))).toBe(false);
       } else {
         expect(

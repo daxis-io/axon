@@ -622,15 +622,20 @@ impl BrowserDataFusionSession {
         )?;
         let last_used_millis = self.bump_access_clock();
 
-        if self.tables.contains_key(&name) || self.canonical_tables.contains_key(&name) {
-            self.datafusion.deregister_table(&name)?;
-            self.tables.remove(&name);
-            self.canonical_tables.remove(&name);
-        }
         if materialized.active_files().is_empty() {
-            self.register_datafusion_table_descriptor(&name, &descriptor, None, self.query_budget)
-                .await?;
+            Self::register_datafusion_table_descriptor(
+                &mut self.datafusion,
+                &name,
+                &descriptor,
+                None,
+                kernel_schema.as_ref(),
+                self.query_budget,
+            )
+            .await?;
+        } else if self.tables.contains_key(&name) || self.canonical_tables.contains_key(&name) {
+            self.datafusion.deregister_table(&name)?;
         }
+        self.canonical_tables.remove(&name);
         self.insert_table(
             name,
             descriptor,
@@ -1059,10 +1064,16 @@ impl BrowserDataFusionSession {
             }
         }
 
-        self.register_datafusion_table_descriptor(
+        let kernel_schema = self
+            .tables
+            .get(name)
+            .and_then(|table| table.kernel_schema.as_ref());
+        Self::register_datafusion_table_descriptor(
+            &mut self.datafusion,
             name,
             &prepared.descriptor,
             Some(&prepared.bootstrapped),
+            kernel_schema,
             query_budget,
         )
         .await?;
@@ -1076,16 +1087,13 @@ impl BrowserDataFusionSession {
     }
 
     async fn register_datafusion_table_descriptor(
-        &mut self,
+        datafusion: &mut WasmDataFusionEngine,
         name: &str,
         descriptor: &BrowserHttpSnapshotDescriptor,
         bootstrapped: Option<&BootstrappedBrowserSnapshot>,
+        kernel_schema: Option<&DeltaTableSchema>,
         query_budget: BrowserDataFusionQueryBudget,
     ) -> Result<(), QueryError> {
-        let kernel_schema = self
-            .tables
-            .get(name)
-            .and_then(|table| table.kernel_schema.as_ref());
         let (schema, prefixes) = datafusion_delta_schema(descriptor, bootstrapped, kernel_schema)?;
         let object_etags = bootstrapped_object_etags_by_path(bootstrapped);
         let delta_descriptor = DeltaTableDescriptor::from_browser_http_snapshot_with_object_etags(
@@ -1094,9 +1102,9 @@ impl BrowserDataFusionSession {
             schema,
             &object_etags,
         )?;
-        self.datafusion.set_query_budget(query_budget.into());
-        let _ = self.datafusion.deregister_table(name)?;
-        self.datafusion
+        datafusion.set_query_budget(query_budget.into());
+        let _ = datafusion.deregister_table(name)?;
+        datafusion
             .open_delta_table_with_file_schema_prefixes(delta_descriptor, prefixes)
             .await
     }
@@ -1236,7 +1244,7 @@ fn datafusion_delta_schema(
     let mut field_names = BTreeSet::new();
     let mut prefixes = BTreeMap::new();
 
-    if let Some(bootstrapped) = bootstrapped {
+    if let Some(bootstrapped) = bootstrapped.filter(|snapshot| !snapshot.active_files().is_empty()) {
         let partition_columns = descriptor_partition_columns(descriptor);
         let uniform = bootstrapped.validate_uniform_schema();
         let logical_fields = kernel_schema.map(|schema| {
@@ -1311,6 +1319,9 @@ fn datafusion_delta_schema(
                 }
             }
         }
+    } else if let Some(kernel_schema) = kernel_schema {
+        fields = kernel_schema.fields.clone();
+        field_names.extend(fields.iter().map(|field| field.name.clone()));
     }
 
     for partition_column in descriptor_partition_columns(descriptor) {
@@ -2704,6 +2715,55 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn empty_kernel_reopen_uses_incoming_schema_and_preserves_it_on_refusal() {
+        let mut session = BrowserDataFusionSession::new(BrowserRuntimeConfig::default(), u64::MAX)
+            .expect("default browser runtime config should be supported");
+        let mut descriptor = empty_delta_descriptor();
+        let query = |column| {
+            QueryRequest::new(
+                descriptor.table_uri.clone(),
+                format!("SELECT COUNT({column}) FROM events"),
+                ExecutionTarget::BrowserWasm,
+            )
+        };
+        let initial_query = query("old_value");
+        let next_query = query("new_value");
+        let schema = |column| {
+            format!(r#"{{"type":"struct","fields":[{{"name":"{column}","type":"long","nullable":true,"metadata":{{}}}}]}}"#)
+        };
+        test_runtime().block_on(async {
+            session
+                .open_delta_table_with_kernel_schema(
+                    "events".into(),
+                    descriptor.clone(),
+                    Some(&schema("old_value")),
+                )
+                .await
+                .unwrap();
+            session.sql("events", &initial_query).await.unwrap();
+
+            descriptor.snapshot_version += 1;
+            session
+                .open_delta_table_with_kernel_schema(
+                    "events".into(),
+                    descriptor.clone(),
+                    Some(&schema("new_value")),
+                )
+                .await
+                .unwrap();
+            assert!(session.sql("events", &initial_query).await.is_err());
+            session.sql("events", &next_query).await.unwrap();
+
+            descriptor.snapshot_version += 1;
+            assert!(session
+                .open_delta_table_with_kernel_schema("events".into(), descriptor, Some("{}"))
+                .await
+                .is_err());
+            session.sql("events", &next_query).await.unwrap();
+        });
+    }
+
     #[test]
     fn open_delta_table_registers_descriptor_and_sql_returns_arrow_ipc() {
         let mut session = BrowserDataFusionSession::new(BrowserRuntimeConfig::default(), u64::MAX)

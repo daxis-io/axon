@@ -45,9 +45,9 @@ opt-level = "z"
 
 # Immutable revisions of the Axon browser checkpoint stack.
 [patch.crates-io]
-delta_kernel = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "6ee3579163f75df260c2bd8f747518bf45b2a095" }
-delta_kernel_default_engine = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "6ee3579163f75df260c2bd8f747518bf45b2a095" }
-datafusion_executor = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "6ee3579163f75df260c2bd8f747518bf45b2a095" }
+delta_kernel = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "cea34bedbbdbeb791fd982079d818c8e89c864e1" }
+delta_kernel_default_engine = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "cea34bedbbdbeb791fd982079d818c8e89c864e1" }
+datafusion_executor = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "cea34bedbbdbeb791fd982079d818c8e89c864e1" }
 datafusion = { git = "https://github.com/daxis-io/datafusion", rev = "71df45324629fa96a177f6f5cf1c24f725c45aa6" }
 datafusion-catalog = { git = "https://github.com/daxis-io/datafusion", rev = "71df45324629fa96a177f6f5cf1c24f725c45aa6" }
 datafusion-catalog-listing = { git = "https://github.com/daxis-io/datafusion", rev = "71df45324629fa96a177f6f5cf1c24f725c45aa6" }

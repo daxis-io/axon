@@ -2480,7 +2480,7 @@ dependencies = [
 [[package]]
 name = "datafusion_executor"
 version = "0.26.0"
-source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=6ee3579163f75df260c2bd8f747518bf45b2a095#6ee3579163f75df260c2bd8f747518bf45b2a095"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=cea34bedbbdbeb791fd982079d818c8e89c864e1#cea34bedbbdbeb791fd982079d818c8e89c864e1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2528,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "delta_kernel"
 version = "0.28.0"
-source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=6ee3579163f75df260c2bd8f747518bf45b2a095#6ee3579163f75df260c2bd8f747518bf45b2a095"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=cea34bedbbdbeb791fd982079d818c8e89c864e1#cea34bedbbdbeb791fd982079d818c8e89c864e1"
 dependencies = [
  "arrow 59.3.0",
  "bytes",
@@ -2559,7 +2559,7 @@ dependencies = [
 [[package]]
 name = "delta_kernel_derive"
 version = "0.28.0"
-source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=6ee3579163f75df260c2bd8f747518bf45b2a095#6ee3579163f75df260c2bd8f747518bf45b2a095"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=cea34bedbbdbeb791fd982079d818c8e89c864e1#cea34bedbbdbeb791fd982079d818c8e89c864e1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6316,4 +6316,4 @@ source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f
 [[patch.unused]]
 name = "delta_kernel_default_engine"
 version = "0.28.0"
-source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=6ee3579163f75df260c2bd8f747518bf45b2a095#6ee3579163f75df260c2bd8f747518bf45b2a095"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=cea34bedbbdbeb791fd982079d818c8e89c864e1#cea34bedbbdbeb791fd982079d818c8e89c864e1"

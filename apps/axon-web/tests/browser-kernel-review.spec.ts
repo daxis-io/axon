@@ -167,16 +167,31 @@ test('an unmodified DV-enabled V2 checkpoint is refused on the ordinary editor a
   });
 });
 
-async function serveUnversionedR2(page: Page, tailLength: number, oversizedRecord = false, oversizedObject = false) {
+async function serveUnversionedR2(
+  page: Page,
+  tailLength: number,
+  options: { largeRecords?: boolean; oversizedObject?: boolean; weightedWork?: boolean; replaceOnReread?: boolean } = {},
+) {
   const endpoint = 'https://axon-review-r2.example';
   const tableUri = 'r2://axon-review/table';
-  const { logs: log, data } = largeR2History(tailLength, oversizedRecord);
-  if (oversizedObject) log.set(commitPath(1), Buffer.from(JSON.stringify({
+  const { logs: log, data } = largeR2History(tailLength, options.largeRecords ?? false);
+  if (options.oversizedObject) log.set(commitPath(1), Buffer.from(JSON.stringify({
     commitInfo: { userMetadata: 'x'.repeat(5 * 1024 * 1024) },
   }) + '\n'));
+  if (options.weightedWork) {
+    // The pinned Kernel charges a slow-path work unit per JSON escape even when
+    // commitInfo is projected away. These 4.8M escapes alone exceed 4M units.
+    const escaped = Buffer.from(JSON.stringify({
+      commitInfo: { userMetadata: '\\'.repeat(400_000) },
+    }) + '\n');
+    expect(escaped.length).toBeLessThan(1024 * 1024);
+    for (let version = 1; version <= tailLength; version++) log.set(commitPath(version), escaped);
+  }
   let dataGets = 0;
   let logGets = 0;
   let logBytes = 0;
+  const logReads = new Map<string, number>();
+  const changed = new Set<string>();
   const fetched = new Set<string>();
   await page.context().route(`${endpoint}/table/**`, async (route) => {
     const path = new URL(route.request().url()).pathname.slice('/table/'.length);
@@ -192,16 +207,29 @@ async function serveUnversionedR2(page: Page, tailLength: number, oversizedRecor
       await fulfillObject(route, data.get(path)!, '"r2-fixture-data"');
       return;
     }
-    const bytes = log.get(path);
+    let bytes = log.get(path);
     if (!bytes) throw new Error(`unexpected object ${path}`);
     fetched.add(path);
-    if (route.request().method() === 'GET') { logGets++; logBytes += bytes.length; }
+    if (route.request().method() === 'GET') {
+      logGets++;
+      logBytes += bytes.length;
+      const reads = (logReads.get(path) ?? 0) + 1;
+      logReads.set(path, reads);
+      if (options.replaceOnReread && reads > 1 && path !== commitPath(0)) {
+        bytes = Buffer.from(bytes);
+        const offset = bytes.indexOf('xxxxxxxx');
+        if (offset < 0) throw new Error(`expected projected payload in ${path}`);
+        bytes[offset] = 'y'.charCodeAt(0);
+        changed.add(path);
+      }
+    }
     await fulfillObject(route, bytes);
   });
   return {
     endpoint,
     tableUri,
     fetched,
+    changed,
     traffic: () => ({ logGets, logBytes, dataGets }),
     totalBytes: [...log.values()].reduce((total, bytes) => total + bytes.length, 0),
   };
@@ -233,7 +261,7 @@ test('R2 index without ETags opens and scans the latest snapshot', async ({ page
 
 test('R2 no-ETag v38 replays under the shipping Kernel limits', async ({ page }) => {
   test.setTimeout(90_000);
-  const { endpoint, tableUri, totalBytes, traffic } = await serveUnversionedR2(page, 38, true);
+  const { endpoint, tableUri, totalBytes, traffic } = await serveUnversionedR2(page, 38, { largeRecords: true });
   expect(totalBytes).toBe(35_023_392);
   await page.goto('/');
   const proof = await page.evaluate(async ({ endpoint, tableUri }) => {
@@ -263,8 +291,20 @@ test('R2 no-ETag v38 replays under the shipping Kernel limits', async ({ page })
 });
 
 
-test('R2 oversized log refusal preserves the pinned registration', async ({ page }) => {
-  const { endpoint, tableUri, traffic } = await serveUnversionedR2(page, 1, false, true);
+for (const input of ['oversized object', 'weighted work', 'changed log identity'] as const) {
+test(`R2 ${input} refusal preserves the pinned registration`, async ({ page }) => {
+  test.setTimeout(90_000);
+  const { endpoint, tableUri, traffic, changed, totalBytes } = await serveUnversionedR2(
+    page,
+    input === 'oversized object' ? 1 : input === 'weighted work' ? 12 : 38,
+    {
+      largeRecords: input === 'changed log identity',
+      oversizedObject: input === 'oversized object',
+      weightedWork: input === 'weighted work',
+      replaceOnReread: input === 'changed log identity',
+    },
+  );
+  if (input === 'weighted work') expect(totalBytes).toBeLessThan(10 * 1024 * 1024);
   await page.goto('/');
   const proof = await page.evaluate(async ({ endpoint, tableUri }) => {
     const { AxonWorkerError, createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
@@ -287,10 +327,27 @@ test('R2 oversized log refusal preserves the pinned registration', async ({ page
     }
   }, { endpoint, tableUri });
   expect(proof.initial.location.resolved_snapshot_version).toBe(0);
-  expect(proof.refusal).toMatchObject({
-    code: 'resource_exhausted',
-    resource_details: { resource: 'snapshot_resolution', reason: 'quota_exceeded' },
-  });
+  if (input === 'changed log identity') {
+    expect(proof.refusal).toMatchObject({
+      code: 'object_store_protocol',
+      message: 'Delta log content changed between reads without a strong ETag',
+    });
+    expect(changed.size).toBeGreaterThan(0);
+  } else {
+    expect(proof.refusal).toMatchObject({
+      code: 'resource_exhausted',
+      resource_details: { resource: 'snapshot_resolution', reason: 'quota_exceeded' },
+    });
+    const message = proof.refusal?.message;
+    if (input === 'weighted work') {
+      const charge = /^WorkUnits exhausted: limit 4000000, observed (\d+)$/.exec(message ?? '');
+      expect(charge).not.toBeNull();
+      expect(Number(charge?.[1])).toBeGreaterThan(4_000_000);
+      expect(traffic().logGets).toBeGreaterThan(1);
+    } else {
+      expect(message).toMatch(/^ReadPayloadBytes exhausted: limit 4194304, observed \d+$/);
+    }
+  }
   expect(traffic().dataGets).toBe(0);
   const rows = await page.evaluate(async () => {
     const { retainedR2 } = window as unknown as { retainedR2: import('../src/axon-browser-sdk.ts').AxonBrowserClient };
@@ -302,3 +359,4 @@ test('R2 oversized log refusal preserves the pinned registration', async ({ page
   });
   expect(rows).toEqual([['1']]);
 });
+}

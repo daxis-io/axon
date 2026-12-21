@@ -1055,15 +1055,16 @@ pub struct KernelReplayUsage {
 struct KernelTaskUsage {
     work_units: usize,
     task_state_peak: usize,
-    metadata_peak: usize,
+    task_state_live: usize,
 }
 
 impl KernelTaskUsage {
     fn capture(usage: TaskUsage<'_>) -> Self {
+        let state = usage.usage(Resource::TaskStateBytes);
         Self {
             work_units: usage.usage(Resource::WorkUnits).consumed(),
-            task_state_peak: usage.usage(Resource::TaskStateBytes).peak_live(),
-            metadata_peak: usage.usage(Resource::MetadataAllocatedBytes).peak_live(),
+            task_state_peak: state.peak_live(),
+            task_state_live: state.live(),
         }
     }
 }
