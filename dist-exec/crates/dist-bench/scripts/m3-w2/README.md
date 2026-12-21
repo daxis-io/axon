@@ -52,7 +52,7 @@ The config uses the following fields.
 | `identities` | `benchmark`, `guarded_native`, `workers`, each with `path` and `sha256` of the privately retained owner-readable `build.txt`. Each must assert the exact source and a clean tracked tree. |
 | `account`, `door`, `leaf` | Approved Cloudflare account and exact Worker names |
 | `versions` | `closed`, `active`, `leaf`, each with version `id`, `script_etag`, and `bindings_sha256` from the approved upload/readback. Hash UTF-8 JSON for the binding array sorted by binding name, with sorted object keys, ASCII escapes, and compact separators. Bind the script ETags to the retained Worker bytes at upload. The closed version omits the hosted and private-export opt-ins. |
-| `namespace`, `apps` | Fresh coordinator namespace and exact `coordinator` and `native` app records with `id`, image repository name `image`, bare manifest `digest`, `instance_type` and `max_instances`. Set `apps.native.namespace` to the approved native namespace. Use the candidate tag or the manifest digest. Preflight requires no native instances in this app. |
+| `namespace`, `apps` | Fresh W2 coordinator namespace distinct from W1 and exact `coordinator` and `native` app records with `id`, image repository name `image`, bare manifest `digest`, `instance_type` and `max_instances`. Set `apps.native.namespace` to the approved native namespace. Use the candidate tag or the manifest digest. Preflight requires no native instances in this app. |
 | `fixture_bucket`, `exchange_bucket`, `control_bucket`, `prefix` | Three distinct approved buckets and the fresh exclusive output prefix ending in a slash. The fixture root is always `1g/`. Set the bound Door's exact catalog, scoped root, control bucket, account R2 endpoints, cap, owner, and bucket allowlist. The allowlist is ordered fixture, exchange, control. |
 | `prior_w1` | Original `namespace`, control `bucket`, `exchange_bucket`, STOP `key`, and exact-byte STOP `sha256`. The launcher reads this STOP with a separate read-only lease. |
 | `id`, `deadline_ms`, `handoff_seconds`, `owner` | Single approved ID, the exact absolute deadline from the opt-in version, a positive handoff margin up to 240 seconds, and the STOP owner. At activation there must be 600 seconds for work, 60 seconds reserved for STOP, and the handoff margin, within the 900-second profile lifetime. |
@@ -63,9 +63,29 @@ The config uses the following fields.
 | `campaign_lock`, `evidence_dir` | Existing shared private lock file and a new directory under an existing 0700 private evidence parent |
 | `guest` | Optional SSH route with absolute `ssh`, `config`, `python`, `launcher` and an SSH config host alias `host` |
 
-The credential file has `management`, `registry`, and `coordinator` secrets
-and a `scopes` object. The scopes contain account-owned R2 API tokens
-with `id` (the S3 key ID), `key` (the S3 secret), `expires_on` (UTC ISO 8601)
+Keep the W1-owned applications pinned to W1. The operator compares the approved
+`apps.*.instance_type` with the application's named type or the exact explicit
+resources returned by Cloudflare. For example, these sanitized configuration
+fragments match the `standard-1` coordinator and `standard-2` native pins,
+respectively.
+
+```json
+[
+  {"vcpu": 0.5, "memory_mib": 4096, "disk": {"size_mb": 8000}},
+  {"vcpu": 1, "memory_mib": 6144, "disk": {"size_mb": 12000}}
+]
+```
+
+A readback must use one representation. Mixed types and resources, incomplete
+tuples, and mismatched values fail preflight. Memory and disk are JSON integers.
+The account, app ID, namespace, scheduling policy, instance limit, and image
+must still match their pins. See the
+[Cloudflare application schema](https://developers.cloudflare.com/api/containers/applications/methods/list/)
+and [instance sizes](https://developers.cloudflare.com/containers/platform/limits/).
+
+The credential file has `management`, `provisioning`, `registry`, and
+`coordinator` secrets and a `scopes` object. The scopes contain account-owned
+R2 API tokens with `id` (the S3 key ID), `key` (the S3 secret), `expires_on` (UTC ISO 8601)
 and `policies_sha256`. Use the approved exact bucket/scope and expiry for each
 role. Verify privately that the uploaded Door secret bindings hold the
 `door_*` pairs and coordinator/leaf secrets. Cloudflare readback cannot reveal
@@ -74,18 +94,27 @@ reader pairs and the coordinator secret. #301 requires a nonempty Leaf secret
 setting at startup, but pinned W2 disallows metrics and never uses that
 setting, so the runner supplies a literal placeholder. The independent fence
 command receives its separate result-reader and control-operator pairs. The
-provider management and registry secrets stay on the operator host.
+management, provisioning, and registry secrets stay on the operator host.
+Only the host Wrangler process receives the management bearer in its
+environment. The launcher disables Wrangler disk logs and enables log
+sanitization.
 
 - `fixture_reader` reads the pinned fixture. `result_reader` reads exchange and
   control for benchmark verification. `w1_reader` reads the old STOP only.
 - `control_operator` can seed/resume/fence the fresh control root.
 - `door_fixture`, `door_exchange`, and `door_control` are the separately
   scoped runtime credentials installed on the bound version.
-- `management` authorizes the exact private Workers' version transition and
-  readback, selected app inventory, token read/revoke and billing query. Keep
-  it separate from the expiring R2 tokens so emergency rollback and provider
-  reconciliation remain available after lease revocation.
-  `registry` is the private registry pull credential for digest readback.
+- `management` is the Wrangler OAuth bearer for the private Workers' version
+  transition and readback, selected app inventory, and analytics. Keep it
+  available through emergency rollback and provider reconciliation.
+- `provisioning` is the separate scoped `axon-m3-provisioning` OAuth bearer.
+  The launcher uses it only for account-token detail, inventory, and deletion
+  of the seven approved leases on the pinned account. It never creates
+  tokens or changes provider permissions. Both bearers need to remain valid
+  through closeout.
+- `registry` remains the private registry pull credential for Cloudflare
+  manifest digest readback. Use the existing separate registry role when
+  verifying the retained GHCR artifacts.
 
 ## Campaign and closeout
 
@@ -122,12 +151,12 @@ the prior drain was observed with closed admission.
 
 If needed after rollback and app drain, the pinned coordinator's guarded
 `stop --json` reconciles publication with the separate control-operator lease.
-Before activation, use the same management principal and account planned for
-closeout to read the full account-token inventory with
-`include_expired=true`, `per_page=50`, and every page. Verify the success,
-pagination counts, and visibility of all seven approved temporary token IDs.
-Record only the check outcome in private operator evidence. Keep credential
-values and raw inventory out of shared reports.
+Before activation, the launcher uses the same provisioning bearer and account
+planned for closeout to read every inventory page with `include_expired=true`
+and `per_page=50`. It requires successful, complete pagination and visibility
+of all seven temporary token IDs, then verifies each token's status, expiry,
+and policy hash against its approved pin. It retains verified expiry and
+policy hashes without raw inventory or credentials.
 
 Closeout reserves 75 seconds for all seven DELETE attempts and a bounded
 readback. It records DELETE acknowledgements separately from confirmed
@@ -136,8 +165,9 @@ revocation. Confirmation uses a complete, authenticated
 and prior proof of visibility or an exact DELETE acknowledgement for that
 token. A lost reply can be resolved through absence of a previously verified
 token. Auth errors, incomplete pagination, or a token still in the inventory
-leave revocation unconfirmed. Use the independent management credential and
-freshly authorized scoped R2 access to reconcile outstanding evidence.
+leave revocation unconfirmed. Use the provisioning credential for account-token
+reconciliation, the management credential for Workers and apps, and freshly
+authorized scoped R2 access for outstanding data-plane evidence.
 
 Once the detached attempt owns the campaign lock, even a refused preflight
 can consume its temporary leases. Before a separately authorized new attempt,
@@ -151,8 +181,11 @@ revocation leaves the campaign marker in place even after the bounded launcher
 exits. An operator must reconcile that exact launch under the lock before
 clearing the marker. A successful exit requires an independently verified
 publication, settled application ledger, closed admission, drained placements
-and listeners, W1 STOP identity, and scoped token revocation. It still leaves
-the provider reserve held for the named billing owner. The post-drain sample
+and listeners, W1 STOP identity, and scoped token revocation. Drain uses the
+exact inactive state even if the provider no longer returns live placement
+details. Any native instance row still defeats zero-native verification.
+Successful closeout leaves the provider reserve held for the named billing
+owner. The post-drain sample
 uses the launch label, app and instances, and retains transmitted bytes and
 allocated resources. Billing lag, sampling, and missing placement data need
 independent reconciliation before releasing the provider reserve. The

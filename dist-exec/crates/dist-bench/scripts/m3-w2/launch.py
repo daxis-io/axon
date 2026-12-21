@@ -45,6 +45,7 @@ NAME = r"[a-z0-9][a-z0-9-]{0,62}"
 TOKEN = r"[!-~]{1,512}"
 SCOPES = ("fixture_reader", "result_reader", "control_operator", "w1_reader",
           "door_fixture", "door_exchange", "door_control")
+INSTANCE_RESOURCES = {"standard-1": (0.5, 4096, 8000), "standard-2": (1, 6144, 12000)}
 RETIRE_REASON = "private export launch retired"
 GUEST_BOOTSTRAP = """import hashlib, sys
 path, digest, mode = sys.argv[1:]
@@ -215,6 +216,20 @@ def config(path):
     return cfg
 
 
+def app_shape_matches(configuration, pinned_type):
+    if "instance_type" in configuration:
+        return (configuration["instance_type"] == pinned_type
+                and not {"vcpu", "memory_mib", "disk"}.intersection(configuration))
+
+    vcpu = configuration.get("vcpu")
+    memory = configuration.get("memory_mib")
+    disk = configuration.get("disk")
+    return (type(vcpu) in (int, float) and type(memory) is int
+            and isinstance(disk, dict) and disk.keys() == {"size_mb"}
+            and type(disk["size_mb"]) is int
+            and (vcpu, memory, disk["size_mb"]) == INSTANCE_RESOURCES.get(pinned_type))
+
+
 def credential_env(pair):
     return {"AWS_ACCESS_KEY_ID": pair["id"], "AWS_SECRET_ACCESS_KEY": pair["key"],
             "AWS_REGION": "auto", "AWS_EC2_METADATA_DISABLED": "true", "AWS_MAX_ATTEMPTS": "1"}
@@ -223,8 +238,10 @@ def credential_env(pair):
 def read_credentials(path, cfg):
     deadline = cfg["deadline_ms"]
     creds = get_json(private_file(path))
-    for key in ("management", "registry", "coordinator"):
-        require(matches(creds[key], TOKEN), "invalid runtime secret")
+    for key in ("management", "provisioning", "registry", "coordinator"):
+        require(matches(creds.get(key), TOKEN), "invalid runtime secret")
+    require(creds["provisioning"] not in (creds["management"], creds["registry"]),
+            "account token bearer must be separate")
     require(set(creds["scopes"]) == set(SCOPES), "wrong scoped R2 credentials")
     require(len({p["id"] for p in creds["scopes"].values()}) == len(SCOPES), "reused R2 credentials")
     require(set(cfg["lease_policies"]) == set(SCOPES), "missing approved R2 lease scopes")
@@ -413,7 +430,8 @@ class Operator:
         self.base_env = {"PATH": cfg["tool_path"], "HOME": str(Path.home()), "LC_ALL": "C"}
         self.cf_env = {**self.base_env, "CLOUDFLARE_ACCOUNT_ID": cfg["account"],
                        "CLOUDFLARE_API_TOKEN": creds["management"], "WRANGLER_SEND_METRICS": "false",
-                       "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV": "false"}
+                       "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV": "false",
+                       "WRANGLER_WRITE_LOGS": "false", "WRANGLER_LOG_SANITIZE": "true"}
         self.bridge = None
         self.forward = None
         self.may_activate = False
@@ -444,15 +462,25 @@ class Operator:
         require(left > 0, "operator closeout deadline exhausted")
         return left
 
-    def cf_document(self, path, method="GET", *, timeout=8):
+    def cf_document(self, path, bearer, method="GET", *, timeout=8):
         doc = http_json("api.cloudflare.com", "/client/v4" + self.account_path + path,
-                        {"Authorization": f"Bearer {self.creds['management']}"},
+                        {"Authorization": f"Bearer {bearer}"},
                         method=method, timeout=self.operation_timeout(timeout))
-        require(doc["success"] is True, "management API refused")
+        require(doc["success"] is True, "Cloudflare API refused")
         return doc
 
-    def cf(self, path, method="GET", *, timeout=8):
-        return self.cf_document(path, method, timeout=timeout)["result"]
+    def cf(self, path):
+        return self.cf_document(path, self.creds["management"])["result"]
+
+    def account_tokens(self, token_id=None, *, page=1, revoke=False):
+        if token_id is None:
+            require(not revoke, "token ID required for revocation")
+            path = f"/tokens?include_expired=true&per_page=50&page={page}"
+        else:
+            require(matches(token_id, HEX32), "invalid account token ID")
+            path = "/tokens/" + token_id
+        return self.cf_document(path, self.creds["provisioning"], "DELETE" if revoke else "GET",
+                                timeout=TOKEN_DELETE_TIMEOUT if revoke else 8)
 
     def wr(self, *args, timeout=12):
         return run_command([self.cfg["wrangler"], *args, "--config", str(self.dir / "bridge.json")],
@@ -574,13 +602,14 @@ class Operator:
         for role, pin in self.cfg["apps"].items():
             info = self.wr("containers", "info", pin["id"], "--json")
             image = f"registry.cloudflare.com/{self.cfg['account']}/{pin['image']}"
-            tag = info["configuration"]["image"]
+            configuration = info["configuration"]
+            tag = configuration["image"]
             namespace = self.cfg["namespace"] if role == "coordinator" else pin["namespace"]
             require(info["id"] == pin["id"] and info["account_id"] == self.cfg["account"]
                     and info["durable_objects"]["namespace_id"] == namespace
                     and info["scheduling_policy"] == "default"
-                    and info["max_instances"] == pin["max_instances"]
-                    and info["configuration"]["instance_type"] == pin["instance_type"]
+                    and type(info["max_instances"]) is int and info["max_instances"] == pin["max_instances"]
+                    and app_shape_matches(configuration, pin["instance_type"])
                     and tag in (f"{image}:{REVISION}", f"{image}@sha256:{pin['digest']}"),
                     "container image config drift")
             if verify_images:
@@ -841,9 +870,12 @@ class Operator:
         return doc
 
     def verify_leases(self):
+        scopes = self.creds["scopes"]
+        require({pair["id"] for pair in scopes.values()} <= self.visible_token_ids(),
+                "approved leases missing from account token inventory")
         rows = {}
-        for role, pair in self.creds["scopes"].items():
-            row = self.cf("/tokens/" + pair["id"])
+        for role, pair in scopes.items():
+            row = self.account_tokens(pair["id"])["result"]
             require(row["id"] == pair["id"] and row["status"] == "active"
                     and expiry(row["expires_on"]) == expiry(pair["expires_on"])
                     and hashlib.sha256(encode(row["policies"])).hexdigest() == pair["policies_sha256"],
@@ -878,7 +910,7 @@ class Operator:
         page = 1
         total = None
         while True:
-            doc = self.cf_document(f"/tokens?include_expired=true&per_page=50&page={page}")
+            doc = self.account_tokens(page=page)
             rows = doc["result"]
             info = doc["result_info"]
             if total is None:
@@ -900,7 +932,7 @@ class Operator:
         acknowledged = {}
         for role, pair in scopes.items():
             try:
-                row = self.cf("/tokens/" + pair["id"], "DELETE", timeout=TOKEN_DELETE_TIMEOUT)
+                row = self.account_tokens(pair["id"], revoke=True)["result"]
                 acknowledged[role] = row["id"] == pair["id"]
             except Exception:
                 acknowledged[role] = False

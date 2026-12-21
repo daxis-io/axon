@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -321,7 +322,8 @@ class Closeout(unittest.TestCase):
         bindings.sort(key=lambda row: row["name"])
         digest = hashlib.sha256(launch.encode(bindings)).hexdigest()
         cfg["versions"] = {"closed": {"id": version, "bindings_sha256": digest, "script_etag": "a" * 64}}
-        op = launch.Operator(cfg, {"management": "offline"}, path, time.monotonic() + 800, path / "lock")
+        op = launch.Operator(cfg, {"management": "workers-bearer", "provisioning": "tokens-bearer"},
+                             path, time.monotonic() + 800, path / "lock")
         provider = [
             {"id": version, "resources": {"bindings": bindings, "script": {"etag": "a" * 64}}},
             {"enabled": False, "previews_enabled": False}, [], [],
@@ -477,6 +479,52 @@ class Closeout(unittest.TestCase):
         return {"success": True, "errors": [], "result": [{"id": i} for i in ids],
                 "result_info": {"count": len(ids), "page": page, "per_page": 50, "total_count": total}}
 
+    def test_lease_preflight_uses_token_bearer_for_inventory_and_exact_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            op, closed, _ = self.operator(Path(directory))
+            tokens = self.token_scope(op)
+            expires = launch.iso(op.cfg["deadline_ms"] + 1_000_000)
+            policies = [{"effect": "allow"}]
+            digest = hashlib.sha256(launch.encode(policies)).hexdigest()
+            for pair in op.creds["scopes"].values():
+                pair.update(expires_on=expires, policies_sha256=digest)
+            ids = list(tokens.values())
+            account = f"/client/v4/accounts/{op.cfg['account']}"
+            worker_path = account + "/workers/scripts/private-door/deployments?page=1"
+            inventory_path = account + "/tokens?include_expired=true&per_page=50&page=1"
+
+            def provider(host, path, headers, *, method, timeout):
+                self.assertEqual((host, method), ("api.cloudflare.com", "GET"))
+                if path == worker_path:
+                    self.assertEqual(headers, {"Authorization": "Bearer workers-bearer"})
+                    return {"success": True, "result": {"deployments": [self.deployment(closed, 1)]}}
+                self.assertEqual(headers, {"Authorization": "Bearer tokens-bearer"})
+                if path == inventory_path:
+                    return self.token_page(ids, 1, len(ids))
+                self.assertIn(path, [f"{account}/tokens/{i}" for i in ids])
+                return {"success": True, "result": {"id": path.rsplit("/", 1)[1], "status": "active",
+                                                   "expires_on": expires, "policies": policies}}
+
+            with patch.object(launch, "http_json", side_effect=provider) as http:
+                self.assertTrue(op.serves("private-door", closed))
+                op.retain("leases-before", op.verify_leases())
+            self.assertEqual([c.args[1] for c in http.call_args_list],
+                             [worker_path, inventory_path, *(f"{account}/tokens/{i}" for i in ids)])
+            self.assertEqual(op.verified_leases, set(launch.SCOPES))
+            evidence = (op.dir / "leases-before.json").read_bytes()
+            self.assertEqual(launch.decode(evidence), {
+                role: {"expires_on": expires, "policies_sha256": digest} for role in launch.SCOPES
+            })
+            for secret in ("workers-bearer", "tokens-bearer", *ids):
+                self.assertNotIn(secret.encode(), evidence)
+
+            for failure in (launch.Refused("HTTP 403"), self.token_page(ids[1:], 1, len(ids) - 1)):
+                with self.subTest(failure=failure), patch.object(
+                    launch, "http_json", side_effect=[failure],
+                ) as http, self.assertRaises(launch.Refused):
+                    op.verify_leases()
+                http.assert_called_once()
+
     def test_revocation_checks_paginated_absence_after_all_seven_deletes(self):
         with tempfile.TemporaryDirectory() as directory:
             op, _, _ = self.operator(Path(directory))
@@ -490,7 +538,7 @@ class Closeout(unittest.TestCase):
 
             def http(host, path, headers, *, method, timeout):
                 nonlocal now
-                self.assertEqual(headers["Authorization"], "Bearer offline")
+                self.assertEqual(headers["Authorization"], "Bearer tokens-bearer")
                 events.append((method, path, timeout))
                 now += timeout
                 if method == "DELETE":
@@ -528,6 +576,99 @@ class Closeout(unittest.TestCase):
                         result = op.revoke()
                     self.assertEqual(http.call_count, 8)
                     self.assertFalse(any(result.values()))
+
+
+class AppContract(unittest.TestCase):
+    def setUp(self):
+        cfg = configuration(Path("/"))
+        cfg.update(namespace="b" * 32, wrangler="/offline/wrangler")
+        cfg["apps"] = {
+            "coordinator": {"id": "a" * 8 + "-aaaa-aaaa-aaaa-" + "a" * 12,
+                            "image": "coordinator", "digest": "c" * 64,
+                            "instance_type": "standard-1", "max_instances": 2},
+            "native": {"id": "b" * 8 + "-bbbb-bbbb-bbbb-" + "b" * 12,
+                       "image": "native", "digest": "d" * 64, "namespace": "d" * 32,
+                       "instance_type": "standard-2", "max_instances": 1},
+        }
+        self.op = launch.Operator(cfg, {"management": "workers-bearer", "provisioning": "tokens-bearer",
+                                       "registry": "registry-only"}, Path("/"),
+                                  time.monotonic() + 800, Path("/lock"))
+        self.rows = {"coordinator": [{"id": "a" * 64, "state": "inactive"}], "native": []}
+        self.tuples = {
+            "coordinator": {"vcpu": 0.5, "memory_mib": 4096, "disk": {"size_mb": 8000}},
+            "native": {"vcpu": 1, "memory_mib": 6144, "disk": {"size_mb": 12000}},
+        }
+        self.apps = {
+            role: {"id": pin["id"], "account_id": cfg["account"],
+                   "durable_objects": {"namespace_id": pin.get("namespace", cfg["namespace"])},
+                   "scheduling_policy": "default", "max_instances": pin["max_instances"],
+                   "configuration": {"image": f"registry.cloudflare.com/{cfg['account']}/{pin['image']}:"
+                                              f"{RETAINED_REVISION}", **self.tuples[role]}}
+            for role, pin in cfg["apps"].items()
+        }
+
+    def wrangler(self, args, env, timeout):
+        self.assertEqual(env["CLOUDFLARE_API_TOKEN"], "workers-bearer")
+        self.assertEqual(env["WRANGLER_WRITE_LOGS"], "false")
+        self.assertEqual(env["WRANGLER_LOG_SANITIZE"], "true")
+        self.assertNotIn("tokens-bearer", env.values())
+        self.assertNotIn("workers-bearer", args)
+        role = next(role for role, app in self.apps.items() if app["id"] == args[3])
+        return self.apps[role] if args[2] == "info" else self.rows[role]
+
+    def test_apps_accept_named_and_exact_tuple_with_separate_registry_readback(self):
+        for named in (False, True):
+            if named:
+                for role, pin in self.op.cfg["apps"].items():
+                    self.apps[role]["configuration"] = {"image": self.apps[role]["configuration"]["image"],
+                                                        "instance_type": pin["instance_type"]}
+            digests = ["sha256:" + pin["digest"] for pin in self.op.cfg["apps"].values()]
+            with self.subTest(named=named):
+                with patch.object(launch, "run_command", side_effect=self.wrangler), \
+                        patch.object(launch, "http_json", side_effect=digests) as http:
+                    self.assertEqual(self.op.apps(verify_images=True), self.rows)
+                auth = base64.b64encode(b"v1:registry-only").decode()
+                for request, role in zip(http.call_args_list, self.apps, strict=True):
+                    self.assertEqual(request.args[:2], ("registry.cloudflare.com",
+                                     f"/v2/{self.op.cfg['account']}/{role}/manifests/{RETAINED_REVISION}"))
+                    self.assertEqual(request.args[2]["Authorization"], f"Basic {auth}")
+                    self.assertEqual(request.kwargs, {"method": "HEAD", "header": "Docker-Content-Digest"})
+
+    def test_apps_reject_ambiguous_malformed_or_drifted_config(self):
+        native = self.apps["native"]
+        instance = self.tuples["native"]
+        image = native["configuration"]["image"]
+        for resources in (
+            {}, {"instance_type": "standard-1"}, {"instance_type": None},
+            {"instance_type": "standard-2", **instance}, {"instance_type": "standard-1", **instance},
+            {"instance_type": "standard-2", "disk": {}},
+            {"vcpu": 1, "memory_mib": 6144}, {**instance, "vcpu": True}, {**instance, "vcpu": "1"},
+            {**instance, "memory_mib": 6144.0}, {**instance, "memory_mib": "6144"},
+            {**instance, "disk": 12000}, {**instance, "disk": {"size_mb": 12000.0}},
+            {**instance, "disk": {"size_mb": 12000, "other": 1}}, {**instance, "disk": {"size_mb": 8000}},
+            self.tuples["coordinator"],
+        ):
+            with self.subTest(resources=resources), patch.object(launch, "run_command", side_effect=self.wrangler), \
+                    self.assertRaises(launch.Refused):
+                native["configuration"] = {"image": image, **resources}
+                self.op.apps()
+        native["configuration"] = {"image": image, **instance}
+        for key, value in (("account_id", "e" * 32), ("durable_objects", {"namespace_id": "e" * 32}),
+                           ("scheduling_policy", "durable_object"), ("max_instances", True),
+                           ("max_instances", 2), ("configuration", {"image": image + "-other", **instance})):
+            with self.subTest(key=key, value=value), patch.dict(native, {key: value}), \
+                    patch.object(launch, "run_command", side_effect=self.wrangler), self.assertRaises(launch.Refused):
+                self.op.apps()
+
+    def test_drain_requires_inactive_rows_and_accepts_missing_live_placement(self):
+        active = {"coordinator": [{"id": "a" * 64, "state": "active"}], "native": []}
+        with patch.object(self.op, "apps", side_effect=[active, self.rows]) as apps, \
+                patch.object(launch.time, "sleep"):
+            drained = self.op.drain({"coordinator": set()})
+        self.assertEqual(apps.call_count, 2)
+        self.assertEqual(drained["rows"], self.rows)
+        self.assertEqual(drained["coordinator_ids"], ["a" * 64])
+        self.assertTrue(drained["zero_native"])
 
 
 class Protocol(unittest.TestCase):
@@ -601,6 +742,8 @@ class Protocol(unittest.TestCase):
                 return launch.config(config_path)
 
             self.assertEqual(read_config(cfg), cfg)
+            with self.assertRaisesRegex(launch.Refused, "W1 namespace reused"):
+                read_config({**cfg, "namespace": cfg["prior_w1"]["namespace"]})
             for revision in (PR_HEAD_REVISION, "0" * 40):
                 with self.subTest(revision=revision), self.assertRaisesRegex(launch.Refused, "wrong runtime candidate"):
                     read_config({**cfg, "source": revision})
@@ -713,7 +856,8 @@ class Protocol(unittest.TestCase):
 
     def test_mismatched_lease_policies_prevent_activation(self):
         cfg = configuration(Path("/"))
-        creds: dict[str, Any] = {"management": "mock", "registry": "mock", "coordinator": "mock", "leaf": "mock"}
+        creds: dict[str, Any] = {"management": "workers-bearer", "provisioning": "tokens-bearer",
+                                 "registry": "registry-only", "coordinator": "mock"}
         expires = launch.iso(cfg["deadline_ms"] + 1_000_000)
         creds["scopes"] = {
             role: {"id": f"{i:032x}", "key": "mock", "expires_on": expires, "policies_sha256": "a" * 64}
@@ -726,6 +870,14 @@ class Protocol(unittest.TestCase):
             path.touch(mode=0o600)
             path.write_bytes(launch.encode(creds))
             self.assertEqual(launch.read_credentials(path, cfg), creds)
+            for key in ("management", "provisioning", "registry"):
+                with self.subTest(missing=key), self.assertRaises(launch.Refused):
+                    path.write_bytes(launch.encode({k: v for k, v in creds.items() if k != key}))
+                    launch.read_credentials(path, cfg)
+            for value in ("", creds["management"], creds["registry"]):
+                with self.subTest(provisioning=value), self.assertRaises(launch.Refused):
+                    path.write_bytes(launch.encode({**creds, "provisioning": value}))
+                    launch.read_credentials(path, cfg)
             creds["scopes"]["door_control"]["policies_sha256"] = "b" * 64
             path.write_bytes(launch.encode(creds))
             with self.assertRaises(launch.Refused):
@@ -803,6 +955,7 @@ class Protocol(unittest.TestCase):
             cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
                             "python": "/test/python", "launcher": "/test/launcher"}
             creds = {"management": "management-token", "registry": "registry-secret",
+                     "provisioning": "provisioning-token",
                      "coordinator": "coordinator-secret", "leaf": "leaf-secret",
                      "scopes": {r: {"id": f"{r}-id", "key": f"{r}-key"} for r in launch.SCOPES}}
             op = launch.Operator(cfg, creds, Path(root), time.monotonic() + 800, Path(root) / "lock")
@@ -817,8 +970,10 @@ class Protocol(unittest.TestCase):
             self.assertEqual(payload["env"]["BENCH_OUTPUT_SECRET_ACCESS_KEY"], "result_reader-key")
             self.assertEqual(payload["env"]["COORDINATOR_SECRET"], "coordinator-secret")
             self.assertEqual(payload["env"]["LEAF_SHARED_SECRET"], "unused-pinned-w2")
-            for secret in ("management-token", "registry-secret", "leaf-secret", "w1_reader-key",
+            for secret in ("management-token", "provisioning-token", "registry-secret", "leaf-secret", "w1_reader-key",
                            "control_operator-key", "door_control-key", "door_fixture-key", "door_exchange-key"):
+                self.assertNotIn(secret, " ".join(argv))
+                self.assertNotIn(secret, env.values())
                 self.assertNotIn(secret.encode(), command.call_args.kwargs["payload"])
 
     def test_benchmark_argv_pinned_schedule_and_private_paths(self):
