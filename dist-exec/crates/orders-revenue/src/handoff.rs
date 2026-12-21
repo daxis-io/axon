@@ -183,12 +183,16 @@ fn reservation_receipt(
     bytes: u64,
     planning_cap: u64,
 ) -> std::result::Result<Vec<u8>, Rejection> {
+    let leaf_bytes = bytes
+        .checked_sub(planning_cap)
+        .filter(|bytes| *bytes != 0)
+        .ok_or(Rejection::ReadLimitExceeded)?;
     serde_json::to_vec(&json!({
         "profile_sha256": profile_sha,
         "deadline_at_ms": deadline_at_ms,
         "reserved_table_read_bytes": bytes,
         "planning_read_bytes": planning_cap,
-        "leaf_read_bytes": bytes - planning_cap,
+        "leaf_read_bytes": leaf_bytes,
     }))
     .map_err(|_| Rejection::ExecutionFailed)
 }
@@ -951,6 +955,16 @@ fn load_ingress(
             )
         })
         .transpose()?;
+    #[cfg(feature = "count-admission-qualification")]
+    let scoped = match deployment("AXON_COUNT_QUALIFICATION_EXECUTION").as_deref() {
+        None => scoped,
+        Some("1") => Some(
+            scoped
+                .ok_or("scoped COUNT execution probe requires a scoped Store endpoint")?
+                .with_execution(deployment, sha)?,
+        ),
+        Some(_) => return Err("invalid scoped COUNT execution probe opt-in".into()),
+    };
     let hosted_profile = profile.hosted.as_ref();
     #[cfg(feature = "count-admission-qualification")]
     let hosted_profile = hosted_profile.filter(|_| scoped.is_none());
