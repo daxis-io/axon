@@ -3,7 +3,7 @@
 import { AdmissionLifecycle } from "./harness.mjs";
 import { cleanProbe, executionClosed, executionEffect, executionJournal, probeJournal } from "./execution-probe.mjs";
 import { authorizeLeaf, dispatchJournal, joinedEffect, leafPut, submit } from "./joined-dispatch.mjs";
-import { observeReceipt, reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
+import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 
 import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet, exchangeJournal,
   exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal, stopKey, strongETag } from "./joined-exchange.mjs";
@@ -34,7 +34,8 @@ async function bounded(bucket, key, maxBytes) {
   const object = await bucket.get(key);
   if (object === null) return null;
   if (object.size > maxBytes) throw new Error("oversized observation");
-  return { bytes: new Uint8Array(await object.arrayBuffer()), etag: object.etag };
+  return { bytes: new Uint8Array(await object.arrayBuffer()), etag: object.etag,
+    operation: object.customMetadata?.operation };
 }
 
 export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
@@ -226,6 +227,11 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         return rejected("local_work_unsettled");
       }
       const pin = JSON.parse(grant.identity);
+      const configured = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
+      const binding = await env.STORE_COORDINATOR.binding();
+      if (!configured || Object.keys(configured).some(key => pin[key] !== configured[key]) ||
+          binding.status !== "bound" || binding.role !== "coordinator" ||
+          binding.root !== scope.prefix || binding.execution_id !== scope.execution) return rejected("settlement_unverified");
       const reservation = sql.exec("SELECT * FROM operations WHERE operation_id = ? AND scope = ? AND epoch = ? AND generation = ? AND state = 'settled'",
         pin.reservation, scope.scope, epoch, generation).toArray()[0];
       if (!reservation || status.operations.pending || status.operations.blocked ||
@@ -234,8 +240,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
           pin.marker !== this.#step(2)?.operation_id || reservation.object_key !== scope.prefix + reservationKey(env)) {
         return rejected("settlement_unverified");
       }
-      const observed = await observeReceipt(env.CONTROL, reservation);
-      if (observed.sha256 !== reservation.record_sha256 || observed.provenance !== reservation.operation_id ||
+      const observed = await bounded(env.CONTROL, reservation.object_key, maxMarker);
+      if (!observed || observed.operation !== reservation.operation_id || observed.bytes.length !== reservation.bytes ||
+          await sha256Hex(observed.bytes) !== reservation.record_sha256 ||
           observed.etag !== JSON.parse(reservation.result).etag) return rejected("settlement_unverified");
       const allowed = {
         current, fencing: true,

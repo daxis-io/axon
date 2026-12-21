@@ -1,4 +1,4 @@
-// Local recovery for the admitted native part whose Store acknowledgement was lost.
+// shortcut: recover the first native part only, extend when other joined cut points need settlement.
 import { executionJournal, executionKeys, executionUnknown } from "./execution-probe.mjs";
 import { dispatchOperation, submit } from "./joined-dispatch.mjs";
 import { bytes, exactSnapshot, exchangeEnabled, hex, parse, reject, sealKey, strongETag } from "./joined-exchange.mjs";
@@ -65,7 +65,8 @@ export async function fenceJoinedStop(ctx, env, scope, grant, stop, allowed) {
 
   for (const { key, previous, doc } of steps.slice(rows.length - 16)) {
     const live = executionJournal(sql);
-    const condition = (previous ?? (doc.state?.Cancelled?.fenced ? live[16] : undefined))?.etag ?? "*";
+    const predecessor = doc.state?.Cancelled?.fenced ? live[16] : previous;
+    const condition = predecessor?.etag ?? "*";
     const op = condition === "*" ? "create" : "cas";
     const body = encoder.encode(JSON.stringify(doc));
     const verdict = await env.STORE_COORDINATOR[op]({ key: key.slice(scope.prefix.length), body,

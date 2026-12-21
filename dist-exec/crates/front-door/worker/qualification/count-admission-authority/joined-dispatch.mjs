@@ -78,12 +78,12 @@ export async function submit(ctx, env, grant, allowed, rows, bucket, key, op, co
     await ctx.storage.sync();
     return { status: op === "create" ? "conflict" : "stale" };
   }
-  const holdNative = seq === 16 && allowed.recoverable && fault === "hold-native-part-ack";
-  if (holdNative || allowed.fencing) {
+  const recoverablePart = seq === 16 && allowed.recoverable;
+  if (recoverablePart || allowed.fencing) {
     if (!strongETag.test(landed.etag)) return executionUnknown;
     sql.exec("UPDATE execution_effects SET etag = ? WHERE seq = ?", landed.etag, seq);
     await ctx.storage.sync();
-    if (holdNative) {
+    if (recoverablePart && fault === "hold-native-part-ack") {
       await (await env.HOLD.fetch("http://hold/native-part-ack")).arrayBuffer();
       return executionUnknown;
     }
