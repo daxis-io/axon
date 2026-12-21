@@ -362,7 +362,17 @@ jobs:
         id: browser_install
         if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         working-directory: apps/axon-web
-        run: npx playwright install --with-deps chromium firefox webkit
+        # Bounded retry: a hosted install stalled for 20+ minutes on a run that took 33 seconds
+        # before. Each attempt is capped, and the step cap keeps the whole retry bounded.
+        timeout-minutes: 26
+        run: |
+          for attempt in 1 2 3; do
+            if timeout 480 npx playwright install --with-deps chromium firefox webkit; then
+              exit 0
+            fi
+            echo "playwright install attempt ${attempt} failed or stalled; retrying"
+          done
+          exit 1
 
       - name: Set up Python for the Turntable Arrow oracle
         if: github.event_name == 'pull_request'
@@ -437,6 +447,22 @@ jobs:
         if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npm run test:browser:production-bundle
+
+      - name: Replay storage faults on the shipped worker in Chromium
+        id: storage-fault-replay
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: npm run test:browser:storage-fault-replay
+
+      - name: Upload storage fault replay evidence
+        # Runs whenever the replay step executed, pass or fail, and never when it was skipped.
+        if: ${{ always() && (steps.storage-fault-replay.outcome == 'success' || steps.storage-fault-replay.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-storage-fault-replay-evidence
+          path: apps/axon-web/test-results-storage-fault-replay
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Identify the served WASM for the Linux and macOS proofs
         id: browser_wasm

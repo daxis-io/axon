@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "fixture_revision": "local-storage-fault-replay-v1",
+  "table_root_url_path": "/fixtures/storage-fault-replay/",
+  "expected_version": 0,
+  "partition_column_types": {
+    "segment": "int64"
+  },
+  "data_object": {
+    "url_path": "/fixtures/prod-like/page-index-ab/event-id.parquet",
+    "size_bytes": 654095,
+    "sha256": "27c03fe1530ad0de3da608192d3a7742ad0c07884e9176daec98ec098ec66a2e"
+  },
+  "log_object": {
+    "relative_path": "_delta_log/00000000000000000000.json",
+    "url_path": "/fixtures/storage-fault-replay/_delta_log/00000000000000000000.json",
+    "size_bytes": 2704,
+    "sha256": "f0e28d6e5deac7536aec28f2af020abeb1aee28101f3dd80976dd8f7e2318999"
+  },
+  "active_file_count": 16
+}
