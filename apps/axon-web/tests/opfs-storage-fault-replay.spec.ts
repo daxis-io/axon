@@ -691,17 +691,19 @@ test('a short Delta range read fails typed, and termination during an OPFS spill
 
   // Pins: the data object, the Delta manifest and commit, and the resolved snapshot identity.
   const pinnedObject = readFileSync(
-    new URL('prod-like/page-index-ab/event-id.parquet', PUBLIC_DIR),
+    new URL('fixtures/prod-like/page-index-ab/event-id.parquet', PUBLIC_DIR),
   );
   expect(pinnedObject.byteLength).toBe(PINS.dataObjectBytes);
   expect(sha256Hex(pinnedObject)).toBe(PINS.dataObjectSha256);
   expect(
-    sha256Hex(readFileSync(new URL('storage-fault-replay/delta-log-manifest.json', PUBLIC_DIR))),
+    sha256Hex(
+      readFileSync(new URL('fixtures/storage-fault-replay/delta-log-manifest.json', PUBLIC_DIR)),
+    ),
   ).toBe(PINS.deltaManifestSha256);
   expect(
     sha256Hex(
       readFileSync(
-        new URL('storage-fault-replay/_delta_log/00000000000000000000.json', PUBLIC_DIR),
+        new URL('fixtures/storage-fault-replay/_delta_log/00000000000000000000.json', PUBLIC_DIR),
       ),
     ),
   ).toBe(PINS.deltaLogSha256);
