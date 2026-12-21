@@ -78,7 +78,7 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-          REVIEWED_HEAD: 9247aa58387b6a3e6c3d4bf1a51f3c306ead279e
+          REVIEWED_HEAD: 7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
           MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
@@ -96,11 +96,29 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=no)"
           git merge-base --is-ancestor "$REVIEWED_HEAD" HEAD
+          reviewed_blobs="$receipts/reviewed-blobs.tsv"
+          printf 'path\treviewed_blob\tcheckout_blob\n' > "$reviewed_blobs"
+          for path in \
+            crates/front-door/src/ops.rs \
+            crates/front-door/worker/qualification/count-admission-authority/marker-lifecycle.mjs \
+            crates/front-door/worker/qualification/count-admission-authority/receiver.mjs \
+            crates/front-door/worker/test/count-receiver-admission.test.mjs \
+            crates/orders-revenue/src/handoff.rs \
+            crates/orders-revenue/src/handoff/scoped_admission.rs; do
+            reviewed_blob=$(git rev-parse "$REVIEWED_HEAD:dist-exec/$path")
+            checkout_blob=$(git hash-object --no-filters -- "$path")
+            printf 'dist-exec/%s\t%s\t%s\n' "$path" "$reviewed_blob" "$checkout_blob" >> "$reviewed_blobs"
+            if [[ "$reviewed_blob" != "$checkout_blob" ]]; then
+              echo "::error::Checkout differs from the approved blob for dist-exec/$path"
+              exit 1
+            fi
+          done
           git merge-base --is-ancestor "$AUTHORITY" HEAD
           git merge-base --is-ancestor "$MAIN_PIN" HEAD
           ops=crates/object-commit/src/ops.rs
           git merge-base --is-ancestor "$CAPTURE_BASE" HEAD
           git merge-base --is-ancestor "$SETTLEMENT_BASE" HEAD
+          test "$OPS_PIN" = "$SETTLEMENT_BASE"
           git merge-base --is-ancestor "$OPS_PIN" HEAD
           git show "$OPS_PIN:dist-exec/$ops" | cmp - "$ops"
           # A retargeted base may have advanced, so retain its relationship to this head.
@@ -154,7 +172,8 @@ jobs:
             stock_check cargo test --locked -p axon-front-door --test front_door a_stop_set_after_sealing_is_read_at_the_publication_gate
             stock_check cargo test --locked -p axon-front-door --test front_door an_unknown_outcome_keeps_the_running_marker_until_stop_closes_it
           } 2>&1 | tee "$receipts/pristine-rust-checks.txt"
-          for case_name in stop_requires_completed_fencing_for_interrupted_closures \
+          for case_name in running_marker_storage_matches_the_shared_workerd_golden \
+            stop_requires_completed_fencing_for_interrupted_closures \
             stop_acknowledges_only_the_installation_that_started_the_sweep \
             a_stop_set_after_sealing_is_read_at_the_publication_gate \
             an_unknown_outcome_keeps_the_running_marker_until_stop_closes_it \
@@ -186,6 +205,7 @@ jobs:
             --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
             --arg reviewedHead "$REVIEWED_HEAD" --arg captureBase "$CAPTURE_BASE" --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg opsPin "$OPS_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg reviewedBlobsSha256 "$(sha256sum "$reviewed_blobs" | cut -d' ' -f1)" \
             --arg store "$STORE" --arg storeAncestor "$STORE_ANCESTOR" \
             --arg markerOwner "$MARKER_OWNER" --arg scopedSource checkout \
             --arg checkoutClient "$checkout_client_hash" --arg restoredClient "$restored_client_hash" \
@@ -194,6 +214,7 @@ jobs:
             '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
               reviewedHead:$reviewedHead, captureBase:$captureBase, settlementBase:$settlementBase, mainPin:$mainPin, opsPin:$opsPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
+              reviewedBlobsSha256:$reviewedBlobsSha256,
               storeCommit:$store, storeAncestor:$storeAncestor, markerOwner:$markerOwner,
               pristineRustChecks:true, checkoutClientSha256:$checkoutClient, restoredClientSha256:$restoredClient,
               scopedSource:$scopedSource, defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
