@@ -202,8 +202,11 @@ Add `--target cloudflare --pinned-w2-execution-id "$execution_id" --fixture-pref
 to the guarded `run` command. Use the same ID in the Door's
 `PRIVATE_EXPORT_EXECUTION_ID` before activating its bounded export profile. The ID
 must be 1–64 ASCII letters, digits, hyphens or underscores, with no leading
-underscore. Use the exact `1g/fact/` and `1g/dim/` catalog roots and the independently
-pinned 1 GiB fixture manifest, with the fact snapshot at version 0. Pass the
+underscore. Use the exact `1g/fact/` and `1g/dim/` catalog roots in one bucket.
+Pass the independently approved 1 GiB fixture manifest and its separately retained
+`--fixture-sha256`. Before contacting the Door, the client checks the manifest hash,
+the exact catalog paths and object inventory, each object's size and hash, and
+version 0 for both snapshots. Pass the
 authorized output root and the separate `--control-bucket` so the client can verify
 both the published record and its Parquet parts.
 
@@ -220,8 +223,10 @@ before the query POST. It contains `state: "may_have_submitted"`, the exact
 `execution_id` and its canonical `execution_root`. A refused estimate produces
 a FAIL scorecard with zero query attempts and no submission receipt. A transport
 failure without a response records status 0 and retains the ID for reconciliation.
-A pass requires the response, published execution record, seal and typed Parquet
-readback to agree. The client keeps all results, including verified publications.
+A pass requires the client to read the published execution record and seal from
+the control bucket, verify the receipts, manifest pages and Parquet parts, then
+decode the Parquet and match its typed digest against the DataFusion SQL oracle.
+The client keeps all results, including verified publications.
 The launcher owns status reconciliation, the private export STOP request and
 its acknowledgement. See the [bounded private Door profile](../front-door/worker/PRIVATE.md#bounded-private-w2-export-profile).
 
