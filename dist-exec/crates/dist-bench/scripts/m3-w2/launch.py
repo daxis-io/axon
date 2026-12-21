@@ -29,6 +29,7 @@ DRAIN = 180
 CLOSEOUT = 540
 ROLLBACK_WINDOW = 210
 ROLLBACK_BACKOFF = 1
+ROLLBACK_OBSERVATION = 10
 EMERGENCY_ROLLBACK_RESERVE = 135
 REVOCATION_RESERVE = 75
 TOKEN_DELETE_TIMEOUT = 6
@@ -482,23 +483,20 @@ class Operator:
                 "region": pin["region"], "state": "stopped"}
 
     def serves(self, worker, version):
-        # The provider's first page contains the current deployment. Identify it by
-        # creation time rather than relying on the order of a CLI's history output.
+        # Cloudflare's unfiltered page 1 lists the serving deployment first.
         rows = self.cf(f"/workers/scripts/{worker}/deployments?page=1")["deployments"]
         require(isinstance(rows, list) and rows, "empty Worker deployment feed")
+        current = rows[0]
+        current_at = dt.datetime.fromisoformat(current["created_on"])
+        require(current_at.tzinfo is not None, "malformed current Worker deployment timestamp")
         ids = set()
-        by_time = []
         for row in rows:
             deployment_id = row["id"]
             created = dt.datetime.fromisoformat(row["created_on"])
             require(matches(deployment_id, UUID) and deployment_id not in ids and created.tzinfo is not None,
                     "malformed Worker deployment identity")
+            require(created <= current_at, "Worker deployment history conflicts with the first row")
             ids.add(deployment_id)
-            by_time.append((created, row))
-        newest_at = max(created for created, _ in by_time)
-        newest = [row for created, row in by_time if created == newest_at]
-        require(len(newest) == 1, "ambiguous newest Worker deployment")
-        current = newest[0]
         return (current["strategy"] == "percentage"
                 and current["versions"] == [{"version_id": version, "percentage": 100}])
 
@@ -770,18 +768,28 @@ class Operator:
     def rollback(self):
         worker = self.cfg["door"]
         closed = self.cfg["versions"]["closed"]["id"]
+
+        def closed_is_serving():
+            try:
+                return self.serves(worker, closed)
+            except Exception:
+                return False
+
+        observe_until = None
         while time.monotonic() < self.phase_end:
             try:
-                serving_closed = self.serves(worker, closed)
-            except Exception:
-                serving_closed = False
-            try:
-                if serving_closed:
+                if closed_is_serving():
                     return self.version("closed")
-                self.version("closed", check_serving=False)
-                self.deploy("closed")
+                if observe_until is None or time.monotonic() >= observe_until:
+                    self.version("closed", check_serving=False)
+                    if observe_until is not None and closed_is_serving():
+                        return self.version("closed")
+                    try:
+                        self.deploy("closed")
+                    finally:
+                        # Both acknowledgement and reply loss can precede serving readback.
+                        observe_until = time.monotonic() + ROLLBACK_OBSERVATION
             except Exception:
-                # Always reread first after a write whose response might have been lost.
                 pass
             time.sleep(max(0, min(ROLLBACK_BACKOFF, self.phase_end - time.monotonic())))
         raise Refused("pinned closed Worker version unconfirmed by rollback deadline")

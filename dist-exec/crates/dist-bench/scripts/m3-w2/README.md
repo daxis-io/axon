@@ -108,18 +108,28 @@ leaving alarm/fallback capacity available. The 60 seconds are reserved for
 the profile STOP and alarm. The detached owner bounds subsequent provider
 closeout independently to nine minutes after the absolute deadline. Rollback
 reads the account-scoped [Worker deployments API](https://developers.cloudflare.com/api/workers/deployments/methods/list/),
-whose first page includes the current deployment. The launcher identifies the
-unique newest deployment by provider creation time and requires it to route
-100% to the pinned closed version. It reapplies only the verified closed pin
-when serving state is unknown or shows a different deployment, then rereads
-before considering another write. Retries back off for up to one second and
-end at the phase deadline. The closed version must have the pinned bindings,
+which identifies the serving deployment as `result.deployments[0]` on
+unfiltered page 1. Wrangler 4.169.1 displays deployment history in ascending
+order. The launcher uses the API's first row and requires a 100% allocation
+to the exact pinned version. It rejects a history row newer than the first.
+Because a [rollback creates a deployment](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/),
+the launcher polls without writing for up to 10 seconds after each write
+attempt, including a lost reply. If closure is still unconfirmed, it verifies
+the closed pin and rereads serving state before another write. The 10 seconds
+are a local retry policy within the existing phase deadline. The closed version must have the pinned bindings,
 public ingress off, and all admission flags absent. Drain polling leaves a
 separate emergency rollback window. A late rollback alone cannot certify that
 the prior drain was observed with closed admission.
 
 If needed after rollback and app drain, the pinned coordinator's guarded
 `stop --json` reconciles publication with the separate control-operator lease.
+Before activation, use the same management principal and account planned for
+closeout to read the full account-token inventory with
+`include_expired=true`, `per_page=50`, and every page. Verify the success,
+pagination counts, and visibility of all seven approved temporary token IDs.
+Record only the check outcome in private operator evidence. Keep credential
+values and raw inventory out of shared reports.
+
 Closeout reserves 75 seconds for all seven DELETE attempts and a bounded
 readback. It records DELETE acknowledgements separately from confirmed
 revocation. Confirmation uses a complete, authenticated

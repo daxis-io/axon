@@ -359,26 +359,50 @@ class Closeout(unittest.TestCase):
                 patch.object(launch.time, "sleep", side_effect=sleep):
             yield events
 
-    def test_rollback_recovers_after_failed_writes_and_unavailable_reads(self):
+    def test_rollback_observes_stale_readback_after_acknowledgement(self):
         op, closed, provider = self.operator(Path("/"))
         active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
         restored = [self.deployment(closed, 2), *active]
-        writes = Mock(side_effect=[OSError("write failed")] * 3 + [None])
-        reads = [active, OSError("read unavailable"), active, active, restored, restored]
-        with self.rollback_provider(op, provider, reads, writes) as trace:
+        writes = Mock()
+        with self.rollback_provider(op, provider, [active, active, restored, restored], writes) as trace:
             self.assertEqual(op.rollback(), closed)
-        self.assertEqual(trace, ["read", "deploy"] * 4 + ["read", "read"])
-        self.assertEqual(writes.call_args_list, [call("closed")] * 4)
+        self.assertEqual(trace, ["read", "deploy", "read", "read", "read"])
+        writes.assert_called_once_with("closed")
 
     def test_rollback_confirms_ambiguous_committed_write_without_retry(self):
         op, closed, provider = self.operator(Path("/"))
         active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
-        restored = [*active, self.deployment(closed, 2)]
+        restored = [self.deployment(closed, 2), *active]
         writes = Mock(side_effect=OSError("response lost"))
-        with self.rollback_provider(op, provider, [active, restored, restored], writes) as trace:
+        reads = [active, OSError("read lost"), active, restored, restored]
+        with self.rollback_provider(op, provider, reads, writes) as trace:
             self.assertEqual(op.rollback(), closed)
-        self.assertEqual(trace, ["read", "deploy", "read", "read"])
+        self.assertEqual(trace, ["read", "deploy", "read", "read", "read", "read"])
         writes.assert_called_once_with("closed")
+
+    def test_rollback_recovers_after_failed_writes_and_unavailable_reads(self):
+        op, closed, provider = self.operator(Path("/"))
+        active = [self.deployment("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1)]
+        restored = [self.deployment(closed, 2), *active]
+        writes_at = []
+
+        def write(_):
+            writes_at.append(time.monotonic())
+            if len(writes_at) < 4:
+                raise launch.Refused("known unsuccessful write")
+
+        def read():
+            if len(writes_at) == 1 and time.monotonic() - writes_at[0] < 2:
+                raise OSError("read unavailable")
+            return restored if len(writes_at) == 4 else active
+
+        writes = Mock(side_effect=write)
+        with self.rollback_provider(op, provider, read, writes) as trace:
+            self.assertEqual(op.rollback(), closed)
+        self.assertEqual(writes.call_args_list, [call("closed")] * 4)
+        self.assertTrue(all(later - earlier >= launch.ROLLBACK_OBSERVATION
+                            for earlier, later in zip(writes_at, writes_at[1:])))
+        self.assertTrue(all(trace[index - 1] == "read" for index, item in enumerate(trace) if item == "deploy"))
 
     def test_repeated_rollback_failures_end_at_the_phase_deadline(self):
         op, _, provider = self.operator(Path("/"))
@@ -388,7 +412,8 @@ class Closeout(unittest.TestCase):
         with self.rollback_provider(op, provider, unavailable, writes) as trace:
             with self.assertRaisesRegex(launch.Refused, "rollback deadline"):
                 op.rollback()
-        self.assertEqual(trace, ["read", "deploy"] * 5)
+        self.assertEqual(trace, ["read", "deploy", "read", "read", "read", "read"])
+        writes.assert_called_once_with("closed")
 
     def test_closed_version_rejects_present_admission_flags_including_zero(self):
         for flag in launch.ADMISSION_FLAGS:
@@ -408,32 +433,35 @@ class Closeout(unittest.TestCase):
             op.rollback()
         deploy.assert_not_called()
 
-    def test_serving_uses_newest_deployment_in_both_orders(self):
+    def test_serving_uses_first_api_row_and_ignores_historical_allocation(self):
         op, closed, _ = self.operator(Path("/"))
         active = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-        for latest, older in ((active, closed), (closed, active)):
-            history = [self.deployment(latest, 2), self.deployment(older, 1)]
-            for rows in (history, history[::-1]):
-                with self.subTest(latest=latest, rows=rows), patch.object(
-                    op, "cf", return_value={"deployments": rows},
+        for current, older in ((active, closed), (closed, active)):
+            for same_timestamp in (False, True):
+                current_row = self.deployment(current, 2)
+                older_row = self.deployment(older, 1)
+                if same_timestamp:
+                    older_row["created_on"] = current_row["created_on"]
+                with self.subTest(current=current, same_timestamp=same_timestamp), patch.object(
+                    op, "cf", return_value={"deployments": [current_row, older_row]},
                 ) as cf:
-                    self.assertEqual(op.serves("private-door", closed), latest == closed)
+                    self.assertEqual(op.serves("private-door", closed), current == closed)
                 cf.assert_called_once_with("/workers/scripts/private-door/deployments?page=1")
 
-    def test_serving_rejects_ambiguous_timestamp_malformed_identity_and_split(self):
+    def test_serving_rejects_inconsistent_history_malformed_identity_and_split(self):
         op, closed, _ = self.operator(Path("/"))
         active = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
         older = self.deployment(closed, 1)
         latest = self.deployment(active, 2)
-        for broken in ({**latest, "created_on": older["created_on"]}, {**latest, "id": "bad"},
-                       {**latest, "id": older["id"]}, {**latest, "created_on": "2026-01-01T00:00:02"}):
+        for broken in (latest, {**latest, "id": "bad"}, {**latest, "id": older["id"]},
+                       {**latest, "created_on": "2026-01-01T00:00:02"}):
             with self.subTest(broken=broken), patch.object(
                 op, "cf", return_value={"deployments": [older, broken]},
             ), self.assertRaises(launch.Refused):
                 op.serves("private-door", closed)
         latest["versions"] = [{"version_id": closed, "percentage": 50},
                               {"version_id": active, "percentage": 50}]
-        with patch.object(op, "cf", return_value={"deployments": [older, latest]}):
+        with patch.object(op, "cf", return_value={"deployments": [latest, older]}):
             self.assertFalse(op.serves("private-door", closed))
 
     def token_scope(self, op):
