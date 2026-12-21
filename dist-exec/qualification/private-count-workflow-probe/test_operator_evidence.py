@@ -45,8 +45,13 @@ def step_body(value):
     return {"name": STEP, "type": "step", "end": "2030-01-01T00:00:00Z", "error": None, "output": value}
 
 
-def full_step(receipt, value):
-    record_full_step_output(receipt, envelope(step_body(value)), SCOPE, request_target=SCOPE.step_target(STEP))
+def step_read(receipt, raw, *, target=SCOPE.step_target(STEP), sequence=1):
+    return record_full_step_output(receipt, raw, SCOPE, request_target=target, sequence=sequence,
+                                   observed_at_utc_ms=OBSERVATION_MS + sequence)
+
+
+def full_step(receipt, value, *, sequence=1):
+    return step_read(receipt, envelope(step_body(value)), sequence=sequence)
 
 
 def deployment(*versions):
@@ -165,6 +170,7 @@ class OperatorEvidenceTest(unittest.TestCase):
                 self.assertEqual(selected["typed_match"], typed_match)
                 self.assertEqual(selected["read"], {
                     "label": "completed_instance_get", "sequence": 3, "observed_at_utc_ms": OBSERVATION_MS,
+                    "request_target": SCOPE.instance_target,
                 })
 
     def test_only_owned_complete_polls_with_the_expected_step_are_selected(self):
@@ -192,20 +198,25 @@ class OperatorEvidenceTest(unittest.TestCase):
                 self.assertEqual(receipt["instance_output_preview"]["shape"], {"wire_type": "null"})
 
     def test_full_step_requires_an_independent_exact_typed_output(self):
-        receipt = {}
-        preview(receipt, output=OUTPUT)
         for value in ({**OUTPUT, "status": 404.0}, {**OUTPUT, "extra": "value"}, {**OUTPUT, "error": None}):
             with self.subTest(value=value):
-                full_step(receipt, value)
+                receipt = {}
+                preview(receipt, output=OUTPUT)
+                self.assertTrue(full_step(receipt, value))
                 self.assertEqual(receipt["full_step_output"]["status"], "output_mismatch")
                 self.assertNotIn("typed_output", receipt["full_step_output"])
         for raw, expected_shape in ((envelope(step_body(OUTPUT)), "result_envelope"),
                                     (json.dumps(step_body(json.dumps(OUTPUT))).encode(), "top_level")):
             with self.subTest(expected_shape=expected_shape):
-                record_full_step_output(receipt, raw, SCOPE, request_target=SCOPE.step_target(STEP))
+                receipt = {}
+                preview(receipt, output=OUTPUT)
+                self.assertTrue(step_read(receipt, raw))
                 self.assertEqual(receipt["full_step_output"], {
-                    "status": "exact", "typed_output": OUTPUT, "step": STEP,
-                    "identity": SCOPE.identity(), "response_shape": expected_shape,
+                    "status": "exact", "typed_output": OUTPUT, "endpoint_step": STEP,
+                    "owned_identity": SCOPE.identity(), "response_shape": expected_shape,
+                    "response_echoes": {"step_object": {"name": STEP, "type": "step"}},
+                    "read": {"label": "full_step_get", "request_target": SCOPE.step_target(STEP),
+                             "sequence": 1, "observed_at_utc_ms": OBSERVATION_MS + 1},
                 })
 
     def test_full_step_rejects_malformed_duplicate_and_ambiguous_raw_or_encoded_output(self):
@@ -216,32 +227,133 @@ class OperatorEvidenceTest(unittest.TestCase):
         for raw in (b'{"success":true,', duplicate,
                     envelope(step_body('{"status":404,')),
                     envelope(step_body('{"status":200,"status":404,"error":"not_found"}')),
-                    envelope({**step_body(OUTPUT), "error": "synthetic error"}),
                     envelope({**step_body(OUTPUT), "end": None}),
-                    envelope({**step_body(OUTPUT), "success": False}),
                     envelope({"error": None, "end": "2030-01-01T00:00:00Z", "preview": OUTPUT}),
                     json.dumps({"success": True, "result": step_body(OUTPUT), "output": OUTPUT}).encode()):
             with self.subTest(raw=raw):
-                record_full_step_output(receipt, raw, SCOPE, request_target=SCOPE.step_target(STEP))
-                self.assertEqual(receipt["full_step_output"]["status"], "invalid_response")
-                self.assertNotIn("typed_output", receipt["full_step_output"])
+                self.assertFalse(step_read(receipt, raw))
+                self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "invalid_response")
+                self.assertNotIn("full_step_output", receipt)
         with self.assertRaises(TypeError):
-            record_full_step_output(receipt, json.loads(duplicate), SCOPE, request_target=SCOPE.step_target(STEP))
+            step_read(receipt, json.loads(duplicate))
+        self.assertTrue(step_read(receipt, good, sequence=10))
+        self.assertEqual(receipt["full_step_output"]["read"]["sequence"], 10)
+        self.assertNotIn("full_step_read_conflict", receipt)
 
     def test_full_step_is_bound_to_selected_owned_instance_and_exact_step_suffix(self):
         raw = envelope(step_body(OUTPUT))
         receipt = {}
-        record_full_step_output(receipt, raw, SCOPE, request_target=SCOPE.step_target(STEP))
-        self.assertEqual(receipt["full_step_output"]["status"], "missing_selected_step")
+        self.assertFalse(step_read(receipt, raw))
+        self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "missing_selected_step")
         preview(receipt, output=OUTPUT)
         for target in (SCOPE.instance_target, SCOPE.step_target("private-count-transport-other"),
-                       replace(SCOPE, instance_id="other-instance").step_target(STEP)):
+                       replace(SCOPE, instance_id="other-instance").step_target(STEP),
+                       f"{SCOPE.step_target(STEP)}&attempt=1"):
             with self.subTest(target=target):
-                record_full_step_output(receipt, raw, SCOPE, request_target=target)
-                self.assertEqual(receipt["full_step_output"]["status"], "wrong_target")
-        record_full_step_output(receipt, envelope({**step_body(OUTPUT), "name": "private-count-transport-other"}),
-                                SCOPE, request_target=SCOPE.step_target(STEP))
-        self.assertEqual(receipt["full_step_output"]["status"], "identity_mismatch")
+                self.assertFalse(step_read(receipt, raw, target=target))
+                self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "wrong_target")
+                self.assertNotIn("request_target", receipt["full_step_read_diagnostic"]["read"])
+        self.assertFalse(step_read(receipt, envelope({**step_body(OUTPUT), "name": "private-count-transport-other"})))
+        self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "identity_mismatch")
+        self.assertNotIn("full_step_output", receipt)
+
+    def test_full_step_mismatch_then_exact_preserves_first_output(self):
+        receipt = {}
+        recheck(receipt)
+        preview(receipt, output=OUTPUT)
+        self.assertTrue(full_step(receipt, {**OUTPUT, "status": 200}))
+        selected = receipt["full_step_output"]
+        self.assertFalse(full_step(receipt, OUTPUT, sequence=2))
+        self.assertIs(receipt["full_step_output"], selected)
+        self.assertEqual(selected["status"], "output_mismatch")
+        self.assertEqual(selected["read"]["sequence"], 1)
+        self.assertEqual(receipt["full_step_read_conflict"]["observed_status"], "exact")
+        self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
+
+    def test_completed_step_failure_selects_nonpassing_evidence(self):
+        for fields in ({"error": "synthetic step failure"}, {"success": False}):
+            with self.subTest(fields=fields):
+                receipt = {}
+                preview(receipt, output=OUTPUT)
+                self.assertTrue(step_read(receipt, envelope({**step_body(OUTPUT), **fields})))
+                self.assertFalse(full_step(receipt, OUTPUT, sequence=2))
+                self.assertEqual(receipt["full_step_output"]["status"], "step_failed")
+                self.assertNotIn("typed_output", receipt["full_step_output"])
+                self.assertNotIn("synthetic step failure", json.dumps(receipt))
+
+    def test_full_step_exact_then_contradiction_stays_unresolved_with_bounded_diagnostics(self):
+        receipt = {}
+        recheck(receipt)
+        preview(receipt, output=OUTPUT)
+        self.assertTrue(full_step(receipt, OUTPUT))
+        selected = receipt["full_step_output"]
+        self.assertFalse(full_step(receipt, OUTPUT, sequence=2))
+        self.assertTrue(output_version_subchecks_match(receipt, SCOPE, PINS))
+        self.assertFalse(full_step(receipt, None, sequence=3))
+        first_conflict = receipt["full_step_read_conflict"]
+        for sequence in range(4, 80):
+            self.assertFalse(full_step(receipt, OUTPUT, sequence=sequence))
+        self.assertIs(receipt["full_step_output"], selected)
+        self.assertEqual(selected["typed_output"], OUTPUT)
+        self.assertIs(receipt["full_step_read_conflict"], first_conflict)
+        self.assertEqual(first_conflict["observed_status"], "output_mismatch")
+        self.assertEqual(first_conflict["read"]["sequence"], 3)
+        self.assertEqual(receipt["full_step_read_diagnostic"]["read"]["sequence"], 79)
+        self.assertEqual(set(receipt), {"instance_output_preview", "active_version_rechecks", "full_step_output",
+                                        "full_step_read_conflict", "full_step_read_diagnostic"})
+        self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
+
+    def test_provider_shapes_allow_missing_identity_echoes_and_record_endpoint_provenance(self):
+        no_echoes = {"end": "2030-01-01T00:00:00Z", "error": None, "output": OUTPUT}
+        for raw in (json.dumps(no_echoes).encode(), envelope(no_echoes)):
+            with self.subTest(raw=raw):
+                receipt = {}
+                self.assertTrue(preview(receipt, output=OUTPUT))
+                self.assertEqual(receipt["instance_output_preview"]["response_echoes"], {
+                    "versionId": SCOPE.workflow_version_id, "trigger.source": "api",
+                })
+                self.assertTrue(step_read(receipt, raw))
+                step = receipt["full_step_output"]
+                self.assertEqual(step["response_echoes"], {})
+                self.assertEqual(step["owned_identity"], SCOPE.identity())
+                self.assertEqual(step["endpoint_step"], STEP)
+                self.assertEqual(step["read"]["request_target"], SCOPE.step_target(STEP))
+
+    def test_conflicting_instance_identity_echoes_cannot_select_a_preview(self):
+        for field in ("id", "instanceId", "instance_id", "workflowId", "workflow_id",
+                      "workflowName", "workflow_name", "version_id"):
+            with self.subTest(field=field):
+                receipt = {}
+                self.assertFalse(preview(receipt, output=OUTPUT, **{field: "unverified-echo"}))
+                self.assertNotIn("instance_output_preview", receipt)
+                diagnostic = receipt["unselected_instance_poll"]
+                self.assertEqual(diagnostic["status"], "identity_mismatch")
+                self.assertEqual(diagnostic["conflicting_fields"], [field])
+                self.assertNotIn("unverified-echo", json.dumps(receipt))
+        receipt = {}
+        self.assertTrue(preview(receipt, output=OUTPUT, workflowId=SCOPE.workflow_id, id=SCOPE.instance_id))
+        self.assertEqual(receipt["instance_output_preview"]["response_echoes"]["id"], SCOPE.instance_id)
+        self.assertEqual(receipt["instance_output_preview"]["response_echoes"]["workflowId"], SCOPE.workflow_id)
+
+    def test_conflicting_step_identity_echoes_are_sticky_even_before_selection(self):
+        versions = {}
+        recheck(versions)
+        for field in ("name", "type", "workflowId", "instance_id", "versionId"):
+            with self.subTest(field=field):
+                receipt = versions.copy()
+                preview(receipt, output=OUTPUT)
+                bad = {**step_body(OUTPUT), field: "unverified-echo"}
+                raw = (json.dumps(bad).encode() if field == "type" else envelope(bad))
+                if field == "workflowId":
+                    raw = json.dumps({"success": True, "result": step_body(OUTPUT), field: bad[field]}).encode()
+                self.assertFalse(step_read(receipt, raw))
+                self.assertNotIn("full_step_output", receipt)
+                conflict = receipt["full_step_read_conflict"]
+                self.assertEqual(conflict["conflicting_fields"], [field])
+                self.assertNotIn("unverified-echo", json.dumps(receipt))
+                self.assertTrue(full_step(receipt, OUTPUT, sequence=2))
+                self.assertIs(receipt["full_step_read_conflict"], conflict)
+                self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
 
     def test_subchecks_require_selected_exact_preview_typed_full_step_and_owned_version_pins(self):
         version_receipt = {}
