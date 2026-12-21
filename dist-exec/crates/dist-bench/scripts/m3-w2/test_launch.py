@@ -4,14 +4,20 @@ import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import io
+import os
 import shlex
+import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call, patch
 
@@ -1221,6 +1227,879 @@ class Protocol(unittest.TestCase):
                 self.assertEqual(argv[argv.index(name) + 1], val)
             self.assertGreater(deadline, 0)
             self.assertNotIn("--metrics", argv)
+
+
+LINUX = sys.platform.startswith("linux")
+USAGE = {"benchmark": "echo 'Usage: axon-dist-bench run [OPTIONS]'",
+         "front_door": "echo 'Usage: axon-front-door stop [OPTIONS]'"}
+
+
+def offline_creds() -> dict[str, Any]:
+    return {"management": "offline", "coordinator": "offline", "leaf": "offline",
+            "scopes": {role: {"id": "offline", "key": "offline"} for role in launch.SCOPES}}
+
+
+def staged_guest(root: Path) -> dict[str, Any]:
+    # Host and guest copies hold the same bytes at different paths. The retained binaries are shell stand-ins
+    # whose help prints the real usage prefix, so the help probe runs through the same descriptor path.
+    cfg = configuration(root)
+    cfg["files"] = {}
+    run_parent = root / "spill" / "tmp"
+    run_parent.mkdir(parents=True, mode=0o700)
+    cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
+                    "python": "/test/python", "launcher": "/test/launcher", "inputs": {},
+                    "run_dir": str(run_parent / "w2"), "min_free_bytes": launch.GUEST_MIN_FREE}
+    for role in launch.GUEST_INPUT_ROLES:
+        host, guest = root / "host" / role, root / "guest" / role
+        host.parent.mkdir(parents=True, exist_ok=True)
+        guest.parent.mkdir(parents=True, exist_ok=True)
+        if role in launch.GUEST_EXECUTABLE_ROLES:
+            body = f"#!/bin/sh\n{USAGE[role]}\nexit 0\n".encode()
+        else:
+            body = f"{role} bytes".encode()
+        host.write_bytes(body)
+        guest.write_bytes(body)
+        guest.chmod(0o755 if role in launch.GUEST_EXECUTABLE_ROLES else 0o644)
+        cfg["files"][role] = {"path": str(host), "sha256": launch.sha(host)}
+        cfg["guest"]["inputs"][role] = str(guest)
+    return cfg
+
+
+@contextlib.contextmanager
+def host_mounts(root: Path, *, spill_devid="8:17", spill_fstype="ext4", spill_root="/", extra=(),
+                root_options="rw,relatime", free=1 << 40, links=None, root_devid="8:1"):
+    # Fake mount table and sysfs. Like the real Lima guest, vda and vdb are virtio disks with empty slaves and holders
+    # directories; their partitions are the mounted devices. Extra links map devids to test-specific sysfs targets.
+    table = root / "mountinfo"
+    lines = [f"29 1 {root_devid} / / {root_options} shared:1 - ext4 /dev/vda1 rw",
+             f"286 29 {spill_devid} {spill_root} {root / 'spill'} rw,relatime - {spill_fstype} /dev/vdb1 rw", *extra]
+    table.write_text("\n".join(lines) + "\n")
+    sys_block = root / "sys"
+    partitions = {}
+    for disk, devid, virtio in (("vda", "8:1", "virtio0"), ("vdb", "8:17", "virtio5")):
+        disk_dir = sys_block / "devices" / "pci0000:00" / "0000:00:02.0" / virtio / "block" / disk
+        part = disk_dir / f"{disk}1"
+        part.mkdir(parents=True, exist_ok=True)
+        (part / "partition").write_text("1\n")
+        (disk_dir / "slaves").mkdir(exist_ok=True)
+        (disk_dir / "holders").mkdir(exist_ok=True)
+        (part / "holders").mkdir(exist_ok=True)
+        partitions[devid] = part
+    for devid, target in {**partitions, **(links or {})}.items():
+        link = sys_block / devid
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+    with patch.object(launch, "MOUNTINFO", str(table)), patch.object(launch, "SYS_BLOCK", str(sys_block)), \
+            patch.object(launch.os, "statvfs", return_value=SimpleNamespace(f_bavail=free, f_frsize=1)):
+        yield
+
+
+def guest_prepare_transport(args, env, timeout=None, capture=True, payload=None):
+    return launch.prepare_guest(launch.decode(payload))
+
+
+def receipt_frames(mangle=None):
+    # Simulates the pinned route. Output produced before a guest failure is still delivered, as on a real pipe.
+    def transport(args, env, timeout, payload, limit):
+        return _frames(mangle, launch.decode(payload))
+    return transport
+
+
+@contextlib.contextmanager
+def _frames(mangle, request):
+    buffer, error = io.BytesIO(), None
+    try:
+        launch.read_guest_stream(request, buffer)
+    except Exception as exc:
+        error = exc
+    data = buffer.getvalue()
+    if mangle is not None:
+        data = mangle(data)
+    stream = io.BytesIO(data)
+    yield launch.FrameReader(stream.read)
+    if error is not None:
+        raise launch.Refused("command failed")
+
+
+def prepared(root: Path):
+    # Runs the real preflight inside the fake dedicated mount and returns the config and the operator.
+    cfg = staged_guest(root)
+    evidence = root / "evidence"
+    evidence.mkdir(exist_ok=True)
+    op = launch.Operator(cfg, offline_creds(), evidence, time.monotonic() + 800, root / "lock")
+    with host_mounts(root), patch.object(launch, "run_command", side_effect=guest_prepare_transport):
+        op.anchor = op.guest_prepare()["anchor"]
+    return cfg, op
+
+
+def dead_pid() -> int:
+    child = subprocess.Popen(["true"])
+    child.wait()
+    return child.pid
+
+
+def read_frames(op):
+    buffer = io.BytesIO()
+    launch.read_guest_stream({"anchor": op.anchor, "files": launch.GUEST_RECEIPTS,
+                              "execution_id": op.cfg["id"]}, buffer)
+    frames = launch.FrameReader(io.BytesIO(buffer.getvalue()).read)
+    out = []
+    while True:
+        header, data = frames.frame()
+        out.append((header, data))
+        if header["name"] == launch.GUEST_SCORE_MD or (header["name"] == launch.GUEST_META
+                                                        and not header.get("meta", {}).get("final")):
+            break
+    return out
+
+
+class GuestLocalContract(unittest.TestCase):
+    def test_shared_path_contract_is_unchanged_without_guest_inputs(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = configuration(Path(root).resolve())
+            cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
+                            "python": "/test/python", "launcher": "/test/launcher"}
+            launch.validate_guest_local(cfg["guest"])
+            self.assertFalse(launch.guest_local(cfg))
+            op = launch.Operator(cfg, offline_creds(), Path(root), time.monotonic() + 800, Path(root) / "lock")
+            self.assertEqual(op.input_path("benchmark"), cfg["files"]["benchmark"]["path"])
+            self.assertEqual(op.out_dir(), op.dir)
+
+    def test_guest_local_contract_is_all_or_nothing_canonical_and_floored(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = staged_guest(Path(root).resolve())["guest"]
+            cases = {
+                "missing run_dir": {k: v for k, v in base.items() if k != "run_dir"},
+                "missing reserve": {k: v for k, v in base.items() if k != "min_free_bytes"},
+                "missing role": {**base, "inputs": {k: v for k, v in base["inputs"].items() if k != "pricing"}},
+                "extra role": {**base, "inputs": {**base["inputs"], "bridge": "/guest/bridge"}},
+                "relative input": {**base, "inputs": {**base["inputs"], "dataset": "guest/dataset"}},
+                "dotdot input": {**base, "inputs": {**base["inputs"], "dataset": "/guest/../dataset"}},
+                "trailing slash run": {**base, "run_dir": base["run_dir"] + "/"},
+                "below spill plus reserve": {**base, "min_free_bytes": launch.GUEST_MIN_FREE - 1},
+            }
+            for name, guest in cases.items():
+                with self.subTest(name=name), self.assertRaises(launch.Refused):
+                    launch.validate_guest_local(guest)
+            launch.validate_guest_local(base)
+            self.assertEqual(launch.ENGINE_SPILL_BYTES, 4 << 30)
+
+    def test_mount_parser_longest_prefix_and_escapes(self):
+        with tempfile.TemporaryDirectory() as root:
+            table = Path(root) / "mountinfo"
+            table.write_text(
+                "21 1 8:1 / / rw,relatime - ext4 /dev/root rw\n"
+                "30 21 0:30 / /mnt/archil rw - fuse.archil host rw\n"
+                "31 30 0:31 / /mnt/archil/with\\040space rw - ext4 /dev/scratch rw\n"
+            )
+            check = {"/home/operator": "ext4", "/mnt/archil/work": "fuse.archil",
+                     "/mnt/archil/with space/run": "ext4", "/mnt/archilx": "ext4"}
+            for path, expected in check.items():
+                with self.subTest(path=path):
+                    self.assertEqual(launch.fs_type(path, mountinfo=str(table)), expected)
+
+    def test_backing_accepts_exact_direct_virtio_disks(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            with host_mounts(root_path):
+                evidence = launch.verify_dedicated_backing(root_path / "spill")
+            self.assertEqual((evidence["disk"], evidence["root_disk"], evidence["devid"]), ("vdb", "vda", "8:17"))
+
+    def test_backing_rejects_each_shared_or_unprovable_condition(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            foreign = root_path / "other"
+            cases = {
+                "bind of a subtree": {"spill_root": "/tmp"},
+                "same direct disk for root and scratch": {"spill_devid": "8:1"},
+                "device mounted elsewhere": {"extra": [f"300 29 8:17 / {foreign} rw - ext4 /dev/vdb1 rw"]},
+                "not ext4": {"spill_fstype": "vfat"},
+                "unreadable backing entry": {"spill_devid": "8:99"},
+            }
+            for name, kwargs in cases.items():
+                with self.subTest(case=name), host_mounts(root_path, **kwargs):
+                    with self.assertRaises(launch.Refused):
+                        launch.verify_dedicated_backing(root_path / "spill")
+
+    def test_scratch_on_a_thin_volume_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            thin = root_path / "sys" / "devices" / "virtual" / "block" / "dm-1"
+            (thin / "dm").mkdir(parents=True)
+            with host_mounts(root_path, spill_devid="8:51", links={"8:51": thin}):
+                with self.assertRaises(launch.Refused):
+                    launch.verify_dedicated_backing(root_path / "spill")
+
+    def test_two_thin_volumes_sharing_one_pool_are_refused_even_though_names_differ(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            thin = root_path / "sys" / "devices" / "virtual" / "block" / "dm-1"
+            scratch = root_path / "sys" / "devices" / "virtual" / "block" / "dm-2"
+            pool = root_path / "sys" / "devices" / "virtual" / "block" / "dm-3"
+            for layer in (thin, scratch, pool):
+                (layer / "dm").mkdir(parents=True)
+            (thin / "slaves" / "dm-3").mkdir(parents=True)
+            (scratch / "slaves" / "dm-3").mkdir(parents=True)
+            with host_mounts(root_path, spill_devid="8:52", root_devid="8:50",
+                             links={"8:50": thin, "8:52": scratch}):
+                with self.assertRaises(launch.Refused):
+                    launch.verify_dedicated_backing(root_path / "spill")
+
+    def test_holders_on_a_direct_disk_refuse_the_backing(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            with host_mounts(root_path):
+                holder = root_path / "sys" / "devices" / "pci0000:00" / "0000:00:02.0" / "virtio5" / "block" / "vdb" / "holders" / "dm-9"
+                holder.mkdir(parents=True)
+                with self.assertRaises(launch.Refused):
+                    launch.verify_dedicated_backing(root_path / "spill")
+
+    def test_noexec_mount_refuses_execution(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            (root_path / "spill").mkdir()
+            with host_mounts(root_path, root_options="rw,relatime,noexec"):
+                with self.assertRaises(launch.Refused):
+                    launch.verify_exec_mount(str(root_path / "anything"))
+            with host_mounts(root_path):
+                self.assertEqual(launch.verify_exec_mount(str(root_path / "anything")), "/")
+
+    def test_frame_reader_rejects_truncation_trailing_bytes_and_long_headers(self):
+        good = io.BytesIO(launch.encode({"name": "a", "state": "present", "size": 3,
+                                         "sha256": hashlib.sha256(b"abc").hexdigest()}) + b"\nabc")
+        reader = launch.FrameReader(good.read)
+        header, data = reader.frame()
+        self.assertEqual((header["name"], data), ("a", b"abc"))
+        reader.expect_eof()
+        short = launch.FrameReader(io.BytesIO(launch.encode({"name": "a", "state": "present", "size": 3,
+                                                              "sha256": "0" * 64}) + b"\nab").read)
+        with self.assertRaises(launch.Refused):
+            short.frame()
+        trailing = launch.FrameReader(io.BytesIO(b"x").read)
+        with self.assertRaises(launch.Refused):
+            trailing.expect_eof()
+        long_header = launch.FrameReader(io.BytesIO(b"x" * 5000).read)
+        with self.assertRaises(launch.Refused):
+            long_header.frame()
+
+    def test_guest_benchmark_binds_its_three_inputs_and_uses_guest_paths_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            cfg = staged_guest(root_path)
+            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
+                                 time.monotonic() + 800, root_path / "lock")
+            (root_path / "evidence").mkdir()
+            op.anchor = {"run_dir": cfg["guest"]["run_dir"]}
+            with patch.object(op, "bench_command") as command:
+                op.benchmark()
+            role, argv, env, _ = command.call_args.args
+            self.assertEqual(role, "benchmark")
+            self.assertEqual(argv[0], cfg["guest"]["inputs"]["benchmark"])
+            dataset, pricing = argv.index("--dataset") + 1, argv.index("--pricing") + 1
+            self.assertEqual(argv[dataset], cfg["guest"]["inputs"]["dataset"])
+            self.assertEqual(argv[pricing], cfg["guest"]["inputs"]["pricing"])
+            self.assertEqual(command.call_args.kwargs["bind"], {0: "benchmark", dataset: "dataset", pricing: "pricing"})
+            self.assertEqual(argv[argv.index("--json") + 1], cfg["guest"]["run_dir"] + "/score.json")
+            self.assertEqual(env["TMPDIR"], cfg["guest"]["run_dir"])
+            host = str(root_path / "host")
+            self.assertFalse(any(host in str(value) for value in [*argv, *env.values()]))
+
+
+@unittest.skipUnless(LINUX, "descriptor execution and help probes need /proc (Linux guest)")
+class GuestPreflight(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fresh_private_run_directory_is_anchored_and_probes_both_binaries(self):
+        cfg, op = prepared(self.root)
+        run = Path(cfg["guest"]["run_dir"])
+        self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
+        with host_mounts(self.root):
+            self.assertEqual(launch.anchor_of(str(run)), op.anchor)
+
+    def test_preflight_drift_refuses_before_any_mutation(self):
+        cases = ("guest hash", "guest missing", "guest symlink", "benchmark not executable",
+                 "front door not executable", "host pin", "run dir exists", "scratch floor", "non-ext4",
+                 "shared backing bind", "group-writable parent", "symlinked ancestor", "help drift")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                cfg = staged_guest(root)
+                guest_paths = cfg["guest"]["inputs"]
+                evidence = root / "evidence"
+                evidence.mkdir()
+                op = launch.Operator(cfg, offline_creds(), evidence, time.monotonic() + 800, root / "lock")
+                free, host_kwargs = 1 << 40, {}
+                run_parent = root / "spill" / "tmp"
+                if case == "guest hash":
+                    Path(guest_paths["pricing"]).write_bytes(b"different bytes")
+                elif case == "guest missing":
+                    Path(guest_paths["pricing"]).unlink()
+                elif case == "guest symlink":
+                    target = root / "elsewhere"
+                    target.write_bytes(b"dataset bytes")
+                    Path(guest_paths["dataset"]).unlink()
+                    Path(guest_paths["dataset"]).symlink_to(target)
+                elif case == "benchmark not executable":
+                    Path(guest_paths["benchmark"]).chmod(0o644)
+                elif case == "front door not executable":
+                    Path(guest_paths["front_door"]).chmod(0o644)
+                elif case == "host pin":
+                    cfg["files"]["front_door"]["sha256"] = "0" * 64
+                elif case == "run dir exists":
+                    (run_parent / "w2").mkdir(mode=0o700)
+                elif case == "scratch floor":
+                    free = launch.GUEST_MIN_FREE - 1
+                elif case == "non-ext4":
+                    host_kwargs = {"spill_fstype": "vfat"}
+                elif case == "shared backing bind":
+                    host_kwargs = {"spill_devid": "8:1"}
+                elif case == "group-writable parent":
+                    run_parent.chmod(0o770)
+                elif case == "symlinked ancestor":
+                    (root / "alias").symlink_to(run_parent)
+                    cfg["guest"]["run_dir"] = str(root / "alias" / "w2")
+                elif case == "help drift":
+                    Path(guest_paths["benchmark"]).write_text("#!/bin/sh\necho 'something else'\nexit 0\n")
+                    Path(guest_paths["benchmark"]).chmod(0o755)
+                    cfg["files"]["benchmark"]["sha256"] = launch.sha(Path(guest_paths["benchmark"]))
+                with host_mounts(root, free=free, **host_kwargs), \
+                        patch.object(launch, "run_command", side_effect=guest_prepare_transport), \
+                        self.assertRaises(launch.Refused):
+                    op.guest_prepare()
+                self.assertFalse((run_parent / "w2" / "guest-finality.json").exists())
+                if case not in ("run dir exists", "group-writable parent"):
+                    self.assertFalse((run_parent / "w2").exists())
+
+    def test_replaced_run_directory_fails_identity_revalidation(self):
+        cfg, op = prepared(self.root)
+        run = Path(cfg["guest"]["run_dir"])
+        os.rename(run, run.parent / "moved")
+        run.mkdir(mode=0o700)
+        with host_mounts(self.root), self.assertRaises(launch.Refused):
+            launch.open_run(op.anchor)
+
+    def test_run_parent_replaced_by_symlink_is_not_traversed(self):
+        cfg, op = prepared(self.root)
+        run_parent = self.root / "spill" / "tmp"
+        elsewhere = self.root / "elsewhere"
+        (elsewhere / "w2").mkdir(parents=True, mode=0o700)
+        os.rename(run_parent, self.root / "spill" / "moved")
+        run_parent.symlink_to(elsewhere)
+        with host_mounts(self.root), self.assertRaises(launch.Refused):
+            launch.open_run(op.anchor)
+
+    def test_bound_inputs_are_reverified_and_invoked_through_descriptors(self):
+        cfg, op = prepared(self.root)
+        script = self.root / "guest" / "echo-arg"
+        script.write_text('#!/bin/sh\nprintf \'{"arg":"%s"}\' "$1"\n')
+        script.chmod(0o700)
+        dataset = cfg["guest"]["inputs"]["dataset"]
+        request = {"argv": [str(script), dataset], "env": {"PATH": "/usr/bin:/bin"}, "timeout": 5,
+                   "capture": True,
+                   "bind": {"0": {"path": str(script), "sha256": launch.sha(script)},
+                            "1": {"path": dataset, "sha256": cfg["files"]["dataset"]["sha256"]}}}
+        with host_mounts(self.root):
+            self.assertTrue(launch.exec_guest(dict(request))["arg"].startswith("/proc/self/fd/"))
+            Path(dataset).write_bytes(b"swapped")
+            with self.assertRaises(launch.Refused):
+                launch.exec_guest(dict(request))
+
+    def test_bound_executable_keeps_the_retained_program_name(self):
+        # Shebang scripts get their path rewritten by the kernel, so the stand-in is an ELF copy of sh, which honors
+        # argv[0] the way the retained benchmark's clap parser does.
+        (self.root / "guest").mkdir(exist_ok=True)
+        binary = self.root / "guest" / "axon-dist-bench"
+        shutil.copy2("/bin/sh", binary)
+        binary.chmod(0o700)
+        request = {"argv": [str(binary), "-c", "printf '{\"argv0\":\"%s\"}' \"$0\""],
+                   "env": {"PATH": "/usr/bin:/bin"}, "timeout": 5, "capture": True,
+                   "bind": {"0": {"path": str(binary), "sha256": launch.sha(binary)}}}
+        with host_mounts(self.root):
+            self.assertEqual(launch.exec_guest(request), {"argv0": str(binary)})
+
+    def test_run_directory_replacement_after_exec_lands_output_in_the_original_inode(self):
+        cfg, op = prepared(self.root)
+        run = Path(cfg["guest"]["run_dir"])
+        writer = self.root / "guest" / "writer"
+        writer.write_text('#!/bin/sh\nsleep 1\nprintf \'%s\' "$TMPDIR" > "$1/tmpdir.txt"\n'
+                          'printf x > "$1/score.json"\n')
+        writer.chmod(0o700)
+        request = {"argv": [str(writer), str(run)], "env": {"PATH": "/usr/bin:/bin", "TMPDIR": str(run)},
+                   "timeout": 10, "capture": False,
+                   "bind": {"0": {"path": str(writer), "sha256": launch.sha(writer)}},
+                   "anchor": op.anchor, "role": "benchmark", "execution_id": cfg["id"]}
+        errors = []
+
+        def run_exec():
+            try:
+                with host_mounts(self.root):
+                    launch.exec_guest(request)
+            except BaseException as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=run_exec)
+        with host_mounts(self.root):
+            worker.start()
+            time.sleep(0.3)
+            os.rename(run, run.parent / "moved")
+            run.mkdir(mode=0o700)
+            worker.join()
+        self.assertEqual(errors, [])
+        moved = run.parent / "moved"
+        self.assertEqual((moved / "score.json").read_text(), "x")
+        self.assertTrue((moved / "tmpdir.txt").read_text().startswith("/proc/self/fd/"))
+        self.assertFalse((run / "score.json").exists())
+        with host_mounts(self.root), self.assertRaises(launch.Refused):
+            launch.read_guest_stream({"anchor": op.anchor, "files": launch.GUEST_RECEIPTS,
+                                      "execution_id": cfg["id"]}, io.BytesIO())
+
+    def test_anchored_benchmark_records_quiesced_finality_on_success(self):
+        cfg, op = prepared(self.root)
+        script = self.root / "guest" / "benchmark-stub"
+        script.write_text("#!/bin/sh\nsleep 30 &\nexit 0\n")
+        script.chmod(0o700)
+        request = {"argv": [str(script)], "env": {"PATH": "/usr/bin:/bin", "TMPDIR": cfg["guest"]["run_dir"]},
+                   "capture": False, "timeout": 10,
+                   "bind": {"0": {"path": str(script), "sha256": launch.sha(script)}},
+                   "anchor": op.anchor, "role": "benchmark", "execution_id": cfg["id"]}
+        with host_mounts(self.root):
+            launch.exec_guest(request)
+            finality = launch.get_json(Path(cfg["guest"]["run_dir"]) / "guest-finality.json")
+            self.assertEqual(finality, {"role": "benchmark", "execution_id": cfg["id"], "timed_out": False,
+                                        "quiesced": True, "returncode": 0})
+            self.assertTrue(launch.guest_finality_final(finality, {"producer": "recorded", "group_alive": False},
+                                                        cfg["id"]))
+
+    def test_anchored_benchmark_timeout_records_unfinal_finality_and_kills_the_group(self):
+        cfg, op = prepared(self.root)
+        script = self.root / "guest" / "hang-stub"
+        script.write_text("#!/bin/sh\nsleep 30\n")
+        script.chmod(0o700)
+        request = {"argv": [str(script)], "env": {"PATH": "/usr/bin:/bin", "TMPDIR": cfg["guest"]["run_dir"]},
+                   "capture": False, "timeout": 1,
+                   "bind": {"0": {"path": str(script), "sha256": launch.sha(script)}},
+                   "anchor": op.anchor, "role": "benchmark", "execution_id": cfg["id"]}
+        with host_mounts(self.root), self.assertRaises(launch.Refused):
+            launch.exec_guest(request)
+        finality = launch.get_json(Path(cfg["guest"]["run_dir"]) / "guest-finality.json")
+        self.assertTrue(finality["timed_out"] and finality["quiesced"])
+        self.assertFalse(launch.guest_finality_final(finality, {"producer": "recorded", "group_alive": False},
+                                                     cfg["id"]))
+
+
+@unittest.skipUnless(LINUX, "guest preflight needs /proc (Linux guest)")
+class GuestReceipts(unittest.TestCase):
+    def setUp(self):
+        self.previous_umask = os.umask(0o022)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.cfg, self.op = prepared(self.root)
+        self.run_path = Path(self.cfg["guest"]["run_dir"])
+        self.outside = self.root / "outside"
+        self.outside.write_bytes(b"outside")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.umask(self.previous_umask)
+
+    def operator(self, name):
+        evidence = self.root / name
+        evidence.mkdir()
+        op = launch.Operator(self.cfg, offline_creds(), evidence, time.monotonic() + 800, self.root / "lock")
+        op.anchor = self.op.anchor
+        return op, evidence
+
+    def submission(self):
+        (self.run_path / "score.json.submission.json").write_bytes(launch.encode(score(self.cfg)[1]))
+
+    def finality(self, **overrides):
+        record = {"role": "benchmark", "execution_id": self.cfg["id"], "timed_out": False,
+                  "quiesced": True, "returncode": 0, **overrides}
+        (self.run_path / "guest-finality.json").write_bytes(launch.encode(record))
+
+    def producer(self):
+        record = {"pgid": dead_pid(), "execution_id": self.cfg["id"]}
+        (self.run_path / "guest-producer.json").write_bytes(launch.encode(record))
+
+    def complete(self):
+        self.submission()
+        self.finality()
+        self.producer()
+        (self.run_path / "score.json").write_bytes(launch.encode(score(self.cfg)[0]))
+        (self.run_path / "score.md").write_bytes(b"# score")
+
+    def pull(self, op):
+        with host_mounts(self.root), patch.object(launch, "guest_frames", side_effect=receipt_frames()):
+            return op.pull_receipts()
+
+    def test_frames_publish_in_priority_order_with_all_three_receipts(self):
+        self.complete()
+        op, evidence = self.operator("ok")
+        result = self.pull(op)
+        self.assertTrue(result["final"] and result["complete"])
+        self.assertEqual(sorted(p.name for p in evidence.iterdir() if p.name != "guest-receipt-manifest.json"),
+                         ["score.json", "score.json.submission.json", "score.md"])
+        names = [header["name"] for header, _ in read_frames(self.op)]
+        self.assertEqual(names, [launch.GUEST_SUBMISSION, launch.GUEST_META, launch.GUEST_SCORE_JSON,
+                                 launch.GUEST_SCORE_MD])
+
+    def test_score_files_are_not_read_or_sent_unless_the_producer_is_final(self):
+        self.submission()
+        self.finality(timed_out=True, returncode=-9)
+        (self.run_path / "score.json").write_bytes(b'{"partial":true}')
+        (self.run_path / "score.md").write_bytes(b"partial")
+        self.producer()
+        spy_names = []
+        real_read_at = launch.read_at
+
+        def spy(dirfd, name, limit):
+            spy_names.append(name)
+            return real_read_at(dirfd, name, limit)
+
+        with host_mounts(self.root), patch.object(launch, "read_at", side_effect=spy):
+            buffer = io.BytesIO()
+            launch.read_guest_stream({"anchor": self.op.anchor, "files": launch.GUEST_RECEIPTS,
+                                      "execution_id": self.cfg["id"]}, buffer)
+        self.assertNotIn(launch.GUEST_SCORE_JSON, spy_names)
+        self.assertNotIn(launch.GUEST_SCORE_MD, spy_names)
+        op, evidence = self.operator("nonfinal")
+        result = self.pull(op)
+        self.assertFalse(result["final"])
+        self.assertFalse(result["complete"])
+        self.assertTrue((evidence / "score.json.submission.json").exists())
+        self.assertFalse((evidence / "score.json").exists())
+
+    def test_bad_late_frame_keeps_a_valid_submission_and_is_unresolved(self):
+        self.complete()
+        op, evidence = self.operator("late")
+
+        def corrupt_meta(data):
+            return data.replace(b'"name":"guest-meta"', b'"name":"guest-meta" BROKEN', 1)
+
+        with host_mounts(self.root), \
+                patch.object(launch, "guest_frames", side_effect=receipt_frames(corrupt_meta)), \
+                self.assertRaises((ValueError, launch.Refused)):
+            op.pull_receipts()
+        self.assertEqual((evidence / "score.json.submission.json").read_bytes(), launch.encode(score(self.cfg)[1]))
+        self.assertFalse((evidence / "score.json").exists())
+
+    def test_malformed_finality_after_submission_keeps_the_submission(self):
+        self.submission()
+        (self.run_path / "guest-finality.json").write_bytes(b"{not json")
+        op, evidence = self.operator("finality")
+        with host_mounts(self.root), patch.object(launch, "guest_frames", side_effect=receipt_frames()), \
+                self.assertRaises(launch.Refused):
+            op.pull_receipts()
+        self.assertTrue((evidence / "score.json.submission.json").exists())
+
+    def test_missing_markdown_on_final_parity_is_incomplete(self):
+        self.complete()
+        os.remove(self.run_path / "score.md")
+        op, evidence = self.operator("no-md")
+        result = self.pull(op)
+        self.assertTrue(result["final"])
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["files"][launch.GUEST_SCORE_MD]["state"], "absent")
+
+    def test_read_refuses_symlink_hardlink_oversize_and_writable_files(self):
+        self.complete()
+        os.remove(self.run_path / "score.md")
+        os.symlink(self.outside, self.run_path / "score.md")
+        os.remove(self.run_path / "score.json")
+        os.link(self.outside, self.run_path / "score.json")
+        op, evidence = self.operator("refuse")
+        with self.assertRaises(launch.Refused):
+            self.pull(op)
+        self.assertTrue((evidence / "score.json.submission.json").exists())
+        self.assertFalse((evidence / "score.md").exists())
+
+    def test_read_refuses_a_file_mutated_over_the_read(self):
+        self.complete()
+        real_read = os.read
+        target = (self.run_path / "score.json").stat().st_ino
+        touched = []
+
+        def mutating_read(fd, size):
+            chunk = real_read(fd, size)
+            if not touched and os.fstat(fd).st_ino == target:
+                touched.append(True)
+                os.utime(self.run_path / "score.json", ns=(1, 1))
+            return chunk
+
+        with host_mounts(self.root), patch.object(launch.os, "read", side_effect=mutating_read):
+            buffer = io.BytesIO()
+            launch.read_guest_stream({"anchor": self.op.anchor, "files": launch.GUEST_RECEIPTS,
+                                      "execution_id": self.cfg["id"]}, buffer)
+        self.assertEqual(touched, [True])
+        names = {}
+        frames = launch.FrameReader(io.BytesIO(buffer.getvalue()).read)
+        while True:
+            try:
+                header, _ = frames.frame()
+            except launch.Refused:
+                break
+            names[header["name"]] = header
+            if header["name"] == launch.GUEST_SCORE_MD:
+                break
+        self.assertEqual(names[launch.GUEST_SCORE_JSON]["reason"], "mutated-during-read")
+
+    def test_submission_survives_a_later_host_collision(self):
+        self.complete()
+        op, evidence = self.operator("collide")
+        (evidence / "score.json").write_bytes(b'{"old":true}')
+        with host_mounts(self.root), patch.object(launch, "guest_frames", side_effect=receipt_frames()), \
+                self.assertRaises(FileExistsError):
+            op.pull_receipts()
+        self.assertEqual((evidence / "score.json.submission.json").read_bytes(), launch.encode(score(self.cfg)[1]))
+        self.assertEqual((evidence / "score.json").read_bytes(), b'{"old":true}')
+
+    def test_publication_never_clobbers_and_never_replays(self):
+        self.complete()
+        op, evidence = self.operator("replay")
+        (evidence / "score.json.submission.json").write_bytes(b"prior")
+        with host_mounts(self.root), patch.object(launch, "guest_frames", side_effect=receipt_frames()) as transport, \
+                self.assertRaises(FileExistsError):
+            op.pull_receipts()
+        self.assertEqual((evidence / "score.json.submission.json").read_bytes(), b"prior")
+        transport.assert_called_once()
+
+    def test_pull_uses_stable_timeout_regardless_of_budget(self):
+        self.complete()
+        op, _ = self.operator("timeout")
+        op.phase_end = time.monotonic() - 5
+        with host_mounts(self.root), patch.object(launch, "guest_frames", side_effect=receipt_frames()) as transport:
+            op.pull_receipts()
+        self.assertEqual(transport.call_args.args[2], launch.RECEIPT_PULL_TIMEOUT)
+
+    def test_guest_frames_bounds_output_and_wall_time(self):
+        python = [sys.executable, "-I", "-B", "-c"]
+        with self.assertRaises(launch.Refused):
+            producer = [*python, "import sys; sys.stdout.buffer.write(b'x' * 100)"]
+            with launch.guest_frames(producer, {}, 10, b"", 10) as f:
+                f.frame()
+        started = time.monotonic()
+        with self.assertRaises(launch.Refused):
+            with launch.guest_frames([*python, "import time; time.sleep(60)"], {}, 0.5, b"", 10) as f:
+                f.frame()
+        self.assertLess(time.monotonic() - started, 20)
+
+
+@unittest.skipUnless(LINUX, "guest preflight needs /proc (Linux guest)")
+class GuestLive(FakeOperator):
+    # Real preflight, real frame protocol, and real publication. Only the benchmark body and the closeout stages
+    # are simulated, and each scenario states what the producer leaves in the run directory.
+    def __init__(self, cfg, directory, failure=None, scenario="complete"):
+        super().__init__(cfg, directory, failure)
+        self.scenario = scenario
+        self.arm = self.record_arm
+
+    def record_arm(self, seconds):
+        self.calls.append(f"arm:{seconds}")
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+
+    def verify_guest_listener(self, present):
+        return self.stage("guest-listeners")
+
+    def start_guest_forward(self):
+        self.stage("guest-forward")
+
+    def benchmark(self):
+        run = Path(self.cfg["guest"]["run_dir"])
+        pid = dead_pid()
+        (run / "score.json.submission.json").write_bytes(launch.encode(score(self.cfg)[1]))
+        if self.scenario == "preexisting_host_score":
+            (self.dir / "score.json").write_bytes(b'{"old":true}')
+        if self.scenario in ("complete", "preexisting_host_score", "symlink_md", "no_md", "bad_meta"):
+            (run / "score.json").write_bytes(launch.encode(score(self.cfg)[0]))
+        if self.scenario == "symlink_md":
+            (run / "score.md").symlink_to(self.dir / "outside")
+        elif self.scenario in ("complete", "preexisting_host_score", "bad_meta"):
+            (run / "score.md").write_bytes(b"# score")
+        if self.scenario == "timeout":
+            (run / "score.json").write_bytes(b'{"partial":true}')
+        if self.scenario == "bad_finality":
+            (run / "guest-finality.json").write_bytes(b"{garbled")
+            (run / "guest-producer.json").write_bytes(launch.encode({"pgid": pid, "execution_id": self.cfg["id"]}))
+            self.stage("benchmark")
+            return
+        failed = self.failure == "benchmark"
+        record = {"role": "benchmark", "execution_id": self.cfg["id"], "timed_out": self.scenario == "timeout",
+                  "quiesced": True, "returncode": 1 if failed or self.scenario == "timeout" else 0}
+        (run / "guest-producer.json").write_bytes(launch.encode({"pgid": pid, "execution_id": self.cfg["id"]}))
+        (run / "guest-finality.json").write_bytes(launch.encode(record))
+        self.stage("benchmark")
+
+    def drain(self, initial):
+        return self.stage("drain", {"zero_native": self.failure != "native"})
+
+
+def live_run(root, scenario="complete", failure=None, prepare_failure=False, mangle=None, operator_class=GuestLive):
+    cfg = staged_guest(root)
+    op = operator_class(cfg, root, failure, scenario)
+    prepare = guest_prepare_transport
+    if prepare_failure:
+        def prepare(*args, **kwargs):
+            raise launch.Refused("prepare drift")
+    with host_mounts(root), patch.object(launch, "run_command", side_effect=prepare), \
+            patch.object(launch, "guest_frames", side_effect=receipt_frames(mangle)):
+        rc = op.run()
+    closeout = launch.get_json(op.dir / "closeout.json") if (op.dir / "closeout.json").exists() else None
+    return rc, op, closeout
+
+
+@unittest.skipUnless(LINUX, "guest preflight needs /proc (Linux guest)")
+class GuestLocalLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.previous_umask = os.umask(0o022)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.umask(self.previous_umask)
+
+    def arms(self, op):
+        return [c for c in op.calls if c.startswith("arm:")]
+
+    def test_verified_export_pulls_all_three_after_closeout_and_releases(self):
+        rc, op, closeout = live_run(self.root)
+        self.assertEqual(rc, 0, op.calls)
+        self.assertFalse(op.interlock.exists())
+        self.assertTrue(closeout["verified_parity"])
+        self.assertTrue(closeout["guest_receipts_pulled"])
+        self.assertTrue(closeout["guest_final"])
+        self.assertTrue(closeout["guest_receipts_complete"])
+        self.assertTrue((op.dir / "guest-preflight.json").exists())
+        self.assertLess(op.calls.index("guest-listeners"), op.calls.index("deploy-active"))
+        self.assertLess(op.calls.index("revoke"), op.calls.index("arm:60"))
+        self.assertEqual(self.arms(op), ["arm:60", "arm:0"])
+
+    def test_failed_transfer_keeps_stop_rollback_drain_and_revocation_and_stays_unresolved(self):
+        with patch.object(launch.Operator, "pull_receipts", side_effect=launch.Refused("transfer failed")):
+            rc, op, closeout = live_run(self.root)
+        self.assertEqual(rc, 2)
+        self.assertTrue(op.interlock.exists())
+        self.assertFalse(closeout["verified_parity"])
+        self.assertFalse(closeout["guest_receipts_pulled"])
+        for name in ("profile-stop", "rollback", "drain", "fence", "revoke"):
+            self.assertIn(name, op.calls)
+        self.assertEqual(op.calls.count("benchmark"), 1)
+        self.assertLess(op.calls.index("revoke"), op.calls.index("arm:60"))
+
+    def test_timed_out_benchmark_pulls_submission_and_withholds_score_files(self):
+        rc, op, closeout = live_run(self.root, scenario="timeout")
+        self.assertEqual(rc, 2)
+        self.assertTrue(op.interlock.exists())
+        self.assertFalse(closeout["guest_final"])
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertFalse((op.dir / "score.json").exists())
+
+    def test_host_collision_after_submission_leaves_launch_unresolved(self):
+        rc, op, closeout = live_run(self.root, scenario="preexisting_host_score")
+        self.assertEqual(rc, 2)
+        self.assertTrue(op.interlock.exists())
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertFalse(closeout["verified_parity"])
+
+    def test_refused_markdown_stays_unresolved_with_earlier_receipts_durable(self):
+        rc, op, closeout = live_run(self.root, scenario="symlink_md")
+        self.assertEqual(rc, 2)
+        self.assertTrue(op.interlock.exists())
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertTrue((op.dir / "score.json").exists())
+        self.assertFalse((op.dir / "score.md").exists())
+        self.assertFalse(closeout["guest_receipts_complete"])
+        self.assertFalse(closeout["verified_parity"])
+
+    def test_missing_markdown_is_unresolved_even_with_valid_final_parity(self):
+        rc, op, closeout = live_run(self.root, scenario="no_md")
+        self.assertEqual(rc, 2)
+        self.assertTrue(closeout["guest_final"])
+        self.assertFalse(closeout["guest_receipts_complete"])
+        self.assertFalse(closeout["verified_parity"])
+        self.assertTrue(op.interlock.exists())
+
+    def test_bad_late_framing_keeps_the_valid_submission_and_stays_unresolved(self):
+        def corrupt_meta(data):
+            return data.replace(b'"name":"guest-meta"', b'"name":"guest-meta" BROKEN', 1)
+
+        rc, op, closeout = live_run(self.root, scenario="bad_meta", mangle=corrupt_meta)
+        self.assertEqual(rc, 2)
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertFalse(closeout["guest_receipts_complete"])
+        self.assertTrue(op.interlock.exists())
+
+    def test_malformed_finality_keeps_the_submission_and_stays_unresolved(self):
+        rc, op, closeout = live_run(self.root, scenario="bad_finality")
+        self.assertEqual(rc, 2)
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertFalse(closeout["guest_receipts_complete"])
+        self.assertTrue(op.interlock.exists())
+
+    def test_ambiguous_benchmark_pulls_partial_submission_without_replay(self):
+        rc, op, closeout = live_run(self.root, failure="benchmark")
+        self.assertEqual(rc, 2)
+        self.assertEqual(op.calls.count("benchmark"), 1)
+        self.assertIn("fallback", op.calls)
+        self.assertTrue(closeout["guest_receipts_pulled"])
+        self.assertFalse(closeout["verified_parity"])
+        self.assertTrue((op.dir / "score.json.submission.json").exists())
+        self.assertTrue(op.interlock.exists())
+
+    def test_preactivation_guest_drift_never_activates(self):
+        rc, op, closeout = live_run(self.root, prepare_failure=True)
+        self.assertEqual(rc, 2)
+        self.assertNotIn("deploy-active", op.calls)
+        self.assertNotIn("benchmark", op.calls)
+        self.assertFalse(op.interlock.exists())
+
+    def test_hung_closeout_hits_the_original_watchdog_with_no_extension(self):
+        class Hung(GuestLive):
+            def drain(self, initial):
+                self.calls.append("drain-start")
+                time.sleep(60)
+
+        def expired(_signum, _frame):
+            raise launch.Refused("detached closeout watchdog expired")
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            op = Hung(staged_guest(self.root), self.root, None, "complete")
+            signal.setitimer(signal.ITIMER_REAL, 2)
+            started = time.monotonic()
+            with host_mounts(self.root), patch.object(launch, "run_command", side_effect=guest_prepare_transport), \
+                    patch.object(launch, "guest_frames", side_effect=receipt_frames()):
+                rc = op.run()
+            elapsed = time.monotonic() - started
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertIn("drain-start", op.calls)
+        self.assertLess(elapsed, 10)
+        self.assertEqual(self.arms(op), ["arm:60", "arm:0"])
+        self.assertLess(op.calls.index("revoke"), op.calls.index("arm:60"))
+        self.assertEqual(rc, 2)
+
+    def test_shared_path_closeout_schema_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root).resolve()
+            op = FakeOperator(configuration(path), path)
+            self.assertEqual(op.run(), 0)
+            closeout = launch.get_json(op.dir / "closeout.json")
+            self.assertEqual(set(closeout), {"result", "execution_id", "may_submit", "seeded", "closure_verified",
+                                             "verified_parity", "unconfirmed_revocations",
+                                             "billing_reconciliation"})
 
 
 if __name__ == "__main__":
