@@ -62,7 +62,7 @@ jobs:
       HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
       REVIEWED_302: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
       STOP_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
-      STOP_SOURCE_PIN: 1aa28c7bb2139668229b0e1c72b99427ee93c341
+      STOP_SOURCE_PIN: 00916ca4d82109170cebc61af63e80299de3ebf5
       STACK_SOURCE_PIN: a2060fcef365b17fd0cd81e66f75ea7d87580be1
     defaults:
       run:

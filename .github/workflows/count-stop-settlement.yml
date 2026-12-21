@@ -19,7 +19,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       REVIEWED_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
-      PINNED_SOURCE: 1aa28c7bb2139668229b0e1c72b99427ee93c341
+      PINNED_SOURCE: 00916ca4d82109170cebc61af63e80299de3ebf5
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
     defaults:
@@ -87,6 +87,34 @@ jobs:
             .candidate == $head and .candidateTree == $tree
           ' "$reviewed/focused/provenance.json"
           jq -s . "$reviewed/artifacts.jsonl" > "$RUNNER_TEMP/count-stop/reviewed-305.json"
+      - run: npm ci
+        working-directory: dist-exec/crates/scan-leaf-worker
+      - name: Replay the child Worker against the archived Linux runtime
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          reviewed="$RUNNER_TEMP/reviewed-count-305"
+          runtime="$reviewed/runtime"
+          mkdir -p "$runtime" "$reviewed/leaf/build"
+          unzip -q "$reviewed/runtime.zip" -d "$runtime"
+          while read -r hash path; do
+            file=$(find "$runtime" -type f -name "${path##*/}")
+            printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
+            case "${path##*/}" in
+              axon-orders-revenue) export AXON_COUNT_ADMISSION_RECEIVER_BIN="$file"; chmod u+x "$file" ;;
+              axon-native-executor) export AXON_COUNT_JOINED_REDUCER_BIN="$file"; chmod u+x "$file" ;;
+              index.js|index_bg.wasm) cp "$file" "$reviewed/leaf/build/" ;;
+              *) exit 1 ;;
+            esac
+          done < <(cat "$reviewed/focused/native-sha256.txt" "$reviewed/focused/leaf-sha256.txt")
+          export AXON_COUNT_JOINED_LEAF_BUILD="$reviewed/leaf"
+          export AXON_COUNT_EXCHANGE_RECEIPTS="$RUNNER_TEMP/count-stop/reviewed-runtime-replay"
+          mkdir -p "$AXON_COUNT_EXCHANGE_RECEIPTS"
+          export AXON_COUNT_ADMISSION_RECEIPT="$AXON_COUNT_EXCHANGE_RECEIPTS/joined.json"
+          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_REDUCER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-receiver-admission.test.mjs' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+          grep -Fx '# skipped 0' "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
       - name: Build and check the coordinator and native reducer from the candidate
         run: |
           set -euo pipefail
@@ -117,7 +145,6 @@ jobs:
           receipts="$RUNNER_TEMP/count-stop"
           out="$RUNNER_TEMP/count-stop-leaf"
           mkdir -p "$out"
-          npm ci
           cargo install worker-build --version 0.9.0 --locked
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
