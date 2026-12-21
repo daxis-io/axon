@@ -61,7 +61,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
       REVIEWED_302: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
-      STACK_SOURCE_PIN: e49a4cafe04f7c5b79b30c471975e1b04de2d13f
+      STACK_SOURCE_PIN: a2060fcef365b17fd0cd81e66f75ea7d87580be1
     defaults:
       run:
         working-directory: dist-exec

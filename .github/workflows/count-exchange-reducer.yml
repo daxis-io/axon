@@ -18,7 +18,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       REVIEWED_PARENT: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
-      PINNED_SOURCE: e49a4cafe04f7c5b79b30c471975e1b04de2d13f
+      PINNED_SOURCE: a2060fcef365b17fd0cd81e66f75ea7d87580be1
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
     defaults:
