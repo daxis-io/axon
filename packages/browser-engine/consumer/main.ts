@@ -7,7 +7,7 @@ import {
   type QueryRequest,
   type QueryParameter,
 } from '@axon/browser-engine';
-import { tableFromIPC } from 'apache-arrow';
+import { tableFromArrays, tableFromIPC, tableToIPC } from 'apache-arrow';
 import descriptor from './snapshot.json';
 
 const snapshot: BrowserHttpSnapshotDescriptor = {
@@ -93,8 +93,79 @@ async function filtered(day: string, region: string, requestId: string, shorthan
   };
 }
 
+async function localIpc() {
+  const projection =
+    "SELECT CAST('9007199254740993.25' AS DECIMAL(38,2)) AS amount, DATE '2024-02-29' AS day FROM ipc_seed";
+  const produced = await client.query('ipc_seed', projection);
+  const bytes = produced.result.bytes;
+  const inputLength = bytes.byteLength;
+  const malformed = await refusal(() =>
+    client.registerArrowIpcTable(
+      'ipc_results',
+      bytes.subarray(0, inputLength - 1),
+    ),
+  );
+  const registered = await client.registerArrowIpcTable('ipc_results', bytes);
+  const duplicate = await refusal(() =>
+    client.registerArrowIpcTable('ipc_results', bytes),
+  );
+  const scoped = await refusal(() =>
+    client.query('ipc_results', 'SELECT amount FROM ipc_seed'),
+  );
+  const results = [];
+  for (const delivery of ['single_buffer', 'chunked_buffers'] as const) {
+    const result = await client.query(
+      'ipc_results',
+      'SELECT amount, day FROM ipc_results',
+      {
+        delivery,
+      },
+    );
+    const decoded = tableFromIPC(result.result.bytes);
+    results.push({
+      types: decoded.schema.fields.map(({ type }) => type.toString()),
+      amount: String(decoded.getChild('amount')?.get(0)),
+      day: decoded.getChild('day')?.get(0),
+      rows: decoded.numRows,
+      target: result.response.executed_on,
+      fetched: result.response.metrics.bytes_fetched,
+      fallback: result.fallbackReason ?? null,
+    });
+  }
+  await client.dispose('ipc_results');
+  const disposed = await refusal(() =>
+    client.query('ipc_results', {
+      ...request,
+      table_uri: 'axon-local:ipc_results',
+      snapshot_version: undefined,
+      sql: 'SELECT amount FROM ipc_results',
+    }),
+  );
+  const reopened = await client.registerArrowIpcTable('ipc_results', bytes);
+  await client.dispose('ipc_results');
+  await client.dispose('ipc_seed');
+  return {
+    inputLength,
+    callerBytes: bytes.byteLength,
+    registered,
+    reopened,
+    malformed,
+    duplicate,
+    scoped,
+    disposed,
+    results,
+  };
+}
+
 Object.assign(window, {
   proof: {
+    openIpcSeed: () =>
+      client.registerArrowIpcTable(
+        'ipc_seed',
+        tableToIPC(tableFromArrays({ id: Int32Array.from([1, 2]) }), 'stream'),
+        { requestId: 'open-local-ipc-seed' },
+      ),
+    localIpc,
     open: () => client.openDeltaTable('table', snapshot, { requestId: 'open-v10' }),
     query,
     filtered,

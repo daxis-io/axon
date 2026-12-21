@@ -137,6 +137,45 @@ Run `probe::probe(store, prefix, racers)` before trusting a backend. It checks:
 - bounded reads;
 - listing and deletion.
 
+### Private COUNT store client (`count_store`, feature `native`)
+
+An opt-in, typed `CommitStore` client for the scoped COUNT store Worker (#238, `count-store.js`; interop-tested against 7b52940, `count-store.js` sha256 `6fa7c4ca...8cc`). It is a **component seam with no production caller**: not an S3 client, no SigV4, no credentials, no bucket/profile/endpoint choice, no retries, no redirects or proxy discovery. A `CountStoreTransport` carries typed requests to one fixed loopback forwarder (`LoopbackEndpoint`: IP-literal loopback, `POST /v1/count-store` only) that pins role, root, execution and buckets server side. The wire is JSON with hex bodies (`CountRequest::to_wire`, `CountReply::from_wire`: strict, bounded to `MAX_REPLY_BYTES`).
+
+Outcomes are translated, never synthesized (see the module docs for the full table): `created`/`duplicate`/`conflict`/`swapped`/`stale` map to the trait's variants; `stopped`, `stop_unknown` and `rejected` are `Failed` (the Worker wrote nothing); `unknown`, a lost or timed-out call and an impossible reply to a write are `Ambiguous`; a refused connection is `Failed`. Writes are attempted once.
+
+The coordinator can probe the legacy marker, read/create/CAS the owner slot, and read/create/remove the exact generation marker. Neither the #238 nor the #247 Worker policy grants the executor these areas. The front door uses the legacy key only for the pre-upgrade conflict probe in [`mark_running`](src/ops.rs#L189) and uses [`unmark_running`](src/ops.rs#L258) for generation-specific release. #238's legacy create/remove RPCs remain covered directly in its interop fixture.
+
+The front door derives the marker URI from its configured output URI and the same execution ID used in the key. For example, `s3://exchange/axon/` and `q` yield `s3://exchange/axon/x/q/`. The client checks the payload's execution ID, owner token and decoded `<root>x/<execution>/` prefix before the marker create. The binding supplies a prefix and execution ID. The trusted front door configuration supplies the URI scheme and bucket. The [STOP fence](src/ops.rs#L321) also checks the payload identities and full authorized-root containment before using the URI to load or close the execution record.
+
+An unconfirmed slot create with absent readback returns a conflict. An unconfirmed marker create with absent or different readback leaves the confirmed slot held and returns an ambiguous result. An ambiguous remove never proceeds to the slot release CAS. On a separate, authorized release attempt, a `removed` acknowledgement can precede the slot CAS. `absent` is a read reply and is invalid for `remove`. Safe reconciliation requires coordinator authority to establish that an earlier marker create cannot still settle before releasing its slot. #247 leaves reads enabled and refuses all writes with `durable_authority_required` until a durable authority orders STOP, slot transitions, and in-flight marker writes.
+
+Mismatches with the current #238 Worker (surfaced as typed errors, no workaround):
+
+| Existing protocol need | #238 behaviour | Effect |
+|---|---|---|
+| `delete` of attempt objects (`gc::sweep_stage`, `replace` in conformance) | `remove` only for `_ops/running/<execution>` | GC and the tamper scenarios fail locally; GC needs a separate capability |
+| `list` of everything under a prefix | one page, at most 100 objects, `truncated`, no cursor | a truncated page is `Failed` ("truncated"); never a partial list or a paging loop. Stage prefixes over 100 objects need a cursor or a count-bound |
+| `mark_running`, `unmark_running` and `fence_running` | #238 only understands the legacy marker. The generation marker and owner slot require separate Worker support. The running-marker LIST prefix is out of scope. | Rust lifecycle coverage uses a recording transport. Fencing requires a separate enumeration contract. |
+| `ListedObject::last_modified_ms` | not returned (`uploaded_ms` accepted if added) | `0`; nothing in the protocol reads it (GC uses fences) |
+| Any once-decoded key | segments `[A-Za-z0-9._=-]` only, `_ops`/`_control` never in free-form tails, 512 bytes relative / 1024 full | other keys are `Failed` before any call; execution/stage/task ids with other characters cannot use this store |
+| Many executions per store | exactly one execution id and owner per deployment | `terminal_races` (race-1..3) and `corrupt_inputs` (two executions) are not applicable; each other scenario runs on its own pinned execution |
+| `get` bound below 256 KiB | Worker caps all bodies at 256 KiB and returns them | `TooLarge` is decided after the (<=256 KiB) body arrives, not before |
+| `StoreError` has no STOP variant | `stopped`/`stop_unknown` | `Failed` with a `stopped`/`stop_unknown` message prefix |
+
+Wiring still needed before real Container use: a production forwarder (trusted caller -> Service binding, not built here; the Node stub in `tests/support` is test-only), a transport with a deadline and bounded reads (the reqwest one in `tests/count_store_interop.rs` is the reference), construction of the client from deployment config in the Container, `StopFencedStore` wrapping, a cursor or marker-listing path for #238 if fencing/GC are needed, and hosted qualification.
+
+Scope pairing uses the trusted adapter's immutable `ScopeBinding` (role, root, execution). `CountStoreClient::new(transport)` takes that scope from `CountStoreTransport::binding()`. `new_expecting(transport, &expected)` refuses any different scope before the first operation. The binding must come from the adapter's deployment-pinned configuration, such as the forwarder's answer to the startup `{"op":"binding"}` handshake. The execution ID follows the front door's 1–64 byte `[A-Za-z0-9_-]` grammar with no leading underscore. The front door generates a 33-byte owner token (`r` and 32 lowercase hex digits). The marker key accepts the producer's broader token alphabet `[A-Za-z0-9_-]` within the Worker adapter's 1–128 byte bound.
+
+Interop run (opt-in). The `count_store_interop` target needs feature `count-store-interop` (which implies `native` and `conformance`) AND its tests are `#[ignore]`d, so neither ordinary, `--workspace` nor `--all-features` runs execute them (the latter only compiles it). Run explicitly with `-- --ignored`; the tests then hard-fail, never skip, if node, the Worker source or the pinned tools are missing. Inputs, none installed or fetched by CI: node; the exact #238 Worker source (`git archive 7b52940 dist-exec/crates/front-door/worker/src` into a scratch dir); and the pinned tools (`npm ci` of `crates/scan-leaf-worker`, wrangler 4.169.1). Then:
+
+```
+export AXON_COUNT_STORE_WORKER_DIR=<scratch>/dist-exec/crates/front-door/worker
+export AXON_PINNED_TOOLS=<dir holding scan-leaf-worker's package.json/package-lock.json after npm ci>
+CARGO_TARGET_DIR=<shared target> cargo test -j2 -p axon-object-commit --locked --features count-store-interop --test count_store_interop -- --ignored
+```
+
+The offline client tests (`--test count_store`, `required-features = ["native"]`) run in default coverage.
+
 ## Protocol
 
 ```text

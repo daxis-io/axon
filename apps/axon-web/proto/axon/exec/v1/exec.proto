@@ -447,6 +447,13 @@ message BrowserWorkerOpenParquetDatasetCommand {
   axon.dataaccess.v1.BrowserHttpParquetDatasetDescriptor dataset = 3;
 }
 
+// Registers a complete caller-supplied Arrow IPC stream in the browser session.
+message BrowserWorkerRegisterArrowIpcTableCommand {
+  string request_id = 1 [json_name = "request_id"];
+  string name = 2;
+  bytes bytes = 3;
+}
+
 // Requests Parquet metadata for one file in a registered table.
 message BrowserWorkerInspectParquetCommand {
   string request_id = 1 [json_name = "request_id"];
@@ -489,6 +496,7 @@ message BrowserWorkerCommand {
     BrowserWorkerSqlCommand sql = 5;
     BrowserWorkerCancelCommand cancel = 6;
     BrowserWorkerDisposeCommand dispose = 7;
+    BrowserWorkerRegisterArrowIpcTableCommand register_arrow_ipc_table = 8 [json_name = "register_arrow_ipc_table"];
   }
 }
 
@@ -607,10 +615,20 @@ message BrowserWorkerEventEnvelope {
   }
 }
 
+// Reports admission accounting for a local Arrow IPC table.
+message ArrowIpcTableSummary {
+  string name = 1;
+  uint64 row_count = 2 [json_name = "row_count"];
+  uint64 batch_count = 3 [json_name = "batch_count"];
+  uint64 input_bytes = 4 [json_name = "input_bytes"];
+  uint64 retained_bytes = 5 [json_name = "retained_bytes"];
+}
+
 // Acknowledges successful table registration.
 message BrowserWorkerOpenedEnvelope {
   string request_id = 1 [json_name = "request_id"];
   string name = 2;
+  ArrowIpcTableSummary arrow_ipc = 3 [json_name = "arrow_ipc"];
 }
 
 // Returns query metadata and Arrow IPC, with an optional UI preview.

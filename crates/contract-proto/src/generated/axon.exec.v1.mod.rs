@@ -116,6 +116,10 @@ pub use self::__buffa::view::BrowserWorkerOpenParquetDatasetCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::BrowserWorkerOpenParquetDatasetCommandOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::BrowserWorkerRegisterArrowIpcTableCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::BrowserWorkerRegisterArrowIpcTableCommandOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::BrowserWorkerInspectParquetCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::BrowserWorkerInspectParquetCommandOwnedView;
@@ -163,6 +167,10 @@ pub use self::__buffa::view::BrowserWorkerCacheMetricsEventOwnedView;
 pub use self::__buffa::view::BrowserWorkerEventEnvelopeView;
 #[doc(inline)]
 pub use self::__buffa::view::BrowserWorkerEventEnvelopeOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ArrowIpcTableSummaryView;
+#[doc(inline)]
+pub use self::__buffa::view::ArrowIpcTableSummaryOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::BrowserWorkerOpenedEnvelopeView;
 #[doc(inline)]

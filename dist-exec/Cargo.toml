@@ -22,7 +22,7 @@ arrow-string = "60"
 arrow-schema = "60"
 arrow-select = "60"
 parquet = { version = "60", default-features = false, features = ["arrow", "async", "snap", "zstd", "lz4"] }
-object_store = "0.14.2"
+object_store = "0.14.3"
 futures = "0.3.34"
 bytes = "1.12.2"
 tokio = "1.54.1"
