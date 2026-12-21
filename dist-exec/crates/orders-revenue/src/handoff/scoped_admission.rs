@@ -11,6 +11,8 @@ use axon_object_commit::count_store::{
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+const EXCHANGE_CAP: u64 = 65_536;
+const OUTPUT_CAP: u64 = 4096;
 const STAGE_REFUSAL: &str = "durable_authority_required";
 
 #[derive(Clone)]
@@ -27,6 +29,7 @@ pub(super) struct ScopedAdmission {
     control_bucket: String,
     client: reqwest::Client,
     executor: Option<axon_dist_harness::Executor>,
+    dispatch_secret: Option<String>,
 }
 
 impl ScopedAdmission {
@@ -68,6 +71,7 @@ impl ScopedAdmission {
             marker_owner,
             control_bucket: hosted.control_bucket.clone(),
             executor: None,
+            dispatch_secret: None,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -80,6 +84,7 @@ impl ScopedAdmission {
         mut self,
         deployment: axon_front_door::deploy::Lookup<'_>,
         profile_sha: &str,
+        dispatch: bool,
     ) -> Result<Self> {
         if !self.capture_enabled() {
             return Err("scoped COUNT execution probe requires capture".into());
@@ -101,6 +106,9 @@ impl ScopedAdmission {
             self.owner.clone(),
             profile_sha,
         )?;
+        if dispatch {
+            self.dispatch_secret = Some(secret.clone());
+        }
         let mut native_pool =
             axon_leaf_client::LeafClient::new(vec![format!("{origin}/probe-native")], secret, 1)?;
         native_pool.max_retries = 0;
@@ -285,7 +293,7 @@ impl ScopedAdmission {
             // The planner's future has the same Send limitation as in the front door.
             let planning_store = store.clone();
             let planner_runtime = runtime.clone();
-            let (planned, plan) = tokio::task::spawn_blocking(move || {
+            let (mut planned, plan) = tokio::task::spawn_blocking(move || {
                 planner_runtime.block_on(axon_front_door::plan::plan(
                     &query,
                     &execution,
@@ -317,6 +325,13 @@ impl ScopedAdmission {
                 || plan.scans[0].native_tasks != 0
             {
                 return Err(Rejection::SnapshotMismatch);
+            }
+            if self.dispatch_secret.is_some() {
+                let axon_front_door::plan::Planned::Aggregate { spec, .. } = &mut planned else {
+                    return Err(Rejection::ExecutionFailed);
+                };
+                spec.partial_limits.max_bytes = EXCHANGE_CAP;
+                spec.final_limits.max_bytes = OUTPUT_CAP;
             }
             let mut result = json!({
                 "snapshot": snapshot,
@@ -365,7 +380,9 @@ impl ScopedAdmission {
                     return Err(Rejection::ReadLimitExceeded);
                 }
                 result["planning_read_bytes"] = json!(ops.snapshot().bytes_read);
-                if !probe.confirmed(outcome.map(|_| ())) {
+                // The dispatch profile owns the attempt only through the leaf read claim.
+                // Without an exchange commit and terminal fence, retain the running owner.
+                if self.dispatch_secret.is_some() || !probe.confirmed(outcome.map(|_| ())) {
                     return Err(Rejection::OutcomeUnknown);
                 }
                 self.reconcile("capture_prove", &identity).await?;
@@ -549,6 +566,9 @@ impl ScopedAdmission {
             request = request
                 .header("x-axon-count-execution-nonce", nonce)
                 .timeout(super::Duration::from_secs(2));
+            if let Some(secret) = &self.dispatch_secret {
+                request = request.header("x-leaf-shared-secret", secret);
+            }
         }
         let mut response = request.send().await.map_err(lost)?;
         if response.status() != StatusCode::OK
@@ -592,6 +612,34 @@ impl ScopedTransport {
         };
         let id = self.bound.execution_id();
         if let Some(probe) = &self.probe {
+            if self.config.dispatch_secret.is_some() {
+                let base = probe
+                    .record
+                    .strip_suffix("_execution.json")
+                    .unwrap_or_default();
+                let stage_key = |key: &str| {
+                    key.strip_prefix(base).is_some_and(|relative| {
+                        matches!(relative, "partial/_stage.json" | "final/_stage.json")
+                    })
+                };
+                let fence_key = |key: &str| {
+                    key.strip_prefix(base).is_some_and(|relative| {
+                        matches!(
+                            relative.split('/').collect::<Vec<_>>().as_slice(),
+                            ["partial" | "final", _, "_fence.json"]
+                        )
+                    })
+                };
+                return match request {
+                    CountRequest::Get { key } | CountRequest::Cas { key, .. } => {
+                        key == &probe.record || fence_key(key)
+                    }
+                    CountRequest::Create { key, .. } => {
+                        key == &probe.record || stage_key(key) || fence_key(key)
+                    }
+                    _ => false,
+                };
+            }
             return match request {
                 CountRequest::Get { key } | CountRequest::Cas { key, .. } => key == &probe.record,
                 CountRequest::Create { key, .. } => key == &probe.record || key == &probe.stage,

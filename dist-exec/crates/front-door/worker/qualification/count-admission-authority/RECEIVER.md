@@ -242,3 +242,40 @@ write, holding ownership until a fresh Workerd instance verifies exactly
 which operation landed. Joined COUNT execution remains open at the stage
 and attempt grants, WASM claim and exchange writes, reducer, publication,
 and independent seal and Arrow result verification.
+
+## Scoped stage registration and leaf dispatch
+
+The dispatch profile adds `AXON_COUNT_QUALIFICATION_EXECUTION=dispatch` to the native
+qualification build and `COUNT_JOINED_DISPATCH=1` to its loopback Workerd fixture. The
+profile retains #300's capture and planning grant. Its coordinator starts the execution,
+creates the immutable partial and final plans, registers each in the execution record
+with the observed ETag, creates both task fences, and advances the partial fence from
+zero to one. The existing reducer driver requires both stage registrations before dispatch.
+
+The authority checks the coordinator binding and authenticated loopback transport, ties
+each journal entry to the capture nonce, marker and owner slot, and writes the intent
+before submitting a conditional mutation. It checks the landed body, operation metadata
+and ETag before acknowledging the write. The dispatch grant binds the exact signed task
+digest to the partial fence's operation. The named CountDispatch binding supplies the
+16,932-byte invocation allocation to the named CountLeaf wrapper, which runs the normal
+WASM build. The wrapper's only writable binding delegates the per-execution allocation
+claim to the same authority. The plan sets independent ceilings of 65,536 bytes for
+aggregate-state exchange and 4,096 bytes for final output.
+
+The next write requires a scoped create contract for the partial attempt's first
+aggregate-state part. The authority journals the refused key, byte count and digest
+without writing it. No reducer, seal or Arrow result can follow this refusal. The receiver
+returns `outcome_unknown` and the authority retains the running marker and generation.
+Replaying the signed leaf task after restart cannot consume the grant again.
+
+The stage interleave installs lifecycle STOP while the immutable partial-stage create
+is prepared and confirms zero bucket submissions for that create. The attempt interleave
+installs STOP after the fence CAS lands but before its acknowledgement. Both restart
+Workerd and verify the same journal and owner, zero leaf or reducer dispatches and an
+unfenced publication state. These are lifecycle observations. A physical STOP writer
+and its acknowledgement require a separate provider contract.
+
+The `joined` GitHub Actions job builds the native receiver and the normal leaf JS/WASM
+from the exact PR head. It runs the focused suite in a loopback-only network namespace.
+Its receipt includes the parent source and proof identifiers, child blob IDs, binaries
+and package hashes, per-case SQLite/R2 state, and the actual WASM body and metrics.
