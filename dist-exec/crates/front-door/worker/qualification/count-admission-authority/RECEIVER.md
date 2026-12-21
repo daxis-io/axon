@@ -105,3 +105,68 @@ ancestry, and the reviewed client hash on both the PR base and head. After #248 
 #298 from main and require the joined qualification to pass with `scopedSource: "checkout"`
 in its provenance. If #248 lands different client bytes, review and update the source pin
 before marking #298 ready. An overlay run can validate the integration while #248 is open.
+
+## Scoped capture and planning
+
+The capture profile adds `AXON_COUNT_QUALIFICATION_CAPTURE=1` to the qualification-feature
+receiver and requires the numeric loopback Store endpoint and marker owner. The Workerd case
+pins one reservation digest, manifest digest and absolute deadline. The native receiver validates
+the bearer, execution, owner, resource, policy, query, snapshot and cap before admission. At
+33,315 bytes the test uses an absent source and asserts no Store arrival or write, external table
+call, S3 fallback or task dispatch. At 33,316 bytes the existing reservation spends 16,384 on
+bounded capture and planning and sets aside 16,932 for the planned leaf.
+
+The SQLite object records one capture grant only after it has observed the exact admission
+receipt and running marker. The native receiver opens the approved bundle only after the grant
+acknowledgement. It runs the existing Delta freeze and aggregate planner against bounded
+memory, checks that the v0 plan places one scan on the leaf and one reducer on native, then
+closes the grant with the same request nonce. The authority verifies marker absence and the
+released owner slot before releasing the generation. The response is HTTP 503
+`qualification_capture_settled` with captured snapshot and plan metadata. A same-size modified
+Parquet file fails the manifest check and returns `snapshot_mismatch` after verified cleanup.
+
+The fault case holds the grant reply after SQLite sync, installs lifecycle STOP while the
+receiver is waiting, lets the deadline expire, then restarts Workerd on the same SQLite and
+R2 storage. A second grant, a foreign close, marker cleanup and generation release cannot
+advance the pending capture. The receipt records STOP installation, the pending grant and
+the held owner. Publication fencing and drain remain unacknowledged. The capture profile
+has no task or result writer. The admission receipt is the sole allowed publication intent.
+An unresolved grant deliberately retains ownership.
+
+### Fixture and source identity
+
+The build base is merged #298 at `c7bfb7776c9bc33719789c4df4d4b2addc3e4edc` and uses the
+merged #248 Rust client bytes. The existing workflow pins the #290 preflight and read-only
+#247 Store fixture, including its #238 ancestry. The earlier checkout-only marker receipt is
+[run 50700009222](https://github.com/daxis-io/axon/actions/runs/50700009222) at
+`5a5a6c384d9807982a5caa3a5a926b1bc16137c2`.
+
+The capture test uses the v0 log, Parquet and reproduced v1 append from #233's retained
+`integrated-count.JAqRa57a/count-7d321325` run at
+`7b69dbb9d57ca5fdddbfea148a68e9dffc19abb4`. It pins the manifest
+`1cb406ecc6ad702d4e95bcdc713c4b863dd3368ff54875caed45e7c699f2d646`,
+the v1 log digest `78ce06f1405434cd892950baefa6c913123a8600863d94c5b7f8671c2dcd6ee0`
+and the original synthetic table URI. The appended Parquet duplicates the original bytes.
+The execution ID, receiver profile, deadline and exchange scope are isolated #298 test inputs.
+The earlier run's independently verified Arrow (10 rows counted at v0, 20 at v1) has SHA-256
+`82db6865204309f5e22c7c4881791e3e20b7675d72128a28b514ebf925637024`.
+That Arrow receipt predates the scoped authority composition.
+
+### Dispatch boundary
+
+The [leaf COUNT handler](../../../scan-leaf-worker/src/lib.rs#L643) creates its single-use
+claim through its raw OUTPUT binding. The [native executor](../../../native-executor/src/main.rs#L160)
+builds its own control and exchange stores. The [front door](../../../src/server.rs#L668)
+acquires another owner and starts the execution through its own store path. The
+[coordinator](../../../object-commit/src/coordinator.rs#L991) seals stages and publishes
+through its commit store, and [STOP fencing](../../../object-commit/src/ops.rs#L352) works
+through the running marker and execution record. The merged qualification only orders
+admission and marker effects. The pinned Store has no writes and deliberately refuses leaf
+claim mutations. Routing these writers around it would give the scoped owner no authority
+over claims, execution state, or late seal writes.
+
+A joined execution needs one scoped writer contract covering the dispatch grant, leaf claim,
+exchange, seal and execution-record operations, and a settlement path that orders cancellation
+or completed fencing before owner release. #238 and #247 are open and the #247 fixture is
+read-only. #241 remains open for completed-fence settlement. #227 remains open for private
+hosted task transport. None of those open branches is an implementation input to this slice.

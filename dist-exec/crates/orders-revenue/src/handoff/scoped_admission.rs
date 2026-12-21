@@ -1,7 +1,8 @@
 //! Loopback-only Store transport for the native receiver qualification.
 use super::{
-    count_plan, now_ms, reservation_receipt, sha256_hex, Entry, HostedCount, OutputRootV3, Profile,
-    Rejection, Result, StatusCode,
+    capture_count, count_plan, count_query, json, now_ms, reservation_receipt, sha256_hex, Arc,
+    Catalog, CountingObjectStore, Entry, HostedCount, InMemory, Ingress, IntoResponse, Json,
+    OutputRootV3, PlanDefaults, Profile, Rejection, Response, Result, StatusCode, TableOps,
 };
 use axon_object_commit::count_store::{
     CallError, CountReply, CountRequest, CountRole, CountStoreClient, CountStoreTransport,
@@ -11,6 +12,7 @@ use axon_object_commit::count_store::{
 pub(super) struct ScopedAdmission {
     pub(super) bytes: u64,
     planning_cap: u64,
+    capture_prefix: Option<String>,
     endpoint: LoopbackEndpoint,
     scope: ScopeBinding,
     root: OutputRootV3,
@@ -27,8 +29,9 @@ impl ScopedAdmission {
         entries: &[Entry],
         endpoint: &str,
         marker_owner: Option<String>,
+        capture: bool,
     ) -> Result<Self> {
-        let (_, _, bytes) = count_plan(profile, entries, hosted.planning_read_bytes)?;
+        let (prefix, _, bytes) = count_plan(profile, entries, hosted.planning_read_bytes)?;
         let root = OutputRootV3::parse(&hosted.output_root)?;
         if !root.url().starts_with("r2://") || root.url() != hosted.output_root {
             return Err("scoped COUNT requires a canonical R2 output root".into());
@@ -39,8 +42,12 @@ impl ScopedAdmission {
         {
             return Err("scoped COUNT requires a pinned 64-hex marker owner".into());
         }
+        if capture && marker_owner.is_none() {
+            return Err("scoped COUNT capture requires the marker owner".into());
+        }
         Ok(Self {
             bytes,
+            capture_prefix: capture.then_some(prefix),
             planning_cap: hosted.planning_read_bytes,
             endpoint: LoopbackEndpoint::parse(endpoint)?,
             scope: ScopeBinding::new(
@@ -79,19 +86,8 @@ impl ScopedAdmission {
         )
         .map_err(|_| Rejection::ScopeMismatch)?;
         let id = self.scope.execution_id();
-        let execution_root = axon_front_door::run::execution_root(&self.root, id)
-            .map_err(|_| Rejection::ScopedAdmissionRefused)?;
         tokio::time::timeout_at(deadline, async {
-            let marker = axon_object_commit::RunningMarkerV1 {
-                version: 1,
-                execution_id: id.into(),
-                execution_root: execution_root.url(),
-                owner: owner.clone(),
-                at_ms: now_ms(),
-            };
-            axon_object_commit::mark_running(&store, &self.root, &marker)
-                .await
-                .map_err(|_| Rejection::OutcomeUnknown)?;
+            self.mark(&store, owner).await?;
             // This branch cannot start an execution. Only the scoped authority may authorize
             // the DELETE and release CAS, and it requires the create to have settled first.
             match axon_object_commit::unmark_running(&store, &self.root, id, owner).await {
@@ -101,6 +97,179 @@ impl ScopedAdmission {
         })
         .await
         .map_err(|_| Rejection::OutcomeUnknown)?
+    }
+
+    async fn mark(
+        &self,
+        store: &CountStoreClient<ScopedTransport<'_>>,
+        owner: &str,
+    ) -> std::result::Result<(), Rejection> {
+        let id = self.scope.execution_id();
+        let execution_root = axon_front_door::run::execution_root(&self.root, id)
+            .map_err(|_| Rejection::ScopedAdmissionRefused)?;
+        let marker = axon_object_commit::RunningMarkerV1 {
+            version: 1,
+            execution_id: id.into(),
+            execution_root: execution_root.url(),
+            owner: owner.into(),
+            at_ms: now_ms(),
+        };
+        axon_object_commit::mark_running(store, &self.root, &marker)
+            .await
+            .map_err(|_| Rejection::OutcomeUnknown)
+    }
+
+    pub(super) fn capture_enabled(&self) -> bool {
+        self.capture_prefix.is_some()
+    }
+
+    pub(super) async fn capture(
+        &self,
+        ingress: &Ingress,
+        deadline_at_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Response, Rejection> {
+        let profile = &ingress.profile;
+        let binding = &profile.binding;
+        let owner = self
+            .marker_owner
+            .as_deref()
+            .ok_or(Rejection::ScopedAdmissionRefused)?;
+        let prefix = self
+            .capture_prefix
+            .as_deref()
+            .ok_or(Rejection::ScopedAdmissionRefused)?;
+        let bound = self
+            .reserve(&ingress.profile_sha, deadline_at_ms, deadline)
+            .await?;
+        let store = CountStoreClient::new_expecting(
+            ScopedTransport {
+                config: self,
+                bound,
+            },
+            &self.scope,
+        )
+        .map_err(|_| Rejection::ScopeMismatch)?;
+        let identity = json!({
+            "nonce": super::Uuid::new_v4().simple().to_string(),
+            "manifest_sha256": binding.manifest_sha256,
+            "deadline_at_ms": deadline_at_ms,
+            "receipt_sha256": sha256_hex(&reservation_receipt(
+                &ingress.profile_sha, deadline_at_ms, self.bytes, self.planning_cap,
+            )?),
+        });
+        tokio::time::timeout_at(deadline, async {
+            self.mark(&store, owner).await?;
+            self.capture_phase("capture_begin", &identity).await?;
+
+            let result = async {
+                let ops = Arc::new(TableOps::default());
+                let memory = Arc::new(CountingObjectStore::bounded_memory(
+                    Arc::new(InMemory::new()),
+                    ops.clone(),
+                    self.planning_cap,
+                ));
+                let frozen = Arc::new(object_store::prefix::PrefixStore::new(
+                    memory.clone(),
+                    prefix,
+                ));
+                let snapshot = capture_count(
+                    profile,
+                    &ingress.manifest,
+                    deadline_at_ms,
+                    &memory,
+                    &ops,
+                    frozen,
+                    self.planning_cap,
+                )
+                .await?;
+                let store: Arc<dyn object_store::ObjectStore> = memory;
+                let catalog = Catalog::parse(&format!("orders={}", binding.table_uri))
+                    .map_err(|_| Rejection::ScopeMismatch)?;
+                let root = axon_front_door::run::execution_root(&self.root, &binding.execution_id)
+                    .map_err(|_| Rejection::ScopeMismatch)?;
+                let (_, plan) = axon_front_door::plan::plan(
+                    &count_query(binding.delta_version),
+                    &binding.execution_id,
+                    &catalog,
+                    &store,
+                    &root.url(),
+                    &PlanDefaults::default(),
+                    deadline_at_ms.saturating_sub(now_ms()),
+                )
+                .await
+                .map_err(|_| {
+                    if ops
+                        .read_limit_exceeded
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        Rejection::ReadLimitExceeded
+                    } else {
+                        Rejection::ExecutionFailed
+                    }
+                })?;
+                if plan.snapshot_versions != [binding.delta_version]
+                    || plan.run_tasks != 1
+                    || plan.scans.len() != 1
+                    || plan.scans[0].leaf_tasks != 1
+                    || plan.scans[0].native_tasks != 0
+                {
+                    return Err(Rejection::SnapshotMismatch);
+                }
+                Ok(json!({
+                    "snapshot": snapshot,
+                    "planning_read_bytes": ops.snapshot().bytes_read,
+                    "reserved_table_read_bytes": self.bytes,
+                    "planned_leaf_tasks": plan.scans[0].leaf_tasks,
+                    "planned_reducers": plan.run_tasks,
+                }))
+            }
+            .await;
+
+            // On cancellation the pending grant stays recorded. Only a completed capture future
+            // can close it, and only the authority can release the marker and generation.
+            self.capture_phase("capture_finish", &identity).await?;
+            match axon_object_commit::unmark_running(
+                &store,
+                &self.root,
+                self.scope.execution_id(),
+                owner,
+            )
+            .await
+            {
+                Ok(true) => {}
+                _ => return Err(Rejection::OutcomeUnknown),
+            }
+            let status = Rejection::QualificationCaptureSettled;
+            Ok((
+                status.into_response().status(),
+                [(super::header::CACHE_CONTROL, "no-store")],
+                Json(json!({"error": status, "capture": result?})),
+            )
+                .into_response())
+        })
+        .await
+        .map_err(|_| Rejection::OutcomeUnknown)?
+    }
+
+    async fn capture_phase(
+        &self,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> std::result::Result<(), Rejection> {
+        let body = serde_json::to_vec(&json!({"op": op, "args": args}))
+            .map_err(|_| Rejection::ExecutionFailed)?;
+        let reply = self
+            .post(body, 4096)
+            .await
+            .map_err(|_| Rejection::OutcomeUnknown)?;
+        let reply: serde_json::Value =
+            serde_json::from_slice(&reply).map_err(|_| Rejection::OutcomeUnknown)?;
+        if reply == json!({"status": "ok", "phase": op, "identity": args}) {
+            Ok(())
+        } else {
+            Err(Rejection::OutcomeUnknown)
+        }
     }
 
     async fn reserve(

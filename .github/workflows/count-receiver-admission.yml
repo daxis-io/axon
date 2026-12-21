@@ -78,6 +78,7 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           MAIN_PIN: 808d3543d1bb89a0563e6405ee42f74cede98e56
           STORE: 239e58338ad329acca2726089ce5b34cfba4a987
           STORE_ANCESTOR: 7b52940adbe1e911296e5360b290cc5d7706e77f
@@ -124,6 +125,9 @@ jobs:
           git show "$MARKER_CLIENT:dist-exec/$client" > "$RUNNER_TEMP/count-marker-client.rs"
           printf '%s  %s\n' "$MARKER_CLIENT_SHA256" "$RUNNER_TEMP/count-marker-client.rs" | sha256sum -c -
           sha256sum "$ops" "$worker"/qualification/count-admission-authority/fixtures/count-store-239e5833/*.js > "$receipts/marker-inputs-sha256.txt"
+          if git merge-base --is-ancestor "$CAPTURE_BASE" HEAD; then
+            test "$checkout_client_hash" = "$MARKER_CLIENT_SHA256"
+          fi
           scoped_source=checkout
           if [[ "$checkout_client_hash" != "$MARKER_CLIENT_SHA256" ]]; then
             git show "$MAIN_PIN:dist-exec/$client" | cmp - "$client"
@@ -185,7 +189,7 @@ jobs:
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
-            --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
+            --arg captureBase "$CAPTURE_BASE" --arg mainPin "$MAIN_PIN" --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
             --arg store "$STORE" --arg storeAncestor "$STORE_ANCESTOR" \
             --arg markerOwner "$MARKER_OWNER" --arg scopedSource "$scoped_source" \
             --arg checkoutClient "$checkout_client_hash" --arg restoredClient "$restored_client_hash" \
@@ -193,7 +197,7 @@ jobs:
             --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
             '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
-              mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
+              captureBase:$captureBase, mainPin:$mainPin, markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
               storeCommit:$store, storeAncestor:$storeAncestor, markerOwner:$markerOwner,
               pristineRustChecks:true, checkoutClientSha256:$checkoutClient, restoredClientSha256:$restoredClient,
               scopedSource:$scopedSource, defaultSha256:$default, scopedSha256:$scoped}' > "$receipts/provenance.json"
@@ -217,6 +221,13 @@ jobs:
               and .results["marker-stop-restart"].markerOwner == .markerOwner
               and .results["marker-collision"].markerOwner == .markerOwner
               and .results.normal.markerOffRead.status == 400
+              and .provenance.scopedSource == "checkout"
+              and .results["capture-release"].result[1].capture.planned_leaf_tasks == 1
+              and .results["capture-release"].status.generation.active == null
+              and .results["capture-tampered"].result[1].error == "snapshot_mismatch"
+              and .results["capture-stop-restart"].audited.capture.state == "pending"
+              and .results["capture-stop-restart"].status.generation.active == 1
+              and .results["capture-stop-restart"].status.publication.fenced == false
               and (.results | has("default") and has("create-timeout") and has("refusals"))' \
             "$AXON_COUNT_ADMISSION_RECEIPT"
       - name: Retain the source-bound qualification receipts

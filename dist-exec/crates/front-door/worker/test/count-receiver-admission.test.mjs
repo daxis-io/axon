@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -138,10 +138,11 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
   })));
   const fixture = new URL("../../../scan-leaf/tests/data/table-without-dv-small/", import.meta.url);
   const parquet = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
-  const manifest = await Promise.all(["_delta_log/00000000000000000000.json", parquet].map(async path => {
-    const bytes = await readFile(new URL(path, fixture));
-    return { byte_size: bytes.length, path, sha256: sha(bytes) };
-  }));
+  const log0 = "_delta_log/00000000000000000000.json";
+  const log1 = "_delta_log/00000000000000000001.json";
+  const paths = [log0, parquet];
+  const sourceBytes = await Promise.all(paths.map(path => readFile(new URL(path, fixture))));
+  const manifest = paths.map((path, i) => ({ byte_size: sourceBytes[i].length, path, sha256: sha(sourceBytes[i]) }));
   assert.equal(2 * 16384 + manifest[1].byte_size, cap);
   const manifestJson = JSON.stringify(manifest);
   const manifestSha = sha(manifestJson);
@@ -153,6 +154,16 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
     active_snapshot_sha256: sha(JSON.stringify([0, [[parquet, manifest[1].byte_size, manifest[1].sha256]]])),
     manifest_sha256: manifestSha,
   };
+
+  // Same v0 and subsequent append as retained #233, including its synthetic table URI.
+  const v1 = sourceBytes[0].toString().split("\n").find(line => line.startsWith('{"add":'))
+    .replace(parquet, "new-data.parquet") + "\n";
+  assert.equal(sha(v1), "78ce06f1405434cd892950baefa6c913123a8600863d94c5b7f8671c2dcd6ee0");
+  const tableSnapshot = sha(JSON.stringify(["wasm", manifestSha]));
+  const joinedBinding = { ...binding, table_uri: binding.table_uri.replace("b".repeat(64), tableSnapshot) };
+  assert.equal(manifestSha, "1cb406ecc6ad702d4e95bcdc713c4b863dd3368ff54875caed45e7c699f2d646");
+  assert.equal(binding.active_snapshot_sha256, "0d9b996c9a076fa6d55689b5af3af8e417c2cc67737952a11d51ae251a22cd07");
+  assert.equal(tableSnapshot, "29406ba2c4869eec33743854de2a664991d7f5f38ba1c664d091c95454f1a643");
 
   const provenance = provenancePath ? JSON.parse(await readFile(provenancePath, "utf8")) : null;
   const sourceInputs = Object.fromEntries(files.map((file, i) => [file, sha(modules[i].contents)]));
@@ -171,7 +182,8 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
   }
 
   const results = {};
-  const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart", "marker-collision"];
+  const modes = ["normal", "collision", "store-stop", "lifecycle-stop", "lost-ack", "refusals", "preflight-timeout", "create-timeout", "marker-release", "marker-stop-restart", "marker-collision",
+    "capture-release", "capture-tampered", "capture-stop-restart"];
   if (defaultBin) modes.push("default");
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -181,9 +193,30 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       const barrier = Promise.withResolvers();
       const release = () => barrier.resolve();
       st.after(release);
-      const markerMode = mode.startsWith("marker-");
+      const captureMode = mode.startsWith("capture-");
+      const markerMode = captureMode || mode.startsWith("marker-");
+      const requestBinding = captureMode ? joinedBinding : binding;
       const markerOwner = markerMode ? markerOwnerPin : "";
       const scope = markerMode ? `${controlBucket}|${outputRoot}|${execution}|${markerOwner}` : "qualification/receiver-admission";
+      const profile = {
+        port: 0, bearer_sha256: sha(bearer), source_directory: join(dir, "absent-source"),
+        manifest_json: manifestJson, binding: requestBinding, deadline_at_ms: Date.now() + 60_000,
+        max_scan_bytes: cap, max_arrow_ipc_bytes: 4096,
+        hosted: { plan: "one_wasm_scan_one_native_count_reducer", planning_read_bytes: 16384,
+          output_root: outputRoot, control_bucket: controlBucket },
+      };
+      const bytes = JSON.stringify(profile);
+      const profileSha = sha(bytes);
+      await writeFile(profileDir, bytes, { mode: 0o600 });
+      const captureDeadline = Date.now() + 8000;
+      const captureIdentity = {
+        manifest_sha256: manifestSha,
+        deadline_at_ms: captureDeadline,
+        receipt_sha256: sha(JSON.stringify({
+          deadline_at_ms: captureDeadline, leaf_read_bytes: cap - 16384, planning_read_bytes: 16384,
+          profile_sha256: profileSha, reserved_table_read_bytes: cap,
+        })),
+      };
       const boot = (port, fault) => new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
         resourcePersistencePath: join(dir, "runtime"),
@@ -194,6 +227,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
             ...(markerMode && { COUNT_MARKER_OWNER: markerOwner }), COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
             COUNT_QUALIFICATION_FAULT: fault,
+            ...(captureMode && { COUNT_CAPTURE_IDENTITY: JSON.stringify(captureIdentity) }),
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
           durableObjects: { COUNT_LIFECYCLE: { className: markerMode ? "MarkerAdmissionLifecycle" : "AdmissionLifecycle", useSQLite: true } },
@@ -212,6 +246,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         "preflight-timeout": "hold-preflight",
         "create-timeout": "hold-before-put",
         "marker-stop-restart": "hold-marker-ack",
+        "capture-stop-restart": "hold-capture-ack",
       }[mode] ?? "");
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
@@ -242,16 +277,6 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         assert.equal(stop.ok, true, JSON.stringify(stop));
       }
 
-      const profile = {
-        port: 0, bearer_sha256: sha(bearer), source_directory: join(dir, "absent-source"),
-        manifest_json: manifestJson, binding, deadline_at_ms: Date.now() + 60_000,
-        max_scan_bytes: cap, max_arrow_ipc_bytes: 4096,
-        hosted: { plan: "one_wasm_scan_one_native_count_reducer", planning_read_bytes: 16384,
-          output_root: outputRoot, control_bucket: controlBucket },
-      };
-      const bytes = JSON.stringify(profile);
-      const profileSha = sha(bytes);
-      await writeFile(profileDir, bytes, { mode: 0o600 });
       const spies = await startDispatchSpy(st, ["leaf", "native", "table"]);
       await spies.selfCheck();
       const s3 = await directS3(st);
@@ -262,12 +287,13 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         ["--authorized-handoff", profileDir, profileSha], { env: {
           AXON_COUNT_QUALIFICATION_STORE_ENDPOINT: relay?.endpoint ?? endpoint,
           ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwnerPin } : {}),
+          ...((captureMode || mode === "default") && { AXON_COUNT_QUALIFICATION_CAPTURE: "1" }),
           LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
           TABLE_AWS_ENDPOINT: spies.endpoints.table,
           AWS_ENDPOINT_URL_S3: s3.endpoint, OUTPUT_AWS_ENDPOINT: s3.endpoint, CONTROL_AWS_ENDPOINT: s3.endpoint,
           AWS_ALLOW_HTTP: "true", AWS_ACCESS_KEY_ID: "local-access-key", AWS_SECRET_ACCESS_KEY: "local-test-key",
           AWS_REGION: "us-east-1", AWS_CONDITIONAL_PUT: "etag", AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false",
-          TABLES: `orders=${binding.table_uri}`, OUTPUT_URI_PREFIX: profile.hosted.output_root, CONTROL_BUCKET: "control",
+          TABLES: `orders=${requestBinding.table_uri}`, OUTPUT_URI_PREFIX: profile.hosted.output_root, CONTROL_BUCKET: "control",
           LEAF_SHARED_SECRET: "local-task-secret", COUNT_DISPATCH_HMAC_KEY: "a".repeat(64),
           PRICING_CONFIG: join(config, "pricing.json"), SPEND_GUARD_CONFIG: join(config, "spend-guard.local.json"),
         } });
@@ -276,24 +302,29 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         return line;
       });
       const deadline = Date.now() + 8000;
-      const query = async (scanCap = cap, deadlineAtMs = deadline) => {
+      const requestCount = async (scanCap = cap, deadlineAtMs = captureMode ? captureDeadline : deadline,
+        asked = requestBinding, token = bearer) => {
         const response = await fetch(`http://${address}/private/v1/authorized-count`, {
-          method: "POST", headers: { authorization: `Bearer ${bearer}` },
-          body: JSON.stringify({ binding, deadline_at_ms: deadlineAtMs, max_scan_bytes: scanCap,
+          method: "POST", headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ binding: asked, deadline_at_ms: deadlineAtMs, max_scan_bytes: scanCap,
             sql: "SELECT COUNT(*) AS row_count FROM axon_table" }),
           signal: AbortSignal.timeout(9000),
         });
-        return [response.status, (await response.json()).error];
+        return [response.status, await response.json()];
+      };
+      const query = async (...args) => {
+        const [status, body] = await requestCount(...args);
+        return [status, body.error];
       };
       const evidence = () => admin("/receiver-evidence");
       const noWrites = { puts: 0, deletes: 0 };
       const empty = { arrivals: [], storeCalls: [], admissions: [], counts: noWrites, dispatches: 0 };
-      const finish = async result => {
+      const finish = async (result, staged = false) => {
         assert.equal(spies.total(), 0);
         if (mode !== "default") assert.deepEqual(s3.calls, []);
         const controlKeys = (await control.list()).objects.map(object => object.key);
         assert.deepEqual((await output.list()).objects, []);
-        assert.deepEqual((await readdir(dir)).sort(), ["profile.json", "runtime"]);
+        assert.deepEqual((await readdir(dir)).sort(), [...(staged ? ["absent-source"] : []), "profile.json", "runtime"]);
         const exit = await child.stop();
         assert.equal(exit.confirmed, true);
         assert.equal(exit.escalated, false);
@@ -343,6 +374,107 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         const short = await query(cap - 1);
         assert.deepEqual(short, [413, "read_limit_exceeded"]);
         assert.deepEqual(await evidence(), empty);
+        if (captureMode) {
+          assert.deepEqual(await query(cap, captureDeadline, requestBinding, "d".repeat(64)), [403, "access_denied"]);
+          assert.deepEqual(await query(cap, captureDeadline, { ...requestBinding, scope_id: "foreign" }),
+            [403, "scope_mismatch"]);
+          assert.deepEqual(await query(cap, captureDeadline, { ...requestBinding, delta_version: 1 }),
+            [409, "snapshot_mismatch"]);
+          assert.deepEqual(await query(cap, captureDeadline, { ...requestBinding, manifest_sha256: "d".repeat(64) }),
+            [409, "snapshot_mismatch"]);
+          assert.deepEqual(await evidence(), empty);
+          assert.deepEqual((await readdir(dir)).sort(), ["profile.json", "runtime"]);
+          assert.deepEqual((await control.list()).objects, []);
+          assert.equal((await journal()).capture, null);
+          assert.deepEqual(await query(cap, captureDeadline - 1), refused);
+          assert.deepEqual((await control.list()).objects, []);
+          assert.equal((await journal()).capture, null);
+
+          const staged = mode !== "capture-stop-restart";
+          if (staged) {
+            await mkdir(join(profile.source_directory, "_delta_log"), { recursive: true });
+            await Promise.all([
+              writeFile(join(profile.source_directory, log0), sourceBytes[0]),
+              writeFile(join(profile.source_directory, parquet), mode === "capture-tampered"
+                ? Buffer.alloc(sourceBytes[1].length) : sourceBytes[1]),
+              writeFile(join(profile.source_directory, log1), v1),
+              writeFile(join(profile.source_directory, "new-data.parquet"), sourceBytes[1]),
+            ]);
+          }
+          const pending = requestCount();
+          if (staged) {
+            const result = await pending;
+            if (mode === "capture-tampered") {
+              assert.deepEqual(result, [409, { error: "snapshot_mismatch" }]);
+            } else {
+              assert.equal(result[0], 503);
+              assert.equal(result[1].error, "qualification_capture_settled");
+              const capture = result[1].capture;
+              assert.deepEqual(capture.snapshot, { delta_version: 0, file_count: 1,
+                sha256: binding.active_snapshot_sha256, manifest_sha256: manifestSha });
+              assert.deepEqual([capture.reserved_table_read_bytes, capture.planned_leaf_tasks, capture.planned_reducers],
+                [cap, 1, 1]);
+              assert.ok(capture.planning_read_bytes >= sourceBytes[0].length + sourceBytes[1].length);
+              assert.ok(capture.planning_read_bytes <= 16384);
+            }
+            const audited = await journal();
+            assert.deepEqual(audited.capture, { identity: JSON.stringify(captureIdentity), state: "closed" });
+            assert.deepEqual(audited.effects.map(row => row.state), Array(4).fill("settled"));
+            const status = await lc("status");
+            assert.equal(status.generation.active, null);
+            assert.deepEqual(await read(marker), { observed: "absent" });
+            const slotAfter = await read(slot);
+            assert.equal(slotAfter.text, `released:${markerOwner}`);
+            const replay = await query();
+            assert.deepEqual(replay, [409, "execution_used"]);
+            assert.deepEqual(await journal(), audited);
+            assert.equal((await evidence()).dispatches, 1); // Admission PUT only.
+            await finish({ short, result, replay, audited, status, slotAfter, transport: await evidence() }, true);
+            return;
+          }
+
+          await waitUntil(() => held.length === 1);
+          assert.deepEqual(held, ["/capture-ack"]);
+          const audited = await journal();
+          assert.deepEqual(audited.capture, { identity: JSON.stringify(captureIdentity), state: "pending" });
+          assert.deepEqual(audited.effects.map(row => row.state), ["settled", "settled"]);
+          const markerBefore = await read(marker);
+          const slotBefore = await read(slot);
+          assert.equal(markerBefore.observed, "present");
+          assert.equal(slotBefore.text, markerOwner);
+          const foreignGrant = { ...captureIdentity, nonce: "a".repeat(32) };
+          assert.deepEqual(await wire("capture_begin", foreignGrant), { status: "rejected", reason: "capture_already_granted" });
+          assert.deepEqual(await wire("capture_finish", foreignGrant), { status: "rejected", reason: "capture_grant_mismatch" });
+          const installed = await lc("installStop", { epoch: 1, request_id: sha("capture ack stop") });
+          assert.equal(installed.ok, true);
+          const timedOut = await pending;
+          assert.deepEqual(timedOut, [502, { error: "outcome_unknown" }]);
+          const status = await lc("status");
+          assert.equal(status.stop.installed, true);
+          assert.deepEqual(status.publication, { fenced: false });
+          assert.deepEqual(status.provider, { drained: false });
+          assert.equal(status.generation.active, 1);
+          const transport = await evidence();
+          assert.equal(transport.dispatches, 1);
+          await dispose();
+          release();
+          disposal = undefined;
+          mf = boot(Number(new URL(base).port), "");
+          assert.equal(new URL(await mf.ready).href, new URL(base).href);
+          control = await mf.getR2Bucket("CONTROL", "receiver");
+          output = await mf.getR2Bucket("OUTPUT", "receiver");
+          assert.deepEqual(await journal(), audited);
+          assert.deepEqual(await lc("status"), status);
+          assert.deepEqual(await wire("capture_begin", foreignGrant), { status: "stopped" });
+          assert.deepEqual(await wire("capture_finish", foreignGrant), { status: "stopped" });
+          assert.deepEqual(await wire("remove", { key: marker }), { status: "rejected", reason: "capture_release_unsettled" });
+          assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+          assert.deepEqual(await read(marker), markerBefore);
+          assert.deepEqual(await read(slot), slotBefore);
+          assert.equal((await evidence()).dispatches, 0);
+          await finish({ short, timedOut, audited, status, transport, installed, markerBefore, slotBefore });
+          return;
+        }
         await checkReleaseClosed();
         if (mode === "marker-collision") {
           const foreign = "foreign generation marker";
@@ -652,6 +784,8 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
   if (receiptPath) await writeFile(receiptPath, JSON.stringify({
     node: process.version, miniflare: require("miniflare/package.json").version, workerd: require("workerd/package.json").version,
     executableSha256, defaultExecutableSha256, provenance, sourceInputs,
+    joinedFixture: { manifest, tableUri: joinedBinding.table_uri, activeSnapshot: binding.active_snapshot_sha256,
+      v1LogSha256: sha(v1), v1DataSha256: manifest[1].sha256 },
     manifest, role: "coordinator", root, owner, markerOwner: markerOwnerPin, execution, cap, results,
   }, null, 2) + "\n");
 });

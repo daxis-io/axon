@@ -2,7 +2,7 @@
 import preflight from "./fixtures/count-scoped-preflight-38d1bc61.js";
 import harness from "./harness.mjs";
 import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
-import { admit, lifecycleStub, reservationKey } from "./gate.js";
+import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
 export { MarkerAdmissionLifecycle };
 export { AdmissionLifecycle, CountCoordinatorStore } from "./harness.mjs";
@@ -37,6 +37,10 @@ async function create(env, store, request, text) {
       !fields.filter(field => field !== "profile_sha256").every(field => Number.isSafeInteger(receipt[field]) && receipt[field] > 0) ||
       receipt.reserved_table_read_bytes !== receipt.planning_read_bytes + receipt.leaf_read_bytes) {
     return reply({ status: "rejected", reason: "bad_receipt" });
+  }
+  if (env.COUNT_CAPTURE_IDENTITY &&
+      await sha256Hex(bytes) !== JSON.parse(env.COUNT_CAPTURE_IDENTITY).receipt_sha256) {
+    return reply({ status: "rejected", reason: "capture_identity" });
   }
   const bound = await store.binding();
   if (bound.status !== "bound" || bound.role !== "coordinator" || bound.root !== env.COUNT_STORE_ROOT ||
@@ -164,6 +168,19 @@ export default {
           await (await env.HOLD.fetch("http://hold/preflight")).arrayBuffer();
         }
         return response;
+      }
+      if (env.COUNT_MARKER_OWNER && ["capture_begin", "capture_finish"].includes(wire?.op) &&
+          Object.keys(wire).sort().join() === "args,op") {
+        const effect = (async () => {
+          const result = await lifecycleStub(env).capturePhase(wire.op, wire.args);
+          if (result.status === "ok" && wire.op === "capture_begin" &&
+              env.COUNT_QUALIFICATION_FAULT === "hold-capture-ack") {
+            await (await env.HOLD.fetch("http://hold/capture-ack")).arrayBuffer();
+          }
+          return reply(result);
+        })();
+        ctx.waitUntil(effect.then(() => {}, () => {}));
+        return await effect;
       }
       if (env.COUNT_MARKER_OWNER && (wire.op !== "create" || wire.args?.key !== reservationKey(env))) {
         const effect = markerCall(env, store, wire);
