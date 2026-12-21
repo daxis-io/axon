@@ -237,11 +237,13 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
   const files = [
     `${qual}/receiver.mjs`, `${qual}/marker-lifecycle.mjs`, `${qual}/execution-probe.mjs`, `${qual}/harness.mjs`, `${qual}/gate.js`, pin,
     ...["count-store.js", "lib.js", "count-store-entry.js"].map(name => `${qual}/fixtures/count-store-239e5833/${name}`),
-    `${qual}/joined-dispatch.mjs`, `${qual}/joined-exchange.mjs`, "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js",
+    `${qual}/joined-dispatch.mjs`, `${qual}/joined-exchange.mjs`, `${qual}/joined-stop.mjs`, "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js",
   ];
   const modules = await Promise.all(files.map(async rel => ({
     type: "ESModule", path: join(worker, rel), contents: await readFile(join(worker, rel)),
   })));
+  const stopObserverPath = join(worker, qual, "fixtures/joined-stop-observer.mjs");
+  const stopObserverModule = { type: "ESModule", path: stopObserverPath, contents: await readFile(stopObserverPath) };
   const priorModules = (commit, names) => modules.map((module, index) => {
     const rel = files[index];
     return names.some(name => rel === `${qual}/${name}`) ? { ...module,
@@ -321,7 +323,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     assert.ok(leafBuild && exchangeReceipts);
     modes.splice(0, modes.length, "capture-joined-leaf", "capture-joined-exchange", "capture-joined-exchange-stop",
       "capture-joined-exchange-stop-before-native", "capture-joined-exchange-native-store-stop",
-      "capture-joined-exchange-native-lifecycle-stop");
+      "capture-joined-exchange-native-lifecycle-stop", "capture-joined-exchange-native-settlement",
+      "capture-joined-exchange-native-settlement-invalid", "capture-joined-exchange-native-settlement-interrupted",
+      "capture-joined-exchange-native-settlement-no-bucket-ack");
     await t.test("native route requires literal true from the authority RPC", async st => {
       const entry = {
         type: "ESModule", path: join(worker, qual, "native-denial-test.mjs"), contents: `
@@ -374,6 +378,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const captureMode = mode.startsWith("capture-");
       const joined = mode.startsWith("capture-joined-");
       const exchange = mode.startsWith("capture-joined-exchange");
+      const settleNative = mode.startsWith("capture-joined-exchange-native-settlement");
+      const invalidSettlement = mode.endsWith("-settlement-invalid");
+      const interruptedSettlement = mode.endsWith("-settlement-interrupted");
+      const lostBucketAck = mode.endsWith("-settlement-no-bucket-ack");
+      const stopTrace = [];
       const exchangeStop = mode === "capture-joined-exchange-stop";
       const stopBeforeNative = mode === "capture-joined-exchange-stop-before-native";
       const storeStopAtNative = mode === "capture-joined-exchange-native-store-stop";
@@ -434,11 +443,13 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         { key: tablePrefix + "_fixture.json", requested: 16384, bytes: Buffer.byteLength(manifestJson) },
         { key: tablePrefix + parquet, requested: manifest[1].byte_size, bytes: manifest[1].byte_size },
       ];
-      const boot = (port, fault, probeEnabled = executionProbe, bootModules = modules, joinedEnabled = joined) => new Miniflare(convertV4MiniflareOptions({
+      const boot = (port, fault, probeEnabled = executionProbe, bootModules = modules, joinedEnabled = joined,
+        stopObserver = settleNative ? { dropAck: lostBucketAck } : null) => new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
         resourcePersistencePath: join(dir, "runtime"),
         workers: [{
-          name: "receiver", modules: bootModules, modulesRoot: worker, compatibilityDate: "2026-11-01",
+          name: "receiver", modules: stopObserver ? [stopObserverModule, ...bootModules] : bootModules,
+          modulesRoot: worker, compatibilityDate: "2026-11-01",
           bindings: {
             COUNT_LIFECYCLE_SCOPE: scope, COUNT_STORE_ENABLED: "1",
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: owner,
@@ -446,6 +457,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             COUNT_QUALIFICATION_FAULT: fault,
             ...(probeEnabled && { COUNT_EXECUTION_PROBE: "1" }),
             ...(joinedEnabled && { COUNT_JOINED_DISPATCH: "1" }),
+            ...(settleNative && { COUNT_JOINED_STOP_SETTLEMENT: "1" }),
+            ...(stopObserver?.dropAck && { STOP_DROP_BUCKET_ACK: "1" }),
+            ...(stopObserver?.etagView && { STOP_ETAG_VIEW: stopObserver.etagView }),
             ...(exchange && { COUNT_JOINED_EXCHANGE: "1", COUNT_REDUCER_CALLER: reducerCaller,
               COUNT_JOINED_TABLE_READS: JSON.stringify(tableFixture.map((item, i) =>
                 ({ ...item, sha256: sha(i === 0 ? manifestJson : sourceBytes[1]) }))) }),
@@ -455,9 +469,17 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ...(captureMode && mode !== "capture-unpinned" && { COUNT_CAPTURE_IDENTITY: JSON.stringify(captureIdentity) }),
           },
           r2Buckets: ["CONTROL", "OUTPUT"],
-          durableObjects: { COUNT_LIFECYCLE: { className: markerMode ? "MarkerAdmissionLifecycle" : "AdmissionLifecycle", useSQLite: true } },
+          durableObjects: { COUNT_LIFECYCLE: {
+            className: stopObserver ? "ObservedStopLifecycle" : markerMode ? "MarkerAdmissionLifecycle" : "AdmissionLifecycle",
+            useSQLite: true,
+          } },
           serviceBindings: {
-            STORE_COORDINATOR: { name: "receiver", entrypoint: "CountCoordinatorStore" },
+            STORE_COORDINATOR: { name: "receiver",
+              entrypoint: stopObserver?.writable ? "WritableStopStore" : "CountCoordinatorStore" },
+            ...(stopObserver && { STOP_TRACE: async request => {
+              stopTrace.push(await request.json());
+              return new Response(null, { status: 204 });
+            } }),
             ...(joined && {
               COUNT_DISPATCH: { name: "receiver", entrypoint: "CountDispatch" },
               COUNT_LEAF: { name: "leaf", entrypoint: "CountLeaf" },
@@ -469,7 +491,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               Object.assign(record, { bodySha256: sha(body), task: JSON.parse(body) });
               const reply = await fetch(new URL("/v3/tasks", nativeAddress), {
                 method: "POST", body, headers: request.headers, redirect: "error", signal: AbortSignal.timeout(5000),
+              }).catch(error => {
+                if (!interruptedSettlement) throw error;
+                record.transportLost = true;
+                return null;
               });
+              if (!reply) return Response.json({ error: "native_transport_lost" }, { status: 502 });
               const bytes = await reply.arrayBuffer();
               Object.assign(record, { complete: true, status: reply.status, result: JSON.parse(Buffer.from(bytes)),
                 metrics: JSON.parse(reply.headers.get("x-axon-export-metrics") ?? "null") });
@@ -520,6 +547,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "capture-joined-stage-stop": "hold-stage-before-put",
         "capture-joined-attempt-lost": "hold-attempt-ack",
         "capture-joined-exchange-stop": "hold-exchange-ack",
+        "capture-joined-exchange-native-settlement": "hold-native-part-ack",
+        "capture-joined-exchange-native-settlement-invalid": "hold-native-part-ack",
+        "capture-joined-exchange-native-settlement-interrupted": "hold-native-part-ack",
       }[mode] ?? "", executionProbe, legacyModules);
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
@@ -701,8 +731,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           return bytes.toString();
         };
         const short = await query(caseCap - 1);
+        const prereadEvidence = await evidence();
         assert.deepEqual(short, [413, "read_limit_exceeded"]);
-        assert.deepEqual(await evidence(), empty);
+        assert.deepEqual(prereadEvidence, empty);
         if (joined) {
           assert.deepEqual(probeRelay.calls, []);
           assert.deepEqual(events, []);
@@ -748,7 +779,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ]);
           }
           assert.deepEqual(events, []);
-          const proof = exchange ? { short, nativeCalls, nativeStoreCalls, events, authorizationDenials: [] } : null;
+          const proof = exchange ? { short, nativeCalls, nativeStoreCalls, events, authorizationDenials: [],
+            preread: { cap: caseCap - 1, response: short, evidence: prereadEvidence } } : null;
           if (exchange && !exchangeStop) {
             const nativeRoute = new URL("/probe-native/v3/tasks", base);
             const denyNative = async (scenario, body, headers) => {
@@ -781,6 +813,18 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               }
             };
           }
+          const stopArgs = { epoch: 1, request_id: sha(mode) };
+          const settleStop = (args = stopArgs) => admin("/lc/settleJoinedStop", args);
+          if (exchange && !settleNative) {
+            const disabled = await mf.dispatchFetch(new URL("/lc/settleJoinedStop", base), {
+              method: "POST", body: JSON.stringify(stopArgs),
+            });
+            assert.equal(disabled.status, 404);
+          }
+          if (settleNative) {
+            proof.empty = await settleStop();
+            assert.deepEqual(proof.empty, { status: "rejected", reason: "stop_identity_or_capture" });
+          }
           const pending = requestCount();
           if (exchange) {
             try {
@@ -800,6 +844,49 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                     body: Buffer.from(nativeFixtureStop).toString("hex") };
                 } else {
                   assert.equal((await lc("installStop", { epoch: 1, request_id: sha(mode) })).ok, true);
+                }
+                release();
+              }
+              if (settleNative) {
+                await waitUntil(() => held.includes("/native-part-ack"), 5500);
+                proof.stopObservedAtMs = Date.now();
+                assert.ok(proof.stopObservedAtMs < captureDeadline);
+                proof.installed = await lc("installStop", stopArgs);
+                assert.deepEqual(proof.installed, { ok: true, replayed: false, stop_epoch: 1,
+                  request_id: stopArgs.request_id, seq: 1 });
+                assert.equal((await lc("installStop", stopArgs)).replayed, true);
+                assert.equal((await lc("installStop", { ...stopArgs, request_id: sha("foreign STOP") })).error, "stop_conflict");
+                proof.atStop = await journal();
+                proof.stoppedStatus = await lc("status");
+                assert.equal(proof.stoppedStatus.publication.fenced, false);
+                assert.equal(proof.stoppedStatus.provider.drained, false);
+                assert.equal(proof.atStop.execution.length, 16);
+                const last = proof.atStop.execution.at(-1);
+                assert.deepEqual([last.state, last.bucket_attempted], ["dispatched", 1]);
+                assert.match(last.key, /\.parquet$/);
+                const landed = await output.head(last.key);
+                if (lostBucketAck) {
+                  assert.equal(last.etag, null);
+                  assert.deepEqual(stopTrace.find(event => event.op === "drop_ack"),
+                    { target: "OUTPUT", op: "drop_ack", key: last.key, operation: last.operation_id, landedETag: landed.etag });
+                } else {
+                  assert.equal(landed.etag, last.etag);
+                }
+                assert.equal(landed.customMetadata.operation, last.operation_id);
+                assert.equal(nativeCalls[0].complete, false);
+                assert.equal(nativeStoreCalls.at(-1).complete, false);
+                proof.held = await settleStop();
+                assert.deepEqual(proof.held, { status: "rejected", reason: "local_work_unsettled" });
+                assert.deepEqual(await settleStop({ ...stopArgs, local_drained: true, publication_fenced: true }),
+                  { status: "rejected", reason: "stop_identity" });
+                assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+                assert.deepEqual(await journal(), proof.atStop);
+                assert.equal(await control.head(stopKey), null);
+                if (interruptedSettlement) {
+                  assert.ok(reducer.child.kill("SIGKILL"));
+                  proof.reducerExit = await reducer.stop();
+                  assert.equal(proof.reducerExit.confirmed, true);
+                  assert.equal(proof.reducerExit.signal, "SIGKILL");
                 }
                 release();
               }
@@ -882,6 +969,188 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.ok(await control.head(root + marker));
                 const landed = proof.journal.execution.at(-1);
                 assert.equal((await output.head(landed.key)).customMetadata.operation, landed.operation_id);
+              } else if (settleNative) {
+                assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
+                assert.deepEqual(proof.journal, proof.atStop);
+                assert.equal(nativeCalls.length, 1);
+                assert.equal(nativeCalls[0].complete, !interruptedSettlement);
+                if (interruptedSettlement) assert.equal(nativeCalls[0].transportLost, true);
+                else assert.equal(nativeStoreCalls.at(-1).status, "unknown");
+                assert.equal(proof.journal.capture.state, "pending");
+                assert.equal(proof.status.generation.active, 1);
+                assert.equal(published.length, 0);
+                assert.equal(proof.outputKeys.filter(key => key.includes("/final/")).length, 1);
+                const restart = async (fault, observer = { writable: true }) => {
+                  await dispose();
+                  disposal = undefined;
+                  mf = boot(Number(base.port), fault, executionProbe, modules, joined, observer);
+                  await mf.ready;
+                  control = await mf.getR2Bucket("CONTROL", "receiver");
+                  output = await mf.getR2Bucket("OUTPUT", "receiver");
+                };
+                const part = proof.journal.execution[15];
+                const partBody = Buffer.from(part.body_hex, "hex");
+                await restart("lose-stop-fence-ack");
+                assert.equal(Buffer.from(await (await output.get(part.key)).arrayBuffer()).toString("hex"), part.body_hex);
+                proof.wrongStop = await settleStop({ ...stopArgs, request_id: sha("foreign STOP") });
+                assert.deepEqual(proof.wrongStop, { status: "rejected", reason: "stop_identity_or_capture" });
+                if (interruptedSettlement || lostBucketAck) {
+                  proof.interrupted = await settleStop();
+                  assert.deepEqual(proof.interrupted, { status: "rejected",
+                    reason: lostBucketAck ? "settlement_unverified" : "local_work_unsettled" });
+                  if (lostBucketAck) {
+                    proof.bucketAckLost = { persistedETag: part.etag, actual: stopTrace.find(event => event.op === "drop_ack") };
+                    assert.notEqual(proof.bucketAckLost.actual.landedETag, null);
+                  }
+                  assert.deepEqual(await journal(), proof.journal);
+                  assert.deepEqual(await lc("status"), proof.status);
+                  assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+                  assert.ok(await control.head(root + marker));
+                  proof.receiverExit = await child.stop();
+                  assert.ok(proof.receiverExit.confirmed && !proof.receiverExit.escalated);
+                  results[mode] = proof;
+                  return;
+                }
+                if (invalidSettlement) {
+                  // These fixture-only mutations run on a separate execution from positive recovery.
+                  await output.delete(part.key);
+                  proof.absent = await settleStop();
+                  await output.put(part.key, partBody, { customMetadata: { operation: sha("foreign operation") } });
+                  proof.foreign = await settleStop();
+                  await output.put(part.key, "wrong body", { customMetadata: { operation: part.operation_id } });
+                  proof.changed = await settleStop();
+                  for (const refusal of [proof.absent, proof.foreign, proof.changed]) {
+                    assert.deepEqual(refusal, { status: "rejected", reason: "settlement_unverified" });
+                  }
+                  assert.deepEqual(await journal(), proof.journal);
+                  assert.deepEqual(await lc("status"), proof.status);
+                  assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+                  assert.ok(await control.head(root + marker));
+                  proof.receiverExit = await child.stop();
+                  proof.reducerExit = await reducer.stop();
+                  for (const exit of [proof.receiverExit, proof.reducerExit]) assert.ok(exit.confirmed && !exit.escalated);
+                  results[mode] = proof;
+                  return;
+                }
+                const snapshot = async bucket => Promise.all((await bucket.list()).objects.map(async ({ key }) => {
+                  const object = await bucket.get(key);
+                  return { key, etag: object.etag, metadata: object.customMetadata, sha256: sha(Buffer.from(await object.arrayBuffer())) };
+                }));
+                const traceSince = start => stopTrace.slice(start);
+                const revision = sha("test opaque output revision").slice(0, 32);
+                assert.notEqual(revision, part.etag);
+                await restart("lose-stop-fence-ack", { writable: true, etagView: { key: part.key, etag: revision } });
+                const controlBefore = await snapshot(control);
+                const running = proof.journal.execution[5];
+                const writableCAS = controlBefore.find(object => object.key === running.key);
+                assert.equal(writableCAS.etag, running.etag);
+                const viewStart = stopTrace.length;
+                proof.etagMismatch = await settleStop();
+                assert.deepEqual(proof.etagMismatch, { status: "rejected", reason: "settlement_unverified" });
+                const viewTrace = traceSince(viewStart);
+                const mismatch = viewTrace.find(event => event.op === "read_view");
+                assert.deepEqual(mismatch, { target: "OUTPUT", op: "read_view", key: part.key, actualETag: part.etag,
+                  etag: revision, sha256: sha(partBody), size: partBody.length, operation: part.operation_id });
+                const bindingOnly = { target: "STORE_COORDINATOR", op: "binding", writable: true };
+                assert.deepEqual(viewTrace.filter(event => event.target === "STORE_COORDINATOR"), [bindingOnly]);
+                assert.ok(viewTrace.every(event => !["put", "delete", "cas", "create"].includes(event.op)));
+                assert.deepEqual(await snapshot(control), controlBefore);
+                assert.deepEqual(await journal(), proof.journal);
+                assert.deepEqual(await lc("status"), proof.status);
+                proof.etagEvidence = { persistedETag: part.etag, observed: mismatch,
+                  trace: viewTrace, writableCAS, controlUnchanged: true };
+
+                await restart("lose-stop-fence-ack");
+                const closeStart = stopTrace.length;
+                proof.fenceAckLostReply = await settleStop();
+                assert.deepEqual(proof.fenceAckLostReply, { status: "unknown", attempted: true });
+                proof.fenceAckLost = await journal();
+                const landings = traceSince(closeStart);
+                const physicalWrites = landings.filter(event => event.op === "put");
+                assert.deepEqual(landings.filter(event => event.target === "STORE_COORDINATOR"), [bindingOnly]);
+                assert.equal(physicalWrites.length, 4);
+                for (const [index, event] of physicalWrites.entries()) {
+                  const row = proof.fenceAckLost.execution[16 + index];
+                  assert.equal(event.target, "CONTROL");
+                  assert.deepEqual(event.journal, { seq: row.seq, key: row.key, operation: row.operation_id,
+                    condition: row.condition, state: "dispatched", attempted: 1, etag: null });
+                  assert.equal(event.key, row.key);
+                  assert.equal(event.operation, row.operation_id);
+                  assert.deepEqual(event.onlyIf, row.op === "cas" ? { etagMatches: row.condition } : { etagDoesNotMatch: "*" });
+                }
+                proof.fencingTrace = landings;
+                const unacknowledged = proof.fenceAckLost.execution.at(-1);
+                const terminalObject = await control.get(unacknowledged.key);
+                const fencedOnlyBody = Buffer.from(await terminalObject.arrayBuffer());
+                assert.equal(fencedOnlyBody.toString("hex"), unacknowledged.body_hex);
+                assert.equal(terminalObject.etag, unacknowledged.etag);
+                assert.equal(terminalObject.customMetadata.operation, unacknowledged.operation_id);
+                assert.equal(JSON.parse(fencedOnlyBody).state.Cancelled.fenced, true);
+                proof.fencedOnly = { etag: terminalObject.etag, operation: unacknowledged.operation_id,
+                  state: JSON.parse(fencedOnlyBody).state, lifecycle: await lc("status") };
+                assert.deepEqual(proof.fenceAckLost.execution.map(row => row.state),
+                  [...Array(19).fill("settled"), "dispatched"]);
+                assert.equal((await lc("status")).publication.fenced, false);
+                assert.equal(proof.fenceAckLost.capture.state, "pending");
+                assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+                await restart("");
+                const ackStart = stopTrace.length;
+                const beforeAck = await snapshot(control);
+                proof.ack = await settleStop();
+                assert.ok(traceSince(ackStart).every(event => !["put", "delete", "cas", "create"].includes(event.op)));
+                assert.deepEqual(await snapshot(control), beforeAck);
+                assert.equal(proof.ack.status, "acknowledged", JSON.stringify(proof.ack));
+                assert.deepEqual(proof.ack.stop, proof.stoppedStatus.stop);
+                assert.deepEqual([proof.ack.local_drained, proof.ack.publication_fenced], [true, true]);
+                assert.deepEqual(proof.ack.recovered, { key: part.key, etag: part.etag, operation_id: part.operation_id });
+                proof.settled = await journal();
+                const closure = proof.settled.execution.slice(16);
+                assert.deepEqual(closure.map(row => [row.op, row.state, row.bucket_attempted]),
+                  [["cas", "settled", 1], ["cas", "settled", 1], ["create", "settled", 1], ["cas", "settled", 1]]);
+                const [decision, task, stage, terminal] = closure.map(row => JSON.parse(Buffer.from(row.body_hex, "hex")));
+                assert.deepEqual(decision.state, { Cancelled: { at_ms: terminal.state.Cancelled.at_ms,
+                  reason: `local COUNT STOP ${stopArgs.request_id}`, fenced: false } });
+                assert.equal(task.closed, "Cancelled");
+                assert.equal(task.winner, null);
+                assert.equal(stage.closure, "Cancelled");
+                assert.equal(stage.stage_id, "final");
+                assert.equal(terminal.state.Cancelled.fenced, true);
+                assert.deepEqual(terminal.stages, ["partial", "final"]);
+                assert.equal(closure[3].condition, closure[0].etag);
+                assert.deepEqual(proof.ack.terminal, { key: closure[3].key, etag: closure[3].etag, operation_id: closure[3].operation_id });
+                for (const row of closure.slice(1)) {
+                  const actual = await control.get(row.key);
+                  assert.equal(actual.etag, row.etag);
+                  assert.equal(actual.customMetadata.operation, row.operation_id);
+                  assert.equal(Buffer.from(await actual.arrayBuffer()).toString("hex"), row.body_hex);
+                }
+                assert.equal(proof.settled.capture.state, "closed");
+                proof.settledStatus = await lc("status");
+                assert.equal(proof.settledStatus.publication.fenced, true);
+                assert.equal(proof.settledStatus.provider.drained, false);
+                assert.equal(proof.settledStatus.generation.active, 1);
+                const ownerBeforeResume = await snapshot(control);
+                const resumeStart = stopTrace.length;
+                const resumeArgs = { epoch: stopArgs.epoch, stop_request_id: stopArgs.request_id,
+                  evidence: { fence: true, drain: true } };
+                const resume = await lc("resume", resumeArgs);
+                assert.deepEqual(resume, { ok: false, error: "generation_active", generation: 1 });
+                assert.deepEqual(traceSince(resumeStart), []);
+                assert.deepEqual(await snapshot(control), ownerBeforeResume);
+                assert.deepEqual(await journal(), proof.settled);
+                assert.deepEqual(await lc("status"), proof.settledStatus);
+                proof.resumeWhileHeld = { request: resumeArgs, response: resume, status: proof.settledStatus,
+                  trace: traceSince(resumeStart), controlUnchanged: true };
+                proof.releaseAfterFence = await releaseGeneration();
+                assert.deepEqual(proof.releaseAfterFence, { ok: false, error: "capture_release_unsettled" });
+                proof.markerReleaseAfterFence = await wire("remove", { key: marker });
+                assert.deepEqual(proof.markerReleaseAfterFence, { status: "rejected", reason: "capture_release_unsettled" });
+                assert.ok(await control.head(root + marker));
+                assert.equal(await control.head(stopKey), null);
+                assert.deepEqual(await settleStop(), proof.ack);
+                assert.deepEqual(await query(), [409, "execution_used"]);
+                assert.deepEqual(await journal(), proof.settled);
+                assert.deepEqual((await output.list()).objects.map(object => object.key), proof.outputKeys);
               } else if (stopBeforeNative || stopAtNative) {
                 assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
                 assert.deepEqual(proof.journal, proof.atStop);

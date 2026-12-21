@@ -30,13 +30,17 @@ async function observe(bucket, row) {
     hex(new Uint8Array(await object.arrayBuffer())) === row.body_hex ? object : null;
 }
 
+export async function dispatchOperation(grant, seq, key, op, condition, body) {
+  return sha256Hex(encoder.encode(JSON.stringify([
+    "count-joined-dispatch-v1", grant.identity, grant.nonce, seq, key, op, condition, await sha256Hex(body),
+  ])));
+}
+
 export async function submit(ctx, env, grant, allowed, rows, bucket, key, op, condition, bodyHex) {
   const sql = ctx.storage.sql;
   const seq = rows.length + 1;
   const body = bytes(bodyHex);
-  const operation = await sha256Hex(encoder.encode(JSON.stringify([
-    "count-joined-dispatch-v1", grant.identity, grant.nonce, seq, key, op, condition, await sha256Hex(body),
-  ])));
+  const operation = await dispatchOperation(grant, seq, key, op, condition, body);
   if (!await allowed.check() || !allowed.current()) return stopped;
   if (executionJournal(sql).length !== rows.length) return reject("execution_operation_exists");
   sql.exec(`INSERT INTO execution_effects
@@ -73,6 +77,17 @@ export async function submit(ctx, env, grant, allowed, rows, bucket, key, op, co
     sql.exec("UPDATE execution_effects SET state = 'conflict' WHERE seq = ?", seq);
     await ctx.storage.sync();
     return { status: op === "create" ? "conflict" : "stale" };
+  }
+  const recoverablePart = seq === 16 && allowed.recoverable;
+  if (recoverablePart || allowed.fencing) {
+    if (!strongETag.test(landed.etag)) return executionUnknown;
+    sql.exec("UPDATE execution_effects SET etag = ? WHERE seq = ?", landed.etag, seq);
+    await ctx.storage.sync();
+    if (recoverablePart && fault === "hold-native-part-ack") {
+      await (await env.HOLD.fetch("http://hold/native-part-ack")).arrayBuffer();
+      return executionUnknown;
+    }
+    if (seq === 20 && fault === "lose-stop-fence-ack") return executionUnknown;
   }
   if (seq === 10 && exchangeEnabled(env) && fault === "hold-exchange-ack") {
     await (await env.HOLD.fetch("http://hold/exchange-ack")).arrayBuffer();

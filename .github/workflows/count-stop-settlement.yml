@@ -1,0 +1,237 @@
+name: Joined COUNT STOP settlement qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/count-stop-settlement.yml'
+      - 'dist-exec/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  joined-stop-settlement:
+    if: github.event.pull_request.number == 307 || (github.event_name == 'workflow_dispatch' && github.ref_name == 'polly/qualify-count-stop-settlement')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      REVIEWED_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
+      PINNED_SOURCE: fe8184aa03658b0df81b1eab2bd393a2df7d7c06
+      CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Record reviewed parent and exact candidate
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop"
+          mkdir -p "$receipts"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "${BASE_REF:-polly/qualify-count-exchange-reducer}" = polly/qualify-count-exchange-reducer
+          test -z "$(git status --porcelain)"
+          live_base=$(bash crates/front-door/worker/qualification/count-admission-authority/verify-stop-lineage.sh \
+            "$receipts" "$BASE" "$REVIEWED_PARENT" "$PINNED_SOURCE")
+          cd "$(git rev-parse --show-toplevel)"
+          git ls-tree -r "$live_base" -- .github/workflows dist-exec > "$receipts/live-base-blobs.tsv"
+          git ls-tree -r "$REVIEWED_PARENT" -- .github/workflows dist-exec > "$receipts/parent-blobs.tsv"
+          git ls-tree -r "$CANDIDATE" -- .github/workflows dist-exec > "$receipts/candidate-blobs.tsv"
+          jq -n --arg parent "$REVIEWED_PARENT" --arg head "$CANDIDATE" \
+            --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg pinnedSource "$PINNED_SOURCE" \
+            --arg liveBase "$live_base" --arg liveBaseTree "$(git rev-parse "$live_base^{tree}")" \
+            '{reviewedParent:$parent, candidate:$head, candidateTree:$tree, pinnedSource:$pinnedSource,
+              liveBase:$liveBase, liveBaseTree:$liveBaseTree, lineage:"stop-lineage.tsv",
+              parentProofs:"reviewed-305.json",
+              reviewedStop:{head:"0c0211729d838a963669325d6c0ae74fb5855d14",
+                focused:{run:50740309958, receipt:17412678627, runtime:17413410439},
+                inherited:{run:50740309946, receipt:17412777563}},
+              priorDraft:{head:"d605c9b026d669245dca73156fc6185ca56fc7f1",
+                focused:{run:50736465451, runtime:17411063043, receipt:17410982104},
+                receiverImage:{run:50736465597,job:156561753330,receipt:17410744358}}}' > "$receipts/provenance.json"
+      - name: Verify archived source and runtime evidence for reviewed PR 305
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          reviewed="$RUNNER_TEMP/reviewed-count-305"
+          mkdir -p "$reviewed"
+          while read -r run artifact digest role; do
+            metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact")
+            jq -e --arg head "$REVIEWED_PARENT" --arg digest "sha256:$digest" --argjson run "$run" '
+              .workflow_run.head_sha == $head and .workflow_run.id == $run and .digest == $digest
+            ' <<< "$metadata" > /dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$reviewed/$role.zip"
+            printf '%s  %s\n' "$digest" "$reviewed/$role.zip" | sha256sum -c - >&2
+            jq -nc --arg role "$role" --arg commit "$REVIEWED_PARENT" --arg digest "$digest" \
+              --argjson run "$run" --argjson artifact "$artifact" \
+              '{role:$role,commit:$commit,archiveSha256:$digest,run:$run,artifact:$artifact,archiveVerified:true}'
+          done <<'PARENT' > "$reviewed/artifacts.jsonl"
+          50732838218 17409667730 4581baff6ae2df08c5f8beb9df6d5d98a2ae3dc5e2a4911bbdd0744fc990c13c focused
+          50732838218 17410280428 917cd5f13aaa4adff2f2778b289e4cbf92be6a9fd5e8391e4c4389e7bd1e3b9f runtime
+          50732838224 17410205799 63559df5762aa1e488056e7b08a1a7ea25eb43b3988991cacca22373bdd1e60c inherited
+          PARENT
+          unzip -q "$reviewed/focused.zip" -d "$reviewed/focused"
+          (cd "$reviewed/focused" && sha256sum -c receipts.sha256)
+          jq -e --arg head "$REVIEWED_PARENT" --arg tree "$(git rev-parse "$REVIEWED_PARENT^{tree}")" '
+            .candidate == $head and .candidateTree == $tree
+          ' "$reviewed/focused/provenance.json"
+          jq -s . "$reviewed/artifacts.jsonl" > "$RUNNER_TEMP/count-stop/reviewed-305.json"
+      - run: npm ci
+        working-directory: dist-exec/crates/scan-leaf-worker
+      - name: Replay the child Worker against the archived Linux runtime
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          reviewed="$RUNNER_TEMP/reviewed-count-305"
+          runtime="$reviewed/runtime"
+          mkdir -p "$runtime" "$reviewed/leaf/build"
+          unzip -q "$reviewed/runtime.zip" -d "$runtime"
+          while read -r hash path; do
+            file=$(find "$runtime" -type f -name "${path##*/}")
+            printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
+            case "${path##*/}" in
+              axon-orders-revenue) export AXON_COUNT_ADMISSION_RECEIVER_BIN="$file"; chmod u+x "$file" ;;
+              axon-native-executor) export AXON_COUNT_JOINED_REDUCER_BIN="$file"; chmod u+x "$file" ;;
+              index.js|index_bg.wasm) cp "$file" "$reviewed/leaf/build/" ;;
+              *) exit 1 ;;
+            esac
+          done < <(cat "$reviewed/focused/native-sha256.txt" "$reviewed/focused/leaf-sha256.txt")
+          export AXON_COUNT_JOINED_LEAF_BUILD="$reviewed/leaf"
+          export AXON_COUNT_EXCHANGE_RECEIPTS="$RUNNER_TEMP/count-stop/reviewed-runtime-replay"
+          mkdir -p "$AXON_COUNT_EXCHANGE_RECEIPTS"
+          export AXON_COUNT_ADMISSION_RECEIPT="$AXON_COUNT_EXCHANGE_RECEIPTS/joined.json"
+          verifier=qualification/count-admission-authority/verify-stop-coverage.mjs
+          node "$verifier" pin focused "$AXON_COUNT_EXCHANGE_RECEIPTS"
+          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_REDUCER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run focused "$5"' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$AXON_COUNT_EXCHANGE_RECEIPTS" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+          node "$verifier" verify focused "$AXON_COUNT_EXCHANGE_RECEIPTS" "$RUNNER_TEMP/reviewed-count-305/focused"
+      - name: Build and check the coordinator and native reducer from the candidate
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop"
+          {
+            set -x
+            cargo fmt -p axon-orders-revenue -p axon-native-executor --check
+            cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
+            cargo clippy --locked -p axon-native-executor --bin axon-native-executor --features count-exchange-qualification -- -D warnings
+            cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::scoped_admission::tests
+            cargo test --locked -p axon-native-executor --lib --features count-exchange-qualification
+            cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification
+            cargo build --locked -p axon-native-executor --bin axon-native-executor --features count-exchange-qualification
+          } 2>&1 | tee "$receipts/rust.log"
+          target="$(cargo metadata --no-deps --format-version 1 | jq -er '.target_directory')"
+          sha256sum "$target/debug/axon-orders-revenue" "$target/debug/axon-native-executor" > "$receipts/native-sha256.txt"
+          printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\n' "$target/debug/axon-orders-revenue" >> "$GITHUB_ENV"
+          printf 'AXON_COUNT_JOINED_REDUCER_BIN=%s\n' "$target/debug/axon-native-executor" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare the independent verifier
+        run: python -m pip install pyarrow==18.1.0
+      - name: Build the normal Workerd leaf from the candidate
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop"
+          out="$RUNNER_TEMP/count-stop-leaf"
+          mkdir -p "$out"
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
+          WASM_BINDGEN_BIN="$(command -v wasm-bindgen)"
+          export WASM_BINDGEN_BIN
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/count-stop-leaf-target"
+          {
+            set -x
+            worker-build --out-dir "$out/build" --profile release-worker --no-opt -- --locked
+          } 2>&1 | tee "$receipts/leaf-build.log"
+          sha256sum "$out/build/index.js" "$out/build/index_bg.wasm" > "$receipts/leaf-sha256.txt"
+          printf 'AXON_COUNT_JOINED_LEAF_BUILD=%s\n' "$out" >> "$GITHUB_ENV"
+      - name: Run joined COUNT and interrupted native STOP settlement on loopback
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain --untracked-files=no)"
+          export AXON_COUNT_EXCHANGE_RECEIPTS="$RUNNER_TEMP/count-stop"
+          export AXON_COUNT_ADMISSION_RECEIPT="$AXON_COUNT_EXCHANGE_RECEIPTS/joined.json"
+          verifier=qualification/count-admission-authority/verify-stop-coverage.mjs
+          node "$verifier" pin focused "$AXON_COUNT_EXCHANGE_RECEIPTS"
+          # Exercise the same preflight through the privilege transition with the reducer input omitted.
+          expected_reducer=$AXON_COUNT_JOINED_REDUCER_BIN
+          unset AXON_COUNT_JOINED_REDUCER_BIN
+          if { sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
+            unshare --net bash -euc 'exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run focused "$5"' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$AXON_COUNT_EXCHANGE_RECEIPTS";
+          } > "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-reducer.log" 2>&1; then
+            echo 'Expected qualification to reject the missing reducer' >&2
+            exit 1
+          fi
+          grep -F 'missing required runtime input AXON_COUNT_JOINED_REDUCER_BIN' "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-reducer.log"
+          export AXON_COUNT_JOINED_REDUCER_BIN="$expected_reducer"
+          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_REDUCER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run focused "$5"' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$AXON_COUNT_EXCHANGE_RECEIPTS" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+          node "$verifier" verify focused "$AXON_COUNT_EXCHANGE_RECEIPTS" "$RUNNER_TEMP/reviewed-count-305/focused"
+          # Inspect an incomplete copy without editing the retained receipts.
+          incomplete=$(mktemp -d)
+          for file in runtime-inputs.json test.tap joined.json capture-joined-exchange-native-settlement{,-interrupted,-no-bucket-ack}.json; do
+            cp "$AXON_COUNT_EXCHANGE_RECEIPTS/$file" "$incomplete/"
+          done
+          if node "$verifier" verify focused "$incomplete" "$RUNNER_TEMP/reviewed-count-305/focused" \
+            > "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-receipt.log" 2>&1; then
+            echo 'Expected qualification to reject a missing STOP receipt' >&2
+            exit 1
+          fi
+          grep -E 'ENOENT.*capture-joined-exchange-native-settlement-invalid.json' "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-receipt.log"
+          sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/native-sha256.txt"
+          sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/leaf-sha256.txt"
+          test "$(sha256sum "$AXON_COUNT_JOINED_REDUCER_BIN" | cut -d' ' -f1)" = "$(jq -er .reducerExecutableSha256 "$AXON_COUNT_ADMISSION_RECEIPT")"
+          test "$(sha256sum "$AXON_COUNT_ADMISSION_RECEIVER_BIN" | cut -d' ' -f1)" = "$(jq -er .executableSha256 "$AXON_COUNT_ADMISSION_RECEIPT")"
+          while read -r hash file; do
+            test "$hash" = "$(jq -er --arg name "build/${file##*/}" '.leafInputs[$name]' "$AXON_COUNT_ADMISSION_RECEIPT")"
+          done < "$AXON_COUNT_EXCHANGE_RECEIPTS/leaf-sha256.txt"
+          python qualification/count-admission-authority/verify-exchange.py "$AXON_COUNT_EXCHANGE_RECEIPTS" |
+            tee "$AXON_COUNT_EXCHANGE_RECEIPTS/independent-verification.json"
+      - name: Hash the available receipts
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/count-stop"
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/count-stop-receipts.sha256"
+          mv "$RUNNER_TEMP/count-stop-receipts.sha256" receipts.sha256
+          sha256sum -c receipts.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: count-stop-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/count-stop/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && env.AXON_COUNT_JOINED_LEAF_BUILD != ''
+        with:
+          name: count-stop-runtime-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            ${{ env.AXON_COUNT_ADMISSION_RECEIVER_BIN }}
+            ${{ env.AXON_COUNT_JOINED_REDUCER_BIN }}
+            ${{ env.AXON_COUNT_JOINED_LEAF_BUILD }}/build/index.js
+            ${{ env.AXON_COUNT_JOINED_LEAF_BUILD }}/build/index_bg.wasm
+          if-no-files-found: error

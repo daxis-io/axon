@@ -301,3 +301,32 @@ request and checks zero extra bucket attempts and table reads. Abandon can only 
 a refusal before begin or replay that exact refusal. The joined tests exercise abandon
 while the claim is pending, after dispatch and around the unacknowledged attempt write,
 including across restarts with the joined mode disabled.
+
+### Joined STOP settlement
+
+The local fixture can opt in with `COUNT_JOINED_STOP_SETTLEMENT=1` in joined exchange mode.
+It recovers a lost Store acknowledgement for the first native Parquet part. Workerd binds the
+installed lifecycle STOP to the persisted scope and owner, waits for a terminal v3 response for
+the admitted native task, and verifies the part by body, ETag and operation metadata. Missing
+or substituted parts and a native transport failure leave the capture held.
+
+The STOP settlement route accepts the epoch and STOP request ID. It uses the v3 cancellation
+decision CAS, final task fence, stage tombstone and terminal execution CAS from the #241
+protocol, preserving the already sealed partial stage. It rereads the exact records before
+acknowledging that #243 STOP identity. The deadline path remains separate. A local drain receipt
+does not claim provider drain, and a lifecycle STOP does not write a CONTROL STOP object.
+
+The owner marker and generation remain held after local acknowledgement. Under STOP, new
+marker removal cannot register and resume cannot clear STOP with an active generation. The
+qualification exercises the release refusal and leaves those guards in place.
+
+Closure writes use the verified nonmutating Store binding and dispatch directly through the
+durable journal. The loopback regression boots a Store capable of applying the matching
+conditional write and traces its RPCs as well as actual R2 calls before side effects. It
+also changes only the ETag in a controlled read view, preserving the stored body and operation
+metadata. A missing R2 response leaves the expected ETag unset and the grant held. An R2 reply
+whose ETag was persisted before the caller acknowledgement was lost can be reconciled.
+
+A terminal record may already contain `Cancelled.fenced=true` while the settlement API still
+returns `unknown`. Readback completes the local STOP acknowledgement. The real lifecycle
+resume method refuses that acknowledged STOP while the original generation is active.

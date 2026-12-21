@@ -51,8 +51,8 @@ jobs:
             fi
           done
   joined:
-    # Keep the reviewed #302 route and the live #305 regression route explicit.
-    if: github.event.pull_request.number == 302 || github.event.pull_request.number == 305 || github.event_name == 'workflow_dispatch'
+    # Keep the reviewed #302 route and the live #305 and #307 regression routes explicit.
+    if: github.event.pull_request.number == 302 || github.event.pull_request.number == 305 || github.event.pull_request.number == 307 || github.event_name == 'workflow_dispatch'
     permissions:
       actions: read
       contents: read
@@ -63,6 +63,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
       REVIEWED_302: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
+      STOP_REVIEWED_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
+      STOP_SOURCE_PIN: fe8184aa03658b0df81b1eab2bd393a2df7d7c06
       COUNT_305_MAIN: a7f4315035af330a4e9a038928b326dd13f9854b
       COUNT_305_SOURCE: d40fc42b972309c864f95f5a137433f70e2aee5b
     defaults:
@@ -85,7 +87,7 @@ jobs:
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
       - name: Verify the archived review proof for #302
-        if: env.HEAD_REF == 'polly/qualify-count-exchange-reducer'
+        if: env.HEAD_REF == 'polly/qualify-count-exchange-reducer' || env.HEAD_REF == 'polly/qualify-count-stop-settlement'
         env:
           GH_TOKEN: ${{ github.token }}
           PARENT_ARCHIVE_SHA256: 892f7f76390cda072674dca1f1ab7b0e29db46127538191bd376717db47c5379
@@ -137,23 +139,30 @@ jobs:
           live_scope=original-qualification
           verified_base=$lineage_base
           reviewed_archive=/dev/null
-          if [[ "$HEAD_REF" == polly/qualify-count-exchange-reducer ]]; then
-            verified_base=${PR_BASE:-$COUNT_305_MAIN}
-            test "${PR_BASE_REF:-main}" = main
-            test "$verified_base" = "$COUNT_305_MAIN"
-            git merge-base --is-ancestor "$REVIEWED_302" "$verified_base"
+          if [[ "$HEAD_REF" == polly/qualify-count-exchange-reducer || "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
             lineage_head=$REVIEWED_302
-            live_source_pin=$COUNT_305_SOURCE
-            live_scope=main-candidate-regression
             reviewed_archive="$receipts/reviewed-302/verified-archive.json"
             lineage_base=$(jq -er .prBase "$receipts/reviewed-302/provenance.json")
             jq -e --arg pin "$PINNED_CHILD_CANDIDATE" '.childSource.pinnedCandidate == $pin' \
               "$receipts/reviewed-302/provenance.json"
-            git merge-base --is-ancestor "$live_source_pin" HEAD
-            # The live candidate may change these two CI files. All build and test inputs stay byte-pinned.
-            git -C .. diff --exit-code "$live_source_pin" HEAD -- . \
-              ':(exclude).github/workflows/count-receiver-admission.yml' \
-              ':(exclude).github/workflows/count-exchange-reducer.yml'
+            if [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
+              test "${PR_BASE_REF:-polly/qualify-count-exchange-reducer}" = polly/qualify-count-exchange-reducer
+              verified_base=$(bash crates/front-door/worker/qualification/count-admission-authority/verify-stop-lineage.sh \
+                "$receipts" "$PR_BASE" "$STOP_REVIEWED_PARENT" "$STOP_SOURCE_PIN")
+              live_source_pin=$STOP_SOURCE_PIN
+              live_scope=stop-candidate-regression
+            else
+              verified_base=${PR_BASE:-$COUNT_305_MAIN}
+              test "${PR_BASE_REF:-main}" = main
+              test "$verified_base" = "$COUNT_305_MAIN"
+              git merge-base --is-ancestor "$REVIEWED_302" "$verified_base"
+              live_source_pin=$COUNT_305_SOURCE
+              live_scope=main-candidate-regression
+              git merge-base --is-ancestor "$live_source_pin" HEAD
+              git -C .. diff --exit-code "$live_source_pin" HEAD -- . \
+                ':(exclude).github/workflows/count-receiver-admission.yml' \
+                ':(exclude).github/workflows/count-exchange-reducer.yml'
+            fi
           fi
           test "$lineage_base" = "$APPROVED_PARENT"
           git merge-base --is-ancestor "$verified_base" HEAD
@@ -186,7 +195,7 @@ jobs:
             fi
             printf 'dist-exec/%s\t%s\t%s\n' "$path" "$candidate_blob" "$lineage_blob" >> "$receipts/child-blobs.tsv"
           done
-          if [[ "$live_scope" == main-candidate-regression ]]; then
+          if [[ "$live_scope" != original-qualification ]]; then
             cmp "$receipts/reviewed-302/parent-blobs.tsv" "$receipts/parent-blobs.tsv"
             cmp "$receipts/reviewed-302/child-blobs.tsv" "$receipts/child-blobs.tsv"
           fi
@@ -334,10 +343,20 @@ jobs:
           export AXON_COUNT_ADMISSION_RECEIPT="$RUNNER_TEMP/count-admission/joined.json"
           export AXON_COUNT_ADMISSION_PROVENANCE="$RUNNER_TEMP/count-admission/provenance.json"
           # Build and dependency installation are complete. The test processes have only loopback.
-          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE,AXON_COUNT_JOINED_LEAF_BUILD \
-            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
-            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/count-admission/test.tap"
+          if [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
+            receipts="$RUNNER_TEMP/count-admission"
+            verifier=qualification/count-admission-authority/verify-stop-coverage.mjs
+            node "$verifier" pin inherited "$receipts"
+            sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE,AXON_COUNT_JOINED_LEAF_BUILD \
+              unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run inherited "$5"' \
+              bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$receipts" | tee "$receipts/test.tap"
+            node "$verifier" verify inherited "$receipts" "$receipts/reviewed-302"
+          else
+            sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE,AXON_COUNT_JOINED_LEAF_BUILD \
+              unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
+              bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
+            grep -Fx '# skipped 0' "$RUNNER_TEMP/count-admission/test.tap"
+          fi
           jq -e --slurpfile source "$AXON_COUNT_ADMISSION_PROVENANCE" \
             '.provenance == $source[0] and .provenance.pristineRustChecks
               and .markerOwner == .provenance.markerOwner and .markerOwner != .owner
@@ -440,6 +459,9 @@ jobs:
             diff -u <(grep -E '^# (tests|pass|fail|skipped) ' reviewed-302/test.tap) \
               <(grep -E '^# (tests|pass|fail|skipped) ' test.tap)
             files+=(reviewed-302/verified-archive.json reviewed-302/receipts.sha256)
+          elif [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
+            files+=(reviewed-302/verified-archive.json reviewed-302/receipts.sha256
+              stop-lineage.tsv inherited-context.tsv parent-ci.tsv runtime-inputs.json pr{305,307}-{reviewed,live}.tsv)
           fi
           sha256sum "${files[@]}" > receipts.sha256
       - name: Retain the source-bound qualification receipts

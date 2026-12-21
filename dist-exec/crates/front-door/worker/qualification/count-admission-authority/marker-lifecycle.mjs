@@ -8,6 +8,8 @@ import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
 import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet, exchangeJournal,
   exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal, stopKey, strongETag } from "./joined-exchange.mjs";
 
+import { fenceJoinedStop, settlementEnabled } from "./joined-stop.mjs";
+
 const encoder = new TextEncoder();
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 const unhex = value => Uint8Array.from(value.match(/../g), b => Number.parseInt(b, 16));
@@ -32,11 +34,13 @@ async function bounded(bucket, key, maxBytes) {
   const object = await bucket.get(key);
   if (object === null) return null;
   if (object.size > maxBytes) throw new Error("oversized observation");
-  return { bytes: new Uint8Array(await object.arrayBuffer()), etag: object.etag };
+  return { bytes: new Uint8Array(await object.arrayBuffer()), etag: object.etag,
+    operation: object.customMetadata?.operation };
 }
 
 export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   static markerStorage = env => env.markerReader();
+  #settlingStop = false;
 
   constructor(ctx, env) {
     // The reader closes over this DO's journal and configured bucket, never an RPC argument.
@@ -66,6 +70,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         refused_key TEXT, refused_bytes INTEGER, refused_sha256 TEXT
       )`);
       if (exchangeEnabled(env)) initializeExchange(sql);
+      if (settlementEnabled(env)) {
+        sql.exec("CREATE TABLE IF NOT EXISTS joined_native_drain (task TEXT PRIMARY KEY)");
+      }
       if (env.COUNT_EXECUTION_PROBE !== "1") return;
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS execution_probe (
         id INTEGER PRIMARY KEY CHECK (id = 1), refusals INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +160,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const joined = env.COUNT_JOINED_DISPATCH === "1";
     if (joined !== Boolean(dispatchJournal(sql))) return rejected("execution_profile_changed");
     if (joined && Boolean(this.#exchange()) !== exchangeEnabled(env)) return rejected("execution_profile_changed");
+    if (settlementEnabled(env) && this.status().stop.installed) return { status: "stopped" };
     if (joined) return joinedEffect(this.ctx, env, scope, grant, this.#dispatchGate(grant), wire);
     return executionEffect(this.ctx, env, scope, grant, allowed, wire);
   }
@@ -184,6 +192,80 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return exchangePut(this.ctx, env, scope, grant, allowed, "final", scope.prefix + args.key, bytes(args.body_hex), submit);
   }
 
+  async recordNativeDrain(task) {
+    const sql = this.ctx.storage.sql;
+    if (!settlementEnabled(this.env) || this.#exchange()?.native_task !== task) return;
+    sql.exec("INSERT OR IGNORE INTO joined_native_drain VALUES (?)", task);
+    await this.ctx.storage.sync();
+  }
+
+  async settleJoinedStop(args) {
+    const env = this.env;
+    if (!settlementEnabled(env) || !fields(args, "epoch,request_id") ||
+        args.epoch !== epoch || !/^[0-9a-f]{64}$/.test(args.request_id ?? "")) return rejected("stop_identity");
+    const scope = markerScope(env);
+    const sql = this.ctx.storage.sql;
+    const status = this.status();
+    const stop = status.stop;
+    const grant = sql.exec("SELECT * FROM capture_grant WHERE id = 1").toArray()[0];
+    const captureMatches = () => this.#capture()?.identity === grant?.identity &&
+      (this.#capture()?.state === "pending" || this.#capture()?.state === "closed" && this.status().publication.fenced);
+    const current = () => {
+      const state = this.status();
+      return this.ctx.id.name === scope.scope && state.scope_bound && state.generation.active === generation &&
+        state.stop.installed && state.stop.epoch === epoch && state.stop.request_id === args.request_id &&
+        state.stop.seq === stop.seq && grant?.probe === 1 && captureMatches();
+    };
+    if (!current()) return rejected("stop_identity_or_capture");
+    if (this.#settlingStop) return rejected("settlement_in_progress");
+    this.#settlingStop = true;
+    try {
+      const native = this.#exchange();
+      if (!native?.native_task || !sql.exec("SELECT task FROM joined_native_drain WHERE task = ?", native.native_task).toArray().length ||
+          exchangeReadJournal(sql).some(row => row.state !== "complete") ||
+          tableJournal(sql).length !== 2 || tableJournal(sql).some(row => row.state !== "complete")) {
+        return rejected("local_work_unsettled");
+      }
+      const pin = JSON.parse(grant.identity);
+      const configured = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
+      const binding = await env.STORE_COORDINATOR.binding();
+      if (!configured || Object.keys(configured).some(key => pin[key] !== configured[key]) ||
+          binding.status !== "bound" || binding.role !== "coordinator" ||
+          binding.root !== scope.prefix || binding.execution_id !== scope.execution) return rejected("settlement_unverified");
+      const reservation = sql.exec("SELECT * FROM operations WHERE operation_id = ? AND scope = ? AND epoch = ? AND generation = ? AND state = 'settled'",
+        pin.reservation, scope.scope, epoch, generation).toArray()[0];
+      if (!reservation || status.operations.pending || status.operations.blocked ||
+          pin.scope !== scope.scope || pin.execution !== scope.execution || pin.owner !== scope.owner ||
+          pin.epoch !== epoch || pin.generation !== generation || pin.slot_etag !== this.#step(1)?.etag ||
+          pin.marker !== this.#step(2)?.operation_id || reservation.object_key !== scope.prefix + reservationKey(env)) {
+        return rejected("settlement_unverified");
+      }
+      const observed = await bounded(env.CONTROL, reservation.object_key, maxMarker);
+      if (!observed || observed.operation !== reservation.operation_id || observed.bytes.length !== reservation.bytes ||
+          await sha256Hex(observed.bytes) !== reservation.record_sha256 ||
+          observed.etag !== JSON.parse(reservation.result).etag) return rejected("settlement_unverified");
+      const allowed = {
+        current, fencing: true,
+        check: async () => current() && await this.#heldMarker() &&
+          await env.CONTROL.head(scope.prefix + stopKey) === null && current(),
+      };
+      const result = await fenceJoinedStop(this.ctx, env, scope, grant, stop, allowed);
+      if (result.status !== "fenced") return result;
+      if (!current()) return unknown;
+      this.ctx.storage.transactionSync(() => {
+        sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
+        sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
+      });
+      await this.ctx.storage.sync();
+      return { status: "acknowledged", stop, scope: scope.scope, generation,
+        local_drained: true, publication_fenced: true,
+        recovered: { key: result.part.key, etag: result.part.etag, operation_id: result.part.operation_id },
+        terminal: { key: result.terminal.key, etag: result.terminal.etag, operation_id: result.terminal.operation_id } };
+    } finally {
+      this.#settlingStop = false;
+    }
+  }
+
   #dispatchGate(grant) {
     const env = this.env;
     const { scope, prefix } = markerScope(env);
@@ -197,7 +279,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const lifecycleStopped = () => this.status().stop.installed;
     const current = () => ownerCurrent() && !lifecycleStopped();
     return {
-      current,
+      current, recoverable: settlementEnabled(env),
       check: async () => current() && await this.#heldMarker() &&
         await env.CONTROL.head(prefix + stopKey) === null && current(),
       // The native STOP poll owns one bounded point read. Lifecycle STOP refuses that read.
