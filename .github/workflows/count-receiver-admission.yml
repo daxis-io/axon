@@ -79,7 +79,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           REVIEWED_HEAD: 7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b
-          EXECUTION_CANDIDATE: 5e17a3cc2bc1fdb326fe6e02869f4e589c91b26f
+          EXECUTION_CANDIDATE: 0a624e4985972638b36814fcf68b07f815807d8f
           STACK_BASE: 61099c57806cce9e97345b2bdd318b4acf1c9db2
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
