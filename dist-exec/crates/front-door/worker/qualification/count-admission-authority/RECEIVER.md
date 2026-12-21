@@ -89,9 +89,9 @@ Lost DELETE and CAS acknowledgements are outside the tested fault coverage.
 The default executable, Clippy, handoff tests and serialization golden run on the pristine
 branch head. Before #248 lands, only the scoped executable uses the exact `count_store.rs` blob from #248 at `baf8515476cfa2f648d6e06f3cca39b8e537cc50` as its
 one source overlay. CI restores the checkout and verifies its client hash and clean Git status
-before running Workerd. CI checks the stock client before overlay and the Rust marker helper
-against merged #296
-at `808d3543d1bb89a0563e6405ee42f74cede98e56` and the read-only Store fixtures against #247 at
+before running Workerd. Merged #296 at `808d3543d1bb89a0563e6405ee42f74cede98e56` remains the
+baseline for the original client overlay. CI checks the Rust marker helper against the
+reviewed #241 merge at `082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6` and the read-only Store fixtures against #247 at
 `239e58338ad329acca2726089ce5b34cfba4a987`, including its #238 ancestry. The artifact records
 the overlay hash, module and executable hashes, Workerd version, SQLite effect history and
 R2 observations. The default and read-cap controls still run, along with zero arrivals at
