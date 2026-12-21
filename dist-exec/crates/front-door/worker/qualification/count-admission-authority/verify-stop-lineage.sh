@@ -37,13 +37,17 @@ verify_delta() {
   diff -u "$receipt-reviewed.tsv" "$receipt-live.tsv" >&2
 }
 
-# The exact live base pins the changed parent CI policy. Compare every other blob and mode.
+# The workflows and CI verifiers require independent review of their exact diff.
+# Compare reviewed product deltas under that gate definition, with inherited main recorded separately.
+git diff --raw --no-abbrev --no-renames "$reviewed_302" "$live_upstream" > "$receipts/inherited-context.tsv"
+git diff --raw --no-abbrev --no-renames "$live_upstream" "$base" -- .github/workflows > "$receipts/parent-ci.tsv"
 admission=':(exclude).github/workflows/count-receiver-admission.yml'
 verify_delta pr305 "$reviewed_302" "$reviewed_305" "$live_upstream" "$base" "$admission" \
   ':(exclude).github/workflows/count-exchange-reducer.yml'
 verify_delta pr307 "$reviewed_305" "$reviewed_307_source" "$base" HEAD "$admission" \
   ':(exclude).github/workflows/count-stop-settlement.yml' \
-  ':(exclude)dist-exec/crates/front-door/worker/qualification/count-admission-authority/verify-stop-lineage.sh'
+  ':(exclude)dist-exec/crates/front-door/worker/qualification/count-admission-authority/verify-stop-lineage.sh' \
+  ':(exclude)dist-exec/crates/front-door/worker/qualification/count-admission-authority/verify-stop-coverage.mjs'
 
 printf 'reviewed_302\t%s\nreviewed_305\t%s\nreviewed_307_source\t%s\nlive_upstream\t%s\nlive_base\t%s\nlive_base_tree\t%s\n' \
   "$reviewed_302" "$reviewed_305" "$reviewed_307_source" "$live_upstream" "$base" \

@@ -343,10 +343,20 @@ jobs:
           export AXON_COUNT_ADMISSION_RECEIPT="$RUNNER_TEMP/count-admission/joined.json"
           export AXON_COUNT_ADMISSION_PROVENANCE="$RUNNER_TEMP/count-admission/provenance.json"
           # Build and dependency installation are complete. The test processes have only loopback.
-          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE,AXON_COUNT_JOINED_LEAF_BUILD \
-            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
-            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/count-admission/test.tap"
+          if [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
+            receipts="$RUNNER_TEMP/count-admission"
+            verifier=qualification/count-admission-authority/verify-stop-coverage.mjs
+            node "$verifier" pin inherited "$receipts"
+            sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE,AXON_COUNT_JOINED_LEAF_BUILD \
+              unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run inherited "$5"' \
+              bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$receipts" | tee "$receipts/test.tap"
+            node "$verifier" verify inherited "$receipts" "$receipts/reviewed-302"
+          else
+            sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_ADMISSION_PROVENANCE,AXON_COUNT_JOINED_LEAF_BUILD \
+              unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
+              bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$RUNNER_TEMP/count-admission/test.tap"
+            grep -Fx '# skipped 0' "$RUNNER_TEMP/count-admission/test.tap"
+          fi
           jq -e --slurpfile source "$AXON_COUNT_ADMISSION_PROVENANCE" \
             '.provenance == $source[0] and .provenance.pristineRustChecks
               and .markerOwner == .provenance.markerOwner and .markerOwner != .owner
@@ -451,7 +461,7 @@ jobs:
             files+=(reviewed-302/verified-archive.json reviewed-302/receipts.sha256)
           elif [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
             files+=(reviewed-302/verified-archive.json reviewed-302/receipts.sha256
-              stop-lineage.tsv pr{305,307}-{reviewed,live}.tsv)
+              stop-lineage.tsv inherited-context.tsv parent-ci.tsv runtime-inputs.json pr{305,307}-{reviewed,live}.tsv)
           fi
           sha256sum "${files[@]}" > receipts.sha256
       - name: Retain the source-bound qualification receipts

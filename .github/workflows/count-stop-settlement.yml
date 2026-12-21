@@ -1,7 +1,6 @@
 name: Joined COUNT STOP settlement qualification
 on:
   pull_request:
-    branches: [polly/qualify-count-exchange-reducer]
     paths:
       - '.github/workflows/count-stop-settlement.yml'
       - 'dist-exec/**'
@@ -13,6 +12,7 @@ permissions:
 
 jobs:
   joined-stop-settlement:
+    if: github.event.pull_request.number == 307 || (github.event_name == 'workflow_dispatch' && github.ref_name == 'polly/qualify-count-stop-settlement')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -22,6 +22,7 @@ jobs:
       PINNED_SOURCE: fe8184aa03658b0df81b1eab2bd393a2df7d7c06
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
     defaults:
       run:
         working-directory: dist-exec
@@ -45,6 +46,7 @@ jobs:
           receipts="$RUNNER_TEMP/count-stop"
           mkdir -p "$receipts"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "${BASE_REF:-polly/qualify-count-exchange-reducer}" = polly/qualify-count-exchange-reducer
           test -z "$(git status --porcelain)"
           live_base=$(bash crates/front-door/worker/qualification/count-admission-authority/verify-stop-lineage.sh \
             "$receipts" "$BASE" "$REVIEWED_PARENT" "$PINNED_SOURCE")
@@ -116,10 +118,12 @@ jobs:
           export AXON_COUNT_EXCHANGE_RECEIPTS="$RUNNER_TEMP/count-stop/reviewed-runtime-replay"
           mkdir -p "$AXON_COUNT_EXCHANGE_RECEIPTS"
           export AXON_COUNT_ADMISSION_RECEIPT="$AXON_COUNT_EXCHANGE_RECEIPTS/joined.json"
+          verifier=qualification/count-admission-authority/verify-stop-coverage.mjs
+          node "$verifier" pin focused "$AXON_COUNT_EXCHANGE_RECEIPTS"
           sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_REDUCER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
-            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-receiver-admission.test.mjs' \
-            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
-          grep -Fx '# skipped 0' "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run focused "$5"' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$AXON_COUNT_EXCHANGE_RECEIPTS" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+          node "$verifier" verify focused "$AXON_COUNT_EXCHANGE_RECEIPTS" "$RUNNER_TEMP/reviewed-count-305/focused"
       - name: Build and check the coordinator and native reducer from the candidate
         run: |
           set -euo pipefail
@@ -169,22 +173,35 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=no)"
           export AXON_COUNT_EXCHANGE_RECEIPTS="$RUNNER_TEMP/count-stop"
           export AXON_COUNT_ADMISSION_RECEIPT="$AXON_COUNT_EXCHANGE_RECEIPTS/joined.json"
+          verifier=qualification/count-admission-authority/verify-stop-coverage.mjs
+          node "$verifier" pin focused "$AXON_COUNT_EXCHANGE_RECEIPTS"
+          # Exercise the same preflight through the privilege transition with the reducer input omitted.
+          expected_reducer=$AXON_COUNT_JOINED_REDUCER_BIN
+          unset AXON_COUNT_JOINED_REDUCER_BIN
+          if { sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
+            unshare --net bash -euc 'exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run focused "$5"' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$AXON_COUNT_EXCHANGE_RECEIPTS";
+          } > "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-reducer.log" 2>&1; then
+            echo 'Expected qualification to reject the missing reducer' >&2
+            exit 1
+          fi
+          grep -F 'missing required runtime input AXON_COUNT_JOINED_REDUCER_BIN' "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-reducer.log"
+          export AXON_COUNT_JOINED_REDUCER_BIN="$expected_reducer"
           sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_REDUCER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
-            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-receiver-admission.test.mjs' \
-            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
-          jq -e '.ack.status == "acknowledged" and .ack.local_drained and .ack.publication_fenced
-            and .settled.capture.state == "closed" and .settledStatus.stop.installed
-            and .fenceAckLost.execution[-1].state == "dispatched" and .fenceAckLostReply.status == "unknown"
-            and .fencedOnly.state.Cancelled.fenced and (.fencedOnly.lifecycle.publication.fenced | not)
-            and .preread.cap == 33315 and .preread.response == [413, "read_limit_exceeded"]
-            and .etagEvidence.controlUnchanged and .etagEvidence.persistedETag != .etagEvidence.observed.etag
-            and .resumeWhileHeld.response.error == "generation_active"
-            and .resumeWhileHeld.controlUnchanged and (.resumeWhileHeld.trace | length) == 0
-            and .settledStatus.generation.active == 1 and (.settledStatus.provider.drained | not)' \
-            "$AXON_COUNT_EXCHANGE_RECEIPTS/capture-joined-exchange-native-settlement.json"
-          jq -e '.bucketAckLost.persistedETag == null and .interrupted.reason == "settlement_unverified"' \
-            "$AXON_COUNT_EXCHANGE_RECEIPTS/capture-joined-exchange-native-settlement-no-bucket-ack.json"
-          grep -Fx '# skipped 0' "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" "$4" run focused "$5"' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" "$verifier" "$AXON_COUNT_EXCHANGE_RECEIPTS" | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+          node "$verifier" verify focused "$AXON_COUNT_EXCHANGE_RECEIPTS" "$RUNNER_TEMP/reviewed-count-305/focused"
+          # Inspect an incomplete copy without editing the retained receipts.
+          incomplete=$(mktemp -d)
+          for file in runtime-inputs.json test.tap joined.json capture-joined-exchange-native-settlement{,-interrupted,-no-bucket-ack}.json; do
+            cp "$AXON_COUNT_EXCHANGE_RECEIPTS/$file" "$incomplete/"
+          done
+          if node "$verifier" verify focused "$incomplete" "$RUNNER_TEMP/reviewed-count-305/focused" \
+            > "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-receipt.log" 2>&1; then
+            echo 'Expected qualification to reject a missing STOP receipt' >&2
+            exit 1
+          fi
+          grep -E 'ENOENT.*capture-joined-exchange-native-settlement-invalid.json' "$AXON_COUNT_EXCHANGE_RECEIPTS/missing-receipt.log"
           sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/native-sha256.txt"
           sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/leaf-sha256.txt"
           test "$(sha256sum "$AXON_COUNT_JOINED_REDUCER_BIN" | cut -d' ' -f1)" = "$(jq -er .reducerExecutableSha256 "$AXON_COUNT_ADMISSION_RECEIPT")"
