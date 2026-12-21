@@ -131,7 +131,10 @@ R2 storage. A second grant, a foreign close, marker cleanup and generation relea
 advance the pending capture. The receipt records STOP installation, the pending grant and
 the held owner. Publication fencing and drain remain unacknowledged. The capture profile
 has no task or result writer. The admission receipt is the sole allowed publication intent.
-An unresolved grant deliberately retains ownership.
+An unresolved grant deliberately retains ownership. Only the SQLite lifecycle installs STOP
+in this profile. The receiver has no route that writes the physical STOP object. Its inherited
+CONTROL read can refuse an already-present object, and supplies no ordering guarantee for an
+out-of-band writer.
 
 ### Fixture and source identity
 

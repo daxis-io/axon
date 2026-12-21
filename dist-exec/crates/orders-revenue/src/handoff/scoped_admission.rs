@@ -188,16 +188,23 @@ impl ScopedAdmission {
                     .map_err(|_| Rejection::ScopeMismatch)?;
                 let root = axon_front_door::run::execution_root(&self.root, &binding.execution_id)
                     .map_err(|_| Rejection::ScopeMismatch)?;
-                let (_, plan) = axon_front_door::plan::plan(
-                    &count_query(binding.delta_version),
-                    &binding.execution_id,
-                    &catalog,
-                    &store,
-                    &root.url(),
-                    &PlanDefaults::default(),
-                    deadline_at_ms.saturating_sub(now_ms()),
-                )
+                let execution = binding.execution_id.clone();
+                let query = count_query(binding.delta_version);
+                let runtime = tokio::runtime::Handle::current();
+                // The planner's future has the same Send limitation as in the front door.
+                let (_, plan) = tokio::task::spawn_blocking(move || {
+                    runtime.block_on(axon_front_door::plan::plan(
+                        &query,
+                        &execution,
+                        &catalog,
+                        &store,
+                        &root.url(),
+                        &PlanDefaults::default(),
+                        deadline_at_ms.saturating_sub(now_ms()),
+                    ))
+                })
                 .await
+                .map_err(|_| Rejection::ExecutionFailed)?
                 .map_err(|_| {
                     if ops
                         .read_limit_exceeded
