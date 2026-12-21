@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 REVISION = "fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c"
 WORK = 600
@@ -45,6 +46,7 @@ NAME = r"[a-z0-9][a-z0-9-]{0,62}"
 TOKEN = r"[!-~]{1,512}"
 SCOPES = ("fixture_reader", "result_reader", "control_operator", "w1_reader",
           "door_fixture", "door_exchange", "door_control")
+INSTANCE_RESOURCES = {"standard-1": (0.5, 4096, 8000, "8GB"), "standard-2": (1, 6144, 12000, "12GB")}
 RETIRE_REASON = "private export launch retired"
 GUEST_BOOTSTRAP = """import hashlib, sys
 path, digest, mode = sys.argv[1:]
@@ -215,6 +217,32 @@ def config(path):
     return cfg
 
 
+def app_shape_matches(configuration, pinned_type):
+    if "instance_type" in configuration:
+        return (configuration["instance_type"] == pinned_type
+                and not {"vcpu", "memory_mib", "disk"}.intersection(configuration))
+
+    expected = INSTANCE_RESOURCES.get(pinned_type)
+    if expected is None:
+        return False
+    expected_vcpu, expected_memory, expected_size_mb, expected_size = expected
+    vcpu = configuration.get("vcpu")
+    memory = configuration.get("memory_mib")
+    disk = configuration.get("disk")
+    return (type(vcpu) in (int, float) and vcpu == expected_vcpu
+            and type(memory) is int and memory == expected_memory
+            and isinstance(disk, dict) and disk.keys() in ({"size_mb"}, {"size_mb", "size"})
+            and type(disk["size_mb"]) is int and disk["size_mb"] == expected_size_mb
+            and ("size" not in disk or disk["size"] == expected_size))
+
+
+def app_unplaced(inventory):
+    return not inventory["instances"] and all(
+        actor["deployment_id"] is None and actor["placement_id"] is None
+        for actor in inventory["durable_objects"]
+    )
+
+
 def credential_env(pair):
     return {"AWS_ACCESS_KEY_ID": pair["id"], "AWS_SECRET_ACCESS_KEY": pair["key"],
             "AWS_REGION": "auto", "AWS_EC2_METADATA_DISABLED": "true", "AWS_MAX_ATTEMPTS": "1"}
@@ -223,8 +251,10 @@ def credential_env(pair):
 def read_credentials(path, cfg):
     deadline = cfg["deadline_ms"]
     creds = get_json(private_file(path))
-    for key in ("management", "registry", "coordinator"):
-        require(matches(creds[key], TOKEN), "invalid runtime secret")
+    for key in ("management", "provisioning", "registry", "coordinator"):
+        require(matches(creds.get(key), TOKEN), "invalid runtime secret")
+    require(creds["provisioning"] not in (creds["management"], creds["registry"]),
+            "account token bearer must be separate")
     require(set(creds["scopes"]) == set(SCOPES), "wrong scoped R2 credentials")
     require(len({p["id"] for p in creds["scopes"].values()}) == len(SCOPES), "reused R2 credentials")
     require(set(cfg["lease_policies"]) == set(SCOPES), "missing approved R2 lease scopes")
@@ -413,7 +443,8 @@ class Operator:
         self.base_env = {"PATH": cfg["tool_path"], "HOME": str(Path.home()), "LC_ALL": "C"}
         self.cf_env = {**self.base_env, "CLOUDFLARE_ACCOUNT_ID": cfg["account"],
                        "CLOUDFLARE_API_TOKEN": creds["management"], "WRANGLER_SEND_METRICS": "false",
-                       "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV": "false"}
+                       "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV": "false",
+                       "WRANGLER_WRITE_LOGS": "false", "WRANGLER_LOG_SANITIZE": "true"}
         self.bridge = None
         self.forward = None
         self.may_activate = False
@@ -444,15 +475,25 @@ class Operator:
         require(left > 0, "operator closeout deadline exhausted")
         return left
 
-    def cf_document(self, path, method="GET", *, timeout=8):
+    def cf_document(self, path, *, bearer, method="GET", timeout=8):
         doc = http_json("api.cloudflare.com", "/client/v4" + self.account_path + path,
-                        {"Authorization": f"Bearer {self.creds['management']}"},
+                        {"Authorization": f"Bearer {bearer}"},
                         method=method, timeout=self.operation_timeout(timeout))
-        require(doc["success"] is True, "management API refused")
+        require(isinstance(doc, dict) and doc.get("success") is True, "Cloudflare API refused")
         return doc
 
-    def cf(self, path, method="GET", *, timeout=8):
-        return self.cf_document(path, method, timeout=timeout)["result"]
+    def cf(self, path):
+        return self.cf_document(path, bearer=self.creds["management"])["result"]
+
+    def account_tokens(self, token_id=None, *, page=1, revoke=False):
+        if token_id is None:
+            require(not revoke, "token ID required for revocation")
+            path = f"/tokens?include_expired=true&per_page=50&page={page}"
+        else:
+            require(matches(token_id, HEX32), "invalid account token ID")
+            path = "/tokens/" + token_id
+        return self.cf_document(path, bearer=self.creds["provisioning"], method="DELETE" if revoke else "GET",
+                                timeout=TOKEN_DELETE_TIMEOUT if revoke else 8)
 
     def wr(self, *args, timeout=12):
         return run_command([self.cfg["wrangler"], *args, "--config", str(self.dir / "bridge.json")],
@@ -574,13 +615,14 @@ class Operator:
         for role, pin in self.cfg["apps"].items():
             info = self.wr("containers", "info", pin["id"], "--json")
             image = f"registry.cloudflare.com/{self.cfg['account']}/{pin['image']}"
-            tag = info["configuration"]["image"]
+            configuration = info["configuration"]
+            tag = configuration["image"]
             namespace = self.cfg["namespace"] if role == "coordinator" else pin["namespace"]
             require(info["id"] == pin["id"] and info["account_id"] == self.cfg["account"]
                     and info["durable_objects"]["namespace_id"] == namespace
                     and info["scheduling_policy"] == "default"
-                    and info["max_instances"] == pin["max_instances"]
-                    and info["configuration"]["instance_type"] == pin["instance_type"]
+                    and type(info["max_instances"]) is int and info["max_instances"] == pin["max_instances"]
+                    and app_shape_matches(configuration, pin["instance_type"])
                     and tag in (f"{image}:{REVISION}", f"{image}@sha256:{pin['digest']}"),
                     "container image config drift")
             if verify_images:
@@ -593,11 +635,50 @@ class Operator:
                                     "application/vnd.docker.distribution.manifest.v2+json"},
                                    method="HEAD", header="Docker-Content-Digest")
                 require(digest == "sha256:" + pin["digest"], "registry manifest digest drift")
-            rows[role] = self.wr("containers", "instances", pin["id"], "--json", "--search", "")
-            require(isinstance(rows[role], list)
-                    and all(matches(row["id"], SHA) and isinstance(row["state"], str) for row in rows[role]),
-                    "incomplete placement inventory")
+            rows[role] = self.app_inventory(pin["id"])
         return rows
+
+    def app_inventory(self, app_id):
+        # Wrangler's exact search filters rows, and its JSON join drops unmatched deployments.
+        path = f"/containers/dash/applications/{app_id}/instances"
+        inventory = {"instances": [], "durable_objects": []}
+        cursors = set()
+        query: dict[str, Any] = {"per_page": 50}
+        while True:
+            doc = self.cf_document(f"{path}?{urlencode(query)}", bearer=self.creds["management"])
+            result, info = doc.get("result"), doc.get("result_info")
+            if doc.get("errors") != [] or not isinstance(info, dict) or not isinstance(result, dict):
+                raise Refused("incomplete placement inventory")
+            per_page = info.get("per_page", query["per_page"])
+            page_token = query.get("page_token")
+            require(type(per_page) is int and per_page == query["per_page"]
+                    and info.get("page_token", page_token) == page_token,
+                    "placement inventory pagination mismatch")
+            instances = result.get("instances")
+            actors = result.get("durable_objects", [])
+            if not isinstance(instances, list) or not isinstance(actors, list):
+                raise Refused("incomplete placement inventory")
+            for row in instances:
+                require(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip(),
+                        "invalid container deployment row")
+                inventory["instances"].append(row["id"])
+            for actor in actors:
+                require(isinstance(actor, dict) and matches(actor.get("id"), SHA),
+                        "invalid container actor row")
+                deployment, placement = actor.get("deployment_id"), actor.get("placement_id")
+                require(all(ref is None or (isinstance(ref, str) and ref.strip())
+                            for ref in (deployment, placement)),
+                        "malformed container assignment")
+                inventory["durable_objects"].append({
+                    "id": actor["id"], "deployment_id": deployment, "placement_id": placement
+                })
+            cursor = info.get("next_page_token")
+            if cursor is None:
+                return inventory
+            require(isinstance(cursor, str) and cursor.strip() and cursor not in cursors,
+                    "invalid placement inventory cursor")
+            cursors.add(cursor)
+            query["page_token"] = cursor
 
     def fetch(self, scope, bucket, key, name):
         path = self.dir / name
@@ -735,7 +816,7 @@ class Operator:
 
     def drain(self, initial):
         end = time.monotonic() + DRAIN
-        seen = {"coordinator": set(), "native": set()}
+        seen = set()
         native = True
         while time.monotonic() < end:
             self.operation_timeout(2)
@@ -744,12 +825,11 @@ class Operator:
             except (OSError, ValueError, KeyError, http.client.HTTPException, Refused):
                 time.sleep(2)
                 continue
-            for role in rows:
-                seen[role].update(row["id"] for row in rows[role])
-            native &= not rows["native"]
-            if all(row["state"] == "inactive" for values in rows.values() for row in values):
+            seen.update(actor["id"] for actor in rows["coordinator"]["durable_objects"])
+            native &= not any(rows["native"].values())
+            if all(app_unplaced(inventory) for inventory in rows.values()):
                 return {"rows": rows, "observed_at_ms": now_ms(), "zero_native": native,
-                        "coordinator_ids": sorted(seen["coordinator"] - initial["coordinator"])}
+                        "coordinator_ids": sorted(seen - initial["coordinator"])}
             time.sleep(2)
         raise Refused("Cloudflare placements still active")
 
@@ -841,9 +921,12 @@ class Operator:
         return doc
 
     def verify_leases(self):
+        scopes = self.creds["scopes"]
+        require({pair["id"] for pair in scopes.values()} <= self.visible_token_ids(),
+                "approved leases missing from account token inventory")
         rows = {}
-        for role, pair in self.creds["scopes"].items():
-            row = self.cf("/tokens/" + pair["id"])
+        for role, pair in scopes.items():
+            row = self.account_tokens(pair["id"])["result"]
             require(row["id"] == pair["id"] and row["status"] == "active"
                     and expiry(row["expires_on"]) == expiry(pair["expires_on"])
                     and hashlib.sha256(encode(row["policies"])).hexdigest() == pair["policies_sha256"],
@@ -878,7 +961,7 @@ class Operator:
         page = 1
         total = None
         while True:
-            doc = self.cf_document(f"/tokens?include_expired=true&per_page=50&page={page}")
+            doc = self.account_tokens(page=page)
             rows = doc["result"]
             info = doc["result_info"]
             if total is None:
@@ -900,7 +983,7 @@ class Operator:
         acknowledged = {}
         for role, pair in scopes.items():
             try:
-                row = self.cf("/tokens/" + pair["id"], "DELETE", timeout=TOKEN_DELETE_TIMEOUT)
+                row = self.account_tokens(pair["id"], revoke=True)["result"]
                 acknowledged[role] = row["id"] == pair["id"]
             except Exception:
                 acknowledged[role] = False
@@ -954,9 +1037,10 @@ class Operator:
             self.retain("leaf-before", self.version("leaf"))
             self.retain("active-before", self.version("active"))
             rows = self.apps(verify_images=True)
-            require(not rows["native"] and all(row["state"] == "inactive" for row in rows["coordinator"]),
+            require(not any(rows["native"].values()) and app_unplaced(rows["coordinator"]),
                     "applications already active")
-            initial = {role: {row["id"] for row in values} for role, values in rows.items()}
+            initial = {role: {actor["id"] for actor in inventory["durable_objects"]}
+                       for role, inventory in rows.items()}
             self.retain("apps-before", rows)
             self.retain("w1-before", self.w1("before"))
             self.verify_guest_listener(False)

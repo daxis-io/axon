@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -142,7 +143,8 @@ class FakeOperator(launch.Operator):
         return self.stage("verify-" + role, role)
 
     def apps(self, verify_images=False):
-        return self.stage("apps", {"coordinator": [], "native": []})
+        return self.stage("apps", {role: {"instances": [], "durable_objects": []}
+                                   for role in ("coordinator", "native")})
 
     def w1(self, phase):
         return self.stage("w1-" + phase, True)
@@ -321,7 +323,8 @@ class Closeout(unittest.TestCase):
         bindings.sort(key=lambda row: row["name"])
         digest = hashlib.sha256(launch.encode(bindings)).hexdigest()
         cfg["versions"] = {"closed": {"id": version, "bindings_sha256": digest, "script_etag": "a" * 64}}
-        op = launch.Operator(cfg, {"management": "offline"}, path, time.monotonic() + 800, path / "lock")
+        op = launch.Operator(cfg, {"management": "workers-bearer", "provisioning": "tokens-bearer"},
+                             path, time.monotonic() + 800, path / "lock")
         provider = [
             {"id": version, "resources": {"bindings": bindings, "script": {"etag": "a" * 64}}},
             {"enabled": False, "previews_enabled": False}, [], [],
@@ -362,6 +365,41 @@ class Closeout(unittest.TestCase):
                 patch.object(launch.time, "monotonic", side_effect=lambda: now), \
                 patch.object(launch.time, "sleep", side_effect=sleep):
             yield events
+
+    def test_management_routes_worker_readback_deploy_and_bridge(self):
+        op, version, provider = self.operator(Path("/"))
+        op.cfg.update(wrangler="/offline/wrangler")
+        op.cfg["files"]["bridge"] = {"path": "/offline/bridge.js", "sha256": "a" * 64}
+        history = {"deployments": [self.deployment(version, 1)]}
+        with patch.object(launch, "http_json", side_effect=[
+            {"success": True, "result": item} for item in (*provider, history)
+        ]) as http:
+            self.assertEqual(op.version("closed"), version)
+        account = f"/client/v4/accounts/{op.cfg['account']}"
+        auth = {"Authorization": "Bearer workers-bearer"}
+        self.assertEqual([request.args for request in http.call_args_list], [
+            ("api.cloudflare.com", account + path, auth) for path in (
+                f"/workers/scripts/private-door/versions/{version}",
+                "/workers/scripts/private-door/subdomain",
+                "/workers/services/private-door/environments/production/routes",
+                "/workers/domains/records?service=private-door&environment=production",
+                "/workers/scripts/private-door/deployments?page=1",
+            )
+        ])
+        self.assertTrue(all(request.kwargs["method"] == "GET" for request in http.call_args_list))
+
+        with patch.object(launch, "run_command") as deploy, patch.object(launch, "sha", return_value="a" * 64), \
+                patch.object(launch.socket, "socket"), patch.object(launch.subprocess, "Popen") as bridge:
+            op.deploy("closed")
+            op.bridge_start()
+        self.assertEqual(deploy.call_args.args[0][:3], ["/offline/wrangler", "versions", "deploy"])
+        self.assertEqual(bridge.call_args.args[0][:2], ["/offline/wrangler", "dev"])
+        self.assertEqual(deploy.call_args.args[1], bridge.call_args.kwargs["env"])
+        self.assertEqual(deploy.call_args.args[1]["CLOUDFLARE_API_TOKEN"], "workers-bearer")
+        self.assertNotIn("tokens-bearer", deploy.call_args.args[1].values())
+        self.assertFalse(deploy.call_args.kwargs["capture"])
+        self.assertEqual(bridge.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        self.assertEqual(bridge.call_args.kwargs["stdout"], subprocess.DEVNULL)
 
     def test_rollback_observes_stale_readback_after_acknowledgement(self):
         op, closed, provider = self.operator(Path("/"))
@@ -477,6 +515,64 @@ class Closeout(unittest.TestCase):
         return {"success": True, "errors": [], "result": [{"id": i} for i in ids],
                 "result_info": {"count": len(ids), "page": page, "per_page": 50, "total_count": total}}
 
+    def test_lease_preflight_uses_token_bearer_for_inventory_and_exact_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            op, closed, _ = self.operator(Path(directory))
+            tokens = self.token_scope(op)
+            expires = launch.iso(op.cfg["deadline_ms"] + 1_000_000)
+            policies = [{"effect": "allow"}]
+            digest = hashlib.sha256(launch.encode(policies)).hexdigest()
+            for pair in op.creds["scopes"].values():
+                pair.update(expires_on=expires, policies_sha256=digest)
+            ids = list(tokens.values())
+            account = f"/client/v4/accounts/{op.cfg['account']}"
+            worker_path = account + "/workers/scripts/private-door/deployments?page=1"
+            inventory_path = account + "/tokens?include_expired=true&per_page=50&page="
+            unrelated = [f"{i:032x}" for i in range(10, 55)]
+            first_page = self.token_page(ids[:-1] + unrelated[:44], 1, 52)
+            second_page = self.token_page([ids[-1], unrelated[-1]], 2, 52)
+
+            def provider(host, path, headers, *, method, timeout):
+                self.assertEqual((host, method), ("api.cloudflare.com", "GET"))
+                if path == worker_path:
+                    self.assertEqual(headers, {"Authorization": "Bearer workers-bearer"})
+                    return {"success": True, "result": {"deployments": [self.deployment(closed, 1)]}}
+                self.assertEqual(headers, {"Authorization": "Bearer tokens-bearer"})
+                if path == inventory_path + "1":
+                    return first_page
+                if path == inventory_path + "2":
+                    return second_page
+                self.assertIn(path, [f"{account}/tokens/{i}" for i in ids])
+                return {"success": True, "result": {"id": path.rsplit("/", 1)[1], "status": "active",
+                                                   "expires_on": expires, "policies": policies}}
+
+            with patch.object(launch, "http_json", side_effect=provider) as http:
+                self.assertTrue(op.serves("private-door", closed))
+                op.retain("leases-before", op.verify_leases())
+            self.assertEqual([c.args[1] for c in http.call_args_list],
+                             [worker_path, inventory_path + "1", inventory_path + "2",
+                              *(f"{account}/tokens/{i}" for i in ids)])
+            self.assertEqual(op.verified_leases, set(launch.SCOPES))
+            evidence = (op.dir / "leases-before.json").read_bytes()
+            self.assertEqual(launch.decode(evidence), {
+                role: {"expires_on": expires, "policies_sha256": digest} for role in launch.SCOPES
+            })
+            for secret in ("workers-bearer", "tokens-bearer", *ids, *unrelated):
+                self.assertNotIn(secret.encode(), evidence)
+
+            with patch.object(launch, "http_json", side_effect=launch.Refused("HTTP 403")) as http, \
+                    self.assertRaises(launch.Refused):
+                op.verify_leases()
+            http.assert_called_once()
+
+            # Unrelated tokens can fill the inventory even when one launch lease is missing.
+            missing = self.token_page([unrelated[-1], "f" * 32], 2, 52)
+            with patch.object(launch, "http_json", side_effect=[first_page, missing]) as http, \
+                    self.assertRaisesRegex(launch.Refused, "approved leases missing"):
+                op.verify_leases()
+            self.assertEqual([request.args[1] for request in http.call_args_list],
+                             [inventory_path + "1", inventory_path + "2"])
+
     def test_revocation_checks_paginated_absence_after_all_seven_deletes(self):
         with tempfile.TemporaryDirectory() as directory:
             op, _, _ = self.operator(Path(directory))
@@ -490,7 +586,7 @@ class Closeout(unittest.TestCase):
 
             def http(host, path, headers, *, method, timeout):
                 nonlocal now
-                self.assertEqual(headers["Authorization"], "Bearer offline")
+                self.assertEqual((host, headers), ("api.cloudflare.com", {"Authorization": "Bearer tokens-bearer"}))
                 events.append((method, path, timeout))
                 now += timeout
                 if method == "DELETE":
@@ -528,6 +624,280 @@ class Closeout(unittest.TestCase):
                         result = op.revoke()
                     self.assertEqual(http.call_count, 8)
                     self.assertFalse(any(result.values()))
+
+
+class AppContract(unittest.TestCase):
+    def setUp(self):
+        cfg = configuration(Path("/"))
+        cfg.update(namespace="b" * 32, wrangler="/offline/wrangler")
+        cfg["apps"] = {
+            "coordinator": {"id": "a" * 8 + "-aaaa-aaaa-aaaa-" + "a" * 12,
+                            "image": "coordinator", "digest": "c" * 64,
+                            "instance_type": "standard-1", "max_instances": 2},
+            "native": {"id": "b" * 8 + "-bbbb-bbbb-bbbb-" + "b" * 12,
+                       "image": "native", "digest": "d" * 64, "namespace": "d" * 32,
+                       "instance_type": "standard-2", "max_instances": 1},
+        }
+        self.op = launch.Operator(cfg, {"management": "workers-bearer", "provisioning": "tokens-bearer",
+                                       "registry": "registry-only"}, Path("/"),
+                                  time.monotonic() + 800, Path("/lock"))
+        self.actor = {"id": "a" * 64, "assigned_at": "2026-01-01T00:00:00Z"}
+        self.empty_inventory: dict[str, list] = {"instances": [], "durable_objects": []}
+        self.rows = {"coordinator": {**self.empty_inventory, "durable_objects": [
+            {"id": self.actor["id"], "deployment_id": None, "placement_id": None}
+        ]}, "native": self.empty_inventory}
+        self.tuples = {
+            "coordinator": {"vcpu": 0.5, "memory_mib": 4096, "disk": {"size_mb": 8000}},
+            "native": {"vcpu": 1, "memory_mib": 6144, "disk": {"size_mb": 12000}},
+        }
+        self.apps = {
+            role: {"id": pin["id"], "account_id": cfg["account"],
+                   "durable_objects": {"namespace_id": pin.get("namespace", cfg["namespace"])},
+                   "scheduling_policy": "default", "max_instances": pin["max_instances"],
+                   "configuration": {"image": f"registry.cloudflare.com/{cfg['account']}/{pin['image']}:"
+                                              f"{RETAINED_REVISION}", **self.tuples[role]}}
+            for role, pin in cfg["apps"].items()
+        }
+
+    def wrangler(self, args, env, timeout):
+        self.assertEqual(env["CLOUDFLARE_API_TOKEN"], "workers-bearer")
+        self.assertEqual(env["WRANGLER_WRITE_LOGS"], "false")
+        self.assertEqual(env["WRANGLER_LOG_SANITIZE"], "true")
+        self.assertNotIn("tokens-bearer", env.values())
+        self.assertNotIn("workers-bearer", args)
+        self.assertEqual(args[:3], ["/offline/wrangler", "containers", "info"])
+        self.assertEqual(args[4:], ["--json", "--config", "/bridge.json"])
+        role = next(role for role, app in self.apps.items() if app["id"] == args[3])
+        return self.apps[role]
+
+    def inventory_response(self, path, *, next_page=None):
+        prefix = f"/client/v4/accounts/{self.op.cfg['account']}/containers/dash/applications/"
+        for role, app in self.apps.items():
+            if path == f"{prefix}{app['id']}/instances?per_page=50":
+                actors = [self.actor] if role == "coordinator" else []
+                result = {"instances": [], "durable_objects": actors}
+                return {"success": True, "errors": [], "result": result,
+                        "result_info": {"per_page": 50, "next_page_token": next_page}}
+        self.fail(f"Unexpected inventory request: {path}")
+
+    def inventory_http(self, host, path, headers, *, method, timeout):
+        self.assertEqual((host, method), ("api.cloudflare.com", "GET"))
+        self.assertEqual(headers, {"Authorization": "Bearer workers-bearer"})
+        return self.inventory_response(path)
+
+    def test_apps_accept_named_and_exact_tuple_with_separate_registry_readback(self):
+        def provider(host, path, headers, **options):
+            if host == "registry.cloudflare.com":
+                role = path.split("/")[3]
+                return "sha256:" + self.op.cfg["apps"][role]["digest"]
+            return self.inventory_http(host, path, headers, **options)
+
+        for representation in ("tuple", "tuple with display", "named"):
+            for role, pin in self.op.cfg["apps"].items():
+                resources = self.tuples[role]
+                if representation == "tuple with display":
+                    display = "8GB" if role == "coordinator" else "12GB"
+                    resources = {**resources, "disk": {**resources["disk"], "size": display}}
+                if representation == "named":
+                    resources = {"instance_type": pin["instance_type"]}
+                self.apps[role]["configuration"] = {"image": self.apps[role]["configuration"]["image"],
+                                                    **resources}
+            with self.subTest(representation=representation):
+                with patch.object(launch, "run_command", side_effect=self.wrangler), \
+                        patch.object(launch, "http_json", side_effect=provider) as http:
+                    self.assertEqual(self.op.apps(verify_images=True), self.rows)
+                auth = base64.b64encode(b"v1:registry-only").decode()
+                registry_reads = [request for request in http.call_args_list
+                                  if request.args[0] == "registry.cloudflare.com"]
+                for request, role in zip(registry_reads, self.apps, strict=True):
+                    self.assertEqual(request.args[:2], ("registry.cloudflare.com",
+                                     f"/v2/{self.op.cfg['account']}/{role}/manifests/{RETAINED_REVISION}"))
+                    self.assertEqual(request.args[2]["Authorization"], f"Basic {auth}")
+                    self.assertEqual(request.kwargs, {"method": "HEAD", "header": "Docker-Content-Digest"})
+
+    def test_apps_reject_ambiguous_malformed_or_drifted_config(self):
+        native = self.apps["native"]
+        instance = self.tuples["native"]
+        image = native["configuration"]["image"]
+        for resources in (
+            {}, {"instance_type": "standard-1"}, {"instance_type": None},
+            {"instance_type": "standard-2", **instance}, {"instance_type": "standard-1", **instance},
+            {"instance_type": "standard-2", "disk": {}},
+            {"vcpu": 1, "memory_mib": 6144}, {**instance, "vcpu": True}, {**instance, "vcpu": "1"},
+            {**instance, "memory_mib": 6144.0}, {**instance, "memory_mib": "6144"},
+            {**instance, "disk": 12000}, {**instance, "disk": {"size_mb": 12000.0}},
+            {**instance, "disk": {"size_mb": 12000, "other": 1}}, {**instance, "disk": {"size_mb": 8000}},
+            {**instance, "disk": {"size_mb": 12000, "size": "8GB"}},
+            {**instance, "disk": {"size_mb": 12000, "size": 12}},
+            {**instance, "disk": {"size_mb": 12000, "size": None}},
+            {**instance, "disk": {"size": "12GB"}},
+            {**instance, "disk": {"size_mb": 12000, "size": "12GB", "other": 1}},
+            self.tuples["coordinator"],
+        ):
+            with self.subTest(resources=resources), patch.object(launch, "run_command", side_effect=self.wrangler), \
+                    patch.object(launch, "http_json", side_effect=self.inventory_http), self.assertRaises(launch.Refused):
+                native["configuration"] = {"image": image, **resources}
+                self.op.apps()
+        native["configuration"] = {"image": image, **instance}
+        for key, value in (("account_id", "e" * 32), ("durable_objects", {"namespace_id": "e" * 32}),
+                           ("scheduling_policy", "durable_object"), ("max_instances", True),
+                           ("max_instances", 2), ("configuration", {"image": image + "-other", **instance})):
+            with self.subTest(key=key, value=value), patch.dict(native, {key: value}), \
+                    patch.object(launch, "run_command", side_effect=self.wrangler), \
+                    patch.object(launch, "http_json", side_effect=self.inventory_http), self.assertRaises(launch.Refused):
+                self.op.apps()
+
+    def test_inventory_accepts_exact_empty_live_terminal_response(self):
+        # Keep the shape of the sanitized coordinator and native dashboard readbacks.
+        terminal = {"success": True, "errors": [], "messages": [],
+                    "result": {"instances": [], "durable_objects": []}, "result_info": {"per_page": 50}}
+        prefix = f"/client/v4/accounts/{self.op.cfg['account']}/containers/dash/applications"
+        for role, app in self.apps.items():
+            with self.subTest(role=role), patch.object(launch, "http_json", return_value=terminal) as http:
+                self.assertEqual(self.op.app_inventory(app["id"]), self.empty_inventory)
+                http.assert_called_once()
+                self.assertEqual(http.call_args.args, ("api.cloudflare.com",
+                    f"{prefix}/{app['id']}/instances?per_page=50", {"Authorization": "Bearer workers-bearer"}))
+                self.assertEqual(http.call_args.kwargs["method"], "GET")
+
+    def test_inventory_refuses_malformed_dashboard_pages_without_leaking_payload(self):
+        terminal = {"success": True, "errors": [], "result": self.empty_inventory,
+                    "result_info": {"per_page": 50}}
+        pin = self.apps["coordinator"]["id"]
+        actor = {"id": self.actor["id"]}
+        for name, response in (
+            ("non-object envelope", []),
+            ("missing success", {key: value for key, value in terminal.items() if key != "success"}),
+            ("false success", {**terminal, "success": False}),
+            ("non-boolean success", {**terminal, "success": 1}),
+            ("nonempty errors", {**terminal, "errors": [{"message": "workers-bearer tokens-bearer"}]}),
+            ("non-list errors", {**terminal, "errors": {}}),
+            ("missing errors", {key: value for key, value in terminal.items() if key != "errors"}),
+            ("missing result", {key: value for key, value in terminal.items() if key != "result"}),
+            ("non-object result", {**terminal, "result": []}),
+            ("missing pagination envelope", {key: value for key, value in terminal.items() if key != "result_info"}),
+            ("non-object pagination envelope", {**terminal, "result_info": []}),
+            ("missing deployments", {**terminal, "result": {"durable_objects": []}}),
+            ("non-list deployments", {**terminal, "result": {"instances": {}}}),
+            ("non-list actors", {**terminal, "result": {**self.empty_inventory, "durable_objects": None}}),
+            *((f"bad deployment {row!r}", {**terminal, "result": {"instances": [row]}})
+              for row in (None, {}, {"id": 1}, {"id": ""}, {"id": " "})),
+            *((f"bad actor {row!r}", {**terminal, "result": {"instances": [], "durable_objects": [row]}})
+              for row in (None, {}, {"id": "g" * 64}, {"id": "a" * 63}, {"id": 1},
+                          {**actor, "deployment_id": []}, {**actor, "placement_id": False},
+                          {**actor, "deployment_id": ""}, {**actor, "placement_id": " "})),
+            *((f"bad metadata {info!r}", {**terminal, "result_info": info})
+              for info in ({"per_page": value} for value in (None, 0, -1, True, 50.0, "50", 51))),
+            *((f"bad cursor {cursor!r}", {**terminal, "result_info": {"per_page": 50, "next_page_token": cursor}})
+              for cursor in (False, [], 1, "", " ")),
+            ("unexpected current cursor", {**terminal, "result_info": {"per_page": 50, "page_token": "other"}}),
+        ):
+            with self.subTest(name=name), patch.object(launch, "http_json", return_value=response) as http:
+                with self.assertRaises(launch.Refused) as refused:
+                    self.op.app_inventory(pin)
+                http.assert_called_once()
+                for secret in ("workers-bearer", "tokens-bearer"):
+                    self.assertNotIn(secret, str(refused.exception))
+
+    def test_inventory_follows_empty_page_and_rejects_conflicting_cursor_echo(self):
+        pin = self.apps["coordinator"]["id"]
+        terminal = {"success": True, "errors": [], "result": self.empty_inventory}
+        first = {**terminal, "result_info": {"per_page": 50, "next_page_token": "second"}}
+        for info, matches_request in (
+            ({"per_page": 50, "page_token": "second"}, True),
+            ({"next_page_token": None}, True),
+            ({"per_page": 50, "page_token": "other"}, False),
+            ({"per_page": 50, "page_token": None}, False),
+            ({"per_page": 50, "page_token": 1}, False),
+        ):
+            with self.subTest(info=info), patch.object(
+                launch, "http_json", side_effect=[first, {**terminal, "result_info": info}],
+            ) as http:
+                if matches_request:
+                    self.assertEqual(self.op.app_inventory(pin), self.empty_inventory)
+                else:
+                    with self.assertRaisesRegex(launch.Refused, "placement inventory pagination mismatch"):
+                        self.op.app_inventory(pin)
+                self.assertEqual(http.call_count, 2)
+                self.assertTrue(http.call_args.args[1].endswith("?per_page=50&page_token=second"))
+
+    def test_inventory_keeps_deployments_from_later_pages(self):
+        pin = self.apps["coordinator"]["id"]
+        path = f"/client/v4/accounts/{self.op.cfg['account']}/containers/dash/applications/{pin}/instances"
+        first = self.inventory_response(path + "?per_page=50", next_page="+next&")
+        deployment = {"id": "b" * 8 + "-bbbb-bbbb-bbbb-" + "b" * 12}
+        last = {"success": True, "errors": [], "result": {"instances": [deployment]},
+                "result_info": {"per_page": 50}}
+        with patch.object(launch, "http_json", side_effect=[first, last]) as http:
+            inventory = self.op.app_inventory(pin)
+        self.assertEqual(inventory["instances"], [deployment["id"]])
+        self.assertEqual(inventory["durable_objects"], self.rows["coordinator"]["durable_objects"])
+        self.assertFalse(launch.app_unplaced(inventory))
+        self.assertEqual([request.args for request in http.call_args_list], [
+            ("api.cloudflare.com", path + suffix, {"Authorization": "Bearer workers-bearer"})
+            for suffix in ("?per_page=50", "?per_page=50&page_token=%2Bnext%26")
+        ])
+        self.assertTrue(all(request.kwargs["method"] == "GET" for request in http.call_args_list))
+        with patch.object(launch, "http_json", return_value=first), \
+                self.assertRaisesRegex(launch.Refused, "invalid placement inventory cursor"):
+            self.op.app_inventory(pin)
+
+    def test_drain_refuses_active_actor_or_ambiguous_assignment_until_deadline(self):
+        actor = self.rows["coordinator"]["durable_objects"][0]
+        blocking = (
+            {**self.empty_inventory, "instances": ["deployment-id"]},
+            *({**self.empty_inventory, "durable_objects": [{**actor, "deployment_id": d, "placement_id": p}]}
+              for d, p in (("deployment-id", None), (None, "placement-id"), (None, ""))),
+        )
+        for inventory in blocking:
+            rows = {"coordinator": inventory, "native": self.empty_inventory}
+            now = time.monotonic()
+            with self.subTest(inventory=inventory), \
+                    patch.object(self.op, "apps", return_value=rows) as apps, patch.object(launch.time, "sleep"), \
+                    patch.object(launch.time, "monotonic", side_effect=[now, now, now, now + launch.DRAIN]), \
+                    self.assertRaisesRegex(launch.Refused, "Cloudflare placements still active"):
+                self.op.drain({"coordinator": set()})
+            apps.assert_called_once()
+
+    def test_drain_accepts_historical_actor_without_assignment(self):
+        with patch.object(self.op, "apps", return_value=self.rows):
+            drained = self.op.drain({"coordinator": set()})
+        self.assertEqual(drained["rows"], self.rows)
+        self.assertEqual(drained["coordinator_ids"], [self.actor["id"]])
+        self.assertTrue(drained["zero_native"])
+
+    def test_native_rows_refuse_preflight_and_defeat_zero_native_closeout(self):
+        for inventory in (self.rows["coordinator"], {**self.empty_inventory, "instances": ["deployment-id"]}):
+            rows = {**self.rows, "native": inventory}
+            with self.subTest(native=inventory), patch.multiple(
+                self.op, verify_leases=Mock(), version=Mock(), local_drain=Mock(), revoke=Mock(),
+            ), patch.object(self.op, "apps", return_value=rows), patch.object(self.op, "retain") as retain, \
+                    patch.object(self.op, "w1") as w1, patch.object(self.op, "deploy") as deploy:
+                self.assertEqual(self.op.run(), 2)
+                retain.assert_any_call("interrupted-phase", "preflight")
+                w1.assert_not_called()
+                deploy.assert_not_called()
+
+            with patch.object(self.op, "apps", side_effect=[rows, self.rows]), patch.object(launch.time, "sleep"):
+                receipt = self.op.drain({"coordinator": set()})
+            self.assertFalse(receipt["zero_native"])
+
+    def test_management_bearer_reads_only_attributed_provider_usage(self):
+        receipt = profile(self.op.cfg, True)
+        drain = {"observed_at_ms": launch.now_ms(), "coordinator_ids": [self.actor["id"]]}
+        response = {"data": {"viewer": {"accounts": []}}}
+        with patch.object(launch, "http_json", return_value=response) as http:
+            evidence = self.op.meter(receipt, drain)
+        http.assert_called_once()
+        self.assertEqual(http.call_args.args, ("api.cloudflare.com", "/client/v4/graphql",
+                                              {"Authorization": "Bearer workers-bearer"}))
+        self.assertEqual(http.call_args.kwargs["method"], "POST")
+        query = http.call_args.kwargs["data"]
+        self.assertIn("containersUsageAdaptiveGroups", query["query"])
+        self.assertEqual(query["variables"], {"account": self.op.cfg["account"],
+                                              "label": evidence["label"], **evidence["window"]})
+        self.assertEqual(evidence["response"], response)
+        self.assertEqual(evidence["observed_instances"], drain["coordinator_ids"])
 
 
 class Protocol(unittest.TestCase):
@@ -601,6 +971,8 @@ class Protocol(unittest.TestCase):
                 return launch.config(config_path)
 
             self.assertEqual(read_config(cfg), cfg)
+            with self.assertRaisesRegex(launch.Refused, "W1 namespace reused"):
+                read_config({**cfg, "namespace": cfg["prior_w1"]["namespace"]})
             for revision in (PR_HEAD_REVISION, "0" * 40):
                 with self.subTest(revision=revision), self.assertRaisesRegex(launch.Refused, "wrong runtime candidate"):
                     read_config({**cfg, "source": revision})
@@ -713,7 +1085,8 @@ class Protocol(unittest.TestCase):
 
     def test_mismatched_lease_policies_prevent_activation(self):
         cfg = configuration(Path("/"))
-        creds: dict[str, Any] = {"management": "mock", "registry": "mock", "coordinator": "mock", "leaf": "mock"}
+        creds: dict[str, Any] = {"management": "workers-bearer", "provisioning": "tokens-bearer",
+                                 "registry": "registry-only", "coordinator": "mock"}
         expires = launch.iso(cfg["deadline_ms"] + 1_000_000)
         creds["scopes"] = {
             role: {"id": f"{i:032x}", "key": "mock", "expires_on": expires, "policies_sha256": "a" * 64}
@@ -726,6 +1099,14 @@ class Protocol(unittest.TestCase):
             path.touch(mode=0o600)
             path.write_bytes(launch.encode(creds))
             self.assertEqual(launch.read_credentials(path, cfg), creds)
+            for key in ("management", "provisioning", "registry"):
+                with self.subTest(missing=key), self.assertRaises(launch.Refused):
+                    path.write_bytes(launch.encode({k: v for k, v in creds.items() if k != key}))
+                    launch.read_credentials(path, cfg)
+            for value in ("", creds["management"], creds["registry"]):
+                with self.subTest(provisioning=value), self.assertRaises(launch.Refused):
+                    path.write_bytes(launch.encode({**creds, "provisioning": value}))
+                    launch.read_credentials(path, cfg)
             creds["scopes"]["door_control"]["policies_sha256"] = "b" * 64
             path.write_bytes(launch.encode(creds))
             with self.assertRaises(launch.Refused):
@@ -803,6 +1184,7 @@ class Protocol(unittest.TestCase):
             cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
                             "python": "/test/python", "launcher": "/test/launcher"}
             creds = {"management": "management-token", "registry": "registry-secret",
+                     "provisioning": "provisioning-token",
                      "coordinator": "coordinator-secret", "leaf": "leaf-secret",
                      "scopes": {r: {"id": f"{r}-id", "key": f"{r}-key"} for r in launch.SCOPES}}
             op = launch.Operator(cfg, creds, Path(root), time.monotonic() + 800, Path(root) / "lock")
@@ -817,8 +1199,10 @@ class Protocol(unittest.TestCase):
             self.assertEqual(payload["env"]["BENCH_OUTPUT_SECRET_ACCESS_KEY"], "result_reader-key")
             self.assertEqual(payload["env"]["COORDINATOR_SECRET"], "coordinator-secret")
             self.assertEqual(payload["env"]["LEAF_SHARED_SECRET"], "unused-pinned-w2")
-            for secret in ("management-token", "registry-secret", "leaf-secret", "w1_reader-key",
+            for secret in ("management-token", "provisioning-token", "registry-secret", "leaf-secret", "w1_reader-key",
                            "control_operator-key", "door_control-key", "door_fixture-key", "door_exchange-key"):
+                self.assertNotIn(secret, " ".join(argv))
+                self.assertNotIn(secret, env.values())
                 self.assertNotIn(secret.encode(), command.call_args.kwargs["payload"])
 
     def test_benchmark_argv_pinned_schedule_and_private_paths(self):
