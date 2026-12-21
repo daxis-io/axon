@@ -51,6 +51,8 @@ jobs:
             fi
           done
   joined:
+    # Keep the reviewed #302 route and the live #305 regression route explicit.
+    if: github.event.pull_request.number == 302 || github.event.pull_request.number == 305 || github.event_name == 'workflow_dispatch'
     permissions:
       actions: read
       contents: read

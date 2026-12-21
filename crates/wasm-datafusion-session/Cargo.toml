@@ -5,9 +5,9 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-arrow-array = "=58.3.0"
-arrow-ipc = "=58.3.0"
-arrow-schema = "=58.3.0"
+arrow-array = "=59.3.0"
+arrow-ipc = "=59.3.0"
+arrow-schema = "=59.3.0"
 query-contract = { path = "../query-contract" }
 sqlparser = { version = "=0.61.0", features = ["visitor"] }
 tokio = { version = "=1.52.3", features = ["macros", "sync"] }
@@ -16,5 +16,6 @@ wasm-parquet-engine = { path = "../wasm-parquet-engine" }
 wasm-query-runtime = { path = "../wasm-query-runtime" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-parquet = { version = "=58.3.0", default-features = false, features = ["zstd"] }
+arrow-ipc = { version = "=59.3.0", features = ["zstd"] }
+parquet = { version = "=59.3.0", default-features = false, features = ["zstd"] }
 tokio = { version = "=1.52.3", features = ["rt-multi-thread"] }

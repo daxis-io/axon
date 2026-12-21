@@ -6,6 +6,7 @@ import { BrowserAccessClass } from '../generated/contracts/protobuf/axon/dataacc
 import { clone, create, equals } from '@bufbuild/protobuf';
 import { TimestampSchema, timestampMs } from '@bufbuild/protobuf/wkt';
 import { CanonicalResourceRefSchema } from '../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
+import { resolveKernelSnapshot } from '../kernel-snapshot.ts';
 import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
 import { browserDataFusionMemoryOverrideBytes } from '../browser-datafusion-memory-policy.ts';
 import {
@@ -115,6 +116,7 @@ import type {
 import { isCurrentLocalDeltaObjectUrl, localDeltaCommitHistory } from './local-delta.ts';
 import {
   lookupPublicObjectStorageRuntimeCache,
+  publicKernelSchemas,
   resolvePublicObjectStorageDescriptor,
   type PublicObjectStorageDescriptorResolutionMetrics,
 } from './object-storage.ts';
@@ -409,6 +411,7 @@ function sdkSnapshotDescriptor(
   return {
     table_uri: descriptor.tableUri,
     snapshot_version: safeContractInteger(descriptor.snapshotVersion, 'snapshot_version'),
+    ...(publicKernelSchemas.has(descriptor) && { kernel_schema: publicKernelSchemas.get(descriptor) }),
     partition_column_types: Object.fromEntries(
       Object.entries(descriptor.partitionColumnTypes).map(([name, value]) => [
         name,
@@ -788,6 +791,7 @@ function sameSessionResolution(
   return (
     candidate.contractDescriptor !== undefined &&
     contractDescriptor !== undefined &&
+    publicKernelSchemas.get(candidate.contractDescriptor) === publicKernelSchemas.get(contractDescriptor) &&
     equals(
       ContractBrowserHttpSnapshotDescriptorSchema,
       candidate.contractDescriptor,
@@ -1066,10 +1070,12 @@ async function loadSampleFixtureDescriptor(input: {
     })),
   };
   const snapshotResolveStartedAt = performance.now();
-  const snapshotJson = await resolve_delta_snapshot_from_manifest(
+  const snapshotJson = await resolveKernelSnapshot(
+    resolve_delta_snapshot_from_manifest,
     JSON.stringify(wasmManifest),
     manifest.table_uri,
     input.snapshotVersion,
+    input.signal,
   );
   throwIfCancelled(input.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
@@ -1120,7 +1126,8 @@ async function loadPublicObjectStorageDescriptor(input: {
     endpoint: input.endpoint,
     snapshotVersion: input.snapshotVersion,
     signal: input.signal,
-    resolveDeltaSnapshotFromManifest: resolve_delta_snapshot_from_manifest,
+    resolveDeltaSnapshotFromManifest: (...args) =>
+      resolveKernelSnapshot(resolve_delta_snapshot_from_manifest, ...args),
     onMetrics: (metrics) => {
       setupMetrics = sessionSetupMetricsFromPublicObjectStorage(metrics);
     },
@@ -2048,6 +2055,8 @@ function contractQueryResource(
       return ContractQueryResource.SPILL_STORAGE;
     case 'result_output':
       return ContractQueryResource.RESULT_OUTPUT;
+    case 'snapshot_resolution':
+      return ContractQueryResource.UNSPECIFIED;
   }
 }
 

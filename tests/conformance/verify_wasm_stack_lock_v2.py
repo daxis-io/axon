@@ -33,6 +33,7 @@ RELEASE_FIELDS = (
     "candidate_sha",
     "stack_sha",
     "expected_package_source",
+    "package_versions",
 )
 REVISION = re.compile(r"^[0-9a-f]{40}$")
 TARGET = "wasm32-unknown-unknown"
@@ -223,15 +224,17 @@ def verify_closure_identity(component: str, entry: dict, packages: list[dict]) -
     builds fails even while its release revisions are still UNSET.
     """
     patterns = entry["package_patterns"]
-    expected_version = entry["release_version"]
+    package_versions = entry.get("package_versions", {})
     expected_source = normalized_git_url(entry["expected_package_source"])
     stack_sha = entry["stack_sha"]
     selected = [package for package in packages if matches(str(package.get("name", "")), patterns)]
     if not selected:
         fail(f"WASM closure has no package for {component}")
+    missing = sorted(package_versions.keys() - {package["name"] for package in selected})
+    if missing:
+        fail(f"WASM closure is missing pinned packages for {component}: {', '.join(missing)}")
     identities = {
         (
-            str(package.get("version", "")),
             normalized_git_url(str(package.get("source") or "path")),
             str(package.get("source") or "").rsplit("#", 1)[-1],
         )
@@ -239,17 +242,20 @@ def verify_closure_identity(component: str, entry: dict, packages: list[dict]) -
     }
     if len(identities) != 1:
         fail(f"WASM closure has multiple source/version identities for {component}: {sorted(identities)}")
-    version, source, revision = next(iter(identities))
+    source, revision = next(iter(identities))
     expected_revision = "" if stack_sha == "UNSET" else stack_sha
-    if (
-        version != expected_version
-        or source != expected_source
-        or (expected_revision and revision != expected_revision)
-    ):
-        fail(
-            f"WASM closure mismatch for {component}: expected {expected_version}@{expected_source}#{stack_sha}, "
-            f"found {version}@{source}#{revision}"
-        )
+    for package in sorted(selected, key=lambda package: package["id"]):
+        name, version = package["name"], package["version"]
+        expected_version = package_versions.get(name, entry["release_version"])
+        if (
+            version != expected_version
+            or source != expected_source
+            or (expected_revision and revision != expected_revision)
+        ):
+            fail(
+                f"WASM closure mismatch for {component}: expected {expected_version}@{expected_source}#{stack_sha}, "
+                f"found {version}@{source}#{revision} for {name}"
+            )
 
 
 def verify_absent_component(component: str, entry: dict, packages: list[dict]) -> None:
@@ -353,13 +359,14 @@ def main() -> None:
     release = lock.get("release")
     if not isinstance(release, dict):
         fail("wasm-stack.lock.toml must contain a release table")
-    for field, expected in (
-        ("branch", "axon-wasm/v1"),
-        ("candidate_tag", "axon-wasm-v1.0.1-rc.1"),
-        ("final_tag", "axon-wasm-v1.0.1"),
-    ):
-        if release.get(field) != expected:
-            fail(f"release.{field} must be {expected}")
+    final_tag = release.get("final_tag")
+    branches = {"axon-wasm-v1.0.1": "axon-wasm/v1", "axon-wasm-v1.0.2": "axon-wasm/v1.0.2"}
+    if not isinstance(final_tag, str) or final_tag not in branches:
+        fail("release.final_tag must name an approved Axon WASM stack version")
+    if release.get("branch") != branches[final_tag]:
+        fail(f"release.branch must be {branches[final_tag]} for {final_tag}")
+    if release.get("candidate_tag") != f"{final_tag}-rc.1":
+        fail("release.candidate_tag must match release.final_tag with the -rc.1 suffix")
 
     components = lock.get("components")
     if not isinstance(components, dict):
@@ -388,6 +395,12 @@ def main() -> None:
                     fail(f"{component} is declared absent from the WASM closure and must not carry {field}")
             absent[component] = entry
             continue
+        package_versions = entry.get("package_versions", {})
+        if not isinstance(package_versions, dict) or any(
+            not name or not matches(name, patterns) or not isinstance(version, str) or not version.strip()
+            for name, version in package_versions.items()
+        ):
+            fail(f"{component}.package_versions must map matching package names to non-empty versions")
         for field in (
             "canonical_url",
             "daxis_url",
