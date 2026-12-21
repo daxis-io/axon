@@ -1,8 +1,10 @@
 // Local qualification entry. The read bridge is the exact reviewed #290 input.
 import preflight from "./fixtures/count-scoped-preflight-38d1bc61.js";
 import harness from "./harness.mjs";
-import { admit, reservationKey } from "./gate.js";
+import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
+import { admit, lifecycleStub, reservationKey } from "./gate.js";
 
+export { MarkerAdmissionLifecycle };
 export { AdmissionLifecycle, CountCoordinatorStore } from "./harness.mjs";
 
 const counts = { puts: 0, deletes: 0 };
@@ -77,6 +79,39 @@ async function create(env, store, request, text) {
   return reply({ status: "unknown", attempted: true });
 }
 
+function markerHeaders(env, headers) {
+  return headers.get("x-axon-count-root") === env.COUNT_STORE_ROOT &&
+    headers.get("x-axon-count-execution") === env.COUNT_STORE_EXECUTION_ID &&
+    headers.get("x-axon-count-owner") === env.COUNT_STORE_OWNER_SHA256 &&
+    headers.get("x-axon-count-marker-owner") === env.COUNT_MARKER_OWNER &&
+    headers.get("x-axon-count-output-root") === env.COUNT_MARKER_OUTPUT_ROOT &&
+    headers.get("x-axon-count-control") === env.COUNT_MARKER_CONTROL;
+}
+
+async function markerCall(env, store, { op, args, ...extra }) {
+  const { legacy, marker, slot } = markerScope(env);
+  if (!args || Object.keys(extra).length) return reply({ status: "rejected", reason: "bad_marker_request" });
+  const fields = Object.keys(args).sort().join();
+  if (op === "get" && fields === "key" && [legacy, marker, slot].includes(args.key)) {
+    const result = await store.get(args);
+    if (result.status !== "ok") return reply(result);
+    const { body, ...metadata } = result;
+    return reply({ ...metadata, body: Array.from(body, b => b.toString(16).padStart(2, "0")).join("") });
+  }
+  const allowed = args.key === marker ? ["create", "remove"] : args.key === slot ? ["create", "cas"] : [];
+  if (!allowed.includes(op)) return reply({ status: "rejected", reason: "out_of_scope" });
+  const expected = { create: "body_hex,key", cas: "body_hex,etag,key", remove: "key" };
+  if (!Object.hasOwn(expected, op) || fields !== expected[op] ||
+      (op !== "remove" && (typeof args.body_hex !== "string" || !/^(?:[0-9a-f]{2})+$/.test(args.body_hex)))) {
+    return reply({ status: "rejected", reason: "bad_marker_request" });
+  }
+  const bound = await store.binding();
+  if (bound.status !== "bound" || bound.role !== "coordinator" || bound.root !== env.COUNT_STORE_ROOT ||
+      bound.execution_id !== env.COUNT_STORE_EXECUTION_ID) return reply({ status: "rejected", reason: "scope_mismatch" });
+  storeCalls.push({ op, key: args.key });
+  return reply(await lifecycleStub(env).markerEffect({ op, ...args }));
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -84,6 +119,11 @@ export default {
       return reply({ arrivals, storeCalls, admissions, counts, dispatches });
     }
     if (url.pathname !== "/v1/count-store") {
+      if (env.COUNT_MARKER_OWNER && request.method === "POST" && !url.search) {
+        const stub = lifecycleStub(env);
+        if (url.pathname === "/marker-journal") return reply(await stub.markerJournal());
+        if (url.pathname === "/lc/releaseGeneration") return reply(await stub.releaseGeneration(await request.json()));
+      }
       return request.method === "POST" && !url.search && admin.has(url.pathname)
         ? harness.fetch(request, env) : new Response(null, { status: 404 });
     }
@@ -105,20 +145,30 @@ export default {
           const { done, value } = await reader.read();
           if (done) break;
           size += value.byteLength;
-          if (size > 2048) return reply({ status: "rejected", reason: "body_too_large" });
+          if (size > (env.COUNT_MARKER_OWNER ? 9216 : 2048)) return reply({ status: "rejected", reason: "body_too_large" });
           text += decoder.decode(value, { stream: true });
         }
         text += decoder.decode();
       } finally {
         void reader.cancel().catch(() => {});
       }
-      if (text === '{"op":"binding"}' || JSON.parse(text)?.op === "get") {
+      const wire = JSON.parse(text);
+      if (env.COUNT_MARKER_OWNER && !markerHeaders(env, request.headers)) {
+        return reply({ status: "rejected", reason: "scope_mismatch" });
+      }
+      if (text === '{"op":"binding"}' ||
+          (wire?.op === "get" && (!env.COUNT_MARKER_OWNER || wire.args?.key === "_ops/stop.json"))) {
         const response = await preflight.fetch(new Request(request.url, { method: "POST", headers: request.headers, body: text }),
           { COUNT_COORDINATOR_STORE: store });
         if (env.COUNT_QUALIFICATION_FAULT === "hold-preflight") {
           await (await env.HOLD.fetch("http://hold/preflight")).arrayBuffer();
         }
         return response;
+      }
+      if (env.COUNT_MARKER_OWNER && (wire.op !== "create" || wire.args?.key !== reservationKey(env))) {
+        const effect = markerCall(env, store, wire);
+        ctx.waitUntil(effect.then(() => {}, () => {}));
+        return await effect;
       }
       const effect = create(env, store, request, text);
       if (env.COUNT_QUALIFICATION_FAULT === "hold-before-put") {
