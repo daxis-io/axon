@@ -958,10 +958,10 @@ fn load_ingress(
     #[cfg(feature = "count-admission-qualification")]
     let scoped = match deployment("AXON_COUNT_QUALIFICATION_EXECUTION").as_deref() {
         None => scoped,
-        Some("1") => Some(
+        Some(mode @ ("1" | "dispatch")) => Some(
             scoped
                 .ok_or("scoped COUNT execution probe requires a scoped Store endpoint")?
-                .with_execution(deployment, sha)?,
+                .with_execution(deployment, sha, mode == "dispatch")?,
         ),
         Some(_) => return Err("invalid scoped COUNT execution probe opt-in".into()),
     };

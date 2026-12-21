@@ -242,3 +242,62 @@ write, holding ownership until a fresh Workerd instance verifies exactly
 which operation landed. Joined COUNT execution remains open at the stage
 and attempt grants, WASM claim and exchange writes, reducer, publication,
 and independent seal and Arrow result verification.
+
+## Scoped stage registration and leaf dispatch
+
+The dispatch profile adds `AXON_COUNT_QUALIFICATION_EXECUTION=dispatch` to the native
+qualification build and `COUNT_JOINED_DISPATCH=1` to its loopback Workerd fixture. The
+profile retains #300's capture and planning grant. Its coordinator starts the execution,
+creates the immutable partial and final plans, registers each in the execution record
+with the observed ETag, creates both task fences, and advances the partial fence from
+zero to one. The existing reducer driver requires both stage registrations before dispatch.
+
+The authority checks the coordinator binding and authenticated loopback transport, ties
+each journal entry to the capture nonce, marker and owner slot, and writes the intent
+before submitting a conditional mutation. It checks the landed body, operation metadata
+and ETag before acknowledging the write. The dispatch grant binds the exact signed task
+digest to the partial fence's operation. The named CountDispatch binding supplies the
+16,932-byte invocation allocation to the named CountLeaf wrapper, which runs the normal
+WASM build. The wrapper's only writable binding delegates the per-execution allocation
+claim to the same authority. The plan sets independent ceilings of 65,536 bytes for
+aggregate-state exchange and 4,096 bytes for final output.
+
+The next write requires a scoped create contract for the partial attempt's first
+aggregate-state part. The authority journals the refused key, byte count and digest
+without writing it. No reducer, seal or Arrow result can follow this refusal. The receiver
+returns `outcome_unknown` and the authority retains the running marker and generation.
+Replaying the signed leaf task after restart cannot consume the grant again.
+
+The stage interleave installs lifecycle STOP while the immutable partial-stage create
+is prepared and confirms zero bucket submissions for that create. The attempt interleave
+installs STOP after the fence CAS lands but before its acknowledgement. Both restart
+Workerd and verify the same journal and owner, zero leaf or reducer dispatches and an
+unfenced publication state. These are lifecycle observations. A physical STOP writer
+and its acknowledgement require a separate provider contract.
+
+The `joined` GitHub Actions job builds the native receiver and the normal leaf JS/WASM
+from the exact PR head. It runs the focused suite in a loopback-only network namespace.
+Its receipt includes the parent source and proof identifiers, child blob IDs, binaries
+and package hashes, per-case SQLite/R2 state, and the actual WASM body and metrics.
+
+The fixture secret travels only over the numeric loopback endpoint accepted by Rust's
+`LoopbackEndpoint::parse`. The scoped client disables proxies and redirects. The relay
+also pins its numeric loopback upstream and rejects redirects before forwarding the
+secret. The enforcement-owner digest selects the reservation, while the marker owner
+pins the exact running marker and owner slot. Dispatch rechecks the reservation's
+operation metadata and exact receipt digest and matches the leaf sink to the stage
+plan under the settled execution digest and task fence.
+
+The invocation's TABLES binding supports only two exact one-shot GETs. It reserves
+the requested range before R2, meters the underlying stream once and passes only its
+bounded body to WASM. The trace records requested and returned lengths independently.
+The normal WASM build uses the named `STOP_STATUS` service for lifecycle and physical
+record reads. This local service supplies observations and cannot write a provider STOP.
+
+The leaf's HTTP 200 carries a versioned task result with an `Err` at the refused
+aggregate-state part. It conveys neither an accepted receipt nor a query result. The
+qualification holds a real claim intent, submits a concurrent copy of the signed
+request and checks zero extra bucket attempts and table reads. Abandon can only create
+a refusal before begin or replay that exact refusal. The joined tests exercise abandon
+while the claim is pending, after dispatch and around the unacknowledged attempt write,
+including across restarts with the joined mode disabled.

@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 // Local qualification entry. The read bridge is the exact reviewed #290 input.
 import preflight from "./fixtures/count-scoped-preflight-38d1bc61.js";
 import harness from "./harness.mjs";
@@ -5,6 +6,26 @@ import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
 import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
 export { MarkerAdmissionLifecycle };
+export { CountDispatch } from "../../src/count-dispatch.js";
+
+export class JoinedLeafAuthority extends WorkerEntrypoint {
+  authorize(body, allocation) {
+    return lifecycleStub(this.env).joinedLeaf("authorize", body, allocation);
+  }
+  put(key, body, options) {
+    return lifecycleStub(this.env).joinedLeaf("put", key, body, options);
+  }
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method !== "GET" || url.pathname !== "/v1/status" || url.search) {
+      return new Response(null, { status: 404 });
+    }
+    return new Response(null, {
+      status: await lifecycleStub(this.env).joinedStopStatus(),
+      headers: { "x-axon-stop-root-v1": this.env.COUNT_MARKER_OUTPUT_ROOT, "cache-control": "no-store" },
+    });
+  }
+}
 export { AdmissionLifecycle, CountCoordinatorStore } from "./harness.mjs";
 
 const counts = { puts: 0, deletes: 0 };
@@ -125,6 +146,9 @@ export default {
     if (env.COUNT_EXECUTION_PROBE === "1" &&
         ["/probe-leaf/v3/count", "/probe-native/v3/tasks"].includes(url.pathname)) {
       const role = url.pathname.startsWith("/probe-leaf/") ? "leaf" : "native";
+      if (env.COUNT_JOINED_DISPATCH === "1" && role === "leaf" && request.method === "POST" && !url.search) {
+        return env.COUNT_DISPATCH.fetch(new Request(new URL("/v3/count", url), request));
+      }
       await lifecycleStub(env).taskArrival(role);
       return reply({ status: "rejected", reason: "execution_dispatch_prohibited" }, 403);
     }
@@ -194,6 +218,10 @@ export default {
       if (nonce !== null) {
         if (env.COUNT_EXECUTION_PROBE !== "1" || !/^[0-9a-f]{32}$/.test(nonce)) {
           return reply({ status: "rejected", reason: "execution_probe_disabled" });
+        }
+        if (env.COUNT_JOINED_DISPATCH === "1" && (!env.LEAF_SHARED_SECRET ||
+            request.headers.get("x-leaf-shared-secret") !== env.LEAF_SHARED_SECRET)) {
+          return reply({ status: "rejected", reason: "execution_transport" });
         }
         const effect = lifecycleStub(env).executionCall(nonce, wire);
         ctx.waitUntil(effect.then(() => {}, () => {}));
