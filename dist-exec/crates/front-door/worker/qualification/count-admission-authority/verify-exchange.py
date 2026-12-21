@@ -61,7 +61,9 @@ for stage, ref in [("partial", partial), ("final", published["seal"])]:
         assert entry["codec"] == "AggStateV1" and len(part) == 200
     else:
         assert entry["codec"] == "Parquet" and len(part) <= 4096
-        assert pq.read_table(io.BytesIO(part)).to_pylist() == [{"row_count": 10}]
+        # This is one in-memory file, so keep its read synchronous through interpreter shutdown.
+        final = pq.ParquetFile(io.BytesIO(part)).read(use_threads=False)
+        assert final.to_pylist() == [{"row_count": 10}]
 
 arrow = (root / "result.arrow").read_bytes()
 table = pa.ipc.open_stream(arrow).read_all()
