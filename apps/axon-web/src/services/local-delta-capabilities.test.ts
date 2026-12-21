@@ -145,6 +145,7 @@ describe('local Delta folders with checkpoint-only capability evidence', () => {
       snapshotVersion: undefined,
       partitionColumns: ['z_region', 'a_zone'],
     },
+    { name: 'unpartitioned checkpoint-only', snapshotVersion: undefined, partitionColumns: [] },
     {
       name: 'pinned with stale JSON',
       snapshotVersion: 3,
@@ -204,6 +205,22 @@ describe('local Delta folders with checkpoint-only capability evidence', () => {
           registryId,
           snapshotVersion,
         });
+        const response: string = await vi
+          .mocked(resolve_delta_snapshot_from_manifest)
+          .mock.results.at(-1)?.value;
+        const resolved = JSON.parse(response);
+        expect(response.match(/"kernel_schema":/g)).toHaveLength(1);
+        expect(response.match(/"partition_columns":/g)).toHaveLength(1);
+        expect(resolved).toMatchObject({
+          snapshot_reader: 'delta_kernel',
+          snapshot_version: 3,
+          partition_columns: partitionColumns,
+        });
+        expect(resolved.partition_column_types).toEqual(
+          partitionColumns.length
+            ? Object.fromEntries(partitionColumns.map((name) => [name, 'string']))
+            : undefined,
+        );
         expect(runtime.descriptor.snapshotVersion).toBe(3n);
         expect(runtime.descriptor.activeFiles.map((file) => file.path)).toEqual([
           'part-00000.parquet',
@@ -220,14 +237,6 @@ describe('local Delta folders with checkpoint-only capability evidence', () => {
           [...partitionColumns].sort(),
         );
         expect(runtime.commits.map(({ v }) => v)).toEqual(snapshotVersion === undefined ? [] : [0]);
-
-        const response = await vi.mocked(resolve_delta_snapshot_from_manifest).mock.results.at(-1)
-          ?.value;
-        expect(JSON.parse(response)).toMatchObject({
-          snapshot_reader: 'delta_kernel',
-          snapshot_version: 3,
-          partition_columns: partitionColumns,
-        });
       } finally {
         await unregisterLocalDeltaRuntime(registryId);
       }

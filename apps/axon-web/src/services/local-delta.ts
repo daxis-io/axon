@@ -422,16 +422,9 @@ async function buildLocalDeltaRuntime(
   );
   rejectNativeOnlyLocalCapabilities(snapshot);
   const kernelPartitionColumns = kernelSnapshot?.partition_columns;
-  // Kernel omits the partition type map for unpartitioned snapshots.
-  const partitionTypes =
-    snapshot.partition_column_types ??
-    (Array.isArray(kernelPartitionColumns) && kernelPartitionColumns.length === 0
-      ? {}
-      : partitionTypesFromSchema(facts.schemaString, facts.partitionColumns));
   const descriptor = create(BrowserHttpSnapshotDescriptorSchema, {
     tableUri: snapshot.table_uri,
     snapshotVersion: BigInt(snapshot.snapshot_version),
-    partitionColumnTypes: generatedPartitionColumnTypes(partitionTypes),
     browserCompatibility,
     requiredCapabilities,
     activeFiles: snapshot.active_files.map((file) => {
@@ -466,6 +459,12 @@ async function buildLocalDeltaRuntime(
         stats: file.stats,
       });
     }),
+    partitionColumnTypes: generatedPartitionColumnTypes(
+      kernelPartitionColumns === undefined
+        ? (snapshot.partition_column_types ??
+            partitionTypesFromSchema(facts.schemaString, facts.partitionColumns))
+        : kernelPartitionTypes(kernelPartitionColumns, snapshot.partition_column_types),
+    ),
   });
 
   return {
@@ -998,17 +997,6 @@ function catalogMetadataFromRuntimeFacts(
       'Resolved Delta snapshot reported an invalid Kernel schema.',
     );
   }
-  if (
-    kernelPartitionColumns !== undefined &&
-    (!Array.isArray(kernelPartitionColumns) ||
-      kernelPartitionColumns.some((name: unknown) => typeof name !== 'string'))
-  ) {
-    throw new LocalDeltaError(
-      'invalid_delta_log',
-      'Resolved Delta snapshot reported invalid Kernel partition columns.',
-    );
-  }
-
   return create(TableMetadataSchema, {
     columns: columns ?? [],
     partitionColumns: [...(kernelPartitionColumns ?? facts.partitionColumns)],
@@ -1063,6 +1051,40 @@ function rowsFromStats(stats: string | undefined): number | undefined {
   } catch {
     return undefined;
   }
+}
+
+function kernelPartitionTypes(
+  partitionColumns: string[],
+  partitionTypes: ResolvedSnapshot['partition_column_types'],
+): Partial<Record<string, ResolvedPartitionColumnType>> {
+  if (
+    !Array.isArray(partitionColumns) ||
+    partitionColumns.some((name: unknown) => typeof name !== 'string')
+  ) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Resolved Delta snapshot reported invalid Kernel partition columns.',
+    );
+  }
+  if (partitionColumns.length === 0) return {};
+
+  const names = new Set(partitionColumns);
+  if (
+    !isRecord(partitionTypes) ||
+    names.size !== partitionColumns.length ||
+    Object.keys(partitionTypes).length !== names.size ||
+    Object.entries(partitionTypes).some(
+      ([name, type]) =>
+        !names.has(name) ||
+        (type !== 'string' && type !== 'boolean' && type !== 'int64' && type !== 'unsupported'),
+    )
+  ) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Resolved Delta snapshot reported invalid Kernel partition column types.',
+    );
+  }
+  return partitionTypes;
 }
 
 function partitionTypesFromSchema(

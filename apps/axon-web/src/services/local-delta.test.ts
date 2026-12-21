@@ -24,6 +24,7 @@ import { TableMetadataSchema } from '../generated/contracts/protobuf/axon/catalo
 import {
   CapabilityKey,
   CapabilityState,
+  PartitionColumnType,
 } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import {
   createLocalDeltaCanonicalTable,
@@ -441,17 +442,21 @@ describe('local Delta registry persistence', () => {
   });
 
   it.each([
-    ['unavailable', undefined, ['value']],
-    ['empty', [], []],
-  ])('materializes the catalog when Kernel partitions are %s', async (_case, ordered, expected) => {
-    mockKernelCatalogSchema('{"type":"struct","fields":[]}', ordered);
-    const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(['value']), {
-      registryId: 'session-only',
-    });
-    expect(runtime.catalogMetadata.columns).toEqual([]);
-    expect(runtime.catalogMetadata.partitionColumns).toEqual(expected);
-    expect(Object.keys(runtime.descriptor.partitionColumnTypes)).toEqual(expected);
-  });
+    ['unavailable', undefined, undefined, ['value']],
+    ['empty', [], undefined, []],
+    ['empty with stale types', [], { value: 'int64' }, []],
+  ])(
+    'materializes the catalog when Kernel partitions are %s',
+    async (_case, ordered, partitionTypes, expected) => {
+      mockKernelCatalogSchema('{"type":"struct","fields":[]}', ordered, partitionTypes);
+      const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(['value']), {
+        registryId: 'session-only',
+      });
+      expect(runtime.catalogMetadata.columns).toEqual([]);
+      expect(runtime.catalogMetadata.partitionColumns).toEqual(expected);
+      expect(Object.keys(runtime.descriptor.partitionColumnTypes)).toEqual(expected);
+    },
+  );
 
   it.each([
     ['null', null],
@@ -464,6 +469,43 @@ describe('local Delta registry persistence', () => {
     ).rejects.toMatchObject({
       code: 'invalid_delta_log',
       message: 'Resolved Delta snapshot reported invalid Kernel partition columns.',
+    });
+  });
+
+  it.each([
+    ['missing map', undefined],
+    ['null map', null],
+    ['empty map', {}],
+    ['stale name', { value: 'int64' }],
+    ['extra name', { region: 'string', value: 'int64' }],
+    ['unknown type', { region: 'integer' }],
+  ])('rejects authoritative Kernel partition names with %s', async (_case, partitionTypes) => {
+    mockKernelCatalogSchema(undefined, ['region'], partitionTypes);
+    await expect(
+      openLocalDeltaTableFromFileList(deltaTableFiles(['value']), { registryId: 'session-only' }),
+    ).rejects.toMatchObject({
+      code: 'invalid_delta_log',
+      message: 'Resolved Delta snapshot reported invalid Kernel partition column types.',
+    });
+  });
+
+  it('uses the complete Kernel map with all serialized partition types', async () => {
+    const ordered = ['region', 'count', 'flag', 'date'];
+    mockKernelCatalogSchema(undefined, ordered, {
+      count: 'int64',
+      date: 'unsupported',
+      flag: 'boolean',
+      region: 'string',
+    });
+    const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(['value']), {
+      registryId: 'session-only',
+    });
+    expect(runtime.catalogMetadata.partitionColumns).toEqual(ordered);
+    expect(runtime.descriptor.partitionColumnTypes).toEqual({
+      count: PartitionColumnType.INT64,
+      date: PartitionColumnType.UNSUPPORTED,
+      flag: PartitionColumnType.BOOLEAN,
+      region: PartitionColumnType.STRING,
     });
   });
 
@@ -691,7 +733,11 @@ function mockResolvedCapabilities(capabilities: Record<string, string>): void {
   );
 }
 
-function mockKernelCatalogSchema(kernelSchema: unknown, partitionColumns?: unknown): void {
+function mockKernelCatalogSchema(
+  kernelSchema: unknown,
+  partitionColumns?: unknown,
+  partitionTypes?: unknown,
+): void {
   vi.mocked(resolve_delta_snapshot_from_manifest).mockImplementationOnce(
     async (_manifestJson, tableUri, version) =>
       JSON.stringify({
@@ -700,6 +746,7 @@ function mockKernelCatalogSchema(kernelSchema: unknown, partitionColumns?: unkno
         snapshot_reader: 'delta_kernel',
         kernel_schema: kernelSchema,
         partition_columns: partitionColumns,
+        partition_column_types: partitionTypes,
         active_files: [],
       }),
   );
