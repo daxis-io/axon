@@ -1,0 +1,321 @@
+"""Loopback-only tests of the post-create COUNT evidence readers."""
+
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import collect_evidence
+from collect_evidence import EvidenceCollector
+from operator_evidence import ProbeReadScope
+
+
+ACCOUNT = "example-account"
+SCOPE = ProbeReadScope("example-id", "example-workflow", "example-instance", "example-version")
+PREFIX = f"/client/v4/accounts/{ACCOUNT}"
+STEP = "private-count-transport-1 /?"
+WORKERS = {
+    role: {"id": f"id-{role}", "name": f"script-{role}", "version_id": f"version-{role}"}
+    for role in ("caller", "dispatch", "stand_in")
+}
+WORKFLOW = f"/workflows/{SCOPE.workflow_name}"
+AUTH_ENV = "EXAMPLE_READ_BEARER"
+BEARER = "fixture-only-bearer"
+UNRETAINED = "fixture-private-payload"
+
+
+def envelope(result):
+    return json.dumps({"success": True, "result": result}, indent=2).encode()
+
+
+def terminal(preview=None):
+    return {
+        "status": "complete", "versionId": SCOPE.workflow_version_id, "trigger": {"source": "api"},
+        "output": {"status": 404, "error": "not_found"} if preview is None else preview,
+        "steps": [{"type": "step", "name": STEP, "success": True, "attempts": [{"success": True}],
+                   "config": {"retries": {"limit": 0}, "timeout": "3 seconds"}}],
+        "params": {"private": UNRETAINED},
+    }
+
+
+class CollectorTest(unittest.TestCase):
+    def setUp(self):
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.directory = self.scratch / "evidence"
+        self.enterContext(patch.dict(os.environ, {AUTH_ENV: BEARER}))
+        self.requests = []
+        self.snapshot_at_step = []
+        self.stop = False
+        self.release = threading.Event()
+        self.routes = {
+            SCOPE.instance_target: [envelope({"status": "running"}), envelope(terminal())],
+            SCOPE.step_target(STEP): [envelope({
+                "end": "2019-08-24T14:15:22Z", "status": "complete", "error": None,
+                "output": '{"status":404,"error":"not_found"}', "name": STEP, "type": "step",
+            })],
+            WORKFLOW: [envelope({
+                "id": SCOPE.workflow_id, "name": SCOPE.workflow_name, "version_id": SCOPE.workflow_version_id,
+                "script_name": WORKERS["caller"]["name"], "class_name": "PrivateCountProbe",
+            })],
+            f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}": [envelope({
+                "id": SCOPE.workflow_version_id, "workflow_id": SCOPE.workflow_id, "class_name": "PrivateCountProbe",
+            })],
+        }
+        for role, worker in WORKERS.items():
+            self.routes[f"/workers/workers/{worker['id']}"] = [envelope(worker)]
+            self.routes[self.deployment_target(role)] = [envelope({"deployments": [
+                self.deployment(role),
+                {"id": "historical", "versions": [{"version_id": "old", "percentage": 100}]},
+            ]})]
+
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                target = self.path.removeprefix(PREFIX)
+                test.requests.append((self.path, self.headers.get("Authorization")))
+                if target == SCOPE.step_target(STEP):
+                    test.snapshot_at_step.append((test.read_receipt(), test.terminal_raw()))
+                bodies = test.routes.get(target, [])
+                body = bodies.pop(0) if bodies else 500
+                if body == 302:
+                    self.send_response(302)
+                    self.send_header("Location", "/never-follow")
+                    self.end_headers()
+                elif body == "blocked":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"{")
+                    test.release.wait(5)
+                elif type(body) is int:
+                    self.send_response(body)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(self.release.set)
+
+        class LoopbackCollector(EvidenceCollector):
+            def _command(self, operation, timeout, step=""):
+                command = super()._command(operation, timeout, step)
+                return command[:2] + [__file__, "--reader", str(server.server_port)] + command[3:]
+
+        self.collector = LoopbackCollector(
+            account_id=ACCOUNT, scope=SCOPE, workers=deepcopy(WORKERS), bearer_env=AUTH_ENV,
+            directory=self.directory, stopped=lambda: self.stop,
+        )
+        self.create_raw = envelope({
+            "id": SCOPE.instance_id, "workflow_id": SCOPE.workflow_id, "version_id": SCOPE.workflow_version_id,
+        })
+
+    def deployment_target(self, role):
+        return f"/workers/scripts/{WORKERS[role]['name']}/deployments"
+
+    def deployment(self, role, version=None):
+        return {"id": f"deployment-{role}", "versions": [
+            {"version_id": version or WORKERS[role]["version_id"], "percentage": 100},
+        ]}
+
+    def collect(self, *, elapsed=0):
+        return self.collector.collect_instance(
+            self.create_raw, created_at=time.monotonic() - elapsed,
+            created_at_utc_ms=time.time_ns() // 1_000_000,
+        )
+
+    def read_receipt(self):
+        return json.loads((self.directory / "receipt.json").read_bytes())
+
+    def terminal_raw(self):
+        return (self.directory / "terminal-instance.raw.json").read_bytes()
+
+    def targets(self):
+        self.assertTrue(all(auth == f"Bearer {BEARER}" for _, auth in self.requests))
+        self.assertTrue(all(target.startswith(PREFIX) for target, _ in self.requests))
+        return [target.removeprefix(PREFIX) for target, _ in self.requests]
+
+    def test_checkpoints_first_terminal_before_step_and_retains_active_provenance(self):
+        terminal_raw = self.routes[SCOPE.instance_target][-1]
+        step_raw = self.routes[SCOPE.step_target(STEP)][0]
+        self.collect()
+        receipt = self.collector.recheck_versions()
+        self.assertTrue(receipt["output_and_versions_match"])
+        self.assertEqual(receipt["verdict"], "not_hosted_qualified")
+        [(checkpoint, captured_raw)] = self.snapshot_at_step
+        self.assertEqual(checkpoint["instance_output_preview"]["read"]["sequence"], 2)
+        self.assertEqual(checkpoint["instance_terminal"]["observed_at_utc_ms"],
+                         checkpoint["instance_output_preview"]["read"]["observed_at_utc_ms"])
+        self.assertEqual(captured_raw, terminal_raw)
+        self.assertEqual((self.directory / "full-step.raw.json").read_bytes(), step_raw)
+        self.assertEqual(receipt, self.read_receipt())
+        self.assertNotIn(UNRETAINED, json.dumps(receipt))
+        self.assertNotIn(BEARER, json.dumps(receipt))
+        self.assertEqual(self.targets(), [
+            SCOPE.instance_target, SCOPE.instance_target, SCOPE.step_target(STEP),
+            WORKFLOW, f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}",
+            *[path for role, worker in WORKERS.items()
+              for path in (f"/workers/workers/{worker['id']}", self.deployment_target(role))],
+        ])
+        for role in WORKERS:
+            self.assertEqual(receipt["active_version_rechecks"][role]["source"]["deployment_id"],
+                             f"deployment-{role}")
+
+    def test_unrecognized_preview_survives_exact_step_and_rechecks(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal(preview="[redacted]"))]
+        receipt = self.collect()
+        self.assertEqual(receipt["instance_output_preview"]["typed_match"], "unrecognized")
+        self.assertEqual(receipt["full_step_output"]["status"], "exact")
+        self.assertFalse(self.collector.recheck_versions()["output_and_versions_match"])
+
+    def test_status_shaped_step_without_end_stays_unresolved(self):
+        raw = b'{"status":"complete","error":null,"output":{"status":404,"error":"not_found"}}'
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes[SCOPE.step_target(STEP)] = [raw]
+        receipt = self.collect()
+        self.assertEqual(receipt["full_step_read_diagnostic"]["status"], "invalid_response")
+        self.assertEqual((self.directory / "full-step.raw.json").read_bytes(), raw)
+        self.assertEqual(self.targets(), [SCOPE.instance_target, SCOPE.step_target(STEP)])
+
+    def test_step_status_conflict_cannot_pass_checker(self):
+        raw = b'{"status":"running","end":"x","error":null,"output":{"status":404,"error":"not_found"}}'
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes[SCOPE.step_target(STEP)] = [raw]
+        self.assertEqual(self.collect()["collection_failure"]["status"], "full_step_not_complete")
+
+    def test_step_event_echo_cannot_pass_as_step_output(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes[SCOPE.step_target(STEP)] = [envelope({
+            "end": "x", "status": "complete", "error": None, "event_type": "some-event",
+            "output": {"status": 404, "error": "not_found"},
+        })]
+        self.assertEqual(self.collect()["collection_failure"]["status"], "wrong_full_step_type")
+
+    def test_first_terminal_wrong_attempt_config_never_polls_again_or_reads_step(self):
+        result = terminal()
+        result["steps"][0]["config"]["retries"]["limit"] = False
+        first = envelope(result)
+        self.routes[SCOPE.instance_target] = [first, envelope(terminal())]
+        receipt = self.collect()
+        self.assertEqual(receipt["collection_failure"]["status"], "unexpected_attempt_config")
+        self.assertEqual(self.terminal_raw(), first)
+        self.assertEqual(self.targets(), [SCOPE.instance_target])
+
+    def test_ambiguous_create_returns_without_any_read(self):
+        self.create_raw = envelope({"id": "different"})
+        self.assertEqual(self.collect()["collection_failure"]["status"], "create_identity_mismatch")
+        self.assertEqual(self.targets(), [])
+
+    def test_duplicate_instance_keys_stop_without_retry(self):
+        self.routes[SCOPE.instance_target] = [
+            b'{"success":true,"result":{"status":"running","status":"complete"}}', envelope(terminal()),
+        ]
+        self.assertEqual(self.collect()["collection_failure"]["status"], "invalid_response")
+        self.assertEqual(self.targets(), [SCOPE.instance_target])
+
+    def test_mismatch_split_and_empty_deployments_stay_unresolved(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes[self.deployment_target("caller")] = [envelope({"deployments": [
+            self.deployment("caller", "drifted"), self.deployment("caller"),
+        ]})]
+        split = self.deployment("dispatch")
+        split["versions"].append({"version_id": "other", "percentage": 0})
+        self.routes[self.deployment_target("dispatch")] = [envelope({"deployments": [split]})]
+        self.routes[self.deployment_target("stand_in")] = [envelope({"deployments": []})]
+        self.collect()
+        checks = self.collector.recheck_versions()["active_version_rechecks"]
+        self.assertEqual(checks["caller"]["status"], "version_mismatch")
+        self.assertEqual(checks["caller"]["source"]["version_id"], "drifted")
+        self.assertEqual(checks["dispatch"]["status"], "read_failed")
+        self.assertEqual(checks["stand_in"]["status"], "read_failed")
+        self.assertFalse(self.read_receipt()["output_and_versions_match"])
+
+    def test_worker_identity_mismatch_never_reads_its_deployments(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes["/workers/workers/id-caller"] = [envelope({"id": "id-caller", "name": "different"})]
+        self.collect()
+        self.collector.recheck_versions()
+        self.assertNotIn(self.deployment_target("caller"), self.targets())
+
+    def test_denied_role_retains_prior_check_and_stops_remaining_roles(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.routes[self.deployment_target("caller")] = [403]
+        self.collect()
+        checks = self.collector.recheck_versions()["active_version_rechecks"]
+        self.assertEqual(checks["workflow"]["status"], "exact")
+        self.assertEqual(checks["caller"]["status"], "authorization_denied")
+        self.assertEqual(checks["dispatch"]["status"], "not_attempted")
+        self.assertEqual(checks["stand_in"]["status"], "not_attempted")
+        self.assertEqual(self.targets()[-1], self.deployment_target("caller"))
+
+    def test_stop_before_recheck_prevents_reads(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        self.collect()
+        self.stop = True
+        receipt = self.collector.recheck_versions()
+        self.assertEqual(receipt["collection_failure"]["status"], "stopped")
+        self.assertEqual(self.targets(), [SCOPE.instance_target, SCOPE.step_target(STEP)])
+
+    def test_redirect_ends_instance_poll_and_returns_control_to_cleanup(self):
+        self.routes[SCOPE.instance_target] = [302]
+        cleanup = []
+        try:
+            self.collect()
+        finally:
+            cleanup.append(self.read_receipt()["collection_failure"]["status"])
+        self.assertEqual(cleanup, ["read_failed"])
+        self.assertEqual(self.targets(), [SCOPE.instance_target])
+
+    def test_blocked_body_times_out_and_no_followup_poll_runs(self):
+        self.routes[SCOPE.instance_target] = ["blocked"]
+        self.assertEqual(self.collect(elapsed=59.5)["collection_failure"]["status"], "read_timed_out")
+        self.assertEqual(self.targets(), [SCOPE.instance_target])
+
+    def test_role_process_enforces_its_own_whole_read_deadline(self):
+        self.routes[f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}"] = ["blocked"]
+        child = subprocess.run(self.collector._command("workflow", 0.5), capture_output=True, timeout=2)
+        self.assertEqual((child.returncode, child.stdout, child.stderr), (124, b"", b""))
+        self.assertEqual(self.targets(), [WORKFLOW, f"{WORKFLOW}/versions/{SCOPE.workflow_version_id}"])
+
+    def test_receipt_write_failure_reaches_cleanup_without_step_read(self):
+        self.routes[SCOPE.instance_target] = [envelope(terminal())]
+        cleanup = []
+        with patch.object(self.collector, "_persist", side_effect=OSError("fixture write failure")):
+            with self.assertRaises(OSError):
+                try:
+                    self.collect()
+                finally:
+                    cleanup.append(self.targets())
+        self.assertEqual(cleanup, [[SCOPE.instance_target]])
+        self.assertEqual(self.read_receipt()["verdict"], "not_hosted_qualified")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--reader"]:
+        port = int(sys.argv[2])
+        with patch.object(collect_evidence, "_connection",
+                          lambda timeout: http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)):
+            sys.exit(collect_evidence._reader(sys.argv[3:]))
+    unittest.main()
