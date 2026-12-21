@@ -6,6 +6,7 @@ import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
 import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
 import { exchangeEnabled, fields } from "./joined-exchange.mjs";
+import { settlementEnabled } from "./joined-stop.mjs";
 
 export { MarkerAdmissionLifecycle };
 export { CountDispatch } from "../../src/count-dispatch.js";
@@ -172,9 +173,18 @@ export default {
         try {
           const bytes = await boundedBytes(request, 8192);
           if (await stub.joinedNative("authorize", bytes) !== true) return reply({ error: "native_grant" }, 403);
-          return env.COUNT_NATIVE.fetch("http://native/v3/tasks", { method: "POST",
+          const native = env.COUNT_NATIVE.fetch("http://native/v3/tasks", { method: "POST",
             headers: { "content-type": "application/json", "x-leaf-shared-secret": env.LEAF_SHARED_SECRET },
             body: bytes });
+          if (!settlementEnabled(env)) return native;
+          const drained = (async () => {
+            const response = await native;
+            const body = await boundedBytes(response, 8192);
+            await stub.recordNativeDrain(await sha256Hex(bytes));
+            return new Response(body, { status: response.status, headers: response.headers });
+          })();
+          ctx.waitUntil(drained.then(() => {}, () => {}));
+          return await drained;
         } catch {
           return reply({ error: "native_ack_unknown" }, 503);
         }
@@ -214,6 +224,14 @@ export default {
         const stub = lifecycleStub(env);
         if (url.pathname === "/capture-evidence") return reply(captureCalls);
         if (url.pathname === "/marker-journal") return reply(await stub.markerJournal());
+        if (url.pathname === "/lc/settleJoinedStop" && settlementEnabled(env)) {
+          try {
+            const body = await boundedBytes(request, 256);
+            return reply(await stub.settleJoinedStop(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body))));
+          } catch {
+            return reply({ status: "unknown", attempted: true });
+          }
+        }
         if (url.pathname === "/lc/releaseGeneration") return reply(await stub.releaseGeneration(await request.json()));
       }
       return request.method === "POST" && !url.search && admin.has(url.pathname)
