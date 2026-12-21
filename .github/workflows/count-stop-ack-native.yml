@@ -30,8 +30,19 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
+          # Match rust-toolchain.toml exactly. Without these components, the first cargo invocation makes rustup
+          # install rustfmt lazily, which conflicts with the runner's existing cargo-fmt (job 157098812485).
           toolchain: 1.95.0
+          components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - name: Verify the pinned toolchain and components before the long build
+        run: |
+          set -euo pipefail
+          rustc --version | grep -E '^rustc 1\.95\.0 '
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+          rustup target list --installed | grep -qx wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
