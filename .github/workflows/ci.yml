@@ -428,16 +428,18 @@ jobs:
         run: npm run test:browser:production-bundle
 
       - name: Replay storage faults on the shipped worker in Chromium
+        id: storage-fault-replay
         working-directory: apps/axon-web
         run: npm run test:browser:storage-fault-replay
 
       - name: Upload storage fault replay evidence
-        if: ${{ always() }}
+        # Runs whenever the replay step executed, pass or fail, and never when it was skipped.
+        if: ${{ always() && (steps.storage-fault-replay.outcome == 'success' || steps.storage-fault-replay.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: browser-storage-fault-replay-evidence
           path: apps/axon-web/test-results-storage-fault-replay
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Run the ten-spill memory qualification

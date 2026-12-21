@@ -1,20 +1,30 @@
 import type { Route } from '@playwright/test';
 
 // Node-side control for the browser storage fault replay. The browser reads one pinned Parquet
-// object through Playwright routes, so every range request reaches this controller in a defined
-// order. Each phase runs in exactly one mode:
+// object through Playwright routes, so every range request reaches this controller. Each phase runs
+// in one mode:
 //
-// - `pass` forwards requests unchanged to the real dev server.
-// - `short_read` delivers one truncated 206 at a named request attempt and forwards the rest.
-// - `hold` parks every request. The replay releases one at a time and probes OPFS between
-//   releases, so a termination happens while the query is still waiting on storage.
+// - `pass` forwards requests unchanged to the dev server.
+// - `short_read` delivers one truncated 206 for a fault rule and forwards everything else.
+// - `hold` parks every request. The replay releases the parked snapshot and probes OPFS only at a
+//   new arrival, so requests that arrive during a release stay parked for the next probe.
 
 export type ReplayPhaseMode = 'pass' | 'short_read' | 'hold';
+
+// A fault is selected by object, exact byte range, and occurrence. The occurrence is counted per
+// (object, range) within the phase, so it does not depend on which concurrent footer read reaches
+// the controller first: every matching request is identical, and the rule fires on the Nth one.
+export interface FaultRule {
+  object: string;
+  range: string;
+  occurrence: number;
+}
 
 export type ScheduleEventName =
   | 'request'
   | 'short_read'
   | 'hold'
+  | 'release_snapshot'
   | 'release'
   | 'spill_probe'
   | 'terminate'
@@ -26,22 +36,26 @@ export interface ScheduleEvent {
   phase: string;
   event: ScheduleEventName;
   attempt?: number;
+  object?: string;
   range?: string | null;
+  occurrence?: number;
   repeats_range?: boolean;
+  requested_bytes?: number;
   declared_bytes?: number;
   delivered_bytes?: number;
   held?: number;
+  count?: number;
   spill_files?: number;
   spill_bytes?: number;
-  count?: number;
 }
 
 export interface PhaseStats {
   requests: number;
-  retries: number;
+  repeated_range_requests: number;
   declared_bytes_requested: number;
   high_water_held: number;
-  faults: number;
+  faults_fired: number;
+  rule_matches_seen: number;
 }
 
 export interface RangeWindow {
@@ -51,6 +65,9 @@ export interface RangeWindow {
 
 interface HeldRequest {
   attempt: number;
+  object: string;
+  range: string | null;
+  occurrence: number;
   route: Route;
 }
 
@@ -83,9 +100,9 @@ export function parseSingleRange(
   return undefined;
 }
 
-// A short response: the Content-Range declares the full requested window but the body carries
-// only the first half. The wasm object store has no retry, so the query must fail with a typed
-// protocol error (`returned N bytes, but Content-Range declared M`) and no partial rows.
+// A short response: the Content-Range declares the full requested window but the body carries only
+// the first half. The wasm object store does not retry, so the query fails with the protocol error
+// `object_store_protocol` and no partial rows.
 export function shortReadResponse(
   object: Uint8Array,
   window: RangeWindow,
@@ -104,90 +121,129 @@ export function shortReadResponse(
   };
 }
 
+// Rejects when `work` does not settle in time. The losing promise is not cancelled; callers avoid
+// awaiting it again, and the page or context that owns it is torn down by the caller.
+export async function withDeadline<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class RangeScheduleController {
   private readonly object: Uint8Array;
+  private readonly objectLength: number;
   private readonly events: ScheduleEvent[] = [];
-  private readonly held: HeldRequest[] = [];
-  private readonly seenRanges = new Set<string>();
-  private readonly waiters: Array<() => void> = [];
+  private held: HeldRequest[] = [];
+  private readonly waiters = new Set<() => void>();
   private phase = 'unset';
   private mode: ReplayPhaseMode = 'pass';
-  private faultAttempt: number | undefined;
+  private fault: FaultRule | undefined;
+  private faultFired = false;
   private attempts = 0;
   private arrivals = 0;
+  private occurrences = new Map<string, number>();
   private expectedQuery: string | undefined;
   private queryDone = false;
   private phaseStats: Record<string, PhaseStats> = {};
 
   constructor(object: Uint8Array) {
     this.object = object;
+    this.objectLength = object.byteLength;
   }
 
-  beginPhase(phase: string, mode: ReplayPhaseMode, faultAttempt?: number): void {
+  beginPhase(phase: string, mode: ReplayPhaseMode, fault?: FaultRule): void {
     this.phase = phase;
     this.mode = mode;
-    this.faultAttempt = faultAttempt;
+    this.fault = fault;
+    this.faultFired = false;
     this.attempts = 0;
+    this.occurrences = new Map();
     this.queryDone = false;
-    this.seenRanges.clear();
     this.phaseStats[phase] = {
       requests: 0,
-      retries: 0,
+      repeated_range_requests: 0,
       declared_bytes_requested: 0,
       high_water_held: 0,
-      faults: 0,
+      faults_fired: 0,
+      rule_matches_seen: 0,
     };
   }
 
   async handle(route: Route): Promise<void> {
-    const range = route.request().headers().range ?? null;
-    const attempt = (this.attempts += 1);
-    const window = parseSingleRange(range, this.object.byteLength);
+    const request = route.request();
+    const object = new URL(request.url()).pathname;
+    const range = request.headers().range ?? null;
+    const window = parseSingleRange(range, this.objectLength);
     if (window === undefined) {
       throw new Error(`unsupported range request in replay schedule: ${String(range)}`);
     }
-    const declared = window.end - window.start + 1;
-    const repeats = this.seenRanges.has(`${window.start}-${window.end}`);
-    this.seenRanges.add(`${window.start}-${window.end}`);
+    const requested = window.end - window.start + 1;
+    const key = `${object}|${range}`;
+    const occurrence = (this.occurrences.get(key) ?? 0) + 1;
+    this.occurrences.set(key, occurrence);
+    const attempt = (this.attempts += 1);
     const stats = this.currentStats();
     stats.requests += 1;
-    stats.declared_bytes_requested += declared;
-    if (repeats) stats.retries += 1;
+    stats.declared_bytes_requested += requested;
+    if (occurrence > 1) stats.repeated_range_requests += 1;
     this.record({
       event: 'request',
       attempt,
+      object,
       range,
-      repeats_range: repeats,
-      declared_bytes: declared,
+      occurrence,
+      repeats_range: occurrence > 1,
+      requested_bytes: requested,
+      declared_bytes: requested,
     });
 
-    if (this.mode === 'short_read' && attempt === this.faultAttempt) {
+    const ruleMatchesThisRequest =
+      this.fault !== undefined && object === this.fault.object && range === this.fault.range;
+    if (ruleMatchesThisRequest) stats.rule_matches_seen += 1;
+    if (
+      this.mode === 'short_read' &&
+      ruleMatchesThisRequest &&
+      !this.faultFired &&
+      occurrence === this.fault?.occurrence
+    ) {
+      this.faultFired = true;
       const response = shortReadResponse(this.object, window);
-      stats.faults += 1;
+      stats.faults_fired += 1;
       this.record({
         event: 'short_read',
         attempt,
+        object,
         range,
-        declared_bytes: declared,
+        occurrence,
+        requested_bytes: requested,
+        declared_bytes: requested,
         delivered_bytes: response.body.byteLength,
       });
       await route.fulfill(response);
       return;
     }
     if (this.mode === 'hold') {
-      this.held.push({ attempt, route });
+      this.held.push({ attempt, object, range, occurrence, route });
       this.arrivals += 1;
       stats.high_water_held = Math.max(stats.high_water_held, this.held.length);
-      this.record({ event: 'hold', attempt, held: this.held.length });
+      this.record({ event: 'hold', attempt, object, range, occurrence, held: this.held.length });
       this.notify();
       return;
     }
     await route.continue();
   }
 
-  // Completion reaches Node over a separate channel from the query's own outcome, so a late report
-  // from an earlier query can arrive after a new phase begins. Only the expected query counts, and
-  // completion is not traced: its arrival order relative to other events is not deterministic.
+  // A late completion report from an earlier query can arrive after a new phase begins. Only the
+  // expected query counts, and completion is not traced: its arrival order relative to other events
+  // is not deterministic.
   expectQuery(requestId: string): void {
     this.expectedQuery = requestId;
     this.queryDone = false;
@@ -203,36 +259,39 @@ export class RangeScheduleController {
     return this.held.length;
   }
 
-  // Count of requests parked so far in this run. A quiescent step is a new arrival after the
-  // count the step started from: the wasm query issues its next storage batch only after it has
-  // consumed every response it was waiting for, so a new arrival means prior spill writes are done.
   arrivalCount(): number {
     return this.arrivals;
   }
 
-  // Event-driven wait for a request parked after `count`, or for the expected query to finish.
-  async waitForArrivalAfter(count: number): Promise<'arrival' | 'done'> {
-    for (;;) {
-      if (this.arrivals > count) return 'arrival';
-      if (this.queryDone) return 'done';
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
+  // Resolves with 'arrival' when a request is parked after `count`, or 'done' when the expected
+  // query has finished. Rejects after `timeoutMs`. Every waiter removes itself on either outcome.
+  async waitForArrivalAfter(count: number, timeoutMs: number): Promise<'arrival' | 'done'> {
+    await this.waitUntil(
+      () => this.arrivals > count || this.queryDone,
+      timeoutMs,
+      'a storage request or query completion',
+    );
+    return this.arrivals > count ? 'arrival' : 'done';
+  }
+
+  // Answers exactly the requests parked when the release starts. Requests that arrive during the
+  // release join the new empty queue and stay parked for the next probe.
+  async releaseParkedSnapshot(): Promise<number> {
+    const snapshot = this.held;
+    this.held = [];
+    this.record({ event: 'release_snapshot', count: snapshot.length, held: 0 });
+    for (const parked of snapshot) {
+      this.record({
+        event: 'release',
+        attempt: parked.attempt,
+        object: parked.object,
+        range: parked.range,
+        occurrence: parked.occurrence,
+        held: this.held.length,
+      });
+      await parked.route.continue();
     }
-  }
-
-  // Releases the oldest parked request first, so a batch is answered in arrival order.
-  async releaseOldest(): Promise<number> {
-    const next = this.held.shift();
-    if (next === undefined) throw new Error('no held request to release');
-    this.record({ event: 'release', attempt: next.attempt, held: this.held.length });
-    await next.route.continue();
-    return next.attempt;
-  }
-
-  // Answers the whole parked batch in arrival order and returns the attempts released.
-  async releaseAll(): Promise<number[]> {
-    const released: number[] = [];
-    while (this.held.length > 0) released.push(await this.releaseOldest());
-    return released;
+    return snapshot.length;
   }
 
   recordSpillProbe(spillFiles: number, spillBytes: number): void {
@@ -248,13 +307,16 @@ export class RangeScheduleController {
     this.record({ event: 'terminate', held: this.held.length });
   }
 
-  // Requests parked on a terminated page can never be answered. Abort them so Playwright does not
-  // keep them pending, and record how many were left in flight.
-  async abandonHeld(): Promise<number> {
-    const abandoned = this.held.splice(0);
-    for (const request of abandoned) {
-      await request.route.abort('aborted').catch(() => undefined);
-    }
+  // Requests parked on a terminated page can never be answered. Abort them with a bound so a stuck
+  // route cannot hold the test, and record how many were left in flight.
+  async abandonParked(timeoutMs: number): Promise<number> {
+    const abandoned = this.held;
+    this.held = [];
+    await withDeadline(
+      Promise.allSettled(abandoned.map((parked) => parked.route.abort('aborted'))),
+      timeoutMs,
+      'abandoning parked storage requests',
+    ).catch(() => undefined);
     this.record({ event: 'abandon', count: abandoned.length });
     return abandoned.length;
   }
@@ -273,6 +335,24 @@ export class RangeScheduleController {
     );
   }
 
+  private waitUntil(predicate: () => boolean, timeoutMs: number, label: string): Promise<void> {
+    if (predicate()) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      let waiter: () => void = () => undefined;
+      const timer = setTimeout(() => {
+        this.waiters.delete(waiter);
+        reject(new Error(`timed out after ${timeoutMs}ms waiting for ${label}`));
+      }, timeoutMs);
+      waiter = () => {
+        if (!predicate()) return;
+        clearTimeout(timer);
+        this.waiters.delete(waiter);
+        resolve();
+      };
+      this.waiters.add(waiter);
+    });
+  }
+
   private currentStats(): PhaseStats {
     const stats = this.phaseStats[this.phase];
     if (stats === undefined) throw new Error('schedule phase was not begun');
@@ -284,35 +364,48 @@ export class RangeScheduleController {
   }
 
   private notify(): void {
-    for (const resolve of this.waiters.splice(0)) resolve();
+    for (const waiter of [...this.waiters]) waiter();
   }
 }
 
-// The requests each phase issued, as a sorted multiset, with event order and sequence numbers
-// removed. Concurrent footer reads for the union segments can reach the controller in a different
-// order from run to run, so the ordered trace is evidence, not an equality gate. The multiset of
-// requests, faults and retries per phase must match, except for phases named in `excludePhases`.
+// The requests each phase issued, as a sorted multiset, and the faults each phase fired, with event
+// order and sequence numbers removed. Concurrent reads can reach the controller in any order, so the
+// ordered trace is evidence and this summary is the cross-run comparison.
 export function canonicalRequestsByPhase(
   events: ScheduleEvent[],
   excludePhases: readonly string[] = [],
-): Record<string, { requests: string[]; faults: number }> {
-  const summary: Record<string, { requests: string[]; faults: number }> = {};
+): Record<string, { requests: string[]; faults: string[] }> {
+  const summary: Record<string, { requests: string[]; faults: string[] }> = {};
   for (const event of events) {
     if (excludePhases.includes(event.phase)) continue;
-    const entry = (summary[event.phase] ??= { requests: [], faults: 0 });
+    const entry = (summary[event.phase] ??= { requests: [], faults: [] });
     if (event.event === 'request') {
       entry.requests.push(
-        `${event.range ?? 'full'}|declared=${event.declared_bytes}|repeats=${event.repeats_range}`,
+        `${event.object}|${event.range ?? 'full'}|requested=${event.requested_bytes}`,
       );
     }
-    if (event.event === 'short_read') entry.faults += 1;
+    if (event.event === 'short_read') {
+      entry.faults.push(
+        [
+          `object=${event.object}`,
+          `range=${event.range}`,
+          `occurrence=${event.occurrence}`,
+          `requested=${event.requested_bytes}`,
+          `declared=${event.declared_bytes}`,
+          `delivered=${event.delivered_bytes}`,
+        ].join('|'),
+      );
+    }
   }
-  for (const entry of Object.values(summary)) entry.requests.sort();
+  for (const entry of Object.values(summary)) {
+    entry.requests.sort();
+    entry.faults.sort();
+  }
   return summary;
 }
 
-// Expected rows for the spill-forcing aggregate over `unionSegments` copies of a pinned fixture
-// with `rowCount` rows each. Mirrors the closed-form check in opfs-external-memory.spec.ts.
+// Expected rows for the spill-forcing aggregate over `unionSegments` copies of a pinned fixture with
+// `rowCount` rows each. Mirrors the closed-form check in opfs-external-memory.spec.ts.
 export function expectedSpillForcingRows(rowCount: number, unionSegments: number): string[][] {
   const expandedRowCount = rowCount * unionSegments;
   return Array.from({ length: 500 }, (_, groupId) => {

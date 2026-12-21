@@ -2,51 +2,52 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { expect, test, type Browser, type Page } from '@playwright/test';
+import { STORAGE_FAULT_REPLAY_PINS as PINS } from './support/storage-fault-replay-pins.ts';
 import {
   RangeScheduleController,
   canonicalRequestsByPhase,
   expectedSpillForcingRows,
+  withDeadline,
   type PhaseStats,
   type ScheduleEvent,
 } from './support/range-fault-schedule.ts';
 
-// Deterministic storage fault replay on the shipping query worker, in real Chromium with real OPFS.
+// Deterministic storage fault replay on the shipping browser query worker, in real Chromium with real
+// OPFS. The table is the pinned Delta snapshot in tests/support/storage-fault-replay-pins.ts, opened
+// through the SDK's openDeltaLocation(cors_http_table) path, with the dev-server sources of the
+// shipping coordinator and child worker. Built-asset coverage is the production-bundle lane, not this one.
 //
 // One repetition, in a fresh browser context:
-//   1. fault: a short range response at request attempt 1 fails the query with a typed error and
-//      leaves no spill behind;
-//   2. interrupt: every range request is parked. The replay releases one request at a time and
-//      probes OPFS at each arrival. Once a spill file holds bytes, the page-side client is
-//      terminated and the page reloads on the same origin with OPFS retained;
-//   3. fresh: a new worker reopens the same pinned object and runs the same query without faults.
+//   1. fault: the first query-time read of the object's data range (bytes=4-3311) is answered short.
+//      The query fails with object_store_protocol and leaves no spill behind. Opening the snapshot
+//      reads the footers during bootstrap, so the open is outside the fault phase.
+//   2. interrupt: every range request is parked. Each step waits for a request parked after the last
+//      quiescent point, probes OPFS spill files, and releases only the parked snapshot. When a spill
+//      file holds bytes, the client is terminated while requests are still parked, and the page
+//      reloads on the same origin.
+//   3. fresh: a new worker reopens the same snapshot and runs the same query under the same gating.
+//      Its spill writes must land in namespaces that did not exist before it started, and the
+//      interrupted spill file must not change.
 //
-// The whole repetition runs twice. The ordered event trace, the request stats and the fresh spill
-// accounting must match across the two runs.
+// Scope of the OPFS claim: the page observes spill files by name, size and lastModified. It does not
+// observe sync access handles or writer finalization, so the claim is that bytes were observed in a
+// spill file while the query was pending, not that a write was live.
 
-const FIXTURE_DIR = new URL('../public/fixtures/prod-like/page-index-ab/', import.meta.url);
-// Matches outputDir in playwright.storage-fault-replay.config.ts; the CI artifact step uploads it.
+const PUBLIC_DIR = new URL('../public/', import.meta.url);
+// Matches outputDir in playwright.storage-fault-replay.config.ts; the CI evidence step uploads it.
 const EVIDENCE_DIR = new URL('../test-results-storage-fault-replay/', import.meta.url);
-const PINNED_OBJECT_SHA256 = '27c03fe1530ad0de3da608192d3a7742ad0c07884e9176daec98ec098ec66a2e';
-const FIXTURE_ROUTE = /\/fixtures\/prod-like\/page-index-ab\/event-id\.parquet$/;
-const UNION_SEGMENTS = 16;
-const MEMORY_PROFILE_MIB = '64';
-const FAULT_ATTEMPT = 1;
-// Failure guard only: a healthy step ends on an event (an arrival or completion), never on time.
-const STEP_STALL_TIMEOUT_MS = 120_000;
+const DATA_ROUTE = /\/fixtures\/prod-like\/page-index-ab\/event-id\.parquet$/;
 
-async function withWatchdog<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      work,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), ms);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+// Each wait and each cleanup is bounded. A healthy step ends on an event (an arrival, a completion, or
+// a settled page call), never on time. The timeouts are failure guards.
+const STEP_STALL_TIMEOUT_MS = 120_000;
+const OPEN_TIMEOUT_MS = 120_000;
+const QUERY_OUTCOME_TIMEOUT_MS = 240_000;
+const PROBE_TIMEOUT_MS = 30_000;
+const TERMINATE_TIMEOUT_MS = 30_000;
+const ABANDON_TIMEOUT_MS = 10_000;
+const RELOAD_TIMEOUT_MS = 60_000;
+
 const SPILL_FORCING_SQL = `SELECT
   event_id % 500 AS group_id,
   SUM(quantity_sum) AS quantity_sum,
@@ -69,12 +70,15 @@ FROM (
 GROUP BY event_id % 500
 ORDER BY group_id`;
 
-const manifest = JSON.parse(readFileSync(new URL('manifest.json', FIXTURE_DIR), 'utf8')) as {
-  url_path: string;
-  size_bytes: number;
-  row_count: number;
-};
-const pinnedObject = readFileSync(new URL('event-id.parquet', FIXTURE_DIR));
+const EXPECTED_FAULT_SIGNATURE =
+  [
+    `object=${PINS.dataObjectUrlPath}`,
+    `range=${PINS.faultRange}`,
+    `occurrence=${PINS.faultOccurrence}`,
+    `requested=${PINS.faultRequestedBytes}`,
+    `declared=${PINS.faultRequestedBytes}`,
+    `delivered=${PINS.faultDeliveredBytes}`,
+  ].join('|') + `|code=${PINS.faultCode}`;
 
 type SpillMetrics = {
   bytes_written: number | null;
@@ -96,18 +100,49 @@ type QueryOutcome =
     }
   | { status: 'failed'; name: string; message: string; code: string | null };
 
-type SpillProbe = { files: number; bytes: number };
+type SpillIdentity = { namespace: string; file: string; size: number; last_modified: number };
+type SpillProbe = { files: number; bytes: number; identities: SpillIdentity[] };
 
-type ReplayEvidence = {
-  events: ScheduleEvent[];
-  stats: Record<string, PhaseStats>;
-  faulted: QueryOutcome;
-  interrupted: QueryOutcome;
-  fresh: Extract<QueryOutcome, { status: 'completed' }>;
-  freshSpillAfter: SpillProbe;
+type OpenEvidence = {
+  source_kind: string;
+  resolution_mode: string;
+  table_uri: string;
+  resolved_snapshot_version: number;
+  manifest_sha256: string;
+  log_sha256: string;
+  identity_sha256: string;
+  active_file_count: number;
 };
 
-// Page-side globals the replay reads and writes. Set by the functions below, never by product code.
+type RunEvidence = {
+  label: string;
+  status: 'running' | 'passed' | 'failed';
+  error?: string;
+  opens: Record<'fault' | 'interrupt' | 'fresh', OpenEvidence | undefined>;
+  fault?: { outcome: QueryOutcome; signature: string; stats: PhaseStats };
+  interrupt?: {
+    outcome: QueryOutcome;
+    termination_probe: SpillProbe;
+    held_at_termination: number;
+  };
+  fresh?: {
+    outcome: Extract<QueryOutcome, { status: 'completed' }>;
+    baseline_namespaces: number;
+    fresh_namespaces: number;
+    interrupted_scratch: Array<{ file: string; size: number; after: 'unchanged' | 'absent' }>;
+  };
+  probes: Array<{
+    phase: string;
+    held: number;
+    files: number;
+    bytes: number;
+    identities: SpillIdentity[];
+  }>;
+  events: ScheduleEvent[];
+  stats: Record<string, PhaseStats>;
+};
+
+// Page-side globals the replay reads and writes. They are set only by the functions below.
 interface FaultReplayGlobals {
   __axonStorageFaultClient?: {
     terminate(): void;
@@ -118,47 +153,123 @@ interface FaultReplayGlobals {
   __axonStorageFaultQueryDone?: (requestId: string) => unknown;
 }
 
-async function openStoredClient(page: Page, label: string): Promise<void> {
-  await page.evaluate(
-    async (input) => {
-      const globals = window as unknown as FaultReplayGlobals;
-      const sdk = await import(new URL('/src/axon-browser-sdk.ts', location.href).href);
-      const workerUrl = new URL('/src/sandbox-query-worker.ts', location.href);
-      workerUrl.searchParams.set('datafusion_memory_profile_mib', input.memoryProfileMiB);
-      globals.__axonStorageFaultTerminated = false;
-      const client = sdk.createAxonBrowserClient({
-        worker: new Worker(workerUrl, { type: 'module', name: `storage-fault-${input.label}` }),
-      });
-      await client.openParquetDataset(
-        'spill_forcing_events',
-        {
-          table_uri: new URL('/fixtures/prod-like/page-index-ab', location.href).href,
-          partition_column_types: { segment: 'int64' },
-          browser_compatibility: { capabilities: {} },
-          required_capabilities: { capabilities: {} },
-          files: Array.from({ length: input.unionSegments }, (_, segment) => ({
-            path: `segment=${segment}/event-id.parquet`,
-            url: new URL(input.urlPath, location.href).href,
-            size_bytes: input.sizeBytes,
-            partition_values: { segment: String(segment) },
-          })),
-        },
-        { requestId: `open-${input.label}` },
-      );
-      globals.__axonStorageFaultClient = client;
-    },
-    {
-      label,
-      memoryProfileMiB: MEMORY_PROFILE_MIB,
-      unionSegments: UNION_SEGMENTS,
-      urlPath: manifest.url_path,
-      sizeBytes: manifest.size_bytes,
-    },
+const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+
+// Opens the pinned snapshot through the shipping SDK path. The resolver runs in the page: it fetches
+// the pinned manifest and commit, verifies both SHA-256 pins, and builds the descriptor. Worker
+// dev-server sources are the coverage here.
+async function openDeltaStoredClient(page: Page, label: string): Promise<OpenEvidence> {
+  return withDeadline(
+    page.evaluate(
+      async (input) => {
+        const globals = window as unknown as FaultReplayGlobals;
+        const sdk = await import(new URL('/src/axon-browser-sdk.ts', location.href).href);
+        const delta = await import(
+          new URL('/tests/support/delta-log-descriptor.ts', location.href).href
+        );
+        const pins = input.pins;
+        const digestHex = async (text: string): Promise<string> => {
+          const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+          return Array.from(new Uint8Array(digest), (byte) =>
+            byte.toString(16).padStart(2, '0'),
+          ).join('');
+        };
+        const fetchFixture = async (path: string): Promise<string> => {
+          const response = await fetch(new URL(path, location.href), { cache: 'no-store' });
+          if (!response.ok) throw new Error(`fixture ${path} returned HTTP ${response.status}`);
+          return response.text();
+        };
+
+        // A holder, not a `let`: TypeScript does not track assignments made inside the resolver.
+        const captured: {
+          resolved?: {
+            manifest_sha256: string;
+            log_sha256: string;
+            identity_sha256: string;
+            active_file_count: number;
+          };
+        } = {};
+        const resolveBrowserSnapshot = async (
+          source: { tableRootUrl: string },
+          options: { snapshotVersion?: number },
+        ) => {
+          const manifestText = await fetchFixture(pins.deltaManifestUrlPath);
+          const manifestSha = await digestHex(manifestText);
+          if (manifestSha !== pins.deltaManifestSha256) {
+            throw new Error(`delta manifest sha256 ${manifestSha} does not match the pin`);
+          }
+          const manifest = JSON.parse(manifestText) as {
+            expected_version: number;
+            partition_column_types: Record<string, string>;
+            data_object: { url_path: string; size_bytes: number };
+            log_object: { url_path: string; sha256: string };
+          };
+          const logText = await fetchFixture(manifest.log_object.url_path);
+          const logSha = await digestHex(logText);
+          if (
+            logSha !== pins.deltaLogSha256 ||
+            manifest.log_object.sha256 !== pins.deltaLogSha256
+          ) {
+            throw new Error(`delta log sha256 ${logSha} does not match the pin`);
+          }
+          const descriptor = delta.descriptorFromDeltaCommit({
+            tableUri: source.tableRootUrl,
+            objectUrl: new URL(manifest.data_object.url_path, location.href).href,
+            objectSizeBytes: manifest.data_object.size_bytes,
+            requestedVersion: options.snapshotVersion,
+            logVersion: manifest.expected_version,
+            commitText: logText,
+            partitionColumnTypes: manifest.partition_column_types,
+          });
+          const identity = delta.snapshotIdentity(descriptor, location.origin);
+          captured.resolved = {
+            manifest_sha256: manifestSha,
+            log_sha256: logSha,
+            identity_sha256: await digestHex(JSON.stringify(identity)),
+            active_file_count: descriptor.active_files.length,
+          };
+          return descriptor;
+        };
+
+        const workerUrl = new URL('/src/sandbox-query-worker.ts', location.href);
+        workerUrl.searchParams.set('datafusion_memory_profile_mib', pins.memoryProfileMiB);
+        globals.__axonStorageFaultTerminated = false;
+        const client = sdk.createAxonBrowserClient({
+          worker: new Worker(workerUrl, { type: 'module', name: `storage-fault-${input.label}` }),
+        });
+        const opened = await client.openDeltaLocation(
+          'spill_forcing_events',
+          {
+            source: {
+              kind: 'cors_http_table',
+              tableRootUrl: new URL(pins.tableRootUrlPath, location.href).href,
+              capabilities: { list: true, head: true, get: true, rangeGet: true },
+            },
+            snapshotVersion: pins.snapshotVersion,
+            resolveBrowserSnapshot,
+          },
+          { requestId: `open-${input.label}` },
+        );
+        const resolved = captured.resolved;
+        if (resolved === undefined) throw new Error('snapshot resolver did not run');
+        globals.__axonStorageFaultClient = client;
+        return {
+          source_kind: opened.location.source_kind,
+          resolution_mode: opened.location.resolution_mode,
+          table_uri: opened.location.table_uri,
+          resolved_snapshot_version: opened.location.resolved_snapshot_version,
+          ...resolved,
+        };
+      },
+      { label, pins: PINS },
+    ),
+    OPEN_TIMEOUT_MS,
+    `open ${label}`,
   );
 }
 
-// Starts the query without awaiting it, so the Node side can drive storage between page steps.
-// The request id is the only key the completion hook carries back to the schedule controller.
+// Starts the query without awaiting it, so the Node side can drive storage between page steps. The
+// request id is the only key the completion hook carries back to the schedule controller.
 async function startStoredQuery(
   page: Page,
   controller: RangeScheduleController,
@@ -246,14 +357,19 @@ async function terminateStoredClient(page: Page): Promise<void> {
   });
 }
 
-// Reads the scratch spill files under the OPFS namespace root. Probe directories are excluded.
+// Lists the spill files under the OPFS namespace root, with each file's name, size and lastModified.
+// Probe directories are excluded. Namespace names are random per execution.
 async function probeSpill(page: Page): Promise<SpillProbe> {
   return page.evaluate(async () => {
     type Entries = {
       entries(): AsyncIterable<[string, { kind: string; getFile?: () => Promise<File> }]>;
     };
-    let files = 0;
-    let bytes = 0;
+    const identities: Array<{
+      namespace: string;
+      file: string;
+      size: number;
+      last_modified: number;
+    }> = [];
     try {
       const root = await navigator.storage.getDirectory();
       const axon = await root.getDirectoryHandle('axon-spill');
@@ -264,104 +380,245 @@ async function probeSpill(page: Page): Promise<SpillProbe> {
           if (entry.kind !== 'file' || !name.startsWith('spill-') || entry.getFile === undefined) {
             continue;
           }
-          files += 1;
-          bytes += (await entry.getFile()).size;
+          const file = await entry.getFile();
+          identities.push({
+            namespace,
+            file: name,
+            size: file.size,
+            last_modified: file.lastModified,
+          });
         }
       }
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
     }
-    return { files, bytes };
+    identities.sort((a, b) =>
+      a.namespace !== b.namespace
+        ? a.namespace < b.namespace
+          ? -1
+          : 1
+        : a.file < b.file
+          ? -1
+          : a.file > b.file
+            ? 1
+            : 0,
+    );
+    return {
+      files: identities.length,
+      bytes: identities.reduce((total, identity) => total + identity.size, 0),
+      identities,
+    };
   });
+}
+
+function faultSignature(events: ScheduleEvent[], code: string | null): string {
+  const faults = canonicalRequestsByPhase(events).fault?.faults ?? [];
+  return `${faults.join(';')}|code=${code ?? 'none'}`;
+}
+
+function assertOpenPinned(open: OpenEvidence): void {
+  expect(open).toMatchObject({
+    source_kind: 'cors_http_table',
+    resolution_mode: 'browser_local',
+    resolved_snapshot_version: PINS.snapshotVersion,
+    manifest_sha256: PINS.deltaManifestSha256,
+    log_sha256: PINS.deltaLogSha256,
+    identity_sha256: PINS.snapshotIdentitySha256,
+    active_file_count: PINS.activeFileCount,
+  });
+  expect(new URL(open.table_uri).pathname).toBe(PINS.tableRootUrlPath);
+}
+
+async function writeRunEvidence(label: string, body: unknown): Promise<void> {
+  await mkdir(EVIDENCE_DIR, { recursive: true });
+  await writeFile(new URL(`run-${label}.json`, EVIDENCE_DIR), `${JSON.stringify(body, null, 2)}\n`);
 }
 
 async function runReplay(
   browser: Browser,
   baseURL: string,
   label: string,
-): Promise<ReplayEvidence> {
+  pinnedObject: Buffer,
+): Promise<RunEvidence> {
+  const controller = new RangeScheduleController(pinnedObject);
+  const evidence: RunEvidence = {
+    label,
+    status: 'running',
+    opens: { fault: undefined, interrupt: undefined, fresh: undefined },
+    probes: [],
+    events: [],
+    stats: {},
+  };
+  // Progressive: every step persists the trace so far, including after a failure.
+  const persist = (): Promise<void> =>
+    writeRunEvidence(label, {
+      ...evidence,
+      events: controller.snapshotEvents(),
+      stats: controller.stats(),
+    });
+
   const context = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
   const page = await context.newPage();
   try {
-    const controller = new RangeScheduleController(pinnedObject);
-    await page.route(FIXTURE_ROUTE, (route) => controller.handle(route));
+    await persist();
+    await page.route(DATA_ROUTE, (route) => controller.handle(route));
     await page.exposeFunction('__axonStorageFaultQueryDone', (requestId: string) =>
       controller.markQueryDone(requestId),
     );
     await page.goto('/');
 
-    // 1. Short range response at a named attempt: a typed failure, no partial spill left behind.
+    // 1. Fault: a short response at a named object, range and occurrence in this phase.
     controller.beginPhase('fault-open', 'pass');
-    await openStoredClient(page, `${label}-fault`);
-    controller.beginPhase('fault', 'short_read', FAULT_ATTEMPT);
-    await startStoredQuery(page, controller, `${label}-fault`);
-    const faulted = await awaitStoredQuery(page);
-    await terminateStoredClient(page);
-    expect(faulted).toMatchObject({ status: 'failed' });
-    await expect.poll(() => probeSpill(page)).toEqual({ files: 0, bytes: 0 });
+    evidence.opens.fault = await openDeltaStoredClient(page, `${label}-fault`);
+    assertOpenPinned(evidence.opens.fault);
+    await persist();
 
-    // 2. Park every range request and terminate while a spill file holds bytes.
+    controller.beginPhase('fault', 'short_read', {
+      object: PINS.dataObjectUrlPath,
+      range: PINS.faultRange,
+      occurrence: PINS.faultOccurrence,
+    });
+    await startStoredQuery(page, controller, `${label}-fault`);
+    const faultOutcome = await withDeadline(
+      awaitStoredQuery(page),
+      QUERY_OUTCOME_TIMEOUT_MS,
+      'fault query outcome',
+    );
+    await withDeadline(terminateStoredClient(page), TERMINATE_TIMEOUT_MS, 'terminate after fault');
+    expect(faultOutcome).toMatchObject({ status: 'failed', code: PINS.faultCode });
+    expect(faultOutcome).toHaveProperty(
+      'message',
+      expect.stringMatching(/returned \d+ bytes, but Content-Range declared \d+/),
+    );
+    const faultStats = controller.stats().fault as PhaseStats;
+    expect(faultStats.faults_fired).toBe(1);
+    const faultEvents = controller
+      .snapshotEvents()
+      .filter((event) => event.phase === 'fault' && event.event === 'short_read');
+    expect(faultEvents).toHaveLength(1);
+    expect(faultEvents[0]).toMatchObject({
+      object: PINS.dataObjectUrlPath,
+      range: PINS.faultRange,
+      occurrence: PINS.faultOccurrence,
+      requested_bytes: PINS.faultRequestedBytes,
+      declared_bytes: PINS.faultRequestedBytes,
+      delivered_bytes: PINS.faultDeliveredBytes,
+    });
+    const signature = faultSignature(
+      controller.snapshotEvents(),
+      faultOutcome.status === 'failed' ? faultOutcome.code : null,
+    );
+    expect(signature).toBe(EXPECTED_FAULT_SIGNATURE);
+    await expect
+      .poll(() => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fault cleanup probe'), {
+        timeout: PROBE_TIMEOUT_MS,
+      })
+      .toMatchObject({ files: 0, bytes: 0 });
+    evidence.fault = { outcome: faultOutcome, signature, stats: faultStats };
+    await persist();
+
+    // 2. Interrupt: park every request, probe at each new arrival, and terminate with bytes on disk.
     controller.beginPhase('interrupt-open', 'pass');
-    await openStoredClient(page, `${label}-interrupt`);
+    evidence.opens.interrupt = await openDeltaStoredClient(page, `${label}-interrupt`);
+    assertOpenPinned(evidence.opens.interrupt);
+    await persist();
+
     controller.beginPhase('interrupt', 'hold');
     await startStoredQuery(page, controller, `${label}-interrupt`);
-    // Each step waits for a request parked after the last quiescent point, probes OPFS, and then
-    // answers the parked batch. The query is blocked on that batch whenever the probe runs.
     let quiescentAfter = 0;
+    let termination: SpillProbe | undefined;
     for (;;) {
-      const step = await withWatchdog(
-        controller.waitForArrivalAfter(quiescentAfter),
-        STEP_STALL_TIMEOUT_MS,
-        'interrupted query stalled with no storage request and no completion',
-      );
+      const step = await controller.waitForArrivalAfter(quiescentAfter, STEP_STALL_TIMEOUT_MS);
       if (step === 'done') {
-        throw new Error('interrupted query finished before an OPFS spill write was observed');
+        throw new Error('interrupted query finished before any spill bytes were observed');
       }
-      const probe = await probeSpill(page);
+      const probe = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'interrupt spill probe');
       controller.recordSpillProbe(probe.files, probe.bytes);
-      if (probe.bytes > 0) break;
-      await controller.releaseAll();
+      evidence.probes.push({
+        phase: 'interrupt',
+        held: controller.heldCount(),
+        files: probe.files,
+        bytes: probe.bytes,
+        identities: probe.identities,
+      });
+      await persist();
+      if (probe.bytes > 0) {
+        termination = probe;
+        break;
+      }
+      await controller.releaseParkedSnapshot();
       quiescentAfter = controller.arrivalCount();
     }
-    // Interruption happens while a spill write is active: bytes are on disk in an open spill file,
-    // and the query is still blocked on parked storage requests.
-    expect(controller.heldCount()).toBeGreaterThan(0);
-    expect(
-      controller
-        .snapshotEvents()
-        .filter((event) => event.event === 'spill_probe')
-        .at(-1),
-    ).toMatchObject({ spill_files: expect.any(Number), spill_bytes: expect.any(Number) });
-    expect(
-      controller
-        .snapshotEvents()
-        .filter((event) => event.event === 'spill_probe')
-        .at(-1)?.spill_bytes,
-    ).toBeGreaterThan(0);
+    if (termination === undefined) throw new Error('no termination probe');
+    const heldAtTermination = controller.heldCount();
+    expect(heldAtTermination).toBeGreaterThan(0);
+    expect(termination.bytes).toBeGreaterThan(0);
+
     controller.recordTerminate();
-    await terminateStoredClient(page);
-    const interrupted = await awaitStoredQuery(page);
-    await controller.abandonHeld();
-    await page.reload();
-    controller.recordReload();
-
-    // 3. Reopen on the same origin with OPFS retained and run the same query fault-free.
-    controller.beginPhase('fresh-open', 'pass');
-    await openStoredClient(page, `${label}-fresh`);
-    controller.beginPhase('fresh', 'pass');
-    await startStoredQuery(page, controller, `${label}-fresh`);
-    const fresh = await awaitStoredQuery(page);
-    const freshSpillAfter = await probeSpill(page);
-    controller.recordSpillProbe(freshSpillAfter.files, freshSpillAfter.bytes);
-    await terminateStoredClient(page);
-
-    expect(interrupted).toMatchObject({
+    await withDeadline(
+      terminateStoredClient(page),
+      TERMINATE_TIMEOUT_MS,
+      'terminate interrupted query',
+    );
+    const interruptedOutcome = await withDeadline(
+      awaitStoredQuery(page),
+      TERMINATE_TIMEOUT_MS,
+      'interrupted query outcome',
+    );
+    expect(interruptedOutcome).toMatchObject({
       status: 'failed',
       message: expect.stringContaining('client was terminated'),
     });
-    expect(fresh.status).toBe('completed');
-    if (fresh.status !== 'completed') throw new Error('fresh query did not complete');
-    expect(fresh.columns).toEqual([
+    await controller.abandonParked(ABANDON_TIMEOUT_MS);
+    evidence.interrupt = {
+      outcome: interruptedOutcome,
+      termination_probe: termination,
+      held_at_termination: heldAtTermination,
+    };
+    await persist();
+    await page.reload({ timeout: RELOAD_TIMEOUT_MS });
+    controller.recordReload();
+
+    // 3. Fresh: same snapshot, same gating. Its spill must land in namespaces created after the
+    // baseline, and the interrupted file must not change.
+    controller.beginPhase('fresh-open', 'pass');
+    evidence.opens.fresh = await openDeltaStoredClient(page, `${label}-fresh`);
+    assertOpenPinned(evidence.opens.fresh);
+    const baseline = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'baseline spill probe');
+    await persist();
+
+    controller.beginPhase('fresh', 'hold');
+    await startStoredQuery(page, controller, `${label}-fresh`);
+    const freshProbes: SpillProbe[] = [];
+    quiescentAfter = 0;
+    for (;;) {
+      const step = await controller.waitForArrivalAfter(quiescentAfter, STEP_STALL_TIMEOUT_MS);
+      const probe = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fresh spill probe');
+      controller.recordSpillProbe(probe.files, probe.bytes);
+      evidence.probes.push({
+        phase: 'fresh',
+        held: controller.heldCount(),
+        files: probe.files,
+        bytes: probe.bytes,
+        identities: probe.identities,
+      });
+      freshProbes.push(probe);
+      await persist();
+      if (step === 'done') break;
+      await controller.releaseParkedSnapshot();
+      quiescentAfter = controller.arrivalCount();
+    }
+    const freshOutcome = await withDeadline(
+      awaitStoredQuery(page),
+      QUERY_OUTCOME_TIMEOUT_MS,
+      'fresh query outcome',
+    );
+    await withDeadline(terminateStoredClient(page), TERMINATE_TIMEOUT_MS, 'terminate fresh');
+    const postFresh = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'post-fresh probe');
+
+    expect(freshOutcome.status).toBe('completed');
+    if (freshOutcome.status !== 'completed') throw new Error('fresh query did not complete');
+    expect(freshOutcome.columns).toEqual([
       'group_id',
       'quantity_sum',
       'score_sum',
@@ -370,100 +627,136 @@ async function runReplay(
       'max_event_id',
       'event_id_sum',
     ]);
-    expect(fresh.rows).toEqual(expectedSpillForcingRows(manifest.row_count, UNION_SEGMENTS));
-    expect(fresh.row_count).toBe(500);
-    expect(fresh.spill.bytes_written).toBeGreaterThan(0);
-    expect(fresh.spill.bytes_read).toBe(fresh.spill.bytes_written);
-    expect(fresh.spill.active_files).toBe(0);
+    expect(freshOutcome.rows).toEqual(expectedSpillForcingRows(65_536, PINS.unionSegments));
+    expect(freshOutcome.row_count).toBe(500);
+    expect(freshOutcome.spill.bytes_written).toBeGreaterThan(0);
+    expect(freshOutcome.spill.bytes_read).toBe(freshOutcome.spill.bytes_written);
+    expect(freshOutcome.spill.active_files).toBe(0);
 
-    return {
-      events: controller.snapshotEvents(),
-      stats: controller.stats(),
-      faulted,
-      interrupted,
-      fresh,
-      freshSpillAfter,
+    // Fresh spill identity: bytes observed during the fresh query sit in namespaces that did not exist
+    // before it started, and in none of the interrupted query's namespaces.
+    const freshWrites = freshProbes.flatMap((probe) =>
+      probe.identities.filter((identity) => identity.size > 0),
+    );
+    expect(freshWrites.length).toBeGreaterThan(0);
+    const baselineNamespaces = new Set(baseline.identities.map((identity) => identity.namespace));
+    const interruptedNamespaces = new Set(
+      termination.identities.map((identity) => identity.namespace),
+    );
+    const freshNamespaces = new Set(freshWrites.map((identity) => identity.namespace));
+    for (const namespace of freshNamespaces) {
+      expect(baselineNamespaces.has(namespace)).toBe(false);
+      expect(interruptedNamespaces.has(namespace)).toBe(false);
+    }
+    // The interrupted file is unchanged by the fresh run, or it is absent after a sweep.
+    const interruptedScratch = termination.identities.map((before) => {
+      const after = postFresh.identities.find(
+        (identity) => identity.namespace === before.namespace && identity.file === before.file,
+      );
+      if (after === undefined)
+        return { file: before.file, size: before.size, after: 'absent' as const };
+      expect({ size: after.size, last_modified: after.last_modified }).toEqual({
+        size: before.size,
+        last_modified: before.last_modified,
+      });
+      return { file: before.file, size: before.size, after: 'unchanged' as const };
+    });
+
+    evidence.fresh = {
+      outcome: freshOutcome,
+      baseline_namespaces: baselineNamespaces.size,
+      fresh_namespaces: freshNamespaces.size,
+      interrupted_scratch: interruptedScratch,
     };
+    evidence.status = 'passed';
+    return { ...evidence, events: controller.snapshotEvents(), stats: controller.stats() };
+  } catch (error) {
+    evidence.status = 'failed';
+    evidence.error = error instanceof Error ? error.message : String(error);
+    throw error;
   } finally {
-    await context.close();
+    await persist().catch((persistError: unknown) => {
+      console.error('storage fault replay evidence write failed', persistError);
+    });
+    await context.close().catch(() => undefined);
   }
 }
 
-test('a short range read fails typed, and termination during an OPFS spill replays to the same fresh rows twice', async ({
+test('a short Delta range read fails typed, and termination during an OPFS spill replays to the same fresh rows twice', async ({
   browser,
   baseURL,
-}, testInfo) => {
-  test.setTimeout(10 * 60_000);
+}) => {
+  test.setTimeout(20 * 60_000);
   if (typeof baseURL !== 'string') throw new Error('Playwright baseURL is required');
-  expect(createHash('sha256').update(pinnedObject).digest('hex')).toBe(PINNED_OBJECT_SHA256);
-  expect(pinnedObject.byteLength).toBe(manifest.size_bytes);
-  expect(manifest.row_count).toBe(65_536);
 
-  const first = await runReplay(browser, baseURL, 'run-1');
-  const second = await runReplay(browser, baseURL, 'run-2');
-
-  // The short read is typed: the wasm object store refuses a body shorter than its Content-Range.
-  expect(first.faulted).toMatchObject({ status: 'failed' });
-  expect(first.faulted).toHaveProperty(
-    'message',
-    expect.stringMatching(/returned \d+ bytes, but Content-Range declared \d+/),
+  // Pins: the data object, the Delta manifest and commit, and the resolved snapshot identity.
+  const pinnedObject = readFileSync(
+    new URL('prod-like/page-index-ab/event-id.parquet', PUBLIC_DIR),
   );
-  // Evidence is attached before the cross-run comparisons, so a failing comparison still leaves
-  // the ordered traces behind for inspection.
+  expect(pinnedObject.byteLength).toBe(PINS.dataObjectBytes);
+  expect(sha256Hex(pinnedObject)).toBe(PINS.dataObjectSha256);
+  expect(
+    sha256Hex(readFileSync(new URL('storage-fault-replay/delta-log-manifest.json', PUBLIC_DIR))),
+  ).toBe(PINS.deltaManifestSha256);
+  expect(
+    sha256Hex(
+      readFileSync(
+        new URL('storage-fault-replay/_delta_log/00000000000000000000.json', PUBLIC_DIR),
+      ),
+    ),
+  ).toBe(PINS.deltaLogSha256);
+
+  const first = await runReplay(browser, baseURL, 'run-1', pinnedObject);
+  const second = await runReplay(browser, baseURL, 'run-2', pinnedObject);
+
   const orderedTraceMatches = JSON.stringify(second.events) === JSON.stringify(first.events);
-  // One summary line per run in the CI step log, so the counts survive even without the artifact.
   for (const [index, run] of [first, second].entries()) {
-    // Only interrupt-phase probes describe the termination; the fresh phase probes after completion.
-    const probes = run.events.filter(
-      (event) => event.phase === 'interrupt' && event.event === 'spill_probe',
-    );
+    const probes = run.probes.filter((probe) => probe.phase === 'interrupt');
     const termination = probes.at(-1);
     console.log(
       `storage-fault-replay run-${index + 1}: ${JSON.stringify({
+        status: run.status,
+        fault_signature: run.fault?.signature,
         interrupt_probes: probes.length,
-        spill_bytes_at_termination: termination?.spill_bytes,
-        spill_files_at_termination: termination?.spill_files,
-        held_at_termination: termination?.held,
+        spill_bytes_at_termination: termination?.bytes,
+        spill_files_at_termination: termination?.files,
+        held_at_termination: run.interrupt?.held_at_termination,
         interrupt_requests: run.stats.interrupt?.requests,
         interrupt_high_water_held: run.stats.interrupt?.high_water_held,
         fresh_requests: run.stats.fresh?.requests,
-        fresh_spill_bytes_written: run.fresh.spill.bytes_written,
-        fresh_spill_bytes_read: run.fresh.spill.bytes_read,
-        spill_files_after_fresh: run.freshSpillAfter.files,
-        spill_bytes_after_fresh: run.freshSpillAfter.bytes,
-        fault_message: run.faulted.status === 'failed' ? run.faulted.message : null,
+        fresh_spill_bytes_written: run.fresh?.outcome.spill.bytes_written,
+        fresh_spill_bytes_read: run.fresh?.outcome.spill.bytes_read,
+        fresh_namespaces: run.fresh?.fresh_namespaces,
+        interrupted_scratch: run.fresh?.interrupted_scratch.map((entry) => entry.after),
         ordered_trace_matches: orderedTraceMatches,
       })}`,
     );
   }
-  // Written directly rather than through testInfo.attach: the CI artifact step reads this path.
-  const evidence = JSON.stringify(
-    {
-      pinned_object_sha256: PINNED_OBJECT_SHA256,
-      fixture_revision: 'local-page-index-ab-v1',
-      union_segments: UNION_SEGMENTS,
-      memory_profile_mib: Number(MEMORY_PROFILE_MIB),
-      fault_attempt: FAULT_ATTEMPT,
-      ordered_trace_matches: orderedTraceMatches,
-      runs: [first, second],
-    },
-    null,
-    2,
+  await writeFile(
+    new URL('storage-fault-replay-evidence.json', EVIDENCE_DIR),
+    `${JSON.stringify(
+      {
+        pins: PINS,
+        ordered_trace_matches: orderedTraceMatches,
+        runs: [first, second],
+      },
+      null,
+      2,
+    )}\n`,
   );
-  await mkdir(EVIDENCE_DIR, { recursive: true });
-  await writeFile(new URL('storage-fault-replay-evidence.json', EVIDENCE_DIR), `${evidence}\n`);
-  await testInfo.attach('storage-fault-replay-evidence', {
-    body: evidence,
-    contentType: 'application/json',
-  });
 
-  // Phase-level request multisets, faults and retries must repeat exactly. The interrupt phase is
-  // excluded: where it terminates depends on how the parked batch interleaves with the spill
-  // writes. Its own invariants (a spill byte observed, requests still parked) are asserted per run.
+  for (const run of [first, second]) {
+    expect(run.status).toBe('passed');
+    expect(run.fault?.outcome).toMatchObject({ status: 'failed', code: PINS.faultCode });
+    expect(run.opens.fault).toMatchObject({ identity_sha256: PINS.snapshotIdentitySha256 });
+  }
+  // The fault signature, the phase-level request multisets and the fresh outcome repeat exactly. The
+  // interrupt phase is excluded from the multiset comparison: its termination point depends on how
+  // parked batches interleave with the spill writes. Its invariants are asserted in each run.
+  expect(second.fault?.signature).toBe(first.fault?.signature);
   expect(canonicalRequestsByPhase(second.events, ['interrupt'])).toEqual(
     canonicalRequestsByPhase(first.events, ['interrupt']),
   );
-  expect(second.stats.fresh).toEqual(first.stats.fresh);
-  expect(second.fresh.rows).toEqual(first.fresh.rows);
-  expect(second.fresh.spill).toEqual(first.fresh.spill);
+  expect(second.fresh?.outcome.rows).toEqual(first.fresh?.outcome.rows);
+  expect(second.fresh?.outcome.spill).toEqual(first.fresh?.outcome.spill);
 });
