@@ -7,7 +7,7 @@ const sha = body => createHash("sha256").update(body).digest("hex");
 export async function runJoinedWriter({
   mode, writer, writerOwner, spawnReceiver, announceReceiver, address, bearer, requestAt,
   lc, admin, journal, wire, evidence, release, restart, releaseGeneration, snapshot,
-  reservationKey, receipt, marker, slot, stopKey, stopTrace, held, nativeCalls, nativeStoreCalls, dispatches, driftExit,
+  reservationKey, receipt, marker, slot, stopKey, stopTrace, held, nativeCalls, nativeStoreCalls, dispatches, driftExit, laneReplies,
 }) {
   const stop = { epoch: 1, request_id: sha(mode) };
   const settle = (args = stop) => admin("/lc/settleJoinedStop", args);
@@ -31,10 +31,11 @@ export async function runJoinedWriter({
     const installed = await install();
     const writes = await lc("writeCount");
     const query = await requestAt(address);
+    assert.deepEqual(laneReplies(), [{ status: 200, reply: '{"status":"stopped"}' }], JSON.stringify(query));
     assert.deepEqual(query, [503, { error: "stopped" }]);
     await expectNoWork();
     assert.deepEqual(await lc("writeCount"), writes);
-    return { writer, stop, installed, query, writes, zeroEffects: await snapshot(), dispatches: dispatches() };
+    return { writer, stop, installed, query, writes, zeroEffects: await snapshot(), dispatches: dispatches(), laneReplies: laneReplies() };
   }
 
   const readiness = await fetch(`http://${address}/private/v1/count-readiness`, {
@@ -63,6 +64,8 @@ export async function runJoinedWriter({
   assert.equal(replacementBoot.launch_id, writer.launch_id);
   assert.equal(replacementBoot.profile_sha256, writer.profile_sha256);
   const replacementQuery = await requestAt(replacementAddress);
+  const replacementLane = { status: 200, reply: '{"status":"rejected","reason":"writer_unverified"}' };
+  assert.deepEqual(laneReplies(), [replacementLane], JSON.stringify(replacementQuery));
   assert.deepEqual(replacementQuery, [502, { error: "outcome_unknown" }]);
   assert.ok((await replacement.stop()).confirmed);
   await expectNoWork();
@@ -75,6 +78,7 @@ export async function runJoinedWriter({
   // Teardown releases the barrier even if an assertion while the request is in flight fails.
   void pending.catch(() => {});
   await waitUntil(() => held.includes("/native-part-ack"), 5500);
+  assert.deepEqual(laneReplies(), [replacementLane, { status: 200, reply: '{"status":"ready"}' }]);
   const atStop = await journal();
   assert.equal(atStop.execution.length, 16);
   assert.equal(atStop.execution[15].state, "dispatched");
@@ -177,6 +181,6 @@ export async function runJoinedWriter({
   await lc("driftForTest", { kind: "live-witness", value: drift.old });
   assert.deepEqual(await read(), joined);
   return { writer, copied, replacementBoot, replacementQuery, deniedEffects, deniedDispatches, writes, deniedWrites,
-    wrongBearer: readiness.status, stop, installed, atStop, beforeTerminal, query, nativeCalls, beforeExit, driftedExit, wrongStop, admission,
+    wrongBearer: readiness.status, laneReplies: laneReplies(), stop, installed, atStop, beforeTerminal, query, nativeCalls, beforeExit, driftedExit, wrongStop, admission,
     exit, fenced, fenceTrace, joined, joinedAfterRestart, settled, physical, status, releaseDenied, replay, beforeReplay, afterReplay, driftedReplay };
 }

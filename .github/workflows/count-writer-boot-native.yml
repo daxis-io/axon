@@ -53,7 +53,7 @@ jobs:
           mkdir -p "$receipts"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           test -z "$(git status --porcelain)"
-          git merge-base --is-ancestor 51d245e9353b24ffd14b32696e725f7776048813 "$CANDIDATE"
+          git merge-base --is-ancestor 13e4c40d20ec765deb6ef77ebad96084d98dc27e "$CANDIDATE"
           if [ -n "$PARENT" ]; then git merge-base --is-ancestor "$PARENT" "$CANDIDATE"; fi
           jq -n --arg head "$CANDIDATE" --arg parent "$PARENT" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             '{candidate:$head, parent:$parent, candidateTree:$tree, qualification:"joined-writer-boot-native"}' > "$receipts/provenance.json"
@@ -69,9 +69,14 @@ jobs:
             cargo build --locked -p axon-native-executor --bin axon-native-executor --features count-exchange-qualification
           } 2>&1 | tee "$receipts/rust.log"
           target="$(cargo metadata --no-deps --format-version 1 | jq -er '.target_directory')"
-          sha256sum "$target/debug/axon-orders-revenue" "$target/debug/axon-native-executor" > "$receipts/native-sha256.txt"
-          printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\n' "$target/debug/axon-orders-revenue" >> "$GITHUB_ENV"
-          printf 'AXON_COUNT_JOINED_REDUCER_BIN=%s\n' "$target/debug/axon-native-executor" >> "$GITHUB_ENV"
+          # The later default readiness integration test replaces Cargo's debug receiver.
+          retained="$RUNNER_TEMP/count-writer-boot-bin"
+          mkdir -p "$retained"
+          install -m 0555 "$target/debug/axon-orders-revenue" "$retained/axon-orders-revenue"
+          install -m 0555 "$target/debug/axon-native-executor" "$retained/axon-native-executor"
+          sha256sum "$retained/axon-orders-revenue" "$retained/axon-native-executor" > "$receipts/native-sha256.txt"
+          printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\n' "$retained/axon-orders-revenue" >> "$GITHUB_ENV"
+          printf 'AXON_COUNT_JOINED_REDUCER_BIN=%s\n' "$retained/axon-native-executor" >> "$GITHUB_ENV"
       - name: Build the normal Workerd leaf from the candidate
         working-directory: dist-exec/crates/scan-leaf-worker
         run: |
@@ -97,6 +102,13 @@ jobs:
           cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
           cargo test --locked -p axon-orders-revenue --test count_readiness --features count-admission-qualification
           cargo test --locked -p axon-orders-revenue --test count_readiness
+          target="$(cargo metadata --no-deps --format-version 1 | jq -er '.target_directory')"
+          default_receiver="$target/debug/axon-orders-revenue"
+          sha256sum "$default_receiver" > "$RUNNER_TEMP/count-writer-boot/default-receiver-sha256.txt"
+          if cmp -s "$default_receiver" "$AXON_COUNT_ADMISSION_RECEIVER_BIN"; then
+            echo "The default readiness test must exercise a different receiver build" >&2
+            exit 1
+          fi
       - name: Run the two same-writer cases on loopback
         working-directory: dist-exec/crates/front-door/worker
         run: |
@@ -105,6 +117,10 @@ jobs:
           export AXON_COUNT_JOINED_WRITER_PROOF=1
           export AXON_COUNT_EXCHANGE_RECEIPTS="$RUNNER_TEMP/count-writer-boot"
           export AXON_COUNT_ADMISSION_RECEIPT="$AXON_COUNT_EXCHANGE_RECEIPTS/joined.json"
+          {
+            sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/native-sha256.txt"
+            sha256sum -c "$AXON_COUNT_EXCHANGE_RECEIPTS/leaf-sha256.txt"
+          } | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/runtime-hashes.log"
           status=0
           sudo --preserve-env=AXON_COUNT_JOINED_WRITER_PROOF,AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_REDUCER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
             unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test --test-reporter=tap test/count-receiver-admission.test.mjs' \

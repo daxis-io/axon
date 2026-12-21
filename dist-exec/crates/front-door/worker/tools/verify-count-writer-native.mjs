@@ -21,9 +21,25 @@ const prefix = "capture-joined-exchange-native-settlement-";
 const modes = [prefix + "same-writer", prefix + "writer-stopped"];
 assert.deepEqual(Object.keys(input.results).sort(), modes);
 for (const mode of modes) assert.equal(tap.match(new RegExp(`^    ok \\d+ - ${mode}$`, "gm"))?.length, 1);
+const hashes = name => Object.fromEntries(read(name).trim().split("\n").map(line => {
+  const match = /^([a-f0-9]{64})  (.+)$/.exec(line);
+  assert.ok(match, line);
+  return [match[2], match[1]];
+}));
+const nativeHashes = hashes("native-sha256.txt");
+const defaultHashes = Object.values(hashes("default-receiver-sha256.txt"));
+assert.equal(defaultHashes.length, 1);
+assert.notEqual(nativeHashes[receiver], defaultHashes[0]);
 assert.equal(input.executableSha256, fileHash(receiver));
+assert.equal(input.executableSha256, nativeHashes[receiver]);
 assert.equal(input.reducerExecutableSha256, fileHash(reducer));
-for (const name of ["build/index.js", "build/index_bg.wasm"]) assert.equal(input.leafInputs[name], fileHash(join(leaf, name)));
+assert.equal(input.reducerExecutableSha256, nativeHashes[reducer]);
+const leafHashes = hashes("leaf-sha256.txt");
+for (const name of ["build/index.js", "build/index_bg.wasm"]) {
+  const path = join(leaf, name);
+  assert.equal(input.leafInputs[name], fileHash(path));
+  assert.equal(input.leafInputs[name], leafHashes[path]);
+}
 const [positive, stopped] = modes.map(mode => input.results[mode]);
 const proof = positive.joined.proof;
 assert.equal(positive.joined.trusted, true);
@@ -40,6 +56,11 @@ assert.deepEqual(positive.deniedEffects, { control: [], output: [] });
 assert.deepEqual(positive.deniedDispatches, Array(6).fill(0));
 assert.deepEqual(positive.deniedWrites, positive.writes);
 assert.deepEqual(stopped.query, [503, { error: "stopped" }]);
+assert.deepEqual(stopped.laneReplies, [{ status: 200, reply: '{"status":"stopped"}' }]);
+assert.deepEqual(positive.laneReplies, [
+  { status: 200, reply: '{"status":"rejected","reason":"writer_unverified"}' },
+  { status: 200, reply: '{"status":"ready"}' },
+]);
 assert.deepEqual(stopped.zeroEffects, { control: [], output: [] });
 assert.deepEqual(stopped.dispatches, Array(6).fill(0));
 assert.deepEqual(positive.beforeTerminal, { status: "rejected", reason: "local_work_unsettled" });

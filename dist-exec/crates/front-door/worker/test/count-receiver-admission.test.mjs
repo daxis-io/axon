@@ -768,6 +768,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             }),
             marker: root + marker, slot: root + slot, stopKey, stopTrace, held, nativeCalls, nativeStoreCalls,
             driftExit: boot => { driftExitBoot = boot; },
+            laneReplies: () => probeRelay.calls
+              .filter(call => call.path === "/v1/count-store" && JSON.parse(call.body).op === "capture_lane")
+              .map(({ status, reply }) => ({ status, reply })),
             dispatches: () => [probeRelay.calls.filter(call => call.path !== "/v1/count-store").length,
               nativeCalls.length, nativeStoreCalls.length, events.length, spies.total(), s3.calls.length],
           });
