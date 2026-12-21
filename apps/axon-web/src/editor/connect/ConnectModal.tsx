@@ -1,3 +1,4 @@
+import { resolveKernelSnapshot } from '../../kernel-snapshot.ts';
 // Connect-Catalog modal — 3-step workflow:
 //   1. Pick a source (Local · Object storage · Unity Catalog · Delta Sharing)
 //   2. Configure (varies by source) + Test connection
@@ -227,7 +228,8 @@ export function ConnectModal({
           region: publicProvider === 'r2' ? undefined : form.region,
           endpoint: form.endpoint,
           signal: controller.signal,
-          resolveDeltaSnapshotFromManifest: wasm.resolve_delta_snapshot_from_manifest,
+          resolveDeltaSnapshotFromManifest: (...args) =>
+            resolveKernelSnapshot(wasm.resolve_delta_snapshot_from_manifest, ...args),
           onMetrics: (metrics) => {
             descriptorResolutionMetrics = metrics;
           },

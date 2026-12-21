@@ -2,6 +2,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod browser_spill;
+mod canonical_checkpoint;
+pub use canonical_checkpoint::{resolve_kernel_snapshot, KernelReplayUsage, ManifestLogObject};
 mod exact_decimal_casts;
 mod ipc_cursor;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -15,7 +17,6 @@ pub use ipc_cursor::{
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::{
-    any::Any,
     collections::{BTreeMap, BTreeSet},
     error::Error as StdError,
     fmt,
@@ -29,11 +30,12 @@ use std::{
     },
 };
 
-use arrow_array::{Int32Array, RecordBatch, RecordBatchOptions, StringArray};
+use arrow_array::{new_null_array, Int32Array, RecordBatch, RecordBatchOptions, StringArray};
 use arrow_ipc::writer::StreamWriter;
 pub use arrow_schema::DataType as DeltaTableFieldDataType;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -44,10 +46,10 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 #[cfg(target_arch = "wasm32")]
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::spill_file::AsyncSpillFileFactory;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::{
     execution_plan::{execute_stream, Boundedness, EmissionType},
     sorts::sort_preserving_merge::SortPreservingMergeExec,
@@ -196,6 +198,10 @@ impl BrowserDataFusionMemoryPool {
 }
 
 impl MemoryPool for BrowserDataFusionMemoryPool {
+    fn name(&self) -> &str {
+        "BrowserDataFusionMemoryPool"
+    }
+
     fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
         self.inner.register(consumer);
     }
@@ -225,6 +231,12 @@ impl MemoryPool for BrowserDataFusionMemoryPool {
 
     fn memory_limit(&self) -> MemoryLimit {
         self.inner.memory_limit()
+    }
+}
+
+impl fmt::Display for BrowserDataFusionMemoryPool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
     }
 }
 
@@ -337,6 +349,39 @@ pub struct DeltaTableSchema {
 impl DeltaTableSchema {
     pub fn new(fields: Vec<DeltaTableSchemaField>) -> Self {
         Self { fields }
+    }
+
+    pub fn from_kernel_json(json: &str) -> Result<Self, QueryError> {
+        use delta_kernel::engine::arrow_conversion::TryIntoArrow;
+
+        let schema: delta_kernel::schema::StructType =
+            serde_json::from_str(json).map_err(|_| {
+                QueryError::new(
+                    QueryErrorCode::InvalidRequest,
+                    "invalid Kernel snapshot schema",
+                    runtime_target(),
+                )
+            })?;
+        let schema: Schema = (&schema).try_into_arrow().map_err(|error| {
+            QueryError::new(
+                QueryErrorCode::UnsupportedFeature,
+                error.to_string(),
+                runtime_target(),
+            )
+        })?;
+        Ok(Self::new(
+            schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    DeltaTableSchemaField::new(
+                        field.name(),
+                        field.data_type().clone(),
+                        field.is_nullable(),
+                    )
+                })
+                .collect(),
+        ))
     }
 
     fn arrow_schema(&self) -> SchemaRef {
@@ -534,6 +579,7 @@ struct AxonParquetScanMetrics {
 #[derive(Clone, Debug)]
 pub struct AxonDeltaTableProvider {
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     in_memory_partitions: Vec<Vec<RecordBatch>>,
     query_budget: BrowserQueryBudget,
     cancellation: BrowserQueryCancellation,
@@ -579,6 +625,7 @@ impl AxonDeltaTableProvider {
     ) -> Self {
         Self {
             descriptor: Arc::new(descriptor),
+            file_schema_prefixes: Arc::default(),
             in_memory_partitions,
             query_budget,
             cancellation,
@@ -619,10 +666,6 @@ impl AxonDeltaTableProvider {
 }
 
 impl TableProvider for AxonDeltaTableProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.descriptor.schema)
     }
@@ -685,6 +728,7 @@ impl TableProvider for AxonDeltaTableProvider {
             );
             scan.adaptive_page_index_state = adaptive_page_index_state;
             scan.page_index_memory_pressure = page_index_memory_pressure;
+            scan.file_schema_prefixes = Arc::clone(&self.file_schema_prefixes);
             Ok(Arc::new(scan) as Arc<dyn ExecutionPlan>)
         })
     }
@@ -712,6 +756,7 @@ impl TableProvider for AxonDeltaTableProvider {
 #[derive(Debug)]
 pub struct AxonParquetScanExec {
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     projected_schema: SchemaRef,
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
@@ -767,6 +812,7 @@ impl AxonParquetScanExec {
 
         Self {
             descriptor,
+            file_schema_prefixes: Arc::default(),
             projected_schema,
             projection,
             limit: plan.limit,
@@ -871,6 +917,7 @@ impl AxonParquetScanExec {
     fn execute_parquet_scan(&self) -> DataFusionResult<SendableRecordBatchStream> {
         let reader = HttpRangeReader::new();
         let descriptor = Arc::clone(&self.descriptor);
+        let file_schema_prefixes = Arc::clone(&self.file_schema_prefixes);
         let planned_file_indices = self.planned_file_indices.clone();
         let required_columns = self.required_columns();
         let partition_column_types = self.descriptor.partition_column_types.clone();
@@ -891,6 +938,7 @@ impl AxonParquetScanExec {
             stream_planned_scan_targets(
                 reader,
                 descriptor,
+                file_schema_prefixes,
                 planned_file_indices,
                 required_columns,
                 partition_column_types,
@@ -1717,6 +1765,7 @@ struct PlannedScanTargetBatchStream {
 struct PlannedScanTargetsState {
     reader: HttpRangeReader,
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     planned_file_indices: Vec<usize>,
     next_target_index: usize,
     current_batches: Option<BoxStream<'static, Result<RecordBatch, QueryError>>>,
@@ -1740,6 +1789,7 @@ struct PlannedScanTargetsState {
 async fn stream_planned_scan_targets(
     reader: HttpRangeReader,
     descriptor: Arc<DeltaTableDescriptor>,
+    file_schema_prefixes: Arc<BTreeMap<String, usize>>,
     planned_file_indices: Vec<usize>,
     required_columns: Vec<String>,
     partition_column_types: BTreeMap<String, PartitionColumnType>,
@@ -1758,6 +1808,7 @@ async fn stream_planned_scan_targets(
     let state = PlannedScanTargetsState {
         reader,
         descriptor,
+        file_schema_prefixes,
         planned_file_indices,
         next_target_index: 0,
         current_batches: None,
@@ -1857,12 +1908,72 @@ async fn stream_planned_scan_targets(
             record_scan_parquet_metrics(&state.metrics, metrics_snapshot.clone());
             validate_scan_budget_for_metrics(&metrics_snapshot, state.query_budget)?;
             state.current_metrics = Some(scan.metrics);
-            state.current_batches = Some(scan.batches);
+            state.current_batches = Some(match state.file_schema_prefixes.get(&target.path) {
+                Some(&physical_fields) => {
+                    let missing = state
+                        .descriptor
+                        .schema
+                        .fields()
+                        .iter()
+                        .filter(|field| !state.descriptor.partition_columns.contains(field.name()))
+                        .skip(physical_fields)
+                        .filter(|field| state.required_columns.contains(field.name()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    scan.batches
+                        .map(move |batch| fill_snapshot_columns(batch?, &missing))
+                        .boxed()
+                }
+                None => scan.batches,
+            });
         }
     })
     .boxed();
 
     Ok(PlannedScanTargetBatchStream { batches })
+}
+
+fn fill_snapshot_columns(
+    batch: RecordBatch,
+    missing: &[arrow_schema::FieldRef],
+) -> Result<RecordBatch, QueryError> {
+    if missing.is_empty() {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    if missing
+        .iter()
+        .any(|field| schema.field_with_name(field.name()).is_ok())
+    {
+        return Err(QueryError::new(
+            QueryErrorCode::ObjectStoreProtocol,
+            "Parquet schema changed after Kernel scan admission",
+            runtime_target(),
+        ));
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .chain(missing)
+        .cloned()
+        .collect::<Vec<_>>();
+    let columns = batch
+        .columns()
+        .iter()
+        .cloned()
+        .chain(
+            missing
+                .iter()
+                .map(|field| new_null_array(field.data_type(), batch.num_rows())),
+        )
+        .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(|error| {
+        QueryError::new(
+            QueryErrorCode::ExecutionFailed,
+            error.to_string(),
+            runtime_target(),
+        )
+    })
 }
 
 fn scan_target_for_planned_index(
@@ -1911,8 +2022,11 @@ impl ExecutionPlan for AxonParquetScanExec {
         "AxonParquetScanExec"
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -2226,7 +2340,7 @@ fn spawning_partition_merge_below(plan: &Arc<dyn ExecutionPlan>) -> Option<Strin
             .children()
             .into_iter()
             .any(|child| plan_partition_count(child) > 1);
-    if merges_partitions && !plan.as_any().is::<SortPreservingMergeExec>() {
+    if merges_partitions && plan.downcast_ref::<SortPreservingMergeExec>().is_none() {
         return Some(plan.name().to_string());
     }
 
@@ -2251,7 +2365,7 @@ fn collect_datafusion_planned_scan_bytes(
     plan: &Arc<dyn ExecutionPlan>,
     planned_scan_bytes: &mut u64,
 ) -> Result<(), QueryError> {
-    if let Some(scan) = plan.as_any().downcast_ref::<AxonParquetScanExec>() {
+    if let Some(scan) = plan.downcast_ref::<AxonParquetScanExec>() {
         *planned_scan_bytes = checked_datafusion_metric_add(
             *planned_scan_bytes,
             scan.planned_scan_bytes(),
@@ -2345,7 +2459,16 @@ pub struct WasmDataFusionEngine {
     page_index_mode: PageIndexMode,
     adaptive_page_index_state: AdaptivePageIndexState,
     spill_execution_id: Option<u32>,
+    checkpoint_tables: Arc<Mutex<CheckpointTables>>,
 }
+
+type CheckpointTables = BTreeMap<
+    String,
+    (
+        canonical_checkpoint::CheckpointRegistration,
+        Arc<dyn TableProvider>,
+    ),
+>;
 
 impl fmt::Debug for WasmDataFusionEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2448,22 +2571,23 @@ impl WasmDataFusionEngine {
     ) -> Self {
         let memory_pool = Arc::new(BrowserDataFusionMemoryPool::new(memory_limit_bytes));
         let runtime_memory_pool: Arc<dyn MemoryPool> = memory_pool.clone();
+        let disk_manager = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        // Limit concurrent OPFS readers and the size of intermediate runs retained during a merge.
+        #[cfg(target_arch = "wasm32")]
+        let disk_manager = disk_manager.with_max_spill_merge_fan_in(4);
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(runtime_memory_pool)
-            // The browser has no filesystem. Left at its default the disk manager resolves a
-            // spill directory through std::env::temp_dir(), which panics on wasm32 with "no
-            // filesystem on this platform" and takes the worker down. Disabled, an operator that
-            // would spill returns a resources-exhausted error the query path can report.
-            .with_disk_manager_builder(
-                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-            )
+            // Operators without an async factory must fail without accessing std::env::temp_dir().
+            .with_disk_manager_builder(disk_manager)
             .build()
             .expect("browser DataFusion runtime with an in-memory pool should construct");
+        let checkpoint_tables = Arc::new(Mutex::new(CheckpointTables::new()));
         Self {
             ctx: SessionContext::new_with_config_rt(
                 SessionConfig::new()
                     .with_target_partitions(1)
-                    .with_batch_size(4_096),
+                    .with_batch_size(4_096)
+                    .with_extension(checkpoint_tables.clone()),
                 Arc::new(runtime),
             ),
             memory_pool,
@@ -2474,6 +2598,7 @@ impl WasmDataFusionEngine {
             page_index_mode: PageIndexMode::Skip,
             adaptive_page_index_state: AdaptivePageIndexState::default(),
             spill_execution_id: None,
+            checkpoint_tables,
         }
     }
 
@@ -2537,27 +2662,165 @@ impl WasmDataFusionEngine {
         &mut self,
         descriptor: DeltaTableDescriptor,
     ) -> Result<(), QueryError> {
+        self.open_delta_table_with_file_schema_prefixes(descriptor, BTreeMap::new())
+            .await
+    }
+
+    pub async fn open_delta_table_with_file_schema_prefixes(
+        &mut self,
+        descriptor: DeltaTableDescriptor,
+        file_schema_prefixes: BTreeMap<String, usize>,
+    ) -> Result<(), QueryError> {
         let table_name = descriptor.table_name.clone();
+        let mut provider = AxonDeltaTableProvider::with_query_controls_and_caches(
+            descriptor,
+            Vec::new(),
+            self.query_budget,
+            self.cancellation.clone(),
+            self.metadata_cache.clone(),
+            self.range_cache.clone(),
+        );
+        provider.file_schema_prefixes = Arc::new(file_schema_prefixes);
         self.ctx
-            .register_table(
-                table_name,
-                Arc::new(AxonDeltaTableProvider::with_query_controls_and_caches(
-                    descriptor,
-                    Vec::new(),
-                    self.query_budget,
-                    self.cancellation.clone(),
-                    self.metadata_cache.clone(),
-                    self.range_cache.clone(),
-                )),
-            )
+            .register_table(table_name, Arc::new(provider))
             .map_err(map_datafusion_error)?;
 
         Ok(())
     }
 
+    pub async fn open_canonical_checkpoint_table(
+        &mut self,
+        name: String,
+        table_uri: &str,
+        version: Option<u64>,
+        staged_json: &str,
+    ) -> Result<u64, QueryError> {
+        self.open_canonical_checkpoint_table_with_cancellation(
+            name,
+            table_uri,
+            version,
+            staged_json,
+            || false,
+        )
+        .await
+    }
+
+    /// Prepares a canonical provider without changing the live table. Cancellation is checked
+    /// immediately before the synchronous swap; success commits the replacement.
+    pub async fn open_canonical_checkpoint_table_with_cancellation(
+        &mut self,
+        name: String,
+        table_uri: &str,
+        version: Option<u64>,
+        staged_json: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<u64, QueryError> {
+        #[cfg(target_arch = "wasm32")]
+        datafusion::common::runtime::yield_now().await;
+        if cancelled() {
+            return Err(query_cancelled_error("checkpoint table open"));
+        }
+        let staging = SessionContext::new_with_state(self.ctx.state());
+        let registration =
+            canonical_checkpoint::StagedAuthority::install(&staging, table_uri, staged_json)
+                .await
+                .map_err(|error| {
+                    QueryError::new(
+                        QueryErrorCode::InvalidRequest,
+                        format!("checkpoint authority rejected staged input: {error}"),
+                        runtime_target(),
+                    )
+                })?;
+        #[cfg(target_arch = "wasm32")]
+        datafusion::common::runtime::yield_now().await;
+        if cancelled() {
+            return Err(query_cancelled_error("checkpoint table open"));
+        }
+        let limits = delta_kernel::tasks::TaskLimits::qualification()
+            .with_limit(delta_kernel::tasks::Resource::TurnInputBytes, 8 << 20)
+            .with_limit(delta_kernel::tasks::Resource::TaskStateBytes, 96 << 20)
+            .with_limit(
+                delta_kernel::tasks::Resource::MetadataAllocatedBytes,
+                96 << 20,
+            )
+            .with_limit(delta_kernel::tasks::Resource::WorkUnits, 4_000_000);
+        let provider = deltalake_browser::open_with_cancellation(
+            &registration.root,
+            version,
+            &staging,
+            limits,
+            &cancelled,
+        )
+        .await
+        .map_err(map_datafusion_error)?;
+        let selected = provider.version();
+        let existing = if self
+            .ctx
+            .table_exist(name.as_str())
+            .map_err(map_datafusion_error)?
+        {
+            Some(
+                self.ctx
+                    .table_provider(name.as_str())
+                    .await
+                    .map_err(map_datafusion_error)?,
+            )
+        } else {
+            None
+        };
+        let mut tables = self.checkpoint_tables.lock().map_err(|_| {
+            QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint lifecycle lock is poisoned",
+                runtime_target(),
+            )
+        })?;
+        if cancelled() {
+            return Err(QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint table open cancelled",
+                runtime_target(),
+            ));
+        }
+        let previous = tables
+            .get(&name)
+            .map(|(_, provider)| provider.clone())
+            .or(existing);
+        let result = self
+            .ctx
+            .deregister_table(name.as_str())
+            .and_then(|_| self.ctx.register_table(name.as_str(), provider.clone()));
+        if let Err(error) = result {
+            if let Some(previous) = previous {
+                if !self
+                    .ctx
+                    .table_exist(name.as_str())
+                    .map_err(map_datafusion_error)?
+                {
+                    self.ctx
+                        .register_table(name.as_str(), previous)
+                        .map_err(map_datafusion_error)?;
+                }
+            }
+            return Err(map_datafusion_error(error));
+        }
+        tables.insert(name, (registration, provider));
+        Ok(selected)
+    }
+
     pub fn deregister_table(&mut self, table_name: &str) -> Result<bool, QueryError> {
-        self.ctx
-            .deregister_table(table_name)
+        let mut tables = self.checkpoint_tables.lock().map_err(|_| {
+            QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint lifecycle lock is poisoned",
+                runtime_target(),
+            )
+        })?;
+        let result = self.ctx.deregister_table(table_name);
+        if result.is_ok() || !self.ctx.table_exist(table_name).unwrap_or(true) {
+            tables.remove(table_name);
+        }
+        result
             .map(|removed| removed.is_some())
             .map_err(map_datafusion_error)
     }
@@ -2818,16 +3081,12 @@ impl WasmDataFusionEngine {
             .set_extension(Arc::new(PageIndexMemoryPressure(memory_pressure)));
         #[cfg(target_arch = "wasm32")]
         if let Some(execution_id) = self.spill_execution_id {
-            let memory_pool: Arc<dyn MemoryPool> = self.memory_pool.clone();
-            let spill_storage: Arc<dyn datafusion::execution::spill_storage::SpillStorage> =
-                browser_spill::BrowserOpfsSpillStorage::new(execution_id, memory_pool);
-            let runtime = RuntimeEnvBuilder::from_runtime_env(state.runtime_env())
-                .with_spill_storage(spill_storage)
-                .build()
-                .expect("execution-scoped browser spill runtime should construct");
-            state = SessionStateBuilder::new_from_existing(state)
-                .with_runtime_env(Arc::new(runtime))
-                .build();
+            let config = state.config_mut();
+            // Only grouped hash aggregation and external sort support async spill in this pin.
+            config.options_mut().execution.enable_migration_aggregate = false;
+            config.set_extension(Arc::new(AsyncSpillFileFactory(Arc::new(
+                browser_spill::BrowserOpfsSpillFactory::new(execution_id, self.memory_pool.clone()),
+            ))));
         }
         (SessionContext::new_with_state(state), query_context)
     }
@@ -3048,7 +3307,7 @@ fn collect_datafusion_scan_metrics(
     plan: &Arc<dyn ExecutionPlan>,
     metrics: &mut DataFusionScanMetricsSummary,
 ) -> Result<(), QueryError> {
-    if let Some(scan) = plan.as_any().downcast_ref::<AxonParquetScanExec>() {
+    if let Some(scan) = plan.downcast_ref::<AxonParquetScanExec>() {
         add_scan_trace_to_datafusion_metrics(metrics, &scan.pushdown_trace())?;
     }
 
@@ -3217,6 +3476,25 @@ fn query_error_to_js_value(error: QueryError) -> JsValue {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_missing_snapshot_column_preserves_row_count_and_type() {
+        let field = Arc::new(Field::new("added", DataType::Int64, true));
+        let empty_projection = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(2)),
+        )
+        .unwrap();
+        let filled = fill_snapshot_columns(empty_projection, &[Arc::clone(&field)]).unwrap();
+        assert_eq!(filled.num_rows(), 2);
+        assert_eq!(filled.column(0).data_type(), &DataType::Int64);
+        assert_eq!(filled.column(0).null_count(), 2);
+        assert_eq!(
+            fill_snapshot_columns(filled, &[field]).unwrap_err().code,
+            QueryErrorCode::ObjectStoreProtocol
+        );
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
@@ -3237,7 +3515,8 @@ mod tests {
         let error = runtime
             .disk_manager
             .create_tmp_file("browser spill probe")
-            .expect_err("browser runtime must refuse to create a spill file");
+            .err()
+            .expect("browser runtime must refuse to create a spill file");
         assert!(
             error.to_string().contains("DiskManager is disabled"),
             "expected a disabled-disk-manager error, got: {error}"
@@ -3651,6 +3930,7 @@ mod tests {
             let stream = stream_planned_scan_targets(
                 HttpRangeReader::new(),
                 descriptor,
+                Arc::default(),
                 vec![0],
                 vec!["id".to_string(), "value".to_string()],
                 BTreeMap::new(),
@@ -3806,6 +4086,7 @@ mod tests {
             let mut stream = stream_planned_scan_targets(
                 HttpRangeReader::new(),
                 descriptor,
+                Arc::default(),
                 vec![0, 1],
                 vec!["id".to_string(), "value".to_string()],
                 BTreeMap::new(),

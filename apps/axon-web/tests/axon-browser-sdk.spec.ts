@@ -2240,6 +2240,31 @@ test('openDeltaLocation opens trusted browser descriptors without a resolver', a
   });
 });
 
+test('browser-owned public opens refuse a staged-checkpoint URI before dispatch', async () => {
+  const worker = new FakeWorker();
+  const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
+  const staged = 'https://example.invalid/checkpoint/';
+  const opened = client.openDeltaTable('events', {
+    table_uri: staged,
+    snapshot_selection: { version: 5 },
+  }, { requestId: 'initial-checkpoint' });
+  await expect.poll(() => worker.commands.length).toBe(1);
+  worker.emitMessage({ opened: { request_id: 'initial-checkpoint', name: 'events' } });
+  await opened;
+
+  await expect(client.openDeltaLocation('events', {
+    source: {
+      kind: 'public_object_storage',
+      provider: 'r2',
+      tableUri: staged,
+      endpoint: 'https://example.invalid',
+    },
+    snapshotVersion: 7,
+  })).rejects.toThrow('browser-owned public Delta table requires its storage URI');
+  expect(worker.commands).toHaveLength(1);
+  client.terminate();
+});
+
 test('openDeltaLocation materializes manifest and file-action sources into descriptor handoff', async () => {
   const worker = new FakeWorker();
   const client = createAxonBrowserClient({ worker: worker as unknown as Worker });

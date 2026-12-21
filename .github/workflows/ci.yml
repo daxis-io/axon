@@ -20,7 +20,7 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     env:
-      AXON_GCP_CREDENTIALS_AVAILABLE: ${{ secrets.AXON_GCP_CREDENTIALS_JSON != '' }}
+      AXON_GCP_CREDENTIALS_AVAILABLE: ${{ github.event_name != 'pull_request' && secrets.AXON_GCP_CREDENTIALS_JSON != '' }}
 
     steps:
       - name: Check out repository
@@ -40,7 +40,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install wasm bindgen test runner
-        run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.118 --locked
 
       - name: Verify the pinned Rust toolchain
         run: |
@@ -52,6 +52,9 @@ jobs:
 
       - name: Check workspace
         run: cargo check --workspace --locked
+
+      - name: Check native fixture generators
+        run: cargo check -p axon-web-wasm --features fixture-generator --bins --locked
 
       - name: Test shared query contract
         run: cargo test -p query-contract --locked
@@ -283,6 +286,8 @@ jobs:
   browser-external-memory-artifact:
     name: Browser external-memory artifact
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Check out repository
@@ -301,7 +306,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.118 --locked
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -315,6 +320,7 @@ jobs:
         run: npm ci
 
       - name: Build and verify the spill-capable browser artifact
+        id: browser_build
         working-directory: apps/axon-web
         env:
           # The emitted axon-runtime-build.json must name this exact, clean commit.
@@ -343,15 +349,18 @@ jobs:
         working-directory: apps/axon-web
         run: npm test
 
+      - name: Typecheck the web app
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: npx tsc --noEmit
+
       - name: Run the browser SDK suite
         working-directory: apps/axon-web
         run: npm run test:sdk
 
-      - name: Run page-index v2 fixture source gate
-        working-directory: apps/axon-web
-        run: npm run test:page-index-v2-fixture
-
       - name: Install browsers for the production bundle and external-memory qualification
+        id: browser_install
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         working-directory: apps/axon-web
         # Bounded retry: a hosted install stalled for 20+ minutes on a run that took 33 seconds
         # before. Each attempt is capped, and the step cap keeps the whole retry bounded.
@@ -407,16 +416,27 @@ jobs:
           retention-days: 30
 
       - name: Verify the installed preview package against this commit's browser build
-        if: github.event_name == 'workflow_dispatch'
+        id: installed_sdk
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         env:
           AXON_CI_BUILD_COMMIT: ${{ github.sha }}
         run: |
+          node --test packages/browser-engine/worker-assets.test.mjs
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
-          node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium
+          fixture="$RUNNER_TEMP/sdk-range-fixture"
+          env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
+            cargo run --locked -p axon-web-wasm --features fixture-generator \
+              --bin generate-s3-perf-fixture -- "$fixture"
+          AXON_SDK_LOCAL_FIXTURE_ROOT="$fixture" \
+            node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            AXON_SDK_VERIFY_LIVE_S3=1 \
+              node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
+          fi
           sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
 
       - name: Retain the tested CI preview tarball
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ !cancelled() && steps.installed_sdk.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: browser-engine-ci-preview
@@ -424,11 +444,13 @@ jobs:
           if-no-files-found: error
 
       - name: Query the built bundle under production routing and headers
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npm run test:browser:production-bundle
 
       - name: Replay storage faults on the shipped worker in Chromium
         id: storage-fault-replay
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npm run test:browser:storage-fault-replay
 
@@ -442,11 +464,113 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Identify the served WASM for the Linux and macOS proofs
+        id: browser_wasm
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser-wasm-evidence"
+          sha256sum src/wasm/axon_web_wasm_bg.wasm dist/assets/*.wasm \
+            | tee "$RUNNER_TEMP/browser-wasm-evidence/wasm-sha256.txt"
+          cmp src/wasm/axon_web_wasm_bg.wasm dist/assets/*.wasm
+          cd src/wasm
+          sha256sum axon_web_wasm_bg.wasm > SHA256SUMS
+
+      - name: Retain the exact browser WASM for macOS
+        if: ${{ !cancelled() && steps.browser_wasm.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-qualification-wasm
+          path: apps/axon-web/src/wasm
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Run checkpoint parity across Chromium, Firefox and WebKit
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: |
+          npx playwright test tests/canonical-checkpoint-worker.spec.ts \
+            tests/canonical-checkpoint-multipart.spec.ts \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/checkpoints"
+
+      - name: Run OPFS parity across Chromium and Firefox
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        env:
+          AXON_BROWSER_EXTERNAL_MEMORY_FULL_PARITY: "1"
+        run: |
+          npx playwright test tests/opfs-external-memory.spec.ts --project=chromium --project=firefox \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/opfs"
+
+      - name: Qualify public browser Kernel compatibility and admission
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: |
+          npx playwright test tests/browser-kernel-review.spec.ts --project=chromium \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/kernel-review"
+
+      - name: Generate the native spill oracle and fixture
+        id: spill_fixture
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
+        run: |
+          cargo run --locked -p axon-web-wasm --features fixture-generator \
+            --bin generate-spill-conformance-fixture -- "$RUNNER_TEMP/spill-fixture"
+
+      - name: Retain the native spill oracle and fixture for macOS
+        if: ${{ !cancelled() && steps.spill_fixture.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-qualification-spill-fixture
+          path: ${{ runner.temp }}/spill-fixture
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Qualify default Kernel routing through the ordinary editor
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        env:
+          AXON_EDITOR_BROWSER_MATRIX: "1"
+          PLAYWRIGHT_BASE_URL: https://127.0.0.1:5175
+        run: |
+          ./node_modules/.bin/vite --host 127.0.0.1 --port 5175 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" || true' EXIT
+          curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
+          kill -0 "$server_pid"
+          npx playwright test --config playwright.editor-smoke.config.ts \
+            --grep 'opens a local Kernel sidecar|connects public (r2|gcs|s3) through Kernel' \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/default-kernel"
+
+      - name: Run the native-oracle browser spill corpus
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' && steps.spill_fixture.outcome == 'success' }}
+        working-directory: apps/axon-web
+        env:
+          AXON_EDITOR_BROWSER_MATRIX: "1"
+          AXON_BROWSER_MEMORY_PROFILE_MIB: "64"
+          PLAYWRIGHT_BASE_URL: https://127.0.0.1:5174
+        run: |
+          npm run dev:server -- --port 5174 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
+          AXON_SPILL_CONFORMANCE_PATH="$RUNNER_TEMP/spill-fixture/table" \
+            npx playwright test --config playwright.editor-smoke.config.ts \
+            --project=chromium --project=firefox \
+            --grep 'external-memory conformance corpus' \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/native-oracle-spill"
+
       - name: Run the ten-spill memory qualification
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npm run test:browser:external-memory:qualification
 
+      - name: Run page-index v2 fixture source gate
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: npm run test:page-index-v2-fixture
+
       - name: Upload the verified runtime manifest
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: browser-external-memory-runtime-manifest
@@ -458,7 +582,66 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: browser-external-memory-playwright-evidence
-          path: apps/axon-web/test-results
+          path: |
+            apps/axon-web/test-results
+            ${{ runner.temp }}/browser-wasm-evidence
+          if-no-files-found: warn
+
+  browser-webkit-opfs:
+    name: Persistent WebKit OPFS artifact
+    needs: browser-external-memory-artifact
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: apps/axon-web
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser-qualification-wasm
+          path: apps/axon-web/src/wasm
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser-qualification-spill-fixture
+          path: ${{ runner.temp }}/spill-fixture
+      - name: Verify the WASM digest and install WebKit
+        id: webkit_install
+        run: |
+          (cd src/wasm && shasum -a 256 -c SHA256SUMS && cat SHA256SUMS)
+          npm ci
+          npx playwright install webkit
+      - name: Run persistent WebKit OPFS parity and availability tests
+        env:
+          AXON_BROWSER_EXTERNAL_MEMORY_FULL_PARITY: "1"
+        run: |
+          npx playwright test tests/opfs-external-memory.spec.ts --project=webkit \
+            --output "$RUNNER_TEMP/webkit-evidence/opfs"
+      - name: Run the native-oracle spill corpus in persistent WebKit
+        if: ${{ !cancelled() && steps.webkit_install.outcome == 'success' }}
+        env:
+          AXON_EDITOR_SMOKE_BROWSER: webkit
+          AXON_WEBKIT_PERSISTENT: "1"
+          AXON_BROWSER_MEMORY_PROFILE_MIB: "64"
+          PLAYWRIGHT_BASE_URL: https://127.0.0.1:5174
+        run: |
+          npm run dev:server -- --port 5174 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
+          AXON_SPILL_CONFORMANCE_PATH="$RUNNER_TEMP/spill-fixture/table" \
+            npx playwright test --config playwright.editor-smoke.config.ts \
+            --grep 'external-memory conformance corpus' \
+            --output "$RUNNER_TEMP/webkit-evidence/native-oracle-spill"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: browser-webkit-opfs-evidence
+          path: ${{ runner.temp }}/webkit-evidence
           if-no-files-found: warn
 
   browser-datafusion-wasm-size:
@@ -485,7 +668,7 @@ jobs:
 
       - name: Install Rust WASM reporting tools
         run: |
-          cargo install wasm-bindgen-cli --version 0.2.114 --locked
+          cargo install wasm-bindgen-cli --version 0.2.118 --locked
           cargo install twiggy --locked
 
       - name: Test the browser DataFusion engine size report contract
@@ -510,7 +693,7 @@ jobs:
     name: Qualified WASM stack release artifact
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs:
-      [rust, browser-external-memory-artifact, browser-datafusion-wasm-size]
+      [rust, browser-external-memory-artifact, browser-datafusion-wasm-size, browser-webkit-opfs]
     runs-on: ubuntu-latest
 
     steps:
@@ -610,7 +793,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends brotli ripgrep
-          cargo install wasm-bindgen-cli --version 0.2.114 --locked
+          cargo install wasm-bindgen-cli --version 0.2.118 --locked
           npm install --global vercel@latest
 
       - name: Verify final stack, tags, DCO, and locked WASM closure

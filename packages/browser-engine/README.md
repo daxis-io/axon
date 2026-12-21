@@ -86,13 +86,18 @@ Get the qualified prebuilt and release-evidence ZIPs from the same successful ma
 ```sh
 node packages/browser-engine/pack.mjs "$PREBUILT_ZIP" "$PREBUILT_SHA256" \
   "$EVIDENCE_ZIP" "$EVIDENCE_SHA256" "$NEW_OUTPUT_DIR"
-node packages/browser-engine/verify.mjs "$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz"
 ```
 
-The verifier defaults to Chromium. To qualify all three browsers against one install and build, pass their names explicitly.
+Generate the deterministic range fixture from the attested checkout. Pass all three browser names to qualify browser-owned local and public replay and the direct descriptor against the installed tarball. The release also requires the live S3 direct-descriptor smoke.
 
 ```sh
-node packages/browser-engine/verify.mjs "$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz" chromium firefox webkit
+SDK_FIXTURE="$(mktemp -d)/fixture"
+env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
+  cargo shared run --locked -p axon-web-wasm --features fixture-generator \
+    --bin generate-s3-perf-fixture -- "$SDK_FIXTURE"
+TGZ="$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz"
+AXON_SDK_LOCAL_FIXTURE_ROOT="$SDK_FIXTURE" node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit
+AXON_SDK_VERIFY_LIVE_S3=1 node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit
 ```
 
 The verifier needs public npm and S3 access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory under the system temporary directory. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
@@ -103,7 +108,7 @@ Publish only the exact tarball that `pack.mjs` built from the qualified archives
 
 Publish only when both conditions hold:
 
-1. `node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit` exited 0 for this tarball. `verify.mjs` writes `install-receipt.json` before it runs the browser checks, so a matching receipt digest does not by itself mean verification passed.
+1. Both verifier invocations above exited 0 for this tarball in all three browsers. Retain the passing browser receipts from both runs.
 2. The tarball SHA-256 equals the `sha256` in `$NEW_OUTPUT_DIR/pack-receipt.json` and the `sha256` in the `install-receipt.json` that `verify.mjs` wrote in the consumer directory it printed.
 
 ```sh

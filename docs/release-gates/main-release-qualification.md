@@ -4,7 +4,26 @@
 - Applies to: the governed release path in `.github/workflows/ci.yml` and
   `.github/workflows/deploy-axon-web.yml`
 
-## Current state
+## Kernel cutover qualification
+
+The cutover lock pins the linked Arrow 59.3.0, `object_store` 0.14.1, DataFusion 55.0.0,
+Delta Kernel 0.28.0, and delta-rs sources. The Kernel fork also supplies `datafusion_executor`
+0.26.0, and the delta-rs fork supplies `deltalake-browser` 0.1.0. PR CI verifies the locked
+closure with those package versions and exact source revisions. The installed SDK exercises
+real HTTP range reads against a generated loopback fixture on pull requests.
+
+The protected branch `axon-wasm/v1.0.2` and tags `axon-wasm-v1.0.2-rc.1` and
+`axon-wasm-v1.0.2` are reserved for the cutover source set. The earlier `axon-wasm/v1`
+branch and release tags retain the DataFusion 53 source set.
+The five `candidate_sha` fields remain `UNSET` pending the protected fork release review. Final
+qualification requires the approved candidate revisions, annotated tags at the pinned stack
+revisions, ancestry and DCO verification, and the credentialed main workflow. That workflow
+produces the qualified prebuilt and verifies its release attestation before deployment can proceed.
+The pinned Kernel range includes `ef23d85673517f2133c89b8eb5b2c48bfd13b35d` and
+`8fb048d2defe678d0270b0be9ee1fbd1e9270e94`, which lack matching DCO sign-offs. Any
+replacement fork revisions require an updated source lock and a fresh qualification run.
+
+## Historical DataFusion 53 release checkpoint
 
 `Deploy axon-web` only stages and promotes the `axon-web-qualified-prebuilt` artifact that the
 `Qualified WASM stack release artifact` CI job uploads for a `main` push. That job builds the

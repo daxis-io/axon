@@ -216,6 +216,7 @@ impl BrowserDataFusionSession {
         if self
             .tables
             .keys()
+            .chain(self.canonical_tables.keys())
             .any(|registered| WasmDataFusionEngine::table_names_match(registered, name))
             || self.arrow_ipc_tables.contains_key(name)
             || self

@@ -1,0 +1,83 @@
+{
+  "checkpoint_version": 5,
+  "earliest_supported_version": 5,
+  "fixture_revision": "checkpoint-tail-v1",
+  "latest_version": 7,
+  "objects": [
+    {
+      "relative_path": "_delta_log/00000000000000000005.checkpoint.parquet",
+      "sha256": "1b0233bab4c56d58c46b107cbd7c0f2e632a49e8eac8347f2722f341e325c1a7",
+      "size_bytes": 20415
+    },
+    {
+      "relative_path": "_delta_log/00000000000000000005.crc",
+      "sha256": "184d82ed199e58e6175398035c625fc0c3016f50026f617846606bf3c2a52494",
+      "size_bytes": 4988
+    },
+    {
+      "relative_path": "_delta_log/00000000000000000005.json",
+      "sha256": "11b60b4b09b367bc688efa50624e55bf8580e025905d0d5a6037e8967313f670",
+      "size_bytes": 979
+    },
+    {
+      "relative_path": "_delta_log/00000000000000000006.json",
+      "sha256": "a7953d9e3c3508bb650af102f535d6b2308aeedfcdb541f04606ee50ab0cf67b",
+      "size_bytes": 163
+    },
+    {
+      "relative_path": "_delta_log/00000000000000000007.json",
+      "sha256": "1efcf662625dd5a6174cb1714d8cb5126dce4841c7188a84de152dd9fa02c288",
+      "size_bytes": 695
+    },
+    {
+      "relative_path": "_delta_log/_last_checkpoint",
+      "sha256": "70ca1849b850524d4e3138bf471d6d6d5dee064e22ba7af3b2812ddc63936269",
+      "size_bytes": 5712
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-09ac7369-06f6-48dd-99ac-5a97ff6b8cb8-c000.snappy.parquet",
+      "sha256": "bf30bec2bd143e8c3e7a2bbf8b75d9302b92b97b231f1355b4984ea170682c81",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-1b98908c-7430-4b7c-af27-ac1452047ed1-c000.snappy.parquet",
+      "sha256": "cbbb9de484f2df163582f2cb88ff60686170ad796f40fb8d961fc4a7f34ec1cd",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-54d78e6d-3c0d-402d-97cf-b6b46ab54533-c000.snappy.parquet",
+      "sha256": "342e54976abffb0eb576d94ffceaaddf7e6c7e78b028b73f6d5031f4805b6b97",
+      "size_bytes": 760
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-ca7dba04-ea61-4e38-882e-ff6ee82f0d46-c000.snappy.parquet",
+      "sha256": "1c63c15ad7e00d1d55a7c2761056f6eef7c074fe441e38cb1ea4195ae8a3b2ea",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-f993c7d8-518a-4056-a77c-7f0d06a6e07e-c000.snappy.parquet",
+      "sha256": "0f0ba41e04d68fcef240768a55d2f62f13b0dc166f649dac50b4beb06fdad76b",
+      "size_bytes": 761
+    }
+  ],
+  "omitted_seed_objects": [
+    "_delta_log/00000000000000000000.crc",
+    "_delta_log/00000000000000000000.json",
+    "_delta_log/00000000000000000001.crc",
+    "_delta_log/00000000000000000001.json",
+    "_delta_log/00000000000000000002.crc",
+    "_delta_log/00000000000000000002.json",
+    "_delta_log/00000000000000000003.crc",
+    "_delta_log/00000000000000000003.json",
+    "_delta_log/00000000000000000004.crc",
+    "_delta_log/00000000000000000004.json"
+  ],
+  "oracle_sha256": "af21bd457a63f636d0230cb8d96fe5971bd59a6e09d8277492c2eb077f275128",
+  "physically_retained_removed_paths": [
+    "test%file%prefix-part-00000-1b98908c-7430-4b7c-af27-ac1452047ed1-c000.snappy.parquet",
+    "test%file%prefix-part-00000-f993c7d8-518a-4056-a77c-7f0d06a6e07e-c000.snappy.parquet"
+  ],
+  "seed_id": "v1-single-part-struct-stats-only",
+  "source_packet_sha256": "ce518b93f04056a62ea4e656f643f0f35759217686ca17ab862512b946179f82",
+  "status": "generated; independent review and native/product query execution pending; not frozen"
+}

@@ -548,11 +548,14 @@ struct LogicalFileKey {
     deletion_vector_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
 struct SnapshotProtocol {
     min_reader_version: i32,
     min_writer_version: i32,
+    #[serde(default)]
     reader_features: BTreeSet<String>,
+    #[serde(default)]
     writer_features: BTreeSet<String>,
 }
 
@@ -781,6 +784,29 @@ impl ParquetHandler for DefaultParquetHandler {
         }
         Ok(actions)
     }
+}
+
+/// Applies the browser admission policy to metadata already selected by Kernel.
+pub fn classify_snapshot_metadata(
+    protocol: serde_json::Value,
+    schema_string: String,
+    partition_columns: Vec<String>,
+    configuration: BTreeMap<String, String>,
+) -> Result<(BTreeMap<String, PartitionColumnType>, CapabilityReport), QueryError> {
+    let protocol = serde_json::from_value(protocol)
+        .map_err(|error| execution_error(format!("invalid selected Delta protocol: {error}")))?;
+    let state = SnapshotReplayState {
+        current_protocol: Some(protocol),
+        current_metadata: Some(SnapshotMetadata {
+            schema_string,
+            partition_columns,
+            configuration,
+        }),
+        ..Default::default()
+    };
+    let schema = derive_schema_derivations(state.current_metadata.as_ref())?;
+    let capabilities = DefaultCompatibilityHandler.classify(&state, &schema)?;
+    Ok((schema.partition_column_types, capabilities))
 }
 
 impl CompatibilityHandler for DefaultCompatibilityHandler {
