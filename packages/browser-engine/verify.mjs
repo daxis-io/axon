@@ -292,8 +292,20 @@ function startFixtureServer(root, files, provenance, tls) {
         response.setHeader('ETag', `"${sha256(bytes)}"`);
       }
       if (range) response.setHeader('Content-Range', `bytes ${start}-${end}/${bytes.length}`);
-      return response.writeHead(range ? 206 : 200)
-        .end(request.method === 'GET' ? bytes.subarray(start, end + 1) : undefined);
+      response.writeHead(range ? 206 : 200);
+      if (request.method !== 'GET') return response.end();
+      if (!data && bytes.length > 512 * 1024) {
+        // Deliver large commits in several Fetch chunks so replay cannot assume one read.
+        const chunkBytes = 256 * 1024;
+        const writeChunk = (offset) => {
+          if (response.destroyed) return;
+          if (offset + chunkBytes >= bytes.length) return response.end(bytes.subarray(offset));
+          response.write(bytes.subarray(offset, offset + chunkBytes));
+          setTimeout(() => writeChunk(offset + chunkBytes), 12);
+        };
+        return writeChunk(0);
+      }
+      return response.end(bytes.subarray(start, end + 1));
     }
     const log = logs.get(kernelPath);
     if (log) {

@@ -343,6 +343,8 @@ try {
     }
     for (const [index, table] of invalid.entries()) {
       assert.equal(combined.refused[index].kind, 'AxonWorkerError');
+      assert.equal(combined.refused[index].code, 'unsupported_feature');
+      assert.match(combined.refused[index].message, /metadata evolution/);
       assert(!external.some((request) => request.url().startsWith(
         `${receipt.publicEndpoint}/kernel-review/${table}/`,
       ) && request.url().endsWith('.parquet')), `${table} read a data file before refusal`);

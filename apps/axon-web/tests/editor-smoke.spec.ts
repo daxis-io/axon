@@ -1251,7 +1251,13 @@ test.describe('editor (Phase 1 smoke)', () => {
               ? r2Index(tableUri, publishLatest
                 ? review.logs
                 : new Map([[commitPath(0), review.logs.get(commitPath(0))!]]))
-              : { schema_version: 1, table_uri: tableUri, objects: fixtureManifest.objects }),
+              : {
+                  schema_version: 1,
+                  table_uri: tableUri,
+                  objects: fixtureManifest.objects.map(({ relative_path, size_bytes }) => ({
+                    relative_path, size_bytes,
+                  })),
+                }),
           });
           return;
         }
@@ -1363,7 +1369,7 @@ test.describe('editor (Phase 1 smoke)', () => {
               ['id', 'added'], [['1', 'NULL'], ['3', '30']], lastVersion);
         expect(latestLogPaths.size).toBe(lastVersion + 1);
         if (history === 'v38') expect(logBytes).toBeGreaterThanOrEqual(35_023_392);
-        console.log('ordinary editor R2 replay', { history, logGets, logBytes, metrics });
+        console.log('ordinary editor R2 replay', JSON.stringify({ history, logGets, logBytes, metrics }));
       } else {
         await run(count, ['row_count'], [['4']]);
       }

@@ -183,9 +183,10 @@ async function combinedKernelProof(endpoint: string, invalidCases: string[]) {
   const rows = async (sql: string) => {
     const { result } = await sdk.query('events', sql);
     const table = tableFromIPC(result.bytes);
-    return Array.from(table, (row) => table.schema.fields.map(({ name }) =>
-      row[name] == null ? null : String(row[name]),
-    ));
+    return Array.from({ length: table.numRows }, (_, row) => table.schema.fields.map((_, column) => {
+      const cell = table.getChildAt(column)?.get(row);
+      return cell == null ? null : String(cell);
+    }));
   };
   const count = () => rows('SELECT COUNT(*) AS n FROM events');
   try {

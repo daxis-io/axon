@@ -3516,6 +3516,10 @@ async fn browser_strict_get(
         Some(limit) if status.is_success() => {
             let mut bytes = Vec::new();
             if let Some(body) = response.body() {
+                // Kernel admits the exact listed backing size, independent of Fetch chunk sizes.
+                bytes.try_reserve_exact(limit).map_err(|_| {
+                    browser_transport_error(display_url, "bounded response allocation failed")
+                })?;
                 let reader = body
                     .get_reader()
                     .dyn_into::<web_sys::ReadableStreamDefaultReader>()

@@ -387,13 +387,14 @@ async function buildLocalDeltaRuntime(
           message = 'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.';
         } else if (
           capability === undefined &&
-          refusal.message === 'table protocol/features are outside JSON operation tasks' &&
+          (refusal.message === 'table protocol/features are outside JSON operation tasks' ||
+            refusal.message === 'change data feed is outside JSON operation tasks') &&
           facts.changeDataFeedEnabled &&
           facts.minWriterVersion !== undefined &&
           facts.minWriterVersion >= 4 && facts.minWriterVersion < 7 &&
           !table.logEntries.some(({ relativePath }) => relativePath.includes('.checkpoint.'))
         ) {
-          // Kernel refuses legacy writer protocol 4 before returning snapshot metadata.
+          // Kernel refuses legacy change data feed before returning snapshot metadata.
           // The JSON-only log already supplies the capability detail for the local error.
           message = 'Selected local Delta table requires unsupported features: change_data_feed.';
         }
