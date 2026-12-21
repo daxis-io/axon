@@ -17,6 +17,10 @@ from unittest.mock import Mock, call, patch
 import launch  # pyright: ignore[reportImplicitRelativeImport]
 
 
+RETAINED_REVISION = "fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c"
+PR_HEAD_REVISION = "31210aabe5212545f852b2a07b7ba4d149bab59f"
+
+
 def configuration(path) -> dict[str, Any]:
     return {
         "id": "offline-export",
@@ -50,7 +54,7 @@ def score(cfg) -> tuple[dict[str, Any], dict[str, Any]]:
     return {
         "mode": launch.MODE, "target": "cloudflare",
         "fixture_sha256": cfg["files"]["dataset"]["sha256"],
-        "source": {"revision": launch.REVISION, "tracked_tree": "clean",
+        "source": {"revision": RETAINED_REVISION, "tracked_tree": "clean",
                    "binary_sha256": cfg["files"]["benchmark"]["sha256"]},
         "settings": {"pinned_w2_execution_id": cfg["id"], "workloads": ["W2"], "concurrency": [1],
                      "reps": 0, "deadline_ms": 600_000, "fixture_prefix": "1g/",
@@ -555,10 +559,64 @@ class Protocol(unittest.TestCase):
                     self.assertEqual(launch.stop_confirmed(stop, cfg), not ambiguous)
                     self.assertEqual(calls.count(("/v1/queries", "offline-secret")), 1)
 
+    def test_config_requires_the_retained_merge_and_matching_identities(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            cfg = configuration(root)
+            cfg.update(
+                source=RETAINED_REVISION, namespace="b" * 32, door="door", leaf="leaf",
+                aws={"account": "1" * 12, "instance": "i-" + "a" * 8,
+                     "region": "test-1", "profile": "offline"},
+                prior_w1={"namespace": "c" * 32, "bucket": "old-control",
+                          "exchange_bucket": "old-exchange", "key": "w1/_ops/stop.json",
+                          "sha256": "a" * 64},
+                versions={role: {"id": f"00000000-0000-0000-0000-{i:012x}",
+                                 "bindings_sha256": "a" * 64, "script_etag": "a" * 64}
+                          for i, role in enumerate(("closed", "active", "leaf"))},
+                apps={role: {"id": f"00000000-0000-0000-0000-{i:012x}",
+                             "image": role, "digest": "a" * 64, "instance_type": "test",
+                             "max_instances": 1, "namespace": "d" * 32}
+                      for i, role in enumerate(("coordinator", "native"))},
+                aws_cli="/bin/sh", wrangler="/bin/sh",
+                campaign_lock=str(root / "lock"), evidence_dir=str(root / "evidence"),
+            )
+            for role in ("benchmark", "front_door", "worker_bundle", "bridge", "dataset", "pricing"):
+                path = root / role
+                path.write_text(role)
+                cfg["files"][role] = {"path": str(path), "sha256": launch.sha(path)}
+
+            def identity(role, revision):
+                path = root / f"{role}.build.txt"
+                path.write_text(f"source_sha={revision}\ntracked_tree=clean\n")
+                path.chmod(0o600)
+                return {"path": str(path), "sha256": launch.sha(path)}
+
+            cfg["identities"] = {role: identity(role, RETAINED_REVISION)
+                                 for role in ("benchmark", "guarded_native", "workers")}
+            config_path = root / "config.json"
+            config_path.touch(mode=0o600)
+
+            def read_config(doc):
+                config_path.write_bytes(launch.encode(doc))
+                return launch.config(config_path)
+
+            self.assertEqual(read_config(cfg), cfg)
+            for revision in (PR_HEAD_REVISION, "0" * 40):
+                with self.subTest(revision=revision), self.assertRaisesRegex(launch.Refused, "wrong runtime candidate"):
+                    read_config({**cfg, "source": revision})
+            for role in cfg["identities"]:
+                cfg["identities"][role] = identity(role, PR_HEAD_REVISION)
+                with self.subTest(role=role), self.assertRaisesRegex(launch.Refused, "retained artifact source mismatch"):
+                    read_config(cfg)
+                cfg["identities"][role] = identity(role, RETAINED_REVISION)
+
     def test_exact_score_and_terminal_record_required(self):
         cfg = configuration(Path("/"))
         doc, receipt = score(cfg)
         launch.verify_score(doc, receipt, cfg, result_record(cfg))
+        doc["source"]["revision"] = PR_HEAD_REVISION
+        with self.assertRaisesRegex(launch.Refused, "scorecard candidate identity mismatch"):
+            launch.verify_score(doc, receipt, cfg, result_record(cfg))
         for changes in ({"actual_digest": None}, {"native_invocations": 1}, {"oracle": "failed"},
                         {"publication_seal": {"key": "other"}}):
             card, receipt = score(cfg)

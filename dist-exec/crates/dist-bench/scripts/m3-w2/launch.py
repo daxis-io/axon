@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any
 
-REVISION = "31210aabe5212545f852b2a07b7ba4d149bab59f"
+REVISION = "fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c"
 WORK = 600
 TAIL = 60
 LIFETIME = 900
