@@ -121,7 +121,7 @@ test("the preflight bridge is the exact reviewed #290 file", async () => {
   assert.equal(sha(await readFile(join(worker, pin))), pinDigest);
 });
 
-test("native authorized COUNT stops at one authoritative scoped claim", {
+test("native authorized COUNT uses one scoped reservation and an opt-in capture grant", {
   skip: !bin && "set AXON_COUNT_ADMISSION_RECEIVER_BIN to the qualification-feature build",
   timeout: 90_000,
 }, async t => {

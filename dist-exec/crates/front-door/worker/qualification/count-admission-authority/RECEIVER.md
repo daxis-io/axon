@@ -154,12 +154,12 @@ That Arrow receipt predates the scoped authority composition.
 
 ### Dispatch boundary
 
-The [leaf COUNT handler](../../../scan-leaf-worker/src/lib.rs#L643) creates its single-use
-claim through its raw OUTPUT binding. The [native executor](../../../native-executor/src/main.rs#L160)
+The [leaf COUNT handler](../../../../scan-leaf-worker/src/lib.rs#L643) creates its single-use
+claim through its raw OUTPUT binding. The [native executor](../../../../native-executor/src/main.rs#L160)
 builds its own control and exchange stores. The [front door](../../../src/server.rs#L668)
 acquires another owner and starts the execution through its own store path. The
-[coordinator](../../../object-commit/src/coordinator.rs#L991) seals stages and publishes
-through its commit store, and [STOP fencing](../../../object-commit/src/ops.rs#L352) works
+[coordinator](../../../../object-commit/src/coordinator.rs#L991) seals stages and publishes
+through its commit store, and [STOP fencing](../../../../object-commit/src/ops.rs#L352) works
 through the running marker and execution record. The merged qualification only orders
 admission and marker effects. The pinned Store has no writes and deliberately refuses leaf
 claim mutations. Routing these writers around it would give the scoped owner no authority
