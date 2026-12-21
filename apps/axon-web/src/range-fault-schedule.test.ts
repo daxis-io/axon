@@ -13,6 +13,7 @@ import {
   canonicalRequestsByPhase,
   expectedSpillForcingRows,
   parseSingleRange,
+  runGatedSteps,
   shortReadResponse,
   withDeadline,
 } from '../tests/support/range-fault-schedule.ts';
@@ -418,5 +419,59 @@ describe('CI wiring', () => {
     expect(scripts.scripts['test:browser:storage-fault-replay']).toBe(
       'npx --no-install playwright --version && npx --no-install playwright test --config=playwright.storage-fault-replay.config.ts',
     );
+  });
+});
+
+describe('runGatedSteps', () => {
+  it('samples a request that arrives while the snapshot is being answered, and reaches completion', async () => {
+    const controller = new RangeScheduleController(OBJECT);
+    controller.beginPhase('fresh', 'hold');
+    controller.expectQuery('q');
+    // The simulated query issues its next range read from inside each release, and completes after the
+    // third read is answered. That is the arrival-during-release shape that a stale watermark misses.
+    let issued = 0;
+    const issue = async (): Promise<void> => {
+      issued += 1;
+      const start = issued * 10;
+      const route = mockRoute(`bytes=${start}-${start + 9}`, OBJECT_PATH, async () => {
+        if (issued < 3) await issue();
+        else controller.markQueryDone('q');
+      });
+      await controller.handle(asRoute(route));
+    };
+    await issue();
+
+    const result = await runGatedSteps(controller, {
+      startWatermark: 0,
+      stallTimeoutMs: 1_000,
+      sample: async () => ({ bytes: 0 }),
+      onSample: () => undefined,
+      stopWhen: () => false,
+    });
+
+    expect(result.stopped).toBe('done');
+    // One sample per arrival (three reads), then the completion sample.
+    expect(result.samples).toHaveLength(4);
+    expect(controller.heldCount()).toBe(0);
+  });
+
+  it('starts from the phase watermark, so arrivals from an earlier phase do not trigger a sample', async () => {
+    const controller = new RangeScheduleController(OBJECT);
+    controller.beginPhase('interrupt', 'hold');
+    await controller.handle(asRoute(mockRoute('bytes=0-9')));
+    await controller.releaseParkedSnapshot();
+
+    controller.beginPhase('fresh', 'hold');
+    const sample = vi.fn(async () => ({ bytes: 0 }));
+    await expect(
+      runGatedSteps(controller, {
+        startWatermark: controller.arrivalCount(),
+        stallTimeoutMs: 20,
+        sample,
+        onSample: () => undefined,
+        stopWhen: () => false,
+      }),
+    ).rejects.toThrow(/timed out after 20ms/);
+    expect(sample).not.toHaveBeenCalled();
   });
 });

@@ -121,6 +121,39 @@ export function shortReadResponse(
   };
 }
 
+export interface GatedSample {
+  bytes: number;
+}
+
+// Drives one phase of gated steps. A step waits for a request that arrived after the watermark, takes
+// a sample, and then answers the snapshot of requests parked at that moment. The watermark is read
+// synchronously before the snapshot is taken, so a request that arrives while the snapshot is being
+// answered is a new arrival and is sampled by the next step. `startWatermark` excludes arrivals from
+// earlier phases.
+export async function runGatedSteps<S extends GatedSample>(
+  controller: RangeScheduleController,
+  options: {
+    startWatermark: number;
+    stallTimeoutMs: number;
+    sample: () => Promise<S>;
+    onSample: (sample: S) => Promise<void> | void;
+    stopWhen: (sample: S) => boolean;
+  },
+): Promise<{ stopped: 'done' | 'predicate'; samples: S[] }> {
+  const samples: S[] = [];
+  let watermark = options.startWatermark;
+  for (;;) {
+    const step = await controller.waitForArrivalAfter(watermark, options.stallTimeoutMs);
+    const sample = await options.sample();
+    samples.push(sample);
+    await options.onSample(sample);
+    if (step === 'done') return { stopped: 'done', samples };
+    if (options.stopWhen(sample)) return { stopped: 'predicate', samples };
+    watermark = controller.arrivalCount();
+    await controller.releaseParkedSnapshot();
+  }
+}
+
 // Rejects when `work` does not settle in time. The losing promise is not cancelled; callers avoid
 // awaiting it again, and the page or context that owns it is torn down by the caller.
 export async function withDeadline<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
@@ -183,6 +216,8 @@ export class RangeScheduleController {
     const range = request.headers().range ?? null;
     const window = parseSingleRange(range, this.objectLength);
     if (window === undefined) {
+      // Answer the route before failing, so the page request does not hang until the step stalls.
+      await route.abort('failed');
       throw new Error(`unsupported range request in replay schedule: ${String(range)}`);
     }
     const requested = window.end - window.start + 1;

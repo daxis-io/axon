@@ -7,6 +7,7 @@ import {
   RangeScheduleController,
   canonicalRequestsByPhase,
   expectedSpillForcingRows,
+  runGatedSteps,
   withDeadline,
   type PhaseStats,
   type ScheduleEvent,
@@ -15,7 +16,10 @@ import {
 // Deterministic storage fault replay on the shipping browser query worker, in real Chromium with real
 // OPFS. The table is the pinned Delta snapshot in tests/support/storage-fault-replay-pins.ts, opened
 // through the SDK's openDeltaLocation(cors_http_table) path, with the dev-server sources of the
-// shipping coordinator and child worker. Built-asset coverage is the production-bundle lane, not this one.
+// shipping coordinator and child worker. Scope: the replay does not exercise browser-side Delta log
+// replay (the SDK requires a caller resolver on main). The test resolver builds the descriptor from the
+// pinned commit, and the snapshot version and identity are pinned and checked. Built-asset coverage is
+// the production-bundle lane, not this one.
 //
 // One repetition, in a fresh browser context:
 //   1. fault: the first query-time read of the object's data range (bytes=4-3311) is answered short.
@@ -123,6 +127,7 @@ type RunEvidence = {
   interrupt?: {
     outcome: QueryOutcome;
     termination_probe: SpillProbe;
+    post_termination_probe: SpillProbe;
     held_at_termination: number;
   };
   fresh?: {
@@ -488,10 +493,13 @@ async function runReplay(
     expect(faultOutcome).toMatchObject({ status: 'failed', code: PINS.faultCode });
     expect(faultOutcome).toHaveProperty(
       'message',
-      expect.stringMatching(/returned \d+ bytes, but Content-Range declared \d+/),
+      expect.stringContaining(
+        `returned ${PINS.faultDeliveredBytes} bytes, but Content-Range declared ${PINS.faultRequestedBytes}`,
+      ),
     );
     const faultStats = controller.stats().fault as PhaseStats;
     expect(faultStats.faults_fired).toBe(1);
+    expect(faultStats.rule_matches_seen).toBeGreaterThanOrEqual(1);
     const faultEvents = controller
       .snapshotEvents()
       .filter((event) => event.phase === 'fault' && event.event === 'short_read');
@@ -524,31 +532,29 @@ async function runReplay(
     await persist();
 
     controller.beginPhase('interrupt', 'hold');
+    const interruptStart = controller.arrivalCount();
     await startStoredQuery(page, controller, `${label}-interrupt`);
-    let quiescentAfter = 0;
-    let termination: SpillProbe | undefined;
-    for (;;) {
-      const step = await controller.waitForArrivalAfter(quiescentAfter, STEP_STALL_TIMEOUT_MS);
-      if (step === 'done') {
-        throw new Error('interrupted query finished before any spill bytes were observed');
-      }
-      const probe = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'interrupt spill probe');
-      controller.recordSpillProbe(probe.files, probe.bytes);
-      evidence.probes.push({
-        phase: 'interrupt',
-        held: controller.heldCount(),
-        files: probe.files,
-        bytes: probe.bytes,
-        identities: probe.identities,
-      });
-      await persist();
-      if (probe.bytes > 0) {
-        termination = probe;
-        break;
-      }
-      await controller.releaseParkedSnapshot();
-      quiescentAfter = controller.arrivalCount();
+    const interrupt = await runGatedSteps(controller, {
+      startWatermark: interruptStart,
+      stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
+      sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'interrupt spill probe'),
+      onSample: async (probe) => {
+        controller.recordSpillProbe(probe.files, probe.bytes);
+        evidence.probes.push({
+          phase: 'interrupt',
+          held: controller.heldCount(),
+          files: probe.files,
+          bytes: probe.bytes,
+          identities: probe.identities,
+        });
+        await persist();
+      },
+      stopWhen: (probe) => probe.bytes > 0,
+    });
+    if (interrupt.stopped === 'done') {
+      throw new Error('interrupted query finished before any spill bytes were observed');
     }
+    const termination = interrupt.samples.at(-1);
     if (termination === undefined) throw new Error('no termination probe');
     const heldAtTermination = controller.heldCount();
     expect(heldAtTermination).toBeGreaterThan(0);
@@ -570,9 +576,15 @@ async function runReplay(
       message: expect.stringContaining('client was terminated'),
     });
     await controller.abandonParked(ABANDON_TIMEOUT_MS);
+    const interruptedBaseline = await withDeadline(
+      probeSpill(page),
+      PROBE_TIMEOUT_MS,
+      'post-termination spill probe',
+    );
     evidence.interrupt = {
       outcome: interruptedOutcome,
       termination_probe: termination,
+      post_termination_probe: interruptedBaseline,
       held_at_termination: heldAtTermination,
     };
     await persist();
@@ -582,32 +594,33 @@ async function runReplay(
     // 3. Fresh: same snapshot, same gating. Its spill must land in namespaces created after the
     // baseline, and the interrupted file must not change.
     controller.beginPhase('fresh-open', 'pass');
+    // Taken before the fresh worker starts, so every namespace it creates is absent from the baseline.
+    const baseline = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'baseline spill probe');
     evidence.opens.fresh = await openDeltaStoredClient(page, `${label}-fresh`);
     assertOpenPinned(evidence.opens.fresh);
-    const baseline = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'baseline spill probe');
     await persist();
 
     controller.beginPhase('fresh', 'hold');
+    const freshStart = controller.arrivalCount();
     await startStoredQuery(page, controller, `${label}-fresh`);
-    const freshProbes: SpillProbe[] = [];
-    quiescentAfter = 0;
-    for (;;) {
-      const step = await controller.waitForArrivalAfter(quiescentAfter, STEP_STALL_TIMEOUT_MS);
-      const probe = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fresh spill probe');
-      controller.recordSpillProbe(probe.files, probe.bytes);
-      evidence.probes.push({
-        phase: 'fresh',
-        held: controller.heldCount(),
-        files: probe.files,
-        bytes: probe.bytes,
-        identities: probe.identities,
-      });
-      freshProbes.push(probe);
-      await persist();
-      if (step === 'done') break;
-      await controller.releaseParkedSnapshot();
-      quiescentAfter = controller.arrivalCount();
-    }
+    const fresh = await runGatedSteps(controller, {
+      startWatermark: freshStart,
+      stallTimeoutMs: STEP_STALL_TIMEOUT_MS,
+      sample: () => withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fresh spill probe'),
+      onSample: async (probe) => {
+        controller.recordSpillProbe(probe.files, probe.bytes);
+        evidence.probes.push({
+          phase: 'fresh',
+          held: controller.heldCount(),
+          files: probe.files,
+          bytes: probe.bytes,
+          identities: probe.identities,
+        });
+        await persist();
+      },
+      stopWhen: () => false,
+    });
+    const freshProbes = fresh.samples;
     const freshOutcome = await withDeadline(
       awaitStoredQuery(page),
       QUERY_OUTCOME_TIMEOUT_MS,
@@ -641,7 +654,7 @@ async function runReplay(
     expect(freshWrites.length).toBeGreaterThan(0);
     const baselineNamespaces = new Set(baseline.identities.map((identity) => identity.namespace));
     const interruptedNamespaces = new Set(
-      termination.identities.map((identity) => identity.namespace),
+      interruptedBaseline.identities.map((identity) => identity.namespace),
     );
     const freshNamespaces = new Set(freshWrites.map((identity) => identity.namespace));
     for (const namespace of freshNamespaces) {
@@ -649,13 +662,14 @@ async function runReplay(
       expect(interruptedNamespaces.has(namespace)).toBe(false);
     }
     // The interrupted file is unchanged by the fresh run, or it is absent after a sweep.
-    const interruptedScratch = termination.identities.map((before) => {
+    const interruptedScratch = interruptedBaseline.identities.map((before) => {
       const after = postFresh.identities.find(
         (identity) => identity.namespace === before.namespace && identity.file === before.file,
       );
-      if (after === undefined)
-        return { file: before.file, size: before.size, after: 'absent' as const };
-      expect({ size: after.size, last_modified: after.last_modified }).toEqual({
+      // Stale scratch is not swept within a replay (the sweep only removes scopes older than an hour),
+      // so the interrupted file must still be present and unchanged.
+      expect(after, `interrupted spill file ${before.file} disappeared`).toBeDefined();
+      expect({ size: after?.size, last_modified: after?.last_modified }).toEqual({
         size: before.size,
         last_modified: before.last_modified,
       });
@@ -760,5 +774,8 @@ test('a short Delta range read fails typed, and termination during an OPFS spill
     canonicalRequestsByPhase(first.events, ['interrupt']),
   );
   expect(second.fresh?.outcome.rows).toEqual(first.fresh?.outcome.rows);
-  expect(second.fresh?.outcome.spill).toEqual(first.fresh?.outcome.spill);
+  // Spill byte totals and rows are the cross-run outcome; peak reservation and file counts can vary
+  // with scheduling and are recorded in the evidence only.
+  expect(second.fresh?.outcome.spill.bytes_written).toBe(first.fresh?.outcome.spill.bytes_written);
+  expect(second.fresh?.outcome.spill.bytes_read).toBe(first.fresh?.outcome.spill.bytes_read);
 });

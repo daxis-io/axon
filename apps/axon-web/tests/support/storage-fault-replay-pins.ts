@@ -19,9 +19,10 @@ export const STORAGE_FAULT_REPLAY_PINS = {
   // Origin-relative identity of the resolved snapshot (table, version, every active file's URL,
   // size and partition values). See snapshotIdentity() in delta-log-descriptor.ts.
   snapshotIdentitySha256: '26a2a8a294c50aaa1dce13ef9289bf4f85b077145e807687080b4cf492fff673',
-  // The fault: a data read of the query itself. Bootstrap reads the footers when the snapshot opens,
-  // so the query's data reads are the first requests of the query phase. In earlier CI evidence the
-  // query read this range once per segment (16 reads per query), so it is the first data read.
+  // The fault: a data read of the query itself. Bootstrap reads the footers when the snapshot opens, so
+  // the query's data reads are outside bootstrap. This range was read by the query phase of CI run
+  // 50828089168 (the earlier openParquetDataset design; its evidence file is not checked in). If the
+  // Delta query's first matching read differs, faults_fired is 0 and the replay fails before comparing.
   faultRange: 'bytes=4-3311',
   faultRequestedBytes: 3308,
   faultDeliveredBytes: 1654,
