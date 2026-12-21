@@ -50,7 +50,9 @@ const source = {
   imageCommit: await git("-C", imageSource, "rev-parse", "HEAD"),
   imageTree: await git("-C", imageSource, "rev-parse", "HEAD^{tree}"),
 };
-assert.equal(source.head, process.env.AXON_COUNT_QUALIFICATION_HEAD ?? source.head);
+assert.equal(source.head, process.env.AXON_COUNT_QUALIFICATION_HEAD, "pin the exact invocation checkout");
+const race = process.env.AXON_COUNT_STOP_DURING ?? null;
+assert.ok([null, "start", "pin-ready"].includes(race), "unknown launch hold");
 assert.equal(source.imageCommit, IMAGE_COMMIT);
 assert.equal(source.imageTree, IMAGE_TREE);
 await git("-C", imageSource, "diff", "--exit-code", "HEAD");
@@ -139,6 +141,15 @@ let adapterError;
 let containerId;
 let decoyId;
 let readySample;
+let ownedStart;
+let raceStop;
+const entered = Promise.withResolvers();
+const release = Promise.withResolvers();
+async function hold(action) {
+  if (race !== action) return;
+  entered.resolve();
+  await release.promise;
+}
 let stopIdentity;
 let shutdownAttempted = false;
 const cases = [];
@@ -177,7 +188,10 @@ const onControl = async request => {
       assert.match(containerId, /^[0-9a-f]{64}$/);
       // Wait for the private socket in the local Docker start transport.
       await privileged("timeout", "5", "bash", "-c", 'until test -S "$1"; do sleep 0.05; done', "_", join(ctl, "control.sock"));
-      return new Response();
+      ownedStart = await guest.startPin(containerId, startLabel, entrypoint);
+      await record("linux-start.json", ownedStart);
+      await hold("start");
+      return Response.json(ownedStart);
     }
     case "inspect": {
       const state = await guest.inspect(containerId);
@@ -222,13 +236,22 @@ const onControl = async request => {
       readySample = await guest.sample(containerId, startLabel);
       await writeFile(join(evidence, "processes.txt"), readySample.table);
       await record("linux-ready.json", { ...readySample.pin, ready, netns: readySample.netns, listeners: readySample.listeners });
+      await hold("pin-ready");
       return Response.json({ ...readySample.pin, ready });
     }
+    case "contain-start":
     case "shutdown": {
       const frozen = await request.json();
-      assert.deepEqual(frozen.identity, stopIdentity);
-      assert.equal(frozen.identity.launch.containerId, containerId);
-      assert.equal(frozen.identity.launch.imageId, image.Id);
+      if (action === "contain-start") {
+        assert.ok(race);
+        assert.deepEqual(frozen.identity.stop, raceStop);
+        assert.deepEqual(frozen.identity.started.pin, ownedStart);
+        assert.equal(ownedStart.containerId, containerId);
+      } else {
+        assert.deepEqual(frozen.identity, stopIdentity);
+        assert.equal(frozen.identity.launch.containerId, containerId);
+        assert.equal(frozen.identity.launch.imageId, image.Id);
+      }
       assert.equal(shutdownAttempted, false);
       shutdownAttempted = true;
       const { logs, ...observation } = await guest.stop(frozen, readySample);
@@ -292,6 +315,86 @@ const send = async (body, path = "/") => {
   if (body === undefined) ownerSnapshots.push(result);
   return result;
 };
+async function replaceName() {
+  await docker("rename", containerId, name + "-owned");
+  decoyId = (await docker("create", "--name", name, "--network", "none", "--entrypoint", "/bin/false", image.Id)).trim();
+  const decoy = (await guest.inspect(decoyId)).State;
+  assert.equal(decoy.Status, "created");
+  return decoy;
+}
+
+async function stopDuringLaunch(prepared) {
+  const launched = send({ launch, raw });
+  void launched.catch(() => {});
+  let decoyBefore;
+  let beforeStop;
+  let installed;
+  try {
+    await Promise.race([entered.promise, launched.then(() => { throw new Error("launch completed before race hold"); })]);
+    assert.equal((await guest.inspect(containerId)).State.Running, true);
+    decoyBefore = await replaceName();
+    beforeStop = await send();
+    assert.equal(beforeStop.readyLaunch, null);
+    assert.equal(beforeStop.containment, null);
+    assert.equal(beforeStop.startedLaunch === null, race === "start");
+    assert.deepEqual(await send({ launch, raw }), { refused: true, claim: [] });
+    const request_id = sha256("stop-during-launch:" + randomUUID());
+    raceStop = { installed: true, epoch: 1, request_id, seq: 1 };
+    installed = await send({ epoch: 1, request_id }, "/stop");
+    assert.deepEqual(installed, { ok: true, replayed: false, stop_epoch: 1, request_id, seq: 1 });
+    const held = await send();
+    assert.deepEqual(held.lifecycle.stop, raceStop);
+    assert.equal(held.readyLaunch, null);
+    assert.equal(held.processDrain, null);
+    assert.equal(held.containment?.state, race === "start" ? undefined : "contained");
+  } finally {
+    release.resolve();
+  }
+  const refusal = await launched;
+  assert.equal(refusal.refused, true);
+  assert.ok(!Object.hasOwn(refusal, "bootId") && !Object.hasOwn(refusal, "pin"));
+  const final = await send();
+  assert.equal(final.readyLaunch, null);
+  assert.equal(final.processDrain, null);
+  assert.equal(final.containment?.state, "contained");
+  assert.deepEqual(final.containment.grant.identity, { started: final.startedLaunch, stop: raceStop });
+  assert.deepEqual(final.containment.observed.identity, final.containment.grant.identity);
+  assert.deepEqual(final.heldMarker, prepared.heldMarker);
+  assert.deepEqual(final.lifecycle.generation, prepared.lifecycle.generation);
+  assert.deepEqual((await guest.inspect(decoyId)).State, decoyBefore);
+  assert.equal((await guest.inspect(containerId)).State.ExitCode, 0);
+
+  const replay = { epoch: 1, request_id: raceStop.request_id };
+  const forged = { launch: { ...ownedStart, containerId: decoyId }, stop: raceStop };
+  const beforeReplay = [...operations];
+  assert.deepEqual(await send(replay, "/stop"), { ...installed, replayed: true });
+  assert.deepEqual(await send(forged, "/drain"), { ok: false, error: "drain_identity" });
+  assert.deepEqual(await send({ launch, raw }), { refused: true, claim: [] });
+  await mf.dispose();
+  mf = runtime();
+  const restarted = await send();
+  for (const key of ["lifecycle", "heldMarker", "startedLaunch", "containment", "readyLaunch", "processDrain", "rows"]) {
+    assert.deepEqual(restarted[key], final[key]);
+  }
+  assert.deepEqual(await send(replay, "/stop"), { ...installed, replayed: true });
+  assert.deepEqual(await send({ launch, raw }), { refused: true, claim: [] });
+  assert.deepEqual(operations, beforeReplay);
+  assert.deepEqual(operations, [
+    "register:axon-count-dispatch.invalid", "register:axon-count-store-coordinator.invalid", "start",
+    ...(race === "start" ? [] : [
+      "inspect", "exec:profile", "inspect", "stdin/profile", "inspect",
+      "exec:readiness", "inspect", "stdin/readiness", "inspect", "pin-ready",
+    ]), "contain-start",
+  ]);
+  assert.equal(helpers.length, race === "start" ? 0 : 2);
+  assert.equal(outboundDenials, 0);
+  assert.ok(ownerSnapshots.every(owner => Object.values(owner.traffic).every(count => count === 0)));
+  assert.equal(await privileged("sha256sum", stopFile), stopBefore);
+  await record("stop-during-launch.json", { hold: race, installed, beforeStop, refusal, final, restarted,
+    operations, replayAdditionalCalls: operations.length - beforeReplay.length,
+    decoy: { id: decoyId, before: decoyBefore, after: (await guest.inspect(decoyId)).State } });
+}
+
 try {
   mf = runtime();
   const initial = await send();
@@ -303,6 +406,35 @@ try {
   const prepared = await send();
   assert.equal(prepared.lifecycle.generation.active, 1);
   assert.equal(prepared.lifecycle.stop.installed, false);
+  if (race) {
+    await stopDuringLaunch(prepared);
+    console.log("PASS: STOP during " + race + " contained the exact start without admitting readiness");
+  } else {
+    await qualifyReady(initial, eligibleHandle, prepared);
+  }
+} catch (error) {
+  failed = true;
+  throw error;
+} finally {
+  try {
+    await cleanup("write transport evidence", () => record("transport.json", {
+      dockerAdapter: { operations, helpers, guest: name },
+      workerDenyStubs: ownerSnapshots.map(({ instance, traffic }) => ({ instance, traffic })),
+      workerdOutbound: { deniedFetches: outboundDenials },
+    }));
+  } finally {
+    try {
+      await cleanup("dispose Workerd", () => mf?.dispose());
+    } finally {
+      for (const id of [containerId, decoyId]) {
+        if (/^[0-9a-f]{64}$/.test(id ?? "")) await cleanup("remove owned test container", () => docker("rm", "-f", id));
+      }
+    }
+  }
+  if (!failed && cleanupError) throw cleanupError;
+}
+
+async function qualifyReady(initial, eligibleHandle, prepared) {
   const { bootId, claim, pin } = await send({ launch, raw });
   assert.equal(pin?.ok, true);
   assert.equal(pin.ready.scope, scope);
@@ -420,10 +552,7 @@ try {
     await refusedDrain("wrong " + key, { ...candidate, launch: { ...pin.ready, [key]: value } });
   }
   // Give the original name to a never-started decoy. The owned launch remains the only guest boot.
-  await docker("rename", containerId, name + "-owned");
-  decoyId = (await docker("create", "--name", name, "--network", "none", "--entrypoint", "/bin/false", image.Id)).trim();
-  const decoyBefore = (await guest.inspect(decoyId)).State;
-  assert.equal(decoyBefore.Status, "created");
+  const decoyBefore = await replaceName();
   await refusedDrain("foreign replacement at original name", {
     ...candidate, launch: { ...pin.ready, containerId: decoyId },
   });
@@ -460,28 +589,12 @@ try {
   await record("result.json", {
     imageId: state.Image, containerId: state.Id, startLabel, ready,
     processOnly: true, fixtureMount: { destination: fixtureMount.Destination, writable: fixtureMount.RW },
-    network: "none", publishedPorts: [], stopRecordUnchanged: true, childrenReaped: true,
+    network: state.HostConfig.NetworkMode, publishedPorts: Object.keys(state.HostConfig.PortBindings ?? {}),
+    stopRecordUnchanged: true, reapedChildren: drained.processDrain.observedProcesses
+      .filter(p => p.role !== "supervisor" && drained.processDrain.processObservations.some(row =>
+        row.pid === p.pid && row.startTicks === p.startTicks && row.absent && row.afterStartTicks === null))
+      .map(({ role, pid, startTicks }) => ({ role, pid, startTicks })),
     supervisorExitCode: drained.processDrain.exitCode, profileZeroedInPlace: true,
   });
-} catch (error) {
-  failed = true;
-  throw error;
-} finally {
-  try {
-    await cleanup("write transport evidence", () => record("transport.json", {
-      dockerAdapter: { operations, helpers, guest: name },
-      workerDenyStubs: ownerSnapshots.map(({ instance, traffic }) => ({ instance, traffic })),
-      workerdOutbound: { deniedFetches: outboundDenials },
-    }));
-  } finally {
-    try {
-      await cleanup("dispose Workerd", () => mf?.dispose());
-    } finally {
-      for (const id of [containerId, decoyId]) {
-        if (/^[0-9a-f]{64}$/.test(id ?? "")) await cleanup("remove owned test container", () => docker("rm", "-f", id));
-      }
-    }
-  }
-  if (!failed && cleanupError) throw cleanupError;
+  console.log("PASS: real Workerd SQLite owner, one image boot and two exact stdin deliveries, durable STOP and generation held, pinned guest process drain recorded");
 }
-console.log("PASS: real Workerd SQLite owner, one image boot and two exact stdin deliveries, durable STOP and generation held, pinned guest process drain recorded");

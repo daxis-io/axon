@@ -11,8 +11,12 @@ export class Owner extends LaunchDrainLifecycle {
   };
   egress = { fetch: this.deny("intercept") };
   claimEvents = [];
+  launching = false;
 
   async control(path, body) {
+    if (path !== "shutdown" && path !== "contain-start" && this.status().stop.installed) {
+      throw new Error("COUNT receiver launch is unavailable");
+    }
     const response = await this.env.DOCKER.fetch("http://adapter.invalid/" + path, { method: "POST", body });
     if (!response.ok) throw new Error("Docker control operation failed");
     return response;
@@ -30,8 +34,11 @@ export class Owner extends LaunchDrainLifecycle {
       await this.control("register", host);
     },
     start: async options => {
-      await this.control("start", JSON.stringify(options));
+      const pin = await this.observe("start", options);
       this.container.running = true;
+      await this.recordStarted(pin);
+      if (this.snapshot().containment?.state === "contained") this.container.running = false;
+      if (this.status().stop.installed) throw new Error("COUNT receiver launch is unavailable");
     },
     inspect: async () => (await this.control("inspect")).json(),
     exec: async (argv, options) => {
@@ -124,16 +131,22 @@ export class Owner extends LaunchDrainLifecycle {
     }
     const body = await request.json();
     if (pathname === "/prepare") return Response.json(await this.prepare());
-    if (pathname === "/stop") return Response.json(this.installStop(body));
+    if (pathname === "/stop") {
+      const installed = this.installStop(body);
+      if (installed.ok && !installed.replayed) await this.containStarted();
+      if (this.snapshot().containment?.state === "contained") this.container.running = false;
+      return Response.json(installed);
+    }
     if (pathname === "/drain") return Response.json(await this.drain(body));
     if (pathname === "/resume") return Response.json(await this.resume(body));
 
     const { launch, raw } = body;
     const { lifecycle, heldMarker } = this.snapshot();
-    if (lifecycle.stop.installed || !lifecycle.scope_bound || !lifecycle.generation.active || !heldMarker) {
+    if (this.launching || lifecycle.stop.installed || !lifecycle.scope_bound || !lifecycle.generation.active || !heldMarker) {
       return Response.json({ refused: true, claim: [] });
     }
     const offset = this.claimEvents.length;
+    this.launching = true;
     try {
       const bootId = await this.launcher.start({
         COUNT_RECEIVER_STARTUP_ENABLED: "1",
@@ -146,10 +159,13 @@ export class Owner extends LaunchDrainLifecycle {
         COUNT_COORDINATOR_STORE: { binding: this.deny("coordinatorStore") },
       }, launch, new Blob([raw]));
       const pin = await this.pinReady(launch, bootId, lifecycle, heldMarker);
-      return Response.json({ bootId, claim: this.claimEvents.slice(offset), pin });
+      if (pin.ok) return Response.json({ bootId, claim: this.claimEvents.slice(offset), pin });
+      return Response.json({ refused: true, claim: this.claimEvents.slice(offset) });
     } catch (error) {
       if (error.message !== "COUNT receiver launch is unavailable") throw error;
       return Response.json({ refused: true, claim: this.claimEvents.slice(offset) });
+    } finally {
+      this.launching = false;
     }
   }
 }

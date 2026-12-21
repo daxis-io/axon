@@ -3,6 +3,8 @@ import { CountLifecycle } from "./count-lifecycle.js";
 
 export const CLAIM_KEY = "count-receiver-supervised-activation";
 const HELD = "qualification-held";
+const STARTED = "qualification-started";
+const CONTAINMENT = "qualification-start-containment";
 const READY = "qualification-ready";
 const ATTEMPT = "qualification-attempt";
 const DRAIN = "qualification-process-drain";
@@ -12,6 +14,21 @@ const refused = error => ({ ok: false, error });
 const uuid = value => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
+
+const term = "signal: 15 (SIGTERM)";
+function verifiedExit(observed, processes) {
+  if (observed?.exitCode !== 0 || observed.running !== false || observed.oomKilled !== false ||
+      observed.supervisorExited !== true || !equal(observed.listenersAfter, { tcp: [], tcp6: [] }) ||
+      !Array.isArray(observed.processObservations) || observed.processObservations.length !== processes.length) return false;
+  const byPid = new Map(observed.processObservations.map(row => [row?.pid, row]));
+  if (byPid.size !== processes.length || new Set(processes.map(p => p.pid)).size !== processes.length ||
+      !processes.every(({ pid, startTicks }) => {
+    const row = byPid.get(pid);
+    return row?.startTicks === startTicks && row.absent === true && row.afterStartTicks === null;
+  })) return false;
+  const wait = role => processes.some(process => process.role === role) ? term : "was not started";
+  return observed.waitReport === `children stopped: forwarder ${wait("forwarder")}; receiver ${wait("receiver")}`;
+}
 
 export class LaunchDrainLifecycle extends CountLifecycle {
   static markerStorage = env => ({
@@ -51,7 +68,71 @@ export class LaunchDrainLifecycle extends CountLifecycle {
   snapshot() {
     const kv = this.ctx.storage.kv;
     return { lifecycle: this.status(), heldMarker: kv.get(HELD) ?? null,
+      startedLaunch: kv.get(STARTED) ?? null, containment: kv.get(CONTAINMENT) ?? null,
       readyLaunch: kv.get(READY) ?? null, processDrain: kv.get(DRAIN) ?? null };
+  }
+
+  async recordStarted(pin) {
+    const kv = this.ctx.storage.kv;
+    const stored = this.ctx.storage.transactionSync(() => {
+      const { lifecycle, heldMarker } = this.snapshot();
+      const claim = kv.get(CLAIM_KEY);
+      if (kv.get(STARTED) || !lifecycle.scope_bound || !lifecycle.generation.active || !heldMarker ||
+          !claim || claim.ownerId !== this.ctx.id.toString() || claim.ownerName !== this.ctx.id.name ||
+          claim.role !== "coordinator" || claim.image !== this.env.IMAGE ||
+          claim.launchId !== pin?.launchId || claim.profileSha256 !== pin.profileSha256 ||
+          !digest(pin.containerId) || this.env.IMAGE !== "axon-count.invalid/receiver@" + pin.imageId ||
+          !uuid(pin.startLabel) || !pin.startedAt || pin.supervisor?.role !== "supervisor" ||
+          !positive(pin.supervisor.pid) || !positive(pin.supervisor.startTicks) || !/^net:\[\d+\]$/.test(pin.netns)) return false;
+      kv.put(STARTED, { pin, claim, heldMarker, epoch: lifecycle.epoch, generation: lifecycle.generation.active });
+      return true;
+    });
+    if (!stored) throw new Error("unverified owned start");
+    await this.ctx.storage.sync();
+    await this.containStarted();
+  }
+
+  #containmentIdentity() {
+    const { lifecycle, heldMarker, startedLaunch, readyLaunch } = this.snapshot();
+    const { stop, scope_bound, epoch, generation } = lifecycle;
+    if (readyLaunch || !scope_bound || !stop.installed || stop.epoch !== epoch ||
+        startedLaunch?.epoch !== epoch || startedLaunch.generation !== generation.active ||
+        !equal(startedLaunch.heldMarker, heldMarker) ||
+        !equal(startedLaunch.claim, this.ctx.storage.kv.get(CLAIM_KEY))) return null;
+    return { started: startedLaunch, stop };
+  }
+
+  async containStarted() {
+    const kv = this.ctx.storage.kv;
+    const grant = this.ctx.storage.transactionSync(() => {
+      const identity = this.#containmentIdentity();
+      if (!identity || kv.get(CONTAINMENT)) return null;
+      const grant = { identity, attempt: crypto.randomUUID() };
+      kv.put(CONTAINMENT, { state: "held", grant });
+      return grant;
+    });
+    if (!grant) return;
+    await this.ctx.storage.sync();
+    if (!equal(this.#containmentIdentity(), grant.identity)) return;
+    let observed;
+    try {
+      observed = await this.observe("contain-start", grant);
+    } catch {
+      return;
+    }
+    const processes = observed?.observedProcesses;
+    if (!equal(observed?.identity, grant.identity) || observed.attempt !== grant.attempt ||
+        !Array.isArray(processes) || !equal(processes[0], grant.identity.started.pin.supervisor) ||
+        new Set(processes.map(p => p?.role)).size !== processes.length ||
+        !processes.every((p, i) => positive(p?.pid) && positive(p.startTicks) &&
+          (i === 0 || p.role === "forwarder" || p.role === "receiver")) ||
+        !verifiedExit(observed, processes)) return;
+    this.ctx.storage.transactionSync(() => {
+      if (!equal(kv.get(CONTAINMENT), { state: "held", grant }) ||
+          !equal(this.#containmentIdentity(), grant.identity)) return;
+      kv.put(CONTAINMENT, { state: "contained", grant, observed });
+    });
+    await this.ctx.storage.sync();
   }
 
   async pinReady(launch, bootId, started, marker) {
@@ -69,9 +150,12 @@ export class LaunchDrainLifecycle extends CountLifecycle {
     }
     const result = this.ctx.storage.transactionSync(() => {
       const kv = this.ctx.storage.kv;
-      const { lifecycle, heldMarker } = this.snapshot();
+      const { lifecycle, heldMarker, startedLaunch } = this.snapshot();
       const claim = kv.get(CLAIM_KEY);
-      if (kv.get(READY) || lifecycle.stop.installed || !lifecycle.scope_bound || !lifecycle.generation.active ||
+      const start = startedLaunch?.pin;
+      if (!start || start.containerId !== containerId || start.imageId !== imageId ||
+          start.startLabel !== startLabel || start.startedAt !== startedAt || !equal(start.supervisor, processes[0]) ||
+          kv.get(READY) || lifecycle.stop.installed || !lifecycle.scope_bound || !lifecycle.generation.active ||
           !lifecycle.operations.settled || !heldMarker || !equal(lifecycle, started) || !equal(heldMarker, marker) ||
           claim?.ownerId !== ownerId || claim.ownerName !== scope || claim.role !== "coordinator" || claim.image !== this.env.IMAGE ||
           claim.launchId !== launch.launchId || claim.profileSha256 !== launch.profileSha256) {
@@ -120,10 +204,7 @@ export class LaunchDrainLifecycle extends CountLifecycle {
       return refused("shutdown_unverified");
     }
     if (!equal(observed?.identity, frozen.identity) || observed.attempt !== frozen.attempt ||
-        observed.exitCode !== 0 || observed.running !== false || observed.oomKilled !== false ||
-        observed.waitReport !== "children stopped: forwarder signal: 15 (SIGTERM); receiver signal: 15 (SIGTERM)" ||
-        !equal(observed.absent, frozen.identity.launch.processes) ||
-        !equal(observed.listenersAfter, { tcp: [], tcp6: [] })) return refused("shutdown_unverified");
+        !verifiedExit(observed, frozen.identity.launch.processes)) return refused("shutdown_unverified");
 
     const result = this.ctx.storage.transactionSync(() => {
       const kv = this.ctx.storage.kv;

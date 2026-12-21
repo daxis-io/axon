@@ -52,9 +52,11 @@ continues to be addressed by ID.
 At shutdown, the observer rechecks the supervisor and both direct children
 using their host PIDs, start times, namespace PIDs and executable paths. It
 sends TERM through a Linux pidfd and pins the guest network namespace across shutdown and checks for empty TCP and
-TCP6 listener tables there. The supervisor's two wait results and clean exit,
-together with absence of all three original host proc paths, establish reaping
-for this observed boot. The pinned privileged byte check verifies that the
+TCP6 listener tables there. The host guard reads each PID and start time
+independently before signalling and records a separate absence observation
+after the supervisor pidfd reports exit. The owner requires one matching
+observation for each pinned PID and both supervisor wait results before
+recording reaping for this boot. The pinned privileged byte check verifies that the
 held profile was zeroed at the same inode and length. The read-only guest
 fixture's original STOP object remains byte-for-byte unchanged.
 
@@ -64,6 +66,15 @@ observer returns. Missing, live, ambiguous, superseded and crossed observations
 are refused in the focused tests. The real Linux case confirms the receipt and
 STOP survive restart, resume is blocked, and the slot, marker and generation
 stay held.
+
+Two additional Linux cases install STOP while the start response is
+held and while an authenticated readiness observation is held before its
+durable commit. The scope records the exact owned start, then grants at most
+one containment attempt for that start and STOP. It keeps a separate
+containment receipt, with no admitted readiness or process-drain receipt on
+either refusal. An unverified result stays held. Both cases use a never-started
+same-name replacement and check that replay adds zero adapter calls across
+restart.
 
 This is a local process drain. The guest's preseeded object-store STOP and the
 SQLite STOP are separate. No admitted query or publication record binds to
@@ -108,8 +119,14 @@ exporter=$(jq -ser '
 mkdir "$scratch/evidence"
 "$scratch/image/dist-exec/crates/orders-revenue/scripts/image-gate.sh" \
   --commit "$image_commit" --min-free-gib 20 --receipt "$scratch/evidence/image.json"
-CLOUDFLARE_CF_FETCH_ENABLED=false node dist-exec/qualification/count-owner-image/qualify.mjs \
+export CLOUDFLARE_CF_FETCH_ENABLED=false
+export AXON_COUNT_QUALIFICATION_HEAD="$(git rev-parse HEAD)"
+node dist-exec/qualification/count-owner-image/qualify.mjs \
   "$scratch/image" "$scratch/evidence/image.json" "$exporter" "$scratch" "$scratch/evidence"
+for boundary in start pin-ready; do
+  AXON_COUNT_STOP_DURING="$boundary" node dist-exec/qualification/count-owner-image/qualify.mjs \
+    "$scratch/image" "$scratch/evidence/image.json" "$exporter" "$scratch" "$scratch/evidence/stop-during-$boundary"
+done
 ```
 
 The hosted artifact `count-owner-image-evidence-<exact-head>` includes the

@@ -102,6 +102,17 @@ jobs:
             .count-image-source "$RUNNER_TEMP/count-owner-image-evidence/image.json" \
             "$RUNNER_TEMP/count-image-exporter" "$RUNNER_TEMP" "$RUNNER_TEMP/count-owner-image-evidence" 2>&1 |
             tee "$RUNNER_TEMP/count-owner-image-evidence/linux-gate.log"
+      - name: Qualify STOP during in-flight Linux launch and readiness pin
+        run: |
+          set -euo pipefail
+          for boundary in start pin-ready; do
+            receipts="$RUNNER_TEMP/count-owner-image-evidence/stop-during-$boundary"
+            mkdir -p "$receipts"
+            AXON_COUNT_STOP_DURING="$boundary" node dist-exec/qualification/count-owner-image/qualify.mjs \
+              .count-image-source "$RUNNER_TEMP/count-owner-image-evidence/image.json" \
+              "$RUNNER_TEMP/count-image-exporter" "$RUNNER_TEMP" "$receipts" 2>&1 |
+              tee "$receipts/linux-gate.log"
+          done
       - name: Hash available evidence
         if: always()
         run: |
