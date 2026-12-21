@@ -15,9 +15,14 @@ on:
         description: Exact HTTPS Turntable origin (used only with private_reader_candidate)
         type: string
         required: false
+      turntable_benchmark_system_fonts:
+        description: Package a Turntable benchmark candidate with system font fallbacks
+        type: boolean
+        default: false
 
 jobs:
   rust:
+    if: ${{ !(inputs.private_reader_candidate && inputs.turntable_benchmark_system_fonts) }}
     runs-on: ubuntu-latest
     env:
       AXON_GCP_CREDENTIALS_AVAILABLE: ${{ secrets.AXON_GCP_CREDENTIALS_JSON != '' }}
@@ -330,6 +335,7 @@ jobs:
           AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
           VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS: enabled
           VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: ${{ inputs.turntable_preview_origin }}
+          AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS: ${{ inputs.turntable_benchmark_system_fonts && '1' || '0' }}
         run: |
           node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
             "$RUNNER_TEMP/axon-web-private-reader-candidate"
@@ -368,6 +374,7 @@ jobs:
           AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
           AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
           AXON_TURNTABLE_EDITOR_CANDIDATE_DIR: ${{ runner.temp }}/axon-web-turntable-editor-loopback
+          AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS: '1'
         run: |
           python3 -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==22.0.0
           VITE_AXON_TURNTABLE_PREVIEW_ORIGIN=https://127.0.0.1:4189 \
@@ -382,6 +389,7 @@ jobs:
           AXON_PRIVATE_READER_CANDIDATE_DIR: ${{ runner.temp }}/axon-web-private-reader-candidate
           AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
           AXON_EXPECTED_TURNTABLE_PREVIEW_ORIGIN: ${{ inputs.turntable_preview_origin }}
+          AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS: ${{ inputs.turntable_benchmark_system_fonts && '1' || '0' }}
         run: |
           node --experimental-strip-types --test \
             tests/private-delta/turntable-preview.test.mjs \
@@ -438,6 +446,7 @@ jobs:
 
   browser-datafusion-wasm-size:
     name: Browser DataFusion WASM size budget
+    if: ${{ !(inputs.private_reader_candidate && inputs.turntable_benchmark_system_fonts) }}
     runs-on: ubuntu-latest
 
     steps:

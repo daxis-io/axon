@@ -108,6 +108,14 @@ independently confirm the approved protected origin and compare it to
 deploying the artifact or using a signed-in session. No real trial hostname has
 been approved yet.
 
+For a benchmark candidate, also set `turntable_benchmark_system_fonts=true`.
+For local packaging, set `AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS=1` on the
+`build-candidate` invocation. Packaging requires a Turntable origin and strips
+the Google Fonts stylesheet and its two preconnect links from staged HTML before
+hashing the files. The CSS uses its existing font stacks and falls back to the
+browser's installed fonts. The receipt records `editor_font_policy: system-fallback`.
+Default builds and ordinary staging candidates keep their Google Fonts links.
+
 Use the successful run's commit and artifact archive digest to identify the
 download. Inside the archive, `candidate.json` names the origin, app version,
 commit, app entry, private worker, and engine WASM paths. Packaging checks the

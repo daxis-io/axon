@@ -132,8 +132,12 @@ function runCandidateBuild(directory: string): void {
   const commit = environment.AXON_RUNTIME_BUILD_SOURCE_COMMIT!;
   const rawOrigin = environment.VITE_AXON_TURNTABLE_PREVIEW_ORIGIN;
   const { turntablePreviewOrigin: origin } = connectorFeaturesFromEnv(environment);
+  const systemFonts = environment.AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS === '1';
   if (rawOrigin && !origin) {
     throw new Error('VITE_AXON_TURNTABLE_PREVIEW_ORIGIN must be an exact HTTPS origin');
+  }
+  if (systemFonts && !origin) {
+    throw new Error('AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS requires a Turntable Preview origin');
   }
   if (rawOrigin === '') delete environment.VITE_AXON_TURNTABLE_PREVIEW_ORIGIN;
   verifyBuildOutput('dist', commit);
@@ -187,6 +191,21 @@ function attestTurntableCandidate(
     .filter((entry) => entry.isFile())
     .map((entry) => relative(staticDir, resolve(entry.parentPath, entry.name)))
     .sort();
+  const systemFonts = environment.AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS === '1';
+  if (systemFonts) {
+    for (const file of files.filter((file) => file.endsWith('.html'))) {
+      const path = resolve(staticDir, file);
+      const html = readFileSync(path, 'utf8');
+      const stripped = html.replace(
+        /^[ \t]*<link\b[^>]*\bhref="https:\/\/fonts\.(?:googleapis|gstatic)\.com(?:\/[^"]*)?"[^>]*>[ \t]*\r?\n/gm,
+        '',
+      );
+      if (/fonts\.(?:googleapis|gstatic)\.com/i.test(stripped)) {
+        throw new Error(`Turntable benchmark has an external Google Fonts reference in ${file}`);
+      }
+      if (stripped !== html) writeFileSync(path, stripped);
+    }
+  }
   const index = readFileSync(resolve(staticDir, 'index.html'), 'utf8').replace(
     /<!--[\s\S]*?-->/g,
     '',
@@ -260,6 +279,7 @@ function attestTurntableCandidate(
         axon_commit: commit,
         app_version: JSON.parse(readFileSync('package.json', 'utf8')).version,
         turntable_origin: origin,
+        ...(systemFonts ? { editor_font_policy: 'system-fallback' } : {}),
         app_entry_path: appEntry,
         worker_path: worker,
         engine_wasm_path: wasm[0],
