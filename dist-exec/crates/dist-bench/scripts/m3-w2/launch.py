@@ -11,10 +11,12 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -48,6 +50,13 @@ SCOPES = ("fixture_reader", "result_reader", "control_operator", "w1_reader",
           "door_fixture", "door_exchange", "door_control")
 INSTANCE_RESOURCES = {"standard-1": (0.5, 4096, 8000, "8GB"), "standard-2": (1, 6144, 12000, "12GB")}
 RETIRE_REASON = "private export launch retired"
+# Guest-local mode: inputs are pre-staged on the guest and every run output lands in one fresh directory.
+GUEST_INPUT_ROLES = ("benchmark", "front_door", "dataset", "pricing")
+GUEST_PREPARE_TIMEOUT = 60
+# Stable and independent of the operator budget so a slow or dead transfer cannot consume closeout time.
+RECEIPT_PULL_TIMEOUT = 30
+GUEST_RECEIPTS = {"score.json": MAX_JSON, "score.json.submission.json": 64 << 10, "score.md": 1 << 20}
+RECEIPT_STREAM_LIMIT = sum(GUEST_RECEIPTS.values()) + 4096
 GUEST_BOOTSTRAP = """import hashlib, sys
 path, digest, mode = sys.argv[1:]
 with open(path, "rb") as stream:
@@ -128,6 +137,169 @@ def write_receipt(path, data):
     sync_directory(path.parent)
 
 
+def publish_no_clobber(path, data):
+    # Link a fsynced temporary file into place: an existing receipt is never replaced.
+    temp = path.with_name("." + path.name + ".partial")
+    try:
+        write_receipt(temp, data)
+        os.link(temp, path)
+    finally:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+    sync_directory(path.parent)
+
+
+def canonical_absolute(value):
+    return isinstance(value, str) and value.startswith("/") and posixpath.normpath(value) == value
+
+
+def guest_local(cfg):
+    return "inputs" in (cfg.get("guest") or {})
+
+
+def validate_guest_local(guest):
+    # All-or-nothing: an absent contract keeps the shared host-path launch unchanged.
+    keys = {"inputs", "run_dir", "min_free_bytes"}
+    if not keys.intersection(guest):
+        return
+    require(keys.issubset(guest), "incomplete guest-local input contract")
+    require(isinstance(guest["inputs"], dict) and set(guest["inputs"]) == set(GUEST_INPUT_ROLES),
+            "guest-local inputs must name the exact roles")
+    for path in (*guest["inputs"].values(), guest["run_dir"]):
+        require(canonical_absolute(path), "guest-local paths must be absolute and canonical")
+    require(type(guest["min_free_bytes"]) is int and 1 << 30 <= guest["min_free_bytes"] <= 1 << 40,
+            "invalid guest scratch reserve")
+
+
+def fs_type(path, mountinfo="/proc/self/mountinfo"):
+    # Longest mount-point prefix wins; mount-point escapes such as \040 are decoded.
+    target = os.path.realpath(path)
+    best = None
+    with open(mountinfo, encoding="utf-8") as stream:
+        for line in stream:
+            left, _, right = line.partition(" - ")
+            mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), left.split()[4])
+            if target == mount or target.startswith(mount.rstrip("/") + "/"):
+                if best is None or len(mount) > len(best[0]):
+                    best = (mount, right.split()[0])
+    require(best is not None, "mount table has no matching filesystem")
+    return best[1]
+
+
+def verify_run_dir(run_dir):
+    st = os.stat(run_dir, follow_symlinks=False)
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700
+            and os.path.realpath(run_dir) == str(run_dir) and fs_type(run_dir) == "ext4",
+            "guest run directory drift")
+
+
+def verify_input(path, digest):
+    # O_NOFOLLOW plus hashing the same descriptor keeps the verified bytes the executed bytes.
+    require(os.path.realpath(path) == str(path), "guest input path must be canonical")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise Refused("guest input missing or unreadable") from error
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o022 == 0,
+                "guest input is not a private regular file")
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == digest, "guest input hash drift")
+    return digest
+
+
+def prepare_guest(request):
+    run_dir = Path(request["run_dir"])
+    require(canonical_absolute(request["run_dir"]) and not os.path.lexists(run_dir),
+            "guest run directory must be fresh")
+    require(set(request["inputs"]) == set(GUEST_INPUT_ROLES), "guest input roles drift")
+    parent = run_dir.parent
+    parent_st = os.stat(parent, follow_symlinks=False)
+    require(stat.S_ISDIR(parent_st.st_mode) and parent_st.st_uid == os.getuid()
+            and os.path.realpath(parent) == str(parent) and fs_type(parent) == "ext4",
+            "guest run parent must be an owned ext4 directory")
+    space = os.statvfs(parent)
+    require(space.f_bavail * space.f_frsize >= request["min_free_bytes"], "guest scratch below reserve")
+    # Input checks come before the mkdir so a refused preflight consumes no fresh run directory.
+    inputs = {role: verify_input(Path(row["path"]), row["sha256"]) for role, row in request["inputs"].items()}
+    os.mkdir(run_dir, 0o700)
+    os.chmod(run_dir, 0o700)
+    verify_run_dir(run_dir)
+    return {"run_dir": str(run_dir), "filesystem": "ext4", "inputs": inputs}
+
+
+def read_regular(path, limit):
+    # None means refused: symlink, non-regular, oversize, replaced during the read, or unreadable.
+    try:
+        before = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                return None
+            data = stream.read(limit + 1)
+    except OSError:
+        return None
+    return data if len(data) <= limit else None
+
+
+def read_guest(request):
+    # Returns one JSON header line followed by the present files' bytes, in header order.
+    run_dir = Path(request["run_dir"])
+    require(request["files"] == GUEST_RECEIPTS, "receipt allowlist drift")
+    verify_run_dir(run_dir)
+    rows, chunks = [], []
+    for name, limit in GUEST_RECEIPTS.items():
+        path = run_dir / name
+        if not os.path.lexists(path):
+            rows.append({"name": name, "state": "absent"})
+            continue
+        data = read_regular(path, limit)
+        if data is None:
+            rows.append({"name": name, "state": "refused"})
+            continue
+        rows.append({"name": name, "state": "present", "size": len(data),
+                     "sha256": hashlib.sha256(data).hexdigest()})
+        chunks.append(data)
+    return encode({"files": rows}) + b"\n" + b"".join(chunks)
+
+
+def run_stream(args, env, timeout, payload, limit):
+    # Bounded stdout: the timer kills a stalled transfer, and output past the limit is refused.
+    require(timeout > 0, "receipt deadline exhausted")
+    proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    stdin, stdout = proc.stdin, proc.stdout
+    require(stdin is not None and stdout is not None, "receipt pipes missing")
+    timer = threading.Timer(timeout, stop_process, (proc,))
+    timer.daemon = True
+    timer.start()
+    try:
+        stdin.write(payload)
+        stdin.close()
+        chunks = bytearray()
+        while chunk := stdout.read1(65536):
+            chunks.extend(chunk)
+            require(len(chunks) <= limit, "oversized receipt stream")
+        stdout.close()
+        require(proc.wait() == 0, "receipt command failed")
+    except BaseException:
+        stop_process(proc)
+        raise
+    finally:
+        timer.cancel()
+        for stream in (stdin, stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+    head, separator, body = bytes(chunks).partition(b"\n")
+    require(separator == b"\n", "receipt header missing")
+    return head, body
+
+
 def config(path):
     cfg = get_json(private_file(path))
     for value in (cfg["account"], cfg["namespace"], cfg["prior_w1"]["namespace"]):
@@ -190,6 +362,7 @@ def config(path):
         require(all(Path(guest[key]).is_absolute() for key in ("ssh", "config", "python", "launcher"))
                 and matches(guest["host"], r"[A-Za-z0-9][A-Za-z0-9._-]*"),
                 "invalid private Linux guest route")
+        validate_guest_local(guest)
     require(type(cfg["port"]) is int and 1024 <= cfg["port"] <= 65535, "invalid loopback port")
     require(type(cfg["deadline_ms"]) is int and len(str(cfg["deadline_ms"])) == 13,
             "invalid profile deadline")
@@ -747,6 +920,61 @@ class Operator:
         return [*self.ssh(), guest["host"], shlex.join(
             [guest["python"], "-I", "-B", "-c", GUEST_BOOTSTRAP, guest["launcher"], digest, mode])]
 
+    def input_path(self, role):
+        # Shared-path launches keep the host path; guest-local launches name the staged guest copy.
+        if guest_local(self.cfg):
+            return self.cfg["guest"]["inputs"][role]
+        return self.cfg["files"][role]["path"]
+
+    def out_dir(self):
+        return Path(self.cfg["guest"]["run_dir"]) if guest_local(self.cfg) else self.dir
+
+    def guest_prepare(self):
+        guest = self.cfg["guest"]
+        digests = {role: self.cfg["files"][role]["sha256"] for role in GUEST_INPUT_ROLES}
+        request = {"run_dir": guest["run_dir"], "min_free_bytes": guest["min_free_bytes"],
+                   "inputs": {role: {"path": guest["inputs"][role], "sha256": digests[role]}
+                              for role in GUEST_INPUT_ROLES}}
+        expected = {"run_dir": guest["run_dir"], "filesystem": "ext4", "inputs": digests}
+        result = run_command(self.guest_command("--guest-prepare"), self.base_env,
+                             self.operation_timeout(GUEST_PREPARE_TIMEOUT), payload=encode(request))
+        require(result == expected, "guest run directory or input drift")
+        return result
+
+    def pull_receipts(self):
+        # Only allowlisted finalized names move; each host write is a fresh no-clobber publication.
+        guest = self.cfg["guest"]
+        header, body = run_stream(self.guest_command("--guest-read"), self.base_env, RECEIPT_PULL_TIMEOUT,
+                                  encode({"run_dir": guest["run_dir"], "files": GUEST_RECEIPTS}),
+                                  RECEIPT_STREAM_LIMIT)
+        manifest = decode(header)
+        rows = manifest["files"] if isinstance(manifest, dict) else None
+        require(isinstance(rows, list) and [row.get("name") for row in rows] == list(GUEST_RECEIPTS),
+                "receipt manifest mismatch")
+        offset = 0
+        refused = []
+        published = {}
+        for row in rows:
+            name, state = row["name"], row.get("state")
+            if state in ("absent", "refused"):
+                published[name] = {"state": state}
+                if state == "refused":
+                    refused.append(name)
+                continue
+            require(state == "present", "receipt state drift")
+            size = row["size"]
+            require(type(size) is int and 0 <= size <= GUEST_RECEIPTS[name] and offset + size <= len(body),
+                    "receipt size drift")
+            data = body[offset:offset + size]
+            offset += size
+            require(hashlib.sha256(data).hexdigest() == row["sha256"], "receipt digest drift")
+            publish_no_clobber(self.dir / name, data)
+            published[name] = {"state": "present", "size": size, "sha256": row["sha256"]}
+        require(offset == len(body), "receipt stream length drift")
+        self.retain("guest-receipt-manifest", published)
+        require(not refused, "guest receipt refused")
+        return published
+
     def start_guest_forward(self):
         if self.cfg.get("guest"):
             self.forward = subprocess.Popen([
@@ -792,18 +1020,19 @@ class Operator:
     def benchmark(self):
         cfg = self.cfg
         base = f"http://127.0.0.1:{self.port}"
-        args = [cfg["files"]["benchmark"]["path"], "run",
+        out = self.out_dir()
+        args = [self.input_path("benchmark"), "run",
                 "--target", "cloudflare", "--allow-hosted", "--front-door", base,
-                "--catalog", self.catalog, "--dataset", cfg["files"]["dataset"]["path"],
+                "--catalog", self.catalog, "--dataset", self.input_path("dataset"),
                 "--fixture-sha256", cfg["files"]["dataset"]["sha256"], "--fixture-prefix", "1g/",
-                "--pricing", cfg["files"]["pricing"]["path"], "--tables-s3-endpoint", self.endpoint,
+                "--pricing", self.input_path("pricing"), "--tables-s3-endpoint", self.endpoint,
                 "--output-root", self.root, "--output-s3-endpoint", self.endpoint,
                 "--control-bucket", cfg["control_bucket"], "--bucket-allowlist",
                 ",".join(cfg[k] for k in ("fixture_bucket", "exchange_bucket", "control_bucket")),
                 "--stop-owner", cfg["owner"], "--spend-cap-usd", str(cfg["budget"]["application_cap_usd"]),
                 "--pinned-w2-execution-id", cfg["id"], "--workloads", "W2", "--concurrency", "1",
                 "--reps", "0", "--deadline-ms", str(WORK * 1000), "--keep-results",
-                "--json", str(self.dir / "score.json"), "--markdown", str(self.dir / "score.md")]
+                "--json", str(out / "score.json"), "--markdown", str(out / "score.md")]
         scopes = self.creds["scopes"]
         env = {**self.base_env, **credential_env(scopes["fixture_reader"]),
                "BENCH_OUTPUT_ACCESS_KEY_ID": scopes["result_reader"]["id"],
@@ -811,7 +1040,7 @@ class Operator:
                "COORDINATOR_SECRET": self.creds["coordinator"],
                # #301 requires a nonempty value at startup even with no metrics sources.
                "LEAF_SHARED_SECRET": "unused-pinned-w2",
-               "CLOUDFLARE_ACCOUNT_ID": cfg["account"], "TMPDIR": str(self.dir)}
+               "CLOUDFLARE_ACCOUNT_ID": cfg["account"], "TMPDIR": str(out)}
         self.bench_command("benchmark", args, env, remaining(self.deadline - TAIL * 1000, self.end - TAIL))
 
     def drain(self, initial):
@@ -944,7 +1173,7 @@ class Operator:
                "CONTROL_AWS_ACCESS_KEY_ID": scope["id"], "CONTROL_AWS_SECRET_ACCESS_KEY": scope["key"],
                "CONTROL_BUCKET": self.cfg["control_bucket"], "AWS_ENDPOINT": self.endpoint,
                "CLOUDFLARE_ACCOUNT_ID": self.cfg["account"]}
-        args = [self.cfg["files"]["front_door"]["path"], "stop", "--json",
+        args = [self.input_path("front_door"), "stop", "--json",
                 "--reason", RETIRE_REASON, "--owner", self.cfg["owner"], "--allow-hosted",
                 "--hosted-target", "cloudflare", "--stop-owner", self.cfg["owner"],
                 "--bucket-allowlist", self.cfg["exchange_bucket"] + "," + self.cfg["control_bucket"],
@@ -1044,6 +1273,10 @@ class Operator:
             self.retain("apps-before", rows)
             self.retain("w1-before", self.w1("before"))
             self.verify_guest_listener(False)
+            if guest_local(cfg):
+                # Before any provider mutation: the fresh run directory and pinned inputs must match.
+                phase = "guest-preflight"
+                self.retain("guest-preflight", self.guest_prepare())
             self.bridge_start()
             self.start_guest_forward()
             deadline_window(cfg, True)
@@ -1125,6 +1358,10 @@ class Operator:
                 revoked = self.attempt("revocation", self.revoke)
                 if drain and profile:
                     self.attempt("provider-usage", self.meter, profile, drain)
+        # Transfer runs only after the safety closeout; a failed or stalled pull leaves the launch unresolved.
+        receipts = None
+        if self.may_submit and guest_local(cfg):
+            receipts = self.attempt("guest-receipts", self.pull_receipts)
         parity = False
         if client_ok and isinstance(record, dict) and "state" in record:
             try:
@@ -1144,6 +1381,7 @@ class Operator:
             "execution_id": cfg["id"], "may_submit": self.may_submit, "seeded": self.seeded,
             "closure_verified": settled, "verified_parity": parity,
             "unconfirmed_revocations": unconfirmed_revocations,
+            "guest_receipts_pulled": (receipts is not None) if guest_local(cfg) else None,
             "billing_reconciliation": {"owner": cfg["budget"]["billing_owner"], "reserve_held": True},
         })
         if success or (settled and not self.may_submit):
@@ -1165,6 +1403,13 @@ def guest_mode(mode):
         result = run_command(request["argv"], request["env"], request["timeout"], request["capture"])
         if request["capture"]:
             print(json.dumps(result))
+        return 0
+    if mode == "--guest-prepare":
+        print(encode(prepare_guest(decode(sys.stdin.buffer.read(MAX_JSON + 1)))).decode())
+        return 0
+    if mode == "--guest-read":
+        sys.stdout.buffer.write(read_guest(decode(sys.stdin.buffer.read(MAX_JSON + 1))))
+        sys.stdout.buffer.flush()
         return 0
     raise Refused("invalid guest helper mode")
 
@@ -1207,7 +1452,9 @@ def execute(config_path, credentials_path):
                 raise Refused("detached closeout watchdog expired")
 
             signal.signal(signal.SIGALRM, hard_deadline)
-            signal.setitimer(signal.ITIMER_REAL, max(1, end + CLOSEOUT - time.monotonic()))
+            # The receipt pull follows closeout, so the watchdog keeps its stable transfer allowance.
+            grace = RECEIPT_PULL_TIMEOUT if guest_local(cfg) else 0
+            signal.setitimer(signal.ITIMER_REAL, max(1, end + CLOSEOUT + grace - time.monotonic()))
             try:
                 code = Operator(cfg, creds, evidence, end, interlock).run()
             except BaseException:

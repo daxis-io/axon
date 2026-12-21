@@ -61,7 +61,20 @@ The config uses the following fields.
 | `lease_policies` | One approved `id` and canonical `policies_sha256` per R2 credential role, from that account-owned token's creation/verification evidence |
 | `aws_cli`, `wrangler`, `tool_path`, `port` | Absolute executable paths, an absolute PATH list for their interpreters/helpers, and an unused IPv4 loopback port |
 | `campaign_lock`, `evidence_dir` | Existing shared private lock file and a new directory under an existing 0700 private evidence parent |
-| `guest` | Optional SSH route with absolute `ssh`, `config`, `python`, `launcher` and an SSH config host alias `host` |
+| `guest` | Optional SSH route with absolute `ssh`, `config`, `python`, `launcher` and an SSH config host alias `host`. Guest-local inputs are optional and set together: `inputs` maps `benchmark`, `front_door`, `dataset`, and `pricing` to absolute guest paths; `run_dir` is an absolute guest path that must not exist yet; `min_free_bytes` is the required free space on its ext4 parent (1 GiB to 1 TiB). Without these, the guest uses the shared host paths unchanged. |
+
+Guest-local launches verify each staged input against the same pinned hash as
+the host copy, and they create the fresh `run_dir` (mode 0700, ext4) before
+activation. Refused preflight creates nothing and never touches the provider.
+The benchmark writes its evidence and `TMPDIR` into `run_dir`. After the STOP,
+rollback, drain, and revocation closeout, the launcher pulls only
+`score.json`, `score.json.submission.json`, and `score.md` through the same
+pinned SSH route. Each file has a byte limit, must be a regular non-symlink
+file, and is published into the host evidence directory with a no-clobber link.
+The pull has a fixed 30-second timeout, never reissues the benchmark, and runs
+even after a failed or ambiguous attempt, so partial submission receipts reach
+the host. A failed or refused pull leaves the launch unresolved; it never delays
+or skips STOP, rollback, drain, or revocation.
 
 Keep the W1-owned applications pinned to W1. The operator compares the approved
 `apps.*.instance_type` with the application's named type or the exact explicit

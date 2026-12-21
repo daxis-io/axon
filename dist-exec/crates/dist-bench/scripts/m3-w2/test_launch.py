@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1221,6 +1222,322 @@ class Protocol(unittest.TestCase):
                 self.assertEqual(argv[argv.index(name) + 1], val)
             self.assertGreater(deadline, 0)
             self.assertNotIn("--metrics", argv)
+
+
+def offline_creds() -> dict[str, Any]:
+    return {"management": "offline", "coordinator": "offline", "leaf": "offline",
+            "scopes": {role: {"id": "offline", "key": "offline"} for role in launch.SCOPES}}
+
+
+def staged_guest(root: Path) -> dict[str, Any]:
+    # Host copies and guest copies hold the same bytes at different paths, as on a mount-free guest.
+    cfg = configuration(root)
+    cfg["files"] = {}
+    cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
+                    "python": "/test/python", "launcher": "/test/launcher", "inputs": {},
+                    "run_dir": str(root / "run"), "min_free_bytes": 1 << 30}
+    for role in launch.GUEST_INPUT_ROLES:
+        host, guest = root / "host" / role, root / "guest" / role
+        host.parent.mkdir(parents=True, exist_ok=True)
+        guest.parent.mkdir(parents=True, exist_ok=True)
+        host.write_bytes(f"{role} bytes".encode())
+        guest.write_bytes(host.read_bytes())
+        # Pin the mode: the guest rule refuses group- or world-writable inputs, and umask varies by host.
+        guest.chmod(0o644)
+        cfg["files"][role] = {"path": str(host), "sha256": launch.sha(host)}
+        cfg["guest"]["inputs"][role] = str(guest)
+    return cfg
+
+
+def guest_prepare_transport(args, env, timeout=None, capture=True, payload=None):
+    # Simulates the pinned SSH route by running the guest helper in-process.
+    return launch.prepare_guest(launch.decode(payload))
+
+
+def receipt_transport(args, env, timeout, payload, limit):
+    head, _, body = launch.read_guest(launch.decode(payload)).partition(b"\n")
+    return head, body
+
+
+class GuestFake(FakeOperator):
+    def verify_guest_listener(self, present):
+        return self.stage("guest-listeners")
+
+    def start_guest_forward(self):
+        self.stage("guest-forward")
+
+    def guest_prepare(self):
+        return self.stage("guest-prepare", {"run_dir": self.cfg["guest"]["run_dir"]})
+
+    def benchmark(self):
+        # No host score files exist before the receipt pull, exactly as in guest-local launches.
+        self.stage("benchmark")
+
+    def pull_receipts(self):
+        self.stage("pull")
+        card, receipt = score(self.cfg)
+        launch.publish_no_clobber(self.dir / "score.json.submission.json", launch.encode(receipt))
+        if self.failure is None:
+            launch.publish_no_clobber(self.dir / "score.json", launch.encode(card))
+        return {}
+
+
+class GuestLocalContract(unittest.TestCase):
+    def test_shared_path_contract_is_unchanged_without_guest_inputs(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = configuration(Path(root).resolve())
+            cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
+                            "python": "/test/python", "launcher": "/test/launcher"}
+            launch.validate_guest_local(cfg["guest"])
+            self.assertFalse(launch.guest_local(cfg))
+            op = launch.Operator(cfg, offline_creds(), Path(root), time.monotonic() + 800, Path(root) / "lock")
+            self.assertEqual(op.input_path("benchmark"), cfg["files"]["benchmark"]["path"])
+            self.assertEqual(op.out_dir(), op.dir)
+
+    def test_guest_local_contract_is_all_or_nothing_and_canonical(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = staged_guest(Path(root).resolve())["guest"]
+            cases = {
+                "missing run_dir": {k: v for k, v in base.items() if k != "run_dir"},
+                "missing reserve": {k: v for k, v in base.items() if k != "min_free_bytes"},
+                "missing role": {**base, "inputs": {k: v for k, v in base["inputs"].items() if k != "pricing"}},
+                "extra role": {**base, "inputs": {**base["inputs"], "bridge": "/guest/bridge"}},
+                "relative input": {**base, "inputs": {**base["inputs"], "dataset": "guest/dataset"}},
+                "dotdot input": {**base, "inputs": {**base["inputs"], "dataset": "/guest/../dataset"}},
+                "trailing slash run": {**base, "run_dir": base["run_dir"] + "/"},
+                "tiny reserve": {**base, "min_free_bytes": 1 << 20},
+            }
+            for name, guest in cases.items():
+                with self.subTest(name=name), self.assertRaises(launch.Refused):
+                    launch.validate_guest_local(guest)
+            launch.validate_guest_local(base)
+
+    def test_filesystem_type_uses_longest_mount_prefix_and_decodes_escapes(self):
+        with tempfile.TemporaryDirectory() as root:
+            table = Path(root) / "mountinfo"
+            table.write_text(
+                "21 1 8:1 / / rw,relatime - ext4 /dev/root rw\n"
+                "30 21 0:30 / /mnt/archil rw - fuse.archil host rw\n"
+                "31 30 0:31 / /mnt/archil/with\\040space rw - ext4 /dev/scratch rw\n"
+            )
+            check = {"/home/operator": "ext4", "/mnt/archil/work": "fuse.archil",
+                     "/mnt/archil/with space/run": "ext4", "/mnt/archilx": "ext4"}
+            for path, expected in check.items():
+                with self.subTest(path=path):
+                    self.assertEqual(launch.fs_type(path, mountinfo=str(table)), expected)
+
+    def test_guest_benchmark_uses_guest_paths_and_never_host_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            cfg = staged_guest(root_path)
+            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
+                                 time.monotonic() + 800, root_path / "lock")
+            (root_path / "evidence").mkdir()
+            with patch.object(op, "bench_command") as command:
+                op.benchmark()
+            role, argv, env, _ = command.call_args.args
+            self.assertEqual(role, "benchmark")
+            self.assertEqual(argv[0], cfg["guest"]["inputs"]["benchmark"])
+            self.assertEqual(argv[argv.index("--dataset") + 1], cfg["guest"]["inputs"]["dataset"])
+            self.assertEqual(argv[argv.index("--pricing") + 1], cfg["guest"]["inputs"]["pricing"])
+            self.assertEqual(argv[argv.index("--json") + 1], str(root_path / "run" / "score.json"))
+            self.assertEqual(argv[argv.index("--markdown") + 1], str(root_path / "run" / "score.md"))
+            self.assertEqual(env["TMPDIR"], str(root_path / "run"))
+            host = str(root_path / "host")
+            self.assertFalse(any(host in str(value) for value in [*argv, *env.values()]))
+
+    def test_guest_prepare_creates_fresh_private_run_dir_after_exact_input_checks(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
+                patch.object(launch, "run_command", side_effect=guest_prepare_transport):
+            root_path = Path(root).resolve()
+            cfg = staged_guest(root_path)
+            op = launch.Operator(cfg, offline_creds(), root_path, time.monotonic() + 800, root_path / "lock")
+            result = op.guest_prepare()
+            self.assertEqual(result["inputs"], {r: cfg["files"][r]["sha256"] for r in launch.GUEST_INPUT_ROLES})
+            self.assertEqual(stat.S_IMODE((root_path / "run").stat().st_mode), 0o700)
+
+    def test_preactivation_drift_refuses_before_any_mutation(self):
+        # Each case must refuse inside the guest-prepare step, before the launch touches the provider.
+        for case in ("guest hash", "guest missing", "guest symlink", "host pin", "run dir exists",
+                     "scratch reserve", "non-ext4"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                root_path = Path(root).resolve()
+                cfg = staged_guest(root_path)
+                guest_paths = cfg["guest"]["inputs"]
+                op = launch.Operator(cfg, offline_creds(), root_path, time.monotonic() + 800,
+                                     root_path / "lock")
+                filesystem = "apfs" if case == "non-ext4" else "ext4"
+                if case == "guest hash":
+                    Path(guest_paths["benchmark"]).write_bytes(b"different bytes")
+                elif case == "guest missing":
+                    Path(guest_paths["pricing"]).unlink()
+                elif case == "guest symlink":
+                    target = root_path / "elsewhere"
+                    target.write_bytes(b"dataset bytes")
+                    Path(guest_paths["dataset"]).unlink()
+                    Path(guest_paths["dataset"]).symlink_to(target)
+                elif case == "host pin":
+                    cfg["files"]["front_door"]["sha256"] = "0" * 64
+                elif case == "run dir exists":
+                    (root_path / "run").mkdir(mode=0o700)
+                elif case == "scratch reserve":
+                    cfg["guest"]["min_free_bytes"] = 1 << 50
+                with patch.object(launch, "fs_type", return_value=filesystem), \
+                        patch.object(launch, "run_command", side_effect=guest_prepare_transport), \
+                        self.assertRaises(launch.Refused):
+                    op.guest_prepare()
+                if case != "run dir exists":
+                    self.assertFalse((root_path / "run").exists())
+
+    def test_guest_receipts_publish_present_files_and_refuse_unsafe_ones(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
+                patch.object(launch, "run_stream", side_effect=receipt_transport):
+            root_path = Path(root).resolve()
+            cfg = staged_guest(root_path)
+            run = root_path / "run"
+            run.mkdir(mode=0o700)
+            (run / "score.json.submission.json").write_bytes(b'{"state":"may_have_submitted"}')
+            (run / "score.json").write_bytes(b'{"mode":"score"}')
+            outside = root_path / "outside.md"
+            outside.write_text("not a receipt")
+            (run / "score.md").symlink_to(outside)
+            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
+                                 time.monotonic() + 800, root_path / "lock")
+            (root_path / "evidence").mkdir()
+            with self.assertRaises(launch.Refused):
+                op.pull_receipts()
+            self.assertEqual((op.dir / "score.json.submission.json").read_bytes(),
+                             b'{"state":"may_have_submitted"}')
+            self.assertEqual((op.dir / "score.json").read_bytes(), b'{"mode":"score"}')
+            self.assertFalse((op.dir / "score.md").exists())
+            self.assertEqual(sorted(p.name for p in op.dir.iterdir() if p.name.startswith(".")), [])
+            manifest = launch.get_json(op.dir / "guest-receipt-manifest.json")
+            self.assertEqual(manifest["score.md"], {"state": "refused"})
+
+    def test_guest_receipts_refuse_oversize_and_pull_partial_submission_only(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
+                patch.object(launch, "run_stream", side_effect=receipt_transport):
+            root_path = Path(root).resolve()
+            cfg = staged_guest(root_path)
+            run = root_path / "run"
+            run.mkdir(mode=0o700)
+            (run / "score.md").write_bytes(b"x" * ((1 << 20) + 1))
+            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
+                                 time.monotonic() + 800, root_path / "lock")
+            (root_path / "evidence").mkdir()
+            with self.assertRaises(launch.Refused):
+                op.pull_receipts()
+            self.assertFalse((op.dir / "score.md").exists())
+            # A failed benchmark can leave only the pre-POST submission receipt.
+            # Each launch pulls once into its own evidence directory; a later pull never replaces a manifest.
+            (run / "score.md").unlink()
+            (run / "score.json.submission.json").write_bytes(b'{"state":"may_have_submitted"}')
+            partial_dir = root_path / "evidence-partial"
+            partial_dir.mkdir()
+            partial = launch.Operator(cfg, offline_creds(), partial_dir, time.monotonic() + 800,
+                                      root_path / "lock")
+            self.assertEqual(partial.pull_receipts()["score.json"], {"state": "absent"})
+            self.assertEqual((partial.dir / "score.json.submission.json").read_bytes(),
+                             b'{"state":"may_have_submitted"}')
+            self.assertFalse((partial.dir / "score.json").exists())
+
+    def test_receipt_publication_never_clobbers_and_never_replays(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
+                patch.object(launch, "run_stream", side_effect=receipt_transport) as transport:
+            root_path = Path(root).resolve()
+            cfg = staged_guest(root_path)
+            run = root_path / "run"
+            run.mkdir(mode=0o700)
+            (run / "score.json").write_bytes(b'{"new":true}')
+            evidence = root_path / "evidence"
+            evidence.mkdir()
+            (evidence / "score.json").write_bytes(b'{"old":true}')
+            op = launch.Operator(cfg, offline_creds(), evidence, time.monotonic() + 800, root_path / "lock")
+            with self.assertRaises(FileExistsError):
+                op.pull_receipts()
+            self.assertEqual((evidence / "score.json").read_bytes(), b'{"old":true}')
+            self.assertEqual(sorted(p.name for p in evidence.iterdir()), ["score.json"])
+            transport.assert_called_once()
+
+    def test_receipt_transfer_uses_stable_timeout_regardless_of_budget(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(launch, "fs_type", return_value="ext4"), \
+                patch.object(launch, "run_stream", side_effect=receipt_transport) as transport:
+            root_path = Path(root).resolve()
+            cfg = staged_guest(root_path)
+            (root_path / "run").mkdir(mode=0o700)
+            (root_path / "evidence").mkdir()
+            op = launch.Operator(cfg, offline_creds(), root_path / "evidence",
+                                 time.monotonic() + 800, root_path / "lock")
+            op.phase_end = time.monotonic() - 5
+            op.pull_receipts()
+            self.assertEqual(transport.call_args.args[2], launch.RECEIPT_PULL_TIMEOUT)
+
+    def test_stream_transport_bounds_output_and_wall_time(self):
+        python = [sys.executable, "-I", "-B", "-c"]
+        with self.assertRaises(launch.Refused):
+            launch.run_stream([*python, "import sys; sys.stdout.buffer.write(b'x' * 100)"],
+                              {}, 10, b"", 10)
+        started = time.monotonic()
+        with self.assertRaises(launch.Refused):
+            launch.run_stream([*python, "import time; time.sleep(60)"], {}, 0.5, b"", 10)
+        self.assertLess(time.monotonic() - started, 20)
+        head, body = launch.run_stream([*python, "import sys; sys.stdout.buffer.write(b'h\\nbody')"],
+                                       {}, 10, b"", 100)
+        self.assertEqual((head, body), (b"h", b"body"))
+
+
+class GuestLocalLifecycle(unittest.TestCase):
+    def run_guest(self, failure=None):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            cfg = configuration(root_path)
+            cfg["guest"] = {"ssh": "/test/ssh", "config": "/test/config", "host": "offline",
+                            "python": "/test/python", "launcher": "/test/launcher",
+                            "inputs": {r: f"/guest/{r}" for r in launch.GUEST_INPUT_ROLES},
+                            "run_dir": str(root_path / "run"), "min_free_bytes": 1 << 30}
+            op = GuestFake(cfg, root_path, failure)
+            rc = op.run()
+            closeout = launch.get_json(op.dir / "closeout.json")
+            return rc, op.calls, closeout, op.interlock.exists()
+
+    def test_verified_guest_export_pulls_after_closeout_and_releases(self):
+        rc, calls, closeout, held = self.run_guest()
+        self.assertEqual(rc, 0)
+        self.assertFalse(held)
+        self.assertTrue(closeout["verified_parity"])
+        self.assertTrue(closeout["guest_receipts_pulled"])
+        for before, after in (("guest-prepare", "deploy-active"), ("fence", "pull"),
+                              ("profile-stop", "rollback"), ("revoke", "pull")):
+            self.assertLess(calls.index(before), calls.index(after))
+
+    def test_failed_receipt_transfer_keeps_stop_rollback_drain_and_revocation(self):
+        rc, calls, closeout, held = self.run_guest("pull")
+        self.assertEqual(rc, 2)
+        self.assertTrue(held)
+        self.assertFalse(closeout["verified_parity"])
+        self.assertFalse(closeout["guest_receipts_pulled"])
+        self.assertEqual(calls.count("benchmark"), 1)
+        for name in ("profile-stop", "rollback", "drain", "fence", "revoke"):
+            self.assertIn(name, calls)
+        self.assertLess(calls.index("profile-stop"), calls.index("pull"))
+        self.assertLess(calls.index("revoke"), calls.index("pull"))
+
+    def test_preactivation_guest_drift_never_activates(self):
+        rc, calls, closeout, held = self.run_guest("guest-prepare")
+        self.assertEqual(rc, 2)
+        self.assertNotIn("deploy-active", calls)
+        self.assertNotIn("benchmark", calls)
+        self.assertFalse(held)
+
+    def test_ambiguous_benchmark_pulls_partial_submission_without_replay(self):
+        rc, calls, closeout, held = self.run_guest("benchmark")
+        self.assertEqual(rc, 2)
+        self.assertEqual(calls.count("benchmark"), 1)
+        self.assertIn("pull", calls)
+        self.assertIn("fallback", calls)
+        self.assertTrue(closeout["guest_receipts_pulled"])
+        self.assertFalse(closeout["verified_parity"])
+        self.assertTrue(held)
 
 
 if __name__ == "__main__":
