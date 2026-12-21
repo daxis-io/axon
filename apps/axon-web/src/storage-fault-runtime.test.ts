@@ -6,12 +6,17 @@ import {
 
 const checkout = 'a'.repeat(40);
 const prHead = 'b'.repeat(40);
+const base = 'd'.repeat(40);
 const hash = 'c'.repeat(64);
 const valid = {
   qualification: 'ci',
   checkout_commit: checkout,
+  checkout_parents: [base, prHead],
   github_event_name: 'pull_request',
   github_event_sha: checkout,
+  github_event_ref: 'refs/pull/326/merge',
+  github_event_pr_number: 326,
+  github_event_pr_base: base,
   github_event_pr_head: prHead,
   build: {
     schema_version: 1,
@@ -34,10 +39,20 @@ describe('storage fault replay runtime identity', () => {
     expect(() =>
       assertStorageFaultRuntimeIdentity({
         ...valid,
+        checkout_parents: [base],
         github_event_name: 'workflow_dispatch',
+        github_event_ref: 'refs/heads/polly/axon-opfs-quota-replay',
+        github_event_pr_number: null,
+        github_event_pr_base: null,
         github_event_pr_head: null,
       }),
     ).not.toThrow();
+  });
+
+  it('rejects a different second parent even when the event SHA and build match the checkout', () => {
+    expect(() =>
+      assertStorageFaultRuntimeIdentity({ ...valid, checkout_parents: [base, 'e'.repeat(40)] }),
+    ).toThrow('second merge parent must match PR event head');
   });
 
   it.each([
@@ -47,6 +62,10 @@ describe('storage fault replay runtime identity', () => {
     ['missing dirty bit', { build: { ...valid.build, source_dirty: undefined } }],
     ['dirty build', { build: { ...valid.build, source_dirty: true } }],
     ['missing PR head', { github_event_pr_head: null }],
+    ['incorrect PR merge ref', { github_event_ref: 'refs/pull/327/merge' }],
+    ['missing PR base', { github_event_pr_base: null }],
+    ['wrong first parent', { checkout_parents: ['e'.repeat(40), prHead] }],
+    ['single parent checkout', { checkout_parents: [prHead] }],
     ['missing event SHA', { github_event_sha: null }],
     ['build from PR head', { build: { ...valid.build, source_commit: prHead } }],
     ['missing generated hash', { generated_wasm_sha256: null }],

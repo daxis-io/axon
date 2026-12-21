@@ -28,14 +28,19 @@ export function storageFaultRuntimeIdentity(env: NodeJS.ProcessEnv = process.env
     }
   }
   const event_name = env.GITHUB_EVENT_NAME ?? null;
-  const pr_head =
+  const pr =
     event_name === 'pull_request'
       ? read('GitHub PR event', () => {
           if (!env.GITHUB_EVENT_PATH) throw new Error('GITHUB_EVENT_PATH missing');
-          const event: { pull_request?: { head?: { sha?: string } } } = JSON.parse(
-            readFileSync(env.GITHUB_EVENT_PATH, 'utf8'),
-          );
-          return event.pull_request?.head?.sha ?? null;
+          const event: {
+            number?: number;
+            pull_request?: { base?: { sha?: string }; head?: { sha?: string } };
+          } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+          return {
+            number: event.number ?? null,
+            base: event.pull_request?.base?.sha ?? null,
+            head: event.pull_request?.head?.sha ?? null,
+          };
         })
       : null;
   const dist_wasm = read('production bundle WASM', () => {
@@ -44,15 +49,30 @@ export function storageFaultRuntimeIdentity(env: NodeJS.ProcessEnv = process.env
     assert.equal(paths.length, 1, 'expected one production bundle WASM');
     return { path: paths[0], sha256: sha256Hex(readFileSync(new URL(paths[0], assets))) };
   });
+  const checkout = read('git HEAD', () =>
+    execFileSync('git', ['rev-parse', 'HEAD'], { cwd: WEB, encoding: 'utf8' }).trim(),
+  );
+  // The raw commit header retains parent IDs in the workflow's shallow checkout.
+  const parents: readonly string[] | null = checkout
+    ? read('checkout parent IDs', () =>
+        execFileSync('git', ['cat-file', 'commit', checkout], { cwd: WEB, encoding: 'utf8' })
+          .split('\n\n', 1)[0]
+          .split('\n')
+          .filter((line) => line.startsWith('parent '))
+          .map((line) => line.slice('parent '.length)),
+      )
+    : null;
   return {
     qualification:
       env.CI || env.GITHUB_ACTIONS === 'true' ? ('ci' as const) : ('local_unqualified' as const),
-    checkout_commit: read('git HEAD', () =>
-      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: WEB, encoding: 'utf8' }).trim(),
-    ),
+    checkout_commit: checkout,
+    checkout_parents: parents,
     github_event_name: event_name,
     github_event_sha: env.GITHUB_SHA ?? null,
-    github_event_pr_head: pr_head,
+    github_event_ref: env.GITHUB_REF ?? null,
+    github_event_pr_number: pr?.number ?? null,
+    github_event_pr_base: pr?.base ?? null,
+    github_event_pr_head: pr?.head ?? null,
     build: read(
       'runtime build manifest',
       (): Manifest =>
@@ -79,7 +99,30 @@ export function assertStorageFaultRuntimeIdentity(runtime: StorageFaultRuntimeId
     'checkout must match GitHub event SHA',
   );
   if (runtime.github_event_name === 'pull_request') {
+    const prNumber = runtime.github_event_pr_number;
+    assert(
+      prNumber !== null && Number.isSafeInteger(prNumber) && prNumber > 0,
+      'PR event number is required',
+    );
+    assert.equal(
+      runtime.github_event_ref,
+      `refs/pull/${prNumber}/merge`,
+      'expected the PR synthetic merge ref',
+    );
+    assert.match(runtime.github_event_pr_base ?? '', sha, 'PR event base is required');
     assert.match(runtime.github_event_pr_head ?? '', sha, 'PR event head is required');
+    const parents = runtime.checkout_parents;
+    assert(parents?.length === 2, 'expected two synthetic merge parents');
+    assert.equal(
+      parents[0],
+      runtime.github_event_pr_base,
+      'first merge parent must match PR event base',
+    );
+    assert.equal(
+      parents[1],
+      runtime.github_event_pr_head,
+      'second merge parent must match PR event head',
+    );
   } else {
     assert(
       runtime.github_event_name === 'workflow_dispatch' || runtime.github_event_name === 'push',
