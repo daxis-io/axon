@@ -674,17 +674,16 @@ impl AdmittedJsonLogStorage for StagedAuthority {
                     identity: log.descriptor.identity,
                 })
                 .collect::<Vec<_>>();
-            let continuation = if end < self.logs.len() {
-                files.last().map(|file| file.path.clone())
+            // Kernel requires a cursor on every full page, even when the next page is empty.
+            let continuation = if slice.len() == entries {
+                let path = &self.logs[end - 1].descriptor.path;
+                if path.len() > continuation_bytes / 2 {
+                    return Err(OperationFailure::malformed_response());
+                }
+                Some(path.clone())
             } else {
                 None
             };
-            if continuation
-                .as_ref()
-                .is_some_and(|path| path.len() * 2 > continuation_bytes)
-            {
-                return Err(OperationFailure::malformed_response());
-            }
             Ok(AdmittedListingPage {
                 files,
                 binding: continuation.clone(),
@@ -1337,6 +1336,127 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use object_store::ObjectStore;
     use sha2::Digest;
+
+    #[tokio::test]
+    async fn manifest_listing_completes_at_kernel_page_boundaries() {
+        use delta_kernel::tasks::{
+            AsyncOperationDriver, CpuSlice, OperationTask, Resource, SnapshotLoadTask, TaskLimits,
+            TaskRequestV1, TaskResponseV1, TaskStep,
+        };
+
+        let limits = TaskLimits::qualification()
+            .with_limit(Resource::TurnInputBytes, 8 << 20)
+            .with_limit(Resource::TaskStateBytes, 96 << 20)
+            .with_limit(Resource::MetadataAllocatedBytes, 96 << 20)
+            .with_limit(Resource::WorkUnits, 4_000_000);
+        let entries = limits.limit(Resource::ListingEntries);
+        let cpu = CpuSlice::new(
+            limits.limit(Resource::TurnRecords),
+            limits.limit(Resource::TurnInputBytes),
+            limits.limit(Resource::TurnPlanNodes),
+        )
+        .unwrap();
+        for (count, expected_pages) in [
+            (entries - 1, vec![entries - 1]),
+            (entries, vec![entries, 0]),
+            (entries + 1, vec![entries, 1]),
+            (2 * entries, vec![entries, entries, 0]),
+        ] {
+            let session = SessionContext::new();
+            let objects = (0..count)
+                .rev()
+                .map(|version| {
+                    let relative_path = format!("_delta_log/{version:020}.json");
+                    super::ManifestLogObject {
+                        url: format!("https://fixture.example/table/{relative_path}"),
+                        relative_path,
+                        size_bytes: Some(version as u64 + 1),
+                        etag: None,
+                    }
+                })
+                .collect();
+            let registration = super::StagedAuthority::install_manifest(&session, objects)
+                .await
+                .unwrap();
+            let origin =
+                super::ObjectStoreUrl::try_from_url(registration.root.join("/").unwrap()).unwrap();
+            let host = datafusion_executor::JsonTaskHost::new(&session, &origin, limits).unwrap();
+            let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+            let mut task = SnapshotLoadTask::try_new(
+                id,
+                driver.allocate_evaluation().unwrap(),
+                &registration.root,
+                None,
+                limits,
+            )
+            .unwrap();
+
+            let mut step = task.start(cpu).unwrap();
+            let mut cursor = None;
+            let mut version = 0;
+            let mut pages = expected_pages.into_iter();
+            loop {
+                step = match step {
+                    TaskStep::Yield => task.progress(cpu).unwrap(),
+                    TaskStep::Execute(request) => match &request.operation {
+                        TaskRequestV1::List { continuation, .. } => {
+                            assert_eq!(continuation, &cursor);
+                            let expected_len = pages.next().expect("unexpected listing request");
+                            let key = driver.dispatch(request).unwrap();
+                            driver
+                                .complete_effect(task.pending_work().unwrap())
+                                .await
+                                .unwrap();
+                            let response = driver.take_response(key).unwrap();
+                            let Ok(TaskResponseV1::Listing {
+                                files,
+                                continuation,
+                            }) = &response
+                            else {
+                                panic!("Kernel rejected listing of {count} objects at page size {expected_len}");
+                            };
+                            assert_eq!(files.len(), expected_len);
+                            for file in files {
+                                let path = format!("_delta_log/{version:020}.json");
+                                assert_eq!(
+                                    file.path,
+                                    registration.root.join(&path).unwrap().as_str()
+                                );
+                                let size = version as u64 + 1;
+                                assert_eq!(file.size, size);
+                                let mut hash = super::Sha256::new();
+                                hash.update(file.path.as_bytes());
+                                hash.update(size.to_be_bytes());
+                                hash.update(
+                                    format!("https://fixture.example/table/{path}").as_bytes(),
+                                );
+                                assert_eq!(
+                                    file.identity,
+                                    super::ObjectIdentity::new(hash.finalize().into())
+                                );
+                                version += 1;
+                            }
+                            cursor = continuation.clone();
+                            task.resume(key, response, cpu).unwrap()
+                        }
+                        TaskRequestV1::EvaluationStart { plan, .. } => {
+                            assert_eq!(
+                                plan.log_identity_manifest().unwrap().version(),
+                                count as u64 - 1
+                            );
+                            break;
+                        }
+                        _ => panic!("unexpected discovery operation"),
+                    },
+                    TaskStep::Failed(error) => panic!("discovery for {count} objects: {error}"),
+                    _ => panic!("snapshot did not finish discovery for {count} objects"),
+                };
+            }
+            assert_eq!(pages.next(), None);
+            assert_eq!(cursor, None);
+            assert_eq!(version, count);
+        }
+    }
 
     #[test]
     fn unversioned_log_pins_content_even_when_the_byte_cache_is_full() {
