@@ -356,16 +356,32 @@ def run_unsigned_count(
             pass  # checkpoint recorded the write failure
         finally:
             _teardown(io, receipt, scope, cleanup_deadline, directory)
-    teardown_verified = (
-        "failure" not in receipt and not receipt.get("receipt_write_failed")
-        and not stopped() and "pending" not in receipt and len(receipt["cleanup"]) == len(roles)
+    receipt["disposal_verified"] = (
+        "pending" not in receipt and len(receipt["cleanup"]) == len(roles)
         and all(row["status"] == "absent" for row in receipt["cleanup"].values())
     )
+    can_qualify = (
+        receipt["disposal_verified"] and observed_match and "failure" not in receipt
+        and not receipt.get("receipt_write_failed") and not stopped()
+    )
+    if can_qualify:
+        try:
+            _check_time(cleanup_deadline)
+            io.verify_revenue_stop(cleanup_deadline)
+            _check_time(cleanup_deadline)
+            _require(not stopped(), "stopped")
+        except (Exception, KeyboardInterrupt) as exc:
+            receipt["failure"] = _failure(exc)
+            receipt["revenue_stop_after_teardown"] = "unresolved"
+            can_qualify = False
+        else:
+            receipt["revenue_stop_after_teardown"] = "unchanged"
+
     final = dict(receipt)
-    if teardown_verified and observed_match:
+    if can_qualify:
         final["observed_instance_verdict"] = "qualified"
         final["observed_instance_version"] = receipt["workflow_version_id"]
-    if teardown_verified and strict_match:
+    if can_qualify and strict_match:
         final["strict_direct_verdict"] = "qualified"
     try:
         _persist(directory / "operator.json", final)

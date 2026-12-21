@@ -455,6 +455,7 @@ class CollectorTest(unittest.TestCase):
         names = {role: worker["name"] for role, worker in WORKERS.items()}
         names.update(workflow=SCOPE.workflow_name, instance=SCOPE.instance_id)
         created = self.created = {}
+        revenue_stop_changed = False
         self.mutations = []
         self.deadlines = {}
         self.management = []
@@ -475,6 +476,7 @@ class CollectorTest(unittest.TestCase):
                     raise ReadFailure("collision_inventory_incomplete")
 
             def request(self, method, target, payload, deadline):
+                nonlocal revenue_stop_changed
                 self.assert_exclusive(deadline)
                 test.assertEqual(os.environ.get(AUTH_ENV), BEARER)
                 if fault == "adapter_before_instance" and (method, target) == ("POST", f"{WORKFLOW}/instances"):
@@ -517,6 +519,8 @@ class CollectorTest(unittest.TestCase):
                     if fault == "teardown" and role == "dispatch":
                         raise ReadFailure("authorization_denied")
                     del created[role]
+                    if fault == "stop_changes_during_teardown" and role == "dispatch":
+                        revenue_stop_changed = True
                     return envelope({"instanceId": SCOPE.instance_id} if role == "instance" else {})
                 raise AssertionError("unexpected management operation")
 
@@ -549,9 +553,16 @@ class CollectorTest(unittest.TestCase):
                 self.assert_exclusive(deadline)
                 test.management.append(("GET", "revenue-stop"))
                 if ("POST", f"{WORKFLOW}/instances") in test.mutations:
-                    test.deadlines["final_stop"] = deadline
-                    if fault == "revenue_stop":
-                        raise ReadFailure("revenue_stop_changed")
+                    if not created:
+                        test.deadlines["post_teardown_stop"] = deadline
+                        if revenue_stop_changed:
+                            raise ReadFailure("revenue_stop_changed")
+                        if fault == "post_teardown_stop_timeout":
+                            raise TimeoutError
+                    else:
+                        test.deadlines["evidence_stop"] = deadline
+                        if fault == "revenue_stop":
+                            raise ReadFailure("revenue_stop_changed")
                 elif fault == "revenue_stop_before_create":
                     raise ReadFailure("revenue_stop_changed")
 
@@ -578,6 +589,7 @@ class CollectorTest(unittest.TestCase):
                 self.assert_exclusive(deadline)
                 test.assertEqual(name, names[role])
                 test.absence_reads.append((role, name, resource_id))
+                test.management.append(("ABSENT", role))
                 if role in created:
                     raise ReadFailure("absence_unverified")
 
@@ -636,7 +648,11 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(receipt["observed_instance_verdict"], "qualified")
         self.assertEqual(receipt["observed_instance_version"], SCOPE.workflow_version_id)
         self.assertEqual(receipt["strict_direct_verdict"], "qualified")
-        self.assertEqual(self.deadlines["final_stop"] - self.deadlines["trace"], 60)
+        self.assertEqual(self.deadlines["evidence_stop"] - self.deadlines["trace"], 60)
+        self.assertEqual(self.deadlines["post_teardown_stop"], self.deadlines["cleanup"])
+        self.assertEqual(self.management[-2:], [("ABSENT", "stand_in"), ("GET", "revenue-stop")])
+        self.assertTrue(receipt["disposal_verified"])
+        self.assertEqual(receipt["revenue_stop_after_teardown"], "unchanged")
         now, deadline = self.deadlines["create"]
         self.assertLessEqual(deadline - now, 60)
         self.assertGreater(deadline, now)
@@ -805,6 +821,27 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(receipt["observed_instance_verdict"], "unresolved")
         self.assertEqual(receipt["failure"], "revenue_stop_changed")
         self.assertEqual(len(receipt["cleanup"]), 5)
+
+    def test_operator_stop_change_during_teardown_blocks_both_verdicts(self):
+        receipt = self.run_operator(fault="stop_changes_during_teardown")
+        self.assert_post_teardown_stop_unresolved(receipt, "revenue_stop_changed")
+
+    def test_operator_post_teardown_stop_timeout_preserves_disposal(self):
+        receipt = self.run_operator(fault="post_teardown_stop_timeout")
+        self.assert_post_teardown_stop_unresolved(receipt, "timed_out")
+
+    def assert_post_teardown_stop_unresolved(self, receipt, failure):
+        self.assertEqual(receipt["strict_direct_verdict"], "unresolved")
+        self.assertEqual(receipt["observed_instance_verdict"], "unresolved")
+        self.assertNotIn("observed_instance_version", receipt)
+        self.assertEqual(receipt["revenue_stop_after_evidence"], "unchanged")
+        self.assertEqual(receipt["revenue_stop_after_teardown"], "unresolved")
+        self.assertEqual(receipt["failure"], failure)
+        self.assertTrue(receipt["disposal_verified"])
+        self.assertEqual(self.created, {})
+        self.assertEqual(self.management[-2:], [("ABSENT", "stand_in"), ("GET", "revenue-stop")])
+        self.assertEqual(self.deadlines["post_teardown_stop"], self.deadlines["cleanup"])
+        self.assertEqual(self.read_operator_receipt(), receipt)
 
     def test_operator_same_version_redeploy_stays_unresolved(self):
         receipt = self.run_operator(fault="redeploy")
