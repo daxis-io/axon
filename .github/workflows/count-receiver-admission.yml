@@ -79,7 +79,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           REVIEWED_HEAD: 7cd3fa2fb3d66e7354e7a11a891f94b26c49ff4b
-          EXECUTION_REVIEW: 5ff0171407bede563d13f4998acf731c8783e02e
+          EXECUTION_CANDIDATE: 5e17a3cc2bc1fdb326fe6e02869f4e589c91b26f
           STACK_BASE: 61099c57806cce9e97345b2bdd318b4acf1c9db2
           CAPTURE_BASE: c7bfb7776c9bc33719789c4df4d4b2addc3e4edc
           SETTLEMENT_BASE: 082ea5c9f4aa4ddc56aa6a8b1bb19362fd2698b6
@@ -98,12 +98,12 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=no)"
           git merge-base --is-ancestor "$REVIEWED_HEAD" HEAD
-          git merge-base --is-ancestor "$EXECUTION_REVIEW" HEAD
+          git merge-base --is-ancestor "$EXECUTION_CANDIDATE" HEAD
           verified_base=${PR_BASE:-$STACK_BASE}
           git merge-base --is-ancestor "$STACK_BASE" "$verified_base"
           git merge-base --is-ancestor "$verified_base" HEAD
           reviewed_blobs="$receipts/reviewed-blobs.tsv"
-          printf 'path\tparent_review_blob\tparent_blob\texecution_review_blob\tcheckout_blob\n' > "$reviewed_blobs"
+          printf 'path\tparent_review_blob\tparent_blob\texecution_candidate_blob\tcheckout_blob\n' > "$reviewed_blobs"
           probe=crates/front-door/worker/qualification/count-admission-authority/execution-probe.mjs
           for path in \
             crates/front-door/src/ops.rs \
@@ -118,11 +118,11 @@ jobs:
               parent_review_blob=$(git rev-parse "$REVIEWED_HEAD:dist-exec/$path")
               parent_blob=$(git rev-parse "$verified_base:dist-exec/$path")
             fi
-            execution_blob=$(git rev-parse "$EXECUTION_REVIEW:dist-exec/$path")
+            execution_blob=$(git rev-parse "$EXECUTION_CANDIDATE:dist-exec/$path")
             checkout_blob=$(git hash-object --no-filters -- "$path")
             printf 'dist-exec/%s\t%s\t%s\t%s\t%s\n' "$path" "$parent_review_blob" "$parent_blob" "$execution_blob" "$checkout_blob" >> "$reviewed_blobs"
             if [[ "$parent_review_blob" != "$parent_blob" || "$execution_blob" != "$checkout_blob" ]]; then
-              echo "::error::Parent or checkout differs from its approved blob for dist-exec/$path"
+              echo "::error::Parent review or child candidate blob mismatch for dist-exec/$path"
               exit 1
             fi
           done
@@ -180,6 +180,7 @@ jobs:
             stock_check cargo fmt -p axon-orders-revenue -p axon-front-door --check
             stock_check cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
             stock_check cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::tests
+            stock_check cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::scoped_admission::tests
             stock_check cargo test --locked -p axon-object-commit --test ops
             stock_check cargo test --locked -p axon-front-door --lib ops::tests::bounded_capture_refuses_before_underlying_body_read
             stock_check cargo test --locked -p axon-front-door --test front_door a_stop_set_after_sealing_is_read_at_the_publication_gate
@@ -217,7 +218,7 @@ jobs:
           jq -n --arg head "$EXPECTED_HEAD" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             --arg base "$PR_BASE" --argjson baseAncestor "$base_ancestor" \
             --arg authority "$AUTHORITY" --arg fixture "$PREFLIGHT" --arg fixtureHash "$PREFLIGHT_SHA256" \
-            --arg executionReview "$EXECUTION_REVIEW" --arg verifiedBase "$verified_base" \
+            --arg executionCandidate "$EXECUTION_CANDIDATE" --arg verifiedBase "$verified_base" \
             --arg reviewedHead "$REVIEWED_HEAD" --arg captureBase "$CAPTURE_BASE" \
             --arg settlementBase "$SETTLEMENT_BASE" --arg mainPin "$MAIN_PIN" --arg opsPin "$OPS_PIN" \
             --arg markerClient "$MARKER_CLIENT" --arg markerClientHash "$MARKER_CLIENT_SHA256" \
@@ -229,7 +230,7 @@ jobs:
             --arg scoped "$(sha256sum "$bins/scoped" | cut -d' ' -f1)" \
             '{head:$head, tree:$tree, prBase:$base, prBaseIsAncestor:$baseAncestor,
               reviewedAuthority:$authority, fixtureCommit:$fixture, fixtureSha256:$fixtureHash,
-              executionBase:$reviewedHead, executionReview:$executionReview, verifiedBase:$verifiedBase,
+              executionBase:$reviewedHead, executionCandidate:$executionCandidate, verifiedBase:$verifiedBase,
               reviewedHead:$reviewedHead, captureBase:$captureBase,
               settlementBase:$settlementBase, mainPin:$mainPin, opsPin:$opsPin,
               markerClientCommit:$markerClient, markerClientSha256:$markerClientHash,
@@ -280,7 +281,22 @@ jobs:
               .results["capture-execution-refusal"] as $refused
               | .results["capture-execution-stop"] as $stop
               | .results["capture-execution-ack-lost"] as $lost
-              | ($refused.result[1].capture.execution_refusal | contains("durable_authority_required"))
+              | $refused.result[1].capture.execution_refusal == {
+                  key: (.root + "x/" + .execution + "/_control/" + .execution + "/partial/_stage.json"),
+                  reason: "durable_authority_required"
+                }
+              and ([$refused, $stop, $lost] | all(
+                .finalJournal.probe.leaf == 0 and .finalJournal.probe.native == 0
+                and .finalJournal.probe.output == 0 and .outputKeys == []
+                and .externalArrivals == {s3:0, leaf:0, native:0, table:0}))
+              and (.results as $cases | ["wrong-key", "wrong-reason", "malformed", "transport",
+                "unexpected-success", "dispatch", "output"] | all(. as $case |
+                $cases["capture-execution-" + $case] |
+                .result == [502, {error:"outcome_unknown"}] and .beforeRestart.probe.proven == 0
+                and .status.generation.active == 1))
+              and .results["capture-execution-dispatch"].beforeRestart.probe.leaf == 1
+              and .results["capture-execution-dispatch"].beforeRestart.probe.native == 1
+              and .results["capture-execution-output"].beforeRestart.probe.output == 1
               and ($refused.finalJournal.execution | map(.bucket_attempted) == [1, 1, 1])
               and $refused.status.generation.active == null
               and $stop.finalJournal.execution[2].bucket_attempted == 0
