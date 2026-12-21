@@ -8,18 +8,17 @@ absolute deadline in its bindings. Upload and approve these versions ahead of
 the launch. This launcher changes serving traffic between those immutable
 versions. It creates no Workers, images, apps, namespaces, buckets, or tokens.
 
-Use the runtime from [#301](https://github.com/daxis-io/axon/pull/301) at
-`31210aabe5212545f852b2a07b7ba4d149bab59f`. Approve the retained clean
+Use the runtime from the first-parent main merge of
+[#301](https://github.com/daxis-io/axon/pull/301) at
+`fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c`. Approve the retained clean
 benchmark, guarded coordinator, Worker payload, registry manifests, and
 fixture as one candidate. The benchmark must implement `--pinned-w2-execution-id`,
 `--fixture-sha256`, durable pre-POST submission evidence, and typed Parquet
 readback. The Door, Leaf and bridge must implement the
 [#289 bound profile](../../../front-door/worker/PRIVATE.md#bounded-private-w2-export-profile).
-The launcher uses the candidate binaries as supplied. The retained GitHub
-workflow accepts only first-parent main sources. Obtain the exact PR-head
-inputs from a separately verified private build when that workflow cannot
-select the pinned revision. This support branch does not depend on #301
-merging or dispatch that workflow.
+Use the artifacts from the [GitHub retention run](https://github.com/daxis-io/axon/actions/runs/50726424497)
+and the image receipts from the [GitHub image build](https://github.com/daxis-io/axon/actions/runs/50726440133)
+for that merge.
 
 ## Private runtime inputs
 
@@ -48,7 +47,7 @@ The config uses the following fields.
 
 | Field | Required contents |
 | --- | --- |
-| `source` | Exact #301 revision above |
+| `source` | Exact #301 merge revision above |
 | `files` | `benchmark`, `front_door`, `worker_bundle`, `bridge`, `dataset`, `pricing`, each with absolute `path` and independently approved `sha256`. Use the candidate private bridge source and the specific 1 GiB fixture manifest. |
 | `identities` | `benchmark`, `guarded_native`, `workers`, each with `path` and `sha256` of the privately retained owner-readable `build.txt`. Each must assert the exact source and a clean tracked tree. |
 | `account`, `door`, `leaf` | Approved Cloudflare account and exact Worker names |
@@ -177,9 +176,9 @@ application cap does not establish a provider cost cap.
   `mode: pinned-w2-export`, `state: may_have_submitted`, execution ID and root
   before sending the query. The launcher joins the final scorecard's typed
   oracle result and seal to the independently read execution record.
-  [Submission code](https://github.com/daxis-io/axon/blob/31210aabe5212545f852b2a07b7ba4d149bab59f/dist-exec/crates/dist-bench/src/main.rs#L517-L534),
-  [POST order](https://github.com/daxis-io/axon/blob/31210aabe5212545f852b2a07b7ba4d149bab59f/dist-exec/crates/dist-bench/src/main.rs#L707-L716),
-  [Scorecard schema](https://github.com/daxis-io/axon/blob/31210aabe5212545f852b2a07b7ba4d149bab59f/dist-exec/crates/dist-bench/src/main.rs#L1120-L1176).
+  [Submission code](https://github.com/daxis-io/axon/blob/fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c/dist-exec/crates/dist-bench/src/main.rs#L517-L534),
+  [POST order](https://github.com/daxis-io/axon/blob/fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c/dist-exec/crates/dist-bench/src/main.rs#L707-L716),
+  [Scorecard schema](https://github.com/daxis-io/axon/blob/fe06f1238bb0d64f521ab9e4f37ce3e4328ae35c/dist-exec/crates/dist-bench/src/main.rs#L1120-L1176).
 
 The source trace and offline tests leave provider behavior and live setup
 unverified. The local deadline bounds new attempts. It cannot cancel a write
