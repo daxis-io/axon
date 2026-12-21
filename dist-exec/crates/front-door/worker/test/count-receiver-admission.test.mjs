@@ -581,6 +581,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 { "x-axon-count-execution-nonce": probeRelay.nonce,
                   ...(allowSecret && { "x-leaf-shared-secret": taskSecret }) });
             };
+            const checkHeld = async () => {
+              assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
+              assert.deepEqual(await wire("capture_release", { ...captureIdentity, nonce: probeRelay.nonce }),
+                successfulLeaf ? { status: "unknown", attempted: true } : { status: "stopped" });
+            };
             let atStop = null;
             if (!successfulLeaf) {
               const barrierKey = lost ? "/attempt-ack" : "/stage-before-put";
@@ -607,6 +612,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             const result = await pending;
             const beforeRestart = await journal();
             const status = await lc("status");
+            const reservation = await control.get(physical);
+            const reservationBody = await reservation.text();
+            assert.equal(sha(reservationBody), captureIdentity.receipt_sha256);
+            const allocation = JSON.parse(reservationBody);
+            assert.deepEqual([allocation.planning_read_bytes, allocation.leaf_read_bytes, allocation.reserved_table_read_bytes],
+              [16384, 16932, 33316]);
             assert.deepEqual(result, [502, { error: "outcome_unknown" }], JSON.stringify({ beforeRestart, events, calls: probeRelay.calls.map(({ path, status, reply }) => ({ path, status, reply })) }));
             assert.equal(status.stop.installed, !successfulLeaf);
             assert.equal(status.publication.fenced, false);
@@ -677,7 +688,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             assert.equal((await read(slot)).text, markerOwner);
             assert.equal((await read(marker)).observed, "present");
             assert.deepEqual((await replayEffect(beforeRestart.execution[0], false)).reason, "execution_transport");
-            await checkReleaseClosed();
+            await checkHeld();
             await dispose();
             mf = boot(Number(new URL(base).port), "");
             disposal = undefined;
@@ -703,11 +714,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             const finalJournal = await journal();
             assert.deepEqual(finalJournal, beforeRestart);
             assert.deepEqual(await lc("status"), status);
-            await checkReleaseClosed();
+            await checkHeld();
             const landed = await control.head(lost ? last.key : stageKey);
             assert.equal(landed?.customMetadata.operation, lost ? last.operation_id :
               successfulLeaf ? beforeRestart.execution[1].operation_id : undefined);
-            await finish({ short, result, atStop, status, finalJournal, replay, events,
+            await finish({ short, result, allocation, atStop, status, finalJournal, replay, events,
               leafCalls: leafCalls.map(call => ({ path: call.path, status: call.status, taskSha256: sha(call.body) })),
               transport: await evidence(), nativeArrivals: 0 }, true);
             return;
