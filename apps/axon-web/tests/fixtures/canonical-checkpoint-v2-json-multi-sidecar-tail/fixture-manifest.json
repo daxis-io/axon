@@ -1,0 +1,63 @@
+{
+  "checkpoint_version": 5,
+  "earliest_supported_version": 5,
+  "latest_version": 7,
+  "fixture_revision": "v2-json-multi-sidecar-checkpoint-tail-20260927",
+  "objects": [
+    {
+      "relative_path": "_delta_log/00000000000000000005.checkpoint.99cabe18-f541-4a52-b8fb-3f488d113032.json",
+      "sha256": "7bd739102bb3a4409fecb37f314b030288896bb55c1b67920dcd0b9d3ceb0e13",
+      "size_bytes": 5286
+    },
+    {
+      "relative_path": "_delta_log/00000000000000000006.json",
+      "sha256": "25605ffbef3a2d8bebffd3a79faa950146306f75178db2896a8eafaf3485263c",
+      "size_bytes": 163
+    },
+    {
+      "relative_path": "_delta_log/00000000000000000007.json",
+      "sha256": "ec3ff602f258070626169bf57ba5977d4fabfeb528cb538eb5d99fdb2fa4ea4f",
+      "size_bytes": 532
+    },
+    {
+      "relative_path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000002.aec23d5c-e86d-4012-adcc-d4f08ad67230.parquet",
+      "sha256": "ca6f8613de992fbb75f8631a7b5fbcedb8fb27f1a2eb7ab61a0ea2476325660b",
+      "size_bytes": 20159
+    },
+    {
+      "relative_path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000002.0000000002.aec23d5c-e86d-4012-adcc-d4f08ad67230.parquet",
+      "sha256": "bbc3f7e2b947f65923799a4fcc7b2976bf4f88cba61974c963d6cd9407c07fff",
+      "size_bytes": 20262
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-4c7c7cd8-3a62-4e66-b3b9-e89f44612e30-c000.snappy.parquet",
+      "sha256": "1c63c15ad7e00d1d55a7c2761056f6eef7c074fe441e38cb1ea4195ae8a3b2ea",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-68f487f2-d7f8-48d8-8b34-4a567dc046f4-c000.snappy.parquet",
+      "sha256": "342e54976abffb0eb576d94ffceaaddf7e6c7e78b028b73f6d5031f4805b6b97",
+      "size_bytes": 760
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-b93d3d1f-a7ec-42f2-ade5-27837538abcd-c000.snappy.parquet",
+      "sha256": "bf30bec2bd143e8c3e7a2bbf8b75d9302b92b97b231f1355b4984ea170682c81",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-c89fe644-eade-4db6-b00f-6c5e1f8343ea-c000.snappy.parquet",
+      "sha256": "cbbb9de484f2df163582f2cb88ff60686170ad796f40fb8d961fc4a7f34ec1cd",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-e4fcdaa7-dff0-4c20-b263-fc29f1cba12c-c000.snappy.parquet",
+      "sha256": "0f0ba41e04d68fcef240768a55d2f62f13b0dc166f649dac50b4beb06fdad76b",
+      "size_bytes": 761
+    }
+  ],
+  "oracle_sha256": "8833d6c6eae15cd734623318871e93aa5bb3c45bb8ca7e45c520e057b14239cc",
+  "omitted_seed_objects": "all JSON commits 0-5; checkpoint, both sidecars, and tail 6-7 required",
+  "status": "pinned",
+  "upstream_source_sha256": "6be4a214df43e89e154a13a8713412ddde5bc4ae0b8103b53b690043aff08ebf",
+  "split_source_sha256": "31eeea103989523cbb1a31bfc75330cc3f59b04254d0ed395a4c40cba0e783f3"
+}

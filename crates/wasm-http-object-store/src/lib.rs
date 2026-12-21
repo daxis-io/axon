@@ -3110,6 +3110,7 @@ impl HttpRangeReader {
                 },
                 timeout,
                 &display_url,
+                None,
             )
             .await?;
 
@@ -3180,6 +3181,46 @@ impl HttpRangeReader {
         })
     }
 
+    /// Reads one complete log object with a hard response limit and the listed ETag.
+    pub async fn read_bounded_log_object(
+        &self,
+        url: &str,
+        size: usize,
+        etag: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Bytes, QueryError> {
+        let url = parse_url(url)?;
+        let display_url = redacted_url(&url);
+        #[cfg(target_arch = "wasm32")]
+        if url.scheme() == "blob" {
+            // Blob URLs name immutable File objects whose size is supplied by the browser.
+            let result = read_blob_url_range(&url, HttpByteRange::Full, None).await?;
+            if result.bytes.len() != size {
+                return Err(protocol_error(
+                    "local Delta log object size changed".to_owned(),
+                ));
+            }
+            return Ok(result.bytes);
+        }
+        let response = self
+            .strict_get(&url, None, None, Some(timeout), &display_url, Some(size))
+            .await?;
+        if let Some(error) = map_status_error(response.status, &display_url) {
+            return Err(error);
+        }
+        let response_etag =
+            parse_optional_header_string(&response.headers, ETAG.as_str(), &display_url)?;
+        if response.status != StatusCode::OK
+            || response.bytes.len() != size
+            || etag.is_some_and(|expected| response_etag.as_deref() != Some(expected))
+        {
+            return Err(protocol_error(
+                "Delta log object identity or size changed".to_owned(),
+            ));
+        }
+        Ok(response.bytes)
+    }
+
     pub async fn probe_metadata(
         &self,
         url: &str,
@@ -3202,7 +3243,7 @@ impl HttpRangeReader {
             return probe_blob_url_metadata(&url, requirements).await;
         }
         let response = self
-            .strict_get(&url, Some("bytes=0-0"), None, timeout, &display_url)
+            .strict_get(&url, Some("bytes=0-0"), None, timeout, &display_url, None)
             .await?;
 
         if response.status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -3269,6 +3310,7 @@ impl HttpRangeReader {
         validation: Option<&HttpRangeValidation>,
         timeout: Option<Duration>,
         display_url: &str,
+        max_body: Option<usize>,
     ) -> Result<StrictHttpResponse, QueryError> {
         let mut request = self.client.get(url.clone());
         if let Some(range) = range {
@@ -3280,7 +3322,7 @@ impl HttpRangeReader {
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
-        let response = request.send().await.map_err(|error| {
+        let mut response = request.send().await.map_err(|error| {
             QueryError::new(
                 QueryErrorCode::ExecutionFailed,
                 format!("http request to '{display_url}' failed: {error}"),
@@ -3290,13 +3332,29 @@ impl HttpRangeReader {
         reject_redirect_response(url, response.url(), response.status(), display_url)?;
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = response.bytes().await.map_err(|error| {
+        let body_error = |error| {
             QueryError::new(
                 QueryErrorCode::ExecutionFailed,
                 format!("http response body from '{display_url}' could not be read: {error}"),
                 supported_target(),
             )
-        })?;
+        };
+        let bytes = match max_body {
+            Some(limit) if status.is_success() => {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(body_error)? {
+                    if chunk.len() > limit.saturating_sub(bytes.len()) {
+                        return Err(protocol_error(
+                            "Delta log response exceeded its listed size".to_owned(),
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Bytes::from(bytes)
+            }
+            Some(_) => Bytes::new(),
+            None => response.bytes().await.map_err(body_error)?,
+        };
         Ok(StrictHttpResponse {
             status,
             headers,
@@ -3312,8 +3370,9 @@ impl HttpRangeReader {
         validation: Option<&HttpRangeValidation>,
         timeout: Option<Duration>,
         display_url: &str,
+        max_body: Option<usize>,
     ) -> Result<StrictHttpResponse, QueryError> {
-        browser_strict_get(url, range, validation, timeout, display_url).await
+        browser_strict_get(url, range, validation, timeout, display_url, max_body).await
     }
 
     pub async fn resolve_metadata(
@@ -3389,6 +3448,7 @@ async fn browser_strict_get(
     validation: Option<&HttpRangeValidation>,
     timeout: Option<Duration>,
     display_url: &str,
+    max_body: Option<usize>,
 ) -> Result<StrictHttpResponse, QueryError> {
     let headers = web_sys::Headers::new().map_err(|_| {
         browser_transport_error(display_url, "request headers could not be created")
@@ -3452,13 +3512,62 @@ async fn browser_strict_get(
             );
         }
     }
-    let array_buffer = response
-        .array_buffer()
-        .map_err(|_| browser_transport_error(display_url, "response body could not be started"))?;
-    let buffer = JsFuture::from(array_buffer)
-        .await
-        .map_err(|_| browser_transport_error(display_url, "response body could not be read"))?;
-    let bytes = Bytes::from(Uint8Array::new(&buffer).to_vec());
+    let bytes = match max_body {
+        Some(limit) if status.is_success() => {
+            let mut bytes = Vec::new();
+            if let Some(body) = response.body() {
+                // Kernel admits the exact listed backing size, independent of Fetch chunk sizes.
+                bytes.try_reserve_exact(limit).map_err(|_| {
+                    browser_transport_error(display_url, "bounded response allocation failed")
+                })?;
+                let reader = body
+                    .get_reader()
+                    .dyn_into::<web_sys::ReadableStreamDefaultReader>()
+                    .map_err(|_| {
+                        browser_transport_error(display_url, "response reader was invalid")
+                    })?;
+                loop {
+                    let chunk = JsFuture::from(reader.read()).await.map_err(|_| {
+                        browser_transport_error(display_url, "response body could not be read")
+                    })?;
+                    if Reflect::get(&chunk, &JsValue::from_str("done"))
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    {
+                        break;
+                    }
+                    let value =
+                        Reflect::get(&chunk, &JsValue::from_str("value")).map_err(|_| {
+                            browser_transport_error(display_url, "response chunk was invalid")
+                        })?;
+                    let chunk = value.dyn_into::<Uint8Array>().map_err(|_| {
+                        browser_transport_error(display_url, "response chunk was invalid")
+                    })?;
+                    let length = chunk.length() as usize;
+                    if length > limit.saturating_sub(bytes.len()) {
+                        return Err(protocol_error(
+                            "Delta log response exceeded its listed size".to_owned(),
+                        ));
+                    }
+                    let start = bytes.len();
+                    bytes.resize(start + length, 0);
+                    chunk.copy_to(&mut bytes[start..]);
+                }
+            }
+            Bytes::from(bytes)
+        }
+        Some(_) => Bytes::new(),
+        None => {
+            let array_buffer = response.array_buffer().map_err(|_| {
+                browser_transport_error(display_url, "response body could not be started")
+            })?;
+            let buffer = JsFuture::from(array_buffer).await.map_err(|_| {
+                browser_transport_error(display_url, "response body could not be read")
+            })?;
+            Bytes::from(Uint8Array::new(&buffer).to_vec())
+        }
+    };
     drop(guard);
     Ok(StrictHttpResponse {
         status,

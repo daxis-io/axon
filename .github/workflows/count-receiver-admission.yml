@@ -51,6 +51,8 @@ jobs:
             fi
           done
   joined:
+    # Keep the reviewed #302 route and the live #305 and #307 regression routes explicit.
+    if: github.event.pull_request.number == 302 || github.event.pull_request.number == 305 || github.event.pull_request.number == 307 || github.event_name == 'workflow_dispatch'
     permissions:
       actions: read
       contents: read
@@ -61,9 +63,10 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
       REVIEWED_302: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
-      STOP_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
+      STOP_REVIEWED_PARENT: 4f50172ef0b458a303e69254ad3ad3c565fce72a
       STOP_SOURCE_PIN: fe8184aa03658b0df81b1eab2bd393a2df7d7c06
-      STACK_SOURCE_PIN: a2060fcef365b17fd0cd81e66f75ea7d87580be1
+      COUNT_305_MAIN: a7f4315035af330a4e9a038928b326dd13f9854b
+      COUNT_305_SOURCE: d40fc42b972309c864f95f5a137433f70e2aee5b
     defaults:
       run:
         working-directory: dist-exec
@@ -137,30 +140,29 @@ jobs:
           verified_base=$lineage_base
           reviewed_archive=/dev/null
           if [[ "$HEAD_REF" == polly/qualify-count-exchange-reducer || "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
-            verified_base=${PR_BASE:-$REVIEWED_302}
             lineage_head=$REVIEWED_302
-            live_source_pin=$STACK_SOURCE_PIN
-            if [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
-              verified_base=${PR_BASE:-$STOP_PARENT}
-              test "$verified_base" = "$STOP_PARENT"
-              test "${PR_BASE_REF:-polly/qualify-count-exchange-reducer}" = polly/qualify-count-exchange-reducer
-              git merge-base --is-ancestor "$STOP_PARENT" HEAD
-              live_source_pin=$STOP_SOURCE_PIN
-            else
-              test "$verified_base" = "$REVIEWED_302"
-              test "${PR_BASE_REF:-polly/qualify-count-stage-dispatch}" = polly/qualify-count-stage-dispatch
-            fi
-            live_scope=stacked-candidate-regression
             reviewed_archive="$receipts/reviewed-302/verified-archive.json"
             lineage_base=$(jq -er .prBase "$receipts/reviewed-302/provenance.json")
             jq -e --arg pin "$PINNED_CHILD_CANDIDATE" '.childSource.pinnedCandidate == $pin' \
               "$receipts/reviewed-302/provenance.json"
-            git merge-base --is-ancestor "$live_source_pin" HEAD
-            # The live candidate may change these two CI files. All build and test inputs stay byte-pinned.
-            git -C .. diff --exit-code "$live_source_pin" HEAD -- . \
-              ':(exclude).github/workflows/count-receiver-admission.yml' \
-              ':(exclude).github/workflows/count-exchange-reducer.yml' \
-              ':(exclude).github/workflows/count-stop-settlement.yml'
+            if [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
+              test "${PR_BASE_REF:-polly/qualify-count-exchange-reducer}" = polly/qualify-count-exchange-reducer
+              verified_base=$(bash crates/front-door/worker/qualification/count-admission-authority/verify-stop-lineage.sh \
+                "$receipts" "$PR_BASE" "$STOP_REVIEWED_PARENT" "$STOP_SOURCE_PIN")
+              live_source_pin=$STOP_SOURCE_PIN
+              live_scope=stop-candidate-regression
+            else
+              verified_base=${PR_BASE:-$COUNT_305_MAIN}
+              test "${PR_BASE_REF:-main}" = main
+              test "$verified_base" = "$COUNT_305_MAIN"
+              git merge-base --is-ancestor "$REVIEWED_302" "$verified_base"
+              live_source_pin=$COUNT_305_SOURCE
+              live_scope=main-candidate-regression
+              git merge-base --is-ancestor "$live_source_pin" HEAD
+              git -C .. diff --exit-code "$live_source_pin" HEAD -- . \
+                ':(exclude).github/workflows/count-receiver-admission.yml' \
+                ':(exclude).github/workflows/count-exchange-reducer.yml'
+            fi
           fi
           test "$lineage_base" = "$APPROVED_PARENT"
           git merge-base --is-ancestor "$verified_base" HEAD
@@ -193,7 +195,7 @@ jobs:
             fi
             printf 'dist-exec/%s\t%s\t%s\n' "$path" "$candidate_blob" "$lineage_blob" >> "$receipts/child-blobs.tsv"
           done
-          if [[ "$live_scope" == stacked-candidate-regression ]]; then
+          if [[ "$live_scope" != original-qualification ]]; then
             cmp "$receipts/reviewed-302/parent-blobs.tsv" "$receipts/parent-blobs.tsv"
             cmp "$receipts/reviewed-302/child-blobs.tsv" "$receipts/child-blobs.tsv"
           fi
@@ -440,13 +442,16 @@ jobs:
             pristine-rust-checks.txt leaf-{build-command.txt,build.log,sha256.txt})
           if [[ "$HEAD_REF" == polly/qualify-count-exchange-reducer ]]; then
             jq -e --slurpfile reviewed reviewed-302/joined.json '
-              .provenance.liveCandidate.scope == "stacked-candidate-regression"
+              .provenance.liveCandidate.scope == "main-candidate-regression"
               and .provenance.head == .provenance.liveCandidate.head
               and (.results | keys) == ($reviewed[0].results | keys)
             ' joined.json
             diff -u <(grep -E '^# (tests|pass|fail|skipped) ' reviewed-302/test.tap) \
               <(grep -E '^# (tests|pass|fail|skipped) ' test.tap)
             files+=(reviewed-302/verified-archive.json reviewed-302/receipts.sha256)
+          elif [[ "$HEAD_REF" == polly/qualify-count-stop-settlement ]]; then
+            files+=(reviewed-302/verified-archive.json reviewed-302/receipts.sha256
+              stop-lineage.tsv pr{305,307}-{reviewed,live}.tsv)
           fi
           sha256sum "${files[@]}" > receipts.sha256
       - name: Retain the source-bound qualification receipts

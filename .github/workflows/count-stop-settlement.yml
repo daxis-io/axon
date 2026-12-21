@@ -45,20 +45,22 @@ jobs:
           receipts="$RUNNER_TEMP/count-stop"
           mkdir -p "$receipts"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          test "${BASE:-$REVIEWED_PARENT}" = "$REVIEWED_PARENT"
-          git merge-base --is-ancestor "$REVIEWED_PARENT" HEAD
           test -z "$(git status --porcelain)"
+          live_base=$(bash crates/front-door/worker/qualification/count-admission-authority/verify-stop-lineage.sh \
+            "$receipts" "$BASE" "$REVIEWED_PARENT" "$PINNED_SOURCE")
           cd "$(git rev-parse --show-toplevel)"
-          git merge-base --is-ancestor "$PINNED_SOURCE" HEAD
-          git diff --exit-code "$PINNED_SOURCE" HEAD -- . \
-            ':(exclude).github/workflows/count-receiver-admission.yml' \
-            ':(exclude).github/workflows/count-stop-settlement.yml'
+          git ls-tree -r "$live_base" -- .github/workflows dist-exec > "$receipts/live-base-blobs.tsv"
           git ls-tree -r "$REVIEWED_PARENT" -- .github/workflows dist-exec > "$receipts/parent-blobs.tsv"
           git ls-tree -r "$CANDIDATE" -- .github/workflows dist-exec > "$receipts/candidate-blobs.tsv"
           jq -n --arg parent "$REVIEWED_PARENT" --arg head "$CANDIDATE" \
             --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg pinnedSource "$PINNED_SOURCE" \
+            --arg liveBase "$live_base" --arg liveBaseTree "$(git rev-parse "$live_base^{tree}")" \
             '{reviewedParent:$parent, candidate:$head, candidateTree:$tree, pinnedSource:$pinnedSource,
+              liveBase:$liveBase, liveBaseTree:$liveBaseTree, lineage:"stop-lineage.tsv",
               parentProofs:"reviewed-305.json",
+              reviewedStop:{head:"0c0211729d838a963669325d6c0ae74fb5855d14",
+                focused:{run:50740309958, receipt:17412678627, runtime:17413410439},
+                inherited:{run:50740309946, receipt:17412777563}},
               priorDraft:{head:"d605c9b026d669245dca73156fc6185ca56fc7f1",
                 focused:{run:50736465451, runtime:17411063043, receipt:17410982104},
                 receiverImage:{run:50736465597,job:156561753330,receipt:17410744358}}}' > "$receipts/provenance.json"

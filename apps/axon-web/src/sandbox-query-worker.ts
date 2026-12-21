@@ -103,6 +103,7 @@ type PendingForwardedCommand = {
   arrowIpcBytes?: number;
   deadline?: ReturnType<typeof setTimeout>;
   context: BrowserWorkerEventContext;
+  cancellableCheckpointOpen: boolean;
 };
 
 type ChildPhase = 'boot' | 'runtime';
@@ -250,7 +251,12 @@ function forwardCommand(command: BrowserWorkerCommand): void {
     }
     buffer = bytes.buffer;
   }
-  const pending: PendingForwardedCommand = { context, arrowIpcBytes: buffer?.byteLength };
+  const pending: PendingForwardedCommand = {
+    context,
+    cancellableCheckpointOpen:
+      'open_delta_table' in command && 'snapshot_selection' in command.open_delta_table.snapshot,
+    arrowIpcBytes: buffer?.byteLength,
+  };
   if (buffer) {
     // A timed-out import may already have committed, so recycle its session before allowing retry.
     pending.deadline = setTimeout(() => {
@@ -545,7 +551,17 @@ function startCoordinatedQuery(command: BrowserWorkerSqlCommand): void {
 function handleCancel(command: BrowserWorkerCancelCommand): void {
   const queryId = command.query_id ?? command.request_id;
   const active = activeQueries.get(queryId);
-  if (!active) return;
+  if (!active) {
+    if (pendingForwardedCommands.get(queryId)?.cancellableCheckpointOpen) {
+      postToChild({
+        kind: 'cancel',
+        version: PRIVATE_STREAM_PROTOCOL_VERSION,
+        query_id: queryId,
+        reason: 'cancelled',
+      });
+    }
+    return;
+  }
   beginAuthoritativeDrain(
     active,
     'cancelled',

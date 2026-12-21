@@ -4,8 +4,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use deltalake::arrow::array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
+use deltalake::arrow::datatypes::{DataType, Field, Schema};
 use deltalake::datafusion::prelude::SessionContext;
 use deltalake::parquet::arrow::ArrowWriter;
 use deltalake::parquet::basic::Compression;
@@ -58,13 +58,14 @@ GROUP BY group_id % 256
 ORDER BY bucket
 "#;
 
+// Widen the fixed-length keys to force an intermediate merge spill at 64 MiB.
 const EXTERNAL_SORT_SQL: &str = r#"
 SELECT group_id % 256 AS bucket,
        COUNT(*) AS row_count,
        SUM(sorted_position) AS sorted_position_sum
 FROM (
   SELECT group_id,
-         CAST(ROW_NUMBER() OVER (ORDER BY group_key DESC, row_id) AS BIGINT) AS sorted_position
+         CAST(ROW_NUMBER() OVER (ORDER BY repeat(group_key, 4) DESC, row_id) AS BIGINT) AS sorted_position
   FROM spill_conformance
 ) AS ranked
 GROUP BY group_id % 256

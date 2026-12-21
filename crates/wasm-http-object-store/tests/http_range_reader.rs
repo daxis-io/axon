@@ -50,6 +50,38 @@ fn full_reads_fetch_entire_object_without_range_header() {
 }
 
 #[test]
+fn bounded_log_reads_enforce_listed_size_and_identity() {
+    for (size, etag, expected) in [
+        (4, "\"v1\"", Some(b"log!".as_slice())),
+        (3, "\"v1\"", None),
+        (4, "\"replaced\"", None),
+    ] {
+        let (url, requests, server) = spawn_test_server(|_| TestResponse {
+            status_line: "200 OK",
+            headers: vec![
+                ("Content-Length".to_owned(), "4".to_owned()),
+                ("ETag".to_owned(), "\"v1\"".to_owned()),
+            ],
+            body: b"log!".to_vec(),
+        });
+        let result = runtime().block_on(HttpRangeReader::new().read_bounded_log_object(
+            &url,
+            size,
+            Some(etag),
+            Duration::from_secs(2),
+        ));
+        finish_request(server, requests);
+        match expected {
+            Some(bytes) => assert_eq!(result.unwrap(), bytes),
+            None => assert_eq!(
+                result.unwrap_err().code,
+                QueryErrorCode::ObjectStoreProtocol
+            ),
+        }
+    }
+}
+
+#[test]
 fn full_reads_reject_cross_origin_redirects_without_contacting_the_target() {
     let (target_url, target_requests, target_server) = spawn_optional_test_server(|request| {
         assert_eq!(request.method, "GET");
