@@ -1,4 +1,4 @@
-import { ENDPOINTS, prepareContainer, privateRefusal } from "./private-core.js";
+import { coordinatorInterceptRefusal, ENDPOINTS, prepareContainer, privateRefusal } from "./private-core.js";
 import { boundedExport, ExportLaunch, exportControlPath } from "./private-export.js";
 import { makeFrontDoor } from "./shared.js";
 
@@ -59,6 +59,9 @@ export const privateDoor = makeFrontDoor({
   internalNativeOnly: true,
   endpoints: ENDPOINTS,
   prepareContainer,
+  coordinatorInterceptRefusal,
+  // Bump the version if the fixed intercept registration contract changes.
+  coordinatorStartFingerprint: `private-v1|${ENDPOINTS.leaf}|${ENDPOINTS.native}`,
   boundedExport,
   exportControlPath,
   exportLaunch: (ctx, env) => boundedExport(env) ? new ExportLaunch(ctx, env) : null,

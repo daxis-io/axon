@@ -267,6 +267,7 @@ export class ExportLaunch {
     try {
       const response = await container.getTcpPort(8090).fetch(`http://container${STOP_PATH}`, {
         method: "POST",
+        redirect: "manual",
         headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
         signal,
       });
