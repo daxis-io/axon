@@ -18,6 +18,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       REVIEWED_PARENT: c4129a9d1baa15ce9716592e4a5ad3de6139f36d
+      PINNED_SOURCE: e49a4cafe04f7c5b79b30c471975e1b04de2d13f
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
     defaults:
@@ -47,13 +48,16 @@ jobs:
           git merge-base --is-ancestor "$REVIEWED_PARENT" HEAD
           test -z "$(git status --porcelain)"
           cd "$(git rev-parse --show-toplevel)"
-          git show "$REVIEWED_PARENT:.github/workflows/count-receiver-admission.yml" |
-            cmp - .github/workflows/count-receiver-admission.yml
-          git ls-tree -r "$REVIEWED_PARENT" -- .github/workflows/count-receiver-admission.yml dist-exec > "$receipts/parent-blobs.tsv"
-          git ls-tree -r "$CANDIDATE" -- .github/workflows/count-exchange-reducer.yml dist-exec > "$receipts/candidate-blobs.tsv"
+          git merge-base --is-ancestor "$PINNED_SOURCE" HEAD
+          git diff --exit-code "$PINNED_SOURCE" HEAD -- . \
+            ':(exclude).github/workflows/count-receiver-admission.yml' \
+            ':(exclude).github/workflows/count-exchange-reducer.yml'
+          workflows=(.github/workflows/count-receiver-admission.yml .github/workflows/count-exchange-reducer.yml)
+          git ls-tree -r "$REVIEWED_PARENT" -- "${workflows[@]}" dist-exec > "$receipts/parent-blobs.tsv"
+          git ls-tree -r "$CANDIDATE" -- "${workflows[@]}" dist-exec > "$receipts/candidate-blobs.tsv"
           jq -n --arg parent "$REVIEWED_PARENT" --arg head "$CANDIDATE" \
-            --arg tree "$(git rev-parse 'HEAD^{tree}')" \
-            '{reviewedParent:$parent, candidate:$head, candidateTree:$tree,
+            --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg pinnedSource "$PINNED_SOURCE" \
+            '{reviewedParent:$parent, candidate:$head, candidateTree:$tree, pinnedSource:$pinnedSource,
               parentReceipt:{run:50721555946,job:156514781010,artifact:17405615579,
                 archiveSha256:"892f7f76390cda072674dca1f1ab7b0e29db46127538191bd376717db47c5379"}}' > "$receipts/provenance.json"
       - name: Build and check the coordinator and native reducer from the candidate
