@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,8 @@ import time
 import unittest
 
 from operator_evidence import (
-    output_and_versions_match,
+    ProbeReadScope,
+    output_version_subchecks_match,
     record_active_version_rechecks,
     record_full_step_output,
     record_instance_preview,
@@ -16,7 +18,10 @@ from operator_evidence import (
 
 OUTPUT = {"status": 404, "error": "not_found"}
 PINS = {role: f"pinned-{role}" for role in ("workflow", "caller", "dispatch", "stand_in")}
-WORKFLOW_ID = "synthetic-workflow"
+WORKFLOW_ID = "fixture-workflow-id"
+SCOPE = ProbeReadScope(WORKFLOW_ID, "fixture-workflow", "fixture-instance", PINS["workflow"])
+STEP = "private-count-transport-fixture"
+STEP_ROW = {"type": "step", "name": STEP, "success": True, "attempts": [{"success": True}]}
 OBSERVATION_MS = 1_800_000_000_123
 
 
@@ -24,9 +29,24 @@ def envelope(result):
     return json.dumps({"success": True, "result": result}).encode()
 
 
+def instance_body(**result):
+    return envelope({
+        "status": "complete", "versionId": PINS["workflow"], "trigger": {"source": "api"},
+        "steps": [STEP_ROW], **result,
+    })
+
+
 def preview(receipt, **result):
-    record_instance_preview(receipt, envelope({"status": "complete", **result}),
-                            sequence=1, observed_at_utc_ms=OBSERVATION_MS)
+    return record_instance_preview(receipt, instance_body(**result), SCOPE, request_target=SCOPE.instance_target,
+                                   sequence=1, observed_at_utc_ms=OBSERVATION_MS)
+
+
+def step_body(value):
+    return {"name": STEP, "type": "step", "end": "2030-01-01T00:00:00Z", "error": None, "output": value}
+
+
+def full_step(receipt, value):
+    record_full_step_output(receipt, envelope(step_body(value)), SCOPE, request_target=SCOPE.step_target(STEP))
 
 
 def deployment(*versions):
@@ -62,6 +82,7 @@ class OperatorEvidenceTest(unittest.TestCase):
             ({"status": "404", "error": "not_found"}, "contradictory"),
             ({"status": 404.0, "error": "not_found"}, "contradictory"),
             ({"status": 404, "error": "synthetic-other-error"}, "contradictory"),
+            ({"status": 404, "error": None}, "contradictory"),
             ({**OUTPUT, "arbitrary-key": "synthetic-value"}, "contradictory"),
             ({"status": 404}, "unrecognized"),
             ({"arbitrary-key": OUTPUT}, "unrecognized"),
@@ -92,16 +113,24 @@ class OperatorEvidenceTest(unittest.TestCase):
             br'{"success":true,"result":{"status":"complete","output":{"status":200,"\u0073tatus":404,"error":"not_found"}}}',
             b'{"success":true,"result":{"status":"complete","output":null,"output":{"status":404,"error":"not_found"}}}',
         )
-        for raw in cases:
+        valid = instance_body(output=OUTPUT)
+        duplicate = valid.replace(b'"status": 404', b'"status": 200, "status": 404')
+        for raw in (*cases, duplicate):
             with self.subTest(raw=raw):
                 receipt = {}
-                record_instance_preview(receipt, raw, sequence=1, observed_at_utc_ms=OBSERVATION_MS)
-                self.assertEqual(receipt["instance_output_preview"]["typed_match"], "unrecognized")
-                self.assertEqual(receipt["instance_output_preview"]["shape"], {"response": "invalid"})
-        last_wins = json.loads(cases[-1])
+                self.assertFalse(record_instance_preview(receipt, raw, SCOPE, request_target=SCOPE.instance_target,
+                                                         sequence=1, observed_at_utc_ms=OBSERVATION_MS))
+                self.assertNotIn("instance_output_preview", receipt)
+                self.assertEqual(receipt["unselected_instance_poll"]["status"], "invalid_response")
+                self.assertTrue(record_instance_preview(receipt, valid, SCOPE, request_target=SCOPE.instance_target,
+                                                        sequence=2, observed_at_utc_ms=OBSERVATION_MS + 1))
+                self.assertEqual(receipt["instance_output_preview"]["typed_match"], "exact")
+                self.assertEqual(receipt["instance_output_preview"]["read"]["sequence"], 2)
+        last_wins = json.loads(duplicate)
         self.assertEqual(last_wins["result"]["output"], OUTPUT)
         with self.assertRaises(TypeError):
-            record_instance_preview({}, last_wins, sequence=1, observed_at_utc_ms=OBSERVATION_MS)
+            record_instance_preview({}, last_wins, SCOPE, request_target=SCOPE.instance_target,
+                                    sequence=1, observed_at_utc_ms=OBSERVATION_MS)
 
     def test_rejects_malformed_and_duplicate_encoded_preview(self):
         for value in ('{"status":404,', '{"status":404,"error":NaN}',
@@ -116,61 +145,124 @@ class OperatorEvidenceTest(unittest.TestCase):
 
     def test_preserves_first_selected_preview_with_bounded_read_metadata(self):
         receipt = {}
-        raw = envelope({"status": "complete", "output": OUTPUT})
+        raw = instance_body(output=OUTPUT)
         for sequence, time_ms in ((0, OBSERVATION_MS), (True, OBSERVATION_MS), (2**31, OBSERVATION_MS),
                                   (1, -1), (1, 253_402_300_800_000), (1, "synthetic timestamp")):
             with self.subTest(sequence=sequence, time_ms=time_ms), self.assertRaises(ValueError):
-                record_instance_preview(receipt, raw, sequence=sequence, observed_at_utc_ms=time_ms)
+                record_instance_preview(receipt, raw, SCOPE, request_target=SCOPE.instance_target,
+                                        sequence=sequence, observed_at_utc_ms=time_ms)
         self.assertNotIn("instance_output_preview", receipt)
-        with self.assertRaises(ValueError):
-            record_instance_preview(receipt, envelope({"status": "running"}),
-                                    sequence=1, observed_at_utc_ms=OBSERVATION_MS)
-        for first in (envelope({"status": "complete", "output": None}), b"{"):
-            with self.subTest(first=first):
+        for output, typed_match in ((None, "unrecognized"), ({**OUTPUT, "status": 200}, "contradictory")):
+            with self.subTest(output=output):
                 receipt = {}
-                record_instance_preview(receipt, first, sequence=3, observed_at_utc_ms=OBSERVATION_MS)
+                self.assertTrue(record_instance_preview(receipt, instance_body(output=output), SCOPE,
+                                                        request_target=SCOPE.instance_target,
+                                                        sequence=3, observed_at_utc_ms=OBSERVATION_MS))
                 selected = receipt["instance_output_preview"]
-                record_instance_preview(receipt, raw, sequence=4, observed_at_utc_ms=OBSERVATION_MS + 123)
+                self.assertFalse(record_instance_preview(receipt, raw, SCOPE, request_target=SCOPE.instance_target,
+                                                         sequence=4, observed_at_utc_ms=OBSERVATION_MS + 123))
                 self.assertIs(receipt["instance_output_preview"], selected)
-                self.assertEqual(selected["typed_match"], "unrecognized")
+                self.assertEqual(selected["typed_match"], typed_match)
                 self.assertEqual(selected["read"], {
                     "label": "completed_instance_get", "sequence": 3, "observed_at_utc_ms": OBSERVATION_MS,
                 })
 
-    def test_preview_distinguishes_missing_output_from_null(self):
-        for fields, wire_type in (({}, "missing"), ({"output": None}, "null")):
-            with self.subTest(wire_type=wire_type):
+    def test_only_owned_complete_polls_with_the_expected_step_are_selected(self):
+        cases = (
+            (SCOPE.step_target(STEP), {"output": OUTPUT}, "wrong_target"),
+            (SCOPE.instance_target, {"status": "running", "output": OUTPUT}, "not_complete"),
+            (SCOPE.instance_target, {}, "incomplete_response"),
+            (SCOPE.instance_target, {"output": OUTPUT, "versionId": "other-version"}, "identity_mismatch"),
+            (SCOPE.instance_target, {"output": OUTPUT, "trigger": {"source": "binding"}}, "identity_mismatch"),
+            (SCOPE.instance_target, {"output": OUTPUT, "steps": []}, "unidentified_step"),
+            (SCOPE.instance_target, {"output": OUTPUT, "steps": [STEP_ROW, STEP_ROW]}, "unidentified_step"),
+            (SCOPE.instance_target, {"output": OUTPUT, "steps": [{**STEP_ROW, "attempts": []}]}, "unidentified_step"),
+        )
+        for target, fields, status in cases:
+            with self.subTest(status=status, fields=fields):
                 receipt = {}
-                preview(receipt, **fields)
-                self.assertEqual(receipt["instance_output_preview"]["shape"], {"wire_type": wire_type})
-                self.assertEqual(receipt["instance_output_preview"]["typed_match"], "unrecognized")
+                self.assertFalse(record_instance_preview(receipt, instance_body(**fields), SCOPE,
+                                                         request_target=target, sequence=1,
+                                                         observed_at_utc_ms=OBSERVATION_MS))
+                self.assertNotIn("instance_output_preview", receipt)
+                self.assertEqual(receipt["unselected_instance_poll"]["status"], status)
+                self.assertTrue(record_instance_preview(receipt, instance_body(output=None), SCOPE,
+                                                        request_target=SCOPE.instance_target, sequence=2,
+                                                        observed_at_utc_ms=OBSERVATION_MS + 1))
+                self.assertEqual(receipt["instance_output_preview"]["shape"], {"wire_type": "null"})
 
     def test_full_step_requires_an_independent_exact_typed_output(self):
         receipt = {}
-        for value in (json.dumps(OUTPUT), {**OUTPUT, "status": 404.0}, {**OUTPUT, "extra": "value"}):
+        preview(receipt, output=OUTPUT)
+        for value in ({**OUTPUT, "status": 404.0}, {**OUTPUT, "extra": "value"}, {**OUTPUT, "error": None}):
             with self.subTest(value=value):
-                record_full_step_output(receipt, value)
-                self.assertEqual(receipt["full_step_output"], {"exact_typed_match": False})
-        record_full_step_output(receipt, OUTPUT)
-        self.assertEqual(receipt["full_step_output"], {"exact_typed_match": True, "typed_output": OUTPUT})
+                full_step(receipt, value)
+                self.assertEqual(receipt["full_step_output"]["status"], "output_mismatch")
+                self.assertNotIn("typed_output", receipt["full_step_output"])
+        for raw, expected_shape in ((envelope(step_body(OUTPUT)), "result_envelope"),
+                                    (json.dumps(step_body(json.dumps(OUTPUT))).encode(), "top_level")):
+            with self.subTest(expected_shape=expected_shape):
+                record_full_step_output(receipt, raw, SCOPE, request_target=SCOPE.step_target(STEP))
+                self.assertEqual(receipt["full_step_output"], {
+                    "status": "exact", "typed_output": OUTPUT, "step": STEP,
+                    "identity": SCOPE.identity(), "response_shape": expected_shape,
+                })
 
-    def test_gate_requires_selected_exact_preview_typed_full_step_and_pinned_versions(self):
+    def test_full_step_rejects_malformed_duplicate_and_ambiguous_raw_or_encoded_output(self):
+        receipt = {}
+        preview(receipt, output=OUTPUT)
+        good = envelope(step_body(OUTPUT))
+        duplicate = good.replace(b'"status": 404', b'"status": 200, "status": 404')
+        for raw in (b'{"success":true,', duplicate,
+                    envelope(step_body('{"status":404,')),
+                    envelope(step_body('{"status":200,"status":404,"error":"not_found"}')),
+                    envelope({**step_body(OUTPUT), "error": "synthetic error"}),
+                    envelope({**step_body(OUTPUT), "end": None}),
+                    envelope({**step_body(OUTPUT), "success": False}),
+                    envelope({"error": None, "end": "2030-01-01T00:00:00Z", "preview": OUTPUT}),
+                    json.dumps({"success": True, "result": step_body(OUTPUT), "output": OUTPUT}).encode()):
+            with self.subTest(raw=raw):
+                record_full_step_output(receipt, raw, SCOPE, request_target=SCOPE.step_target(STEP))
+                self.assertEqual(receipt["full_step_output"]["status"], "invalid_response")
+                self.assertNotIn("typed_output", receipt["full_step_output"])
+        with self.assertRaises(TypeError):
+            record_full_step_output(receipt, json.loads(duplicate), SCOPE, request_target=SCOPE.step_target(STEP))
+
+    def test_full_step_is_bound_to_selected_owned_instance_and_exact_step_suffix(self):
+        raw = envelope(step_body(OUTPUT))
+        receipt = {}
+        record_full_step_output(receipt, raw, SCOPE, request_target=SCOPE.step_target(STEP))
+        self.assertEqual(receipt["full_step_output"]["status"], "missing_selected_step")
+        preview(receipt, output=OUTPUT)
+        for target in (SCOPE.instance_target, SCOPE.step_target("private-count-transport-other"),
+                       replace(SCOPE, instance_id="other-instance").step_target(STEP)):
+            with self.subTest(target=target):
+                record_full_step_output(receipt, raw, SCOPE, request_target=target)
+                self.assertEqual(receipt["full_step_output"]["status"], "wrong_target")
+        record_full_step_output(receipt, envelope({**step_body(OUTPUT), "name": "private-count-transport-other"}),
+                                SCOPE, request_target=SCOPE.step_target(STEP))
+        self.assertEqual(receipt["full_step_output"]["status"], "identity_mismatch")
+
+    def test_subchecks_require_selected_exact_preview_typed_full_step_and_owned_version_pins(self):
         version_receipt = {}
         self.assertEqual(recheck(version_receipt), dict.fromkeys(PINS, "exact"))
         for value in ({"arbitrary-key": OUTPUT}, {**OUTPUT, "status": 200}, OUTPUT):
             with self.subTest(value=value):
                 receipt = version_receipt.copy()
                 preview(receipt, output=value)
-                self.assertFalse(output_and_versions_match(receipt, PINS))
-                record_full_step_output(receipt, OUTPUT)
-                self.assertEqual(output_and_versions_match(receipt, PINS), value == OUTPUT)
-                self.assertFalse(output_and_versions_match(receipt, {**PINS, "caller": "different-pin"}))
+                self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
+                full_step(receipt, OUTPUT)
+                self.assertEqual(output_version_subchecks_match(receipt, SCOPE, PINS), value == OUTPUT)
+                self.assertFalse(output_version_subchecks_match(receipt, SCOPE, {**PINS, "caller": "different-pin"}))
+                self.assertFalse(output_version_subchecks_match(receipt, replace(SCOPE, instance_id="other"), PINS))
+                receipt["active_version_rechecks"] = {
+                    **receipt["active_version_rechecks"],
+                    "workflow": {**receipt["active_version_rechecks"]["workflow"], "workflow_id": "other-workflow"},
+                }
+                self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
+                receipt["active_version_rechecks"] = version_receipt["active_version_rechecks"]
                 receipt["full_step_output"]["typed_output"] = {**OUTPUT, "status": 404.0}
-                self.assertFalse(output_and_versions_match(receipt, PINS))
-        record_full_step_output(version_receipt, OUTPUT)
-        for read in ({}, {"label": "completed_instance_get"}):
-            version_receipt["instance_output_preview"] = {"typed_match": "exact", "read": read}
-            self.assertFalse(output_and_versions_match(version_receipt, PINS))
+                self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
 
     def test_recheck_rejects_wrong_identity_split_malformed_and_mismatched_workloads(self):
         scenarios = (
@@ -203,7 +295,7 @@ class OperatorEvidenceTest(unittest.TestCase):
     def test_recheck_keeps_earlier_context_and_success_when_a_read_fails(self):
         receipt = {"instance_read": {"status": "complete"}, "trace": {"exact": True}}
         preview(receipt, output=None)
-        record_full_step_output(receipt, OUTPUT)
+        full_step(receipt, OUTPUT)
         before = receipt.copy()
 
         def command(role, _timeout):
@@ -218,7 +310,7 @@ class OperatorEvidenceTest(unittest.TestCase):
         })
         self.assertEqual({key: receipt[key] for key in before}, before)
         self.assertNotIn("synthetic", json.dumps(receipt))
-        self.assertFalse(output_and_versions_match(receipt, PINS))
+        self.assertFalse(output_version_subchecks_match(receipt, SCOPE, PINS))
 
     def test_recheck_stops_access_on_denial(self):
         calls = []
