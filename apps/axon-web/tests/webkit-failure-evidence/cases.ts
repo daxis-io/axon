@@ -1,64 +1,111 @@
-import { execFileSync } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
-import { subscribe } from 'node:diagnostics_channel';
+import { rmSync, writeFileSync } from 'node:fs';
 
-import { expect, test } from '../support/webkit-failure-evidence.ts';
+import type {
+  BrowserContext,
+  Page,
+  PlaywrightWorkerArgs,
+  PlaywrightWorkerOptions,
+  TestInfo,
+} from '@playwright/test';
 
-// Playwright starts each browser as a process-group leader.
-let browserPid = 0;
-subscribe('child_process', (message) => {
-  const child = (message as { process: ChildProcess }).process;
-  setImmediate(() => {
-    if (child.spawnfile?.includes('ms-playwright')) browserPid = child.pid ?? 0;
-  });
-});
+import { createEvidenceTest, expect } from '../support/webkit-failure-evidence.ts';
+import { closeOwnedBrowser, crashPage } from './force.ts';
 
-function killPageProcess() {
-  execFileSync('pkill', ['-KILL', '-g', String(browserPid), '-f', 'WebProcess|type=renderer']);
-}
+const test = createEvidenceTest(
+  process.env.AXON_EVIDENCE_CHECK_ENGINE === 'chromium' ? 'chromium' : 'webkit',
+);
 
-test('passes', async ({ page }) => {
-  await page.setContent('<p>ok</p>');
-  await expect(page.locator('p')).toHaveText('ok');
-});
+const TRAP =
+  "child worker crashed (runtime): RuntimeError: access to a null reference (evaluating 'wasm.wasm_bindgen__convert__closures_____invoke__h0123456789abcdef(arg0)') at https://127.0.0.1/src/wasm/axon_web_wasm.js:824:83?token=SENTINEL_SECRET";
 
-test('worker trap', async ({ page }) => {
-  await page.setContent('<p>ok</p>');
-  await page.evaluate(() => {
-    throw new Error(
-      "child worker crashed (runtime): RuntimeError: access to a null reference (evaluating 'wasm.wasm_bindgen__invoke__h0123(arg0)') at https://127.0.0.1/src/wasm/axon_web_wasm.js:824:83?token=SENTINEL_SECRET",
-    );
-  });
-});
-
-test('page process lost', async ({ page }) => {
-  await page.setContent('<p>ok</p>');
-  const crashed = page.waitForEvent('crash');
-  killPageProcess();
-  await crashed;
-  await page.evaluate(() => 1);
-});
-
-test('browser process lost', async ({ page }) => {
-  await page.setContent('<p>ok</p>');
-  process.kill(-browserPid, 'SIGKILL');
-  await page.waitForTimeout(10_000);
-});
-
-// The checkpoint specs launch their own persistent WebKit context instead of using `page`.
-test('persistent page process lost', async ({ page, playwright, browserName }, testInfo) => {
-  expect(page.isClosed()).toBe(false);
+// Starts the way the checkpoint specs do on WebKit: its own persistent context, closed in `finally`.
+// These cases do not request `page`, so no other browser runs.
+async function inPersistentContext(
+  {
+    playwright,
+    browserName,
+  }: Pick<PlaywrightWorkerArgs & PlaywrightWorkerOptions, 'playwright' | 'browserName'>,
+  testInfo: TestInfo,
+  body: (page: Page, context: BrowserContext) => Promise<void>,
+) {
   const context = await playwright[browserName].launchPersistentContext(
     testInfo.outputPath('profile'),
   );
   try {
-    const persistentPage = context.pages()[0] ?? (await context.newPage());
-    await persistentPage.setContent('<p>ok</p>');
-    const crashed = persistentPage.waitForEvent('crash');
-    killPageProcess();
-    await crashed;
-    await persistentPage.evaluate(() => 1);
+    await body(context.pages()[0] ?? (await context.newPage()), context);
   } finally {
     await context.close();
   }
+}
+
+test('passes', async ({ playwright, browserName }, testInfo) => {
+  await inPersistentContext({ playwright, browserName }, testInfo, async (page) => {
+    await page.setContent('<p>ok</p>');
+    await expect(page.locator('p')).toHaveText('ok');
+  });
+});
+
+test('trap without loading WASM', async ({ playwright, browserName }, testInfo) => {
+  await inPersistentContext({ playwright, browserName }, testInfo, async (page) => {
+    await page.evaluate((message) => {
+      throw new Error(message);
+    }, TRAP);
+  });
+});
+
+test('trap after different WASM was served', async ({ playwright, browserName }, testInfo) => {
+  await inPersistentContext({ playwright, browserName }, testInfo, async (page) => {
+    await page.route('https://axon.test/**', (route) =>
+      route.fulfill(
+        route.request().url().endsWith('.wasm')
+          ? { contentType: 'application/wasm', body: Buffer.from('0061736d01000000', 'hex') }
+          : { contentType: 'text/html', body: '<p>ok</p>' },
+      ),
+    );
+    await page.goto('https://axon.test/');
+    await page.evaluate(async (message) => {
+      await WebAssembly.compileStreaming(fetch('/src/wasm/axon_web_wasm_bg.wasm'));
+      throw new Error(message);
+    }, TRAP);
+  });
+});
+
+test('persistent page crash', async ({ playwright, browserName }, testInfo) => {
+  await inPersistentContext({ playwright, browserName }, testInfo, async (page) => {
+    const crashed = page.waitForEvent('crash');
+    await crashPage(page, browserName);
+    await crashed;
+    await page.evaluate(() => 1);
+  });
+});
+
+test('persistent browser exit', async ({ playwright, browserName }, testInfo) => {
+  await inPersistentContext({ playwright, browserName }, testInfo, async (page, context) => {
+    await closeOwnedBrowser(context);
+    await page.evaluate(() => 1);
+  });
+});
+
+test('default page crash', async ({ page, browserName }) => {
+  const crashed = page.waitForEvent('crash');
+  await crashPage(page, browserName);
+  await crashed;
+  await page.evaluate(() => 1);
+});
+
+test('default page trap', async ({ page }) => {
+  await page.evaluate((message) => {
+    throw new Error(message);
+  }, TRAP);
+});
+
+test('unwritable evidence file', async ({ browserName }, testInfo) => {
+  expect(browserName).toBeTruthy();
+  rmSync(testInfo.outputPath(), { recursive: true });
+  writeFileSync(testInfo.outputDir, '');
+  throw new Error('original failure');
+});
+
+test('https://user:SENTINEL_SECRET@example.test/', async ({ browserName }) => {
+  throw new Error(`Authorization: Bearer SENTINEL_SECRET ${browserName}`);
 });

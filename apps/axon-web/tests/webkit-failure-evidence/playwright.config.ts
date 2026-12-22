@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// Run only by check.mjs. The project keeps the name the fixture is scoped to; the browser can be
-// swapped so the wiring is checkable on a machine without WebKit.
+// Run only by check.mjs. The project is always called "webkit", whatever engine it runs, so the
+// checks prove that recording follows the real engine and not the name.
 const browser = process.env.AXON_EVIDENCE_CHECK_BROWSER ?? 'webkit';
 
 export default defineConfig({
@@ -9,9 +9,10 @@ export default defineConfig({
   testMatch: /cases\.ts/,
   workers: 1,
   timeout: 30_000,
+  reporter: 'json',
   projects: [
     {
-      name: process.env.AXON_EVIDENCE_CHECK_PROJECT ?? 'webkit',
+      name: 'webkit',
       use:
         browser === 'webkit'
           ? { ...devices['Desktop Safari'] }

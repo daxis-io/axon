@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import { test as base, type Page } from '@playwright/test';
+import { test as base, type TestInfo } from '@playwright/test';
 
 export { expect } from '@playwright/test';
 
@@ -14,9 +16,34 @@ export { expect } from '@playwright/test';
 // the same "has been closed" error. With AXON_WEBKIT_FAILURE_EVIDENCE=1 this records which one it was
 // in webkit-failure.json, inside the case's output directory. Every field is a fixed label, a number
 // or a strictly matched identifier; raw messages, URLs, browser output and environment never reach it.
+//
+// Recording is best effort: no failure or hang in here may change whether a case runs or how it ends.
 
-const WASM_PATH = fileURLToPath(new URL('../../src/wasm/axon_web_wasm_bg.wasm', import.meta.url));
+const BUILD_WASM_PATH = fileURLToPath(
+  new URL('../../src/wasm/axon_web_wasm_bg.wasm', import.meta.url),
+);
 const MAX_ENTRIES = 20;
+const MAX_MESSAGE_LENGTH = 20_000;
+
+const KNOWN_FILES = [
+  'canonical-checkpoint-worker.spec.ts',
+  'canonical-checkpoint-multipart.spec.ts',
+  'editor-smoke.spec.ts',
+];
+const KNOWN_TITLES = [
+  /^cancels checkpoint CPU work through the SDK and preserves the previous table$/,
+  /^keeps the previous table through failed and cancelled checkpoint replacements$/,
+  /^opens checkpoint-required Latest and exact versions through the served browser worker$/,
+  /^rejects checkpoint (?:negative-version|off-root-url|oversized-object) before reading objects$/,
+  /^rejects a V2 sidecar checkpoint with a present inline action and null path$/,
+  /^opens canonical-checkpoint-(?:multipart|partitioned|v2-(?:classic|inline|json-inline|sidecar|json-sidecar|parquet-sidecar-tail|json-sidecar-tail|json-multi-sidecar-tail)) without earlier JSON commits in the served worker$/,
+  /^cancels a checkpoint open while a sidecar fetch is pending$/,
+  /^opens a local Kernel sidecar snapshot through the editor$/,
+  /^keeps a local Delta folder open after refusing another folder$/,
+  /^connects public (?:r2|gcs|s3) through Kernel(?: \((?:v38|writer-[456]|nonadditive|changed_options|duplicate_options|duplicate_metadata)\))?$/,
+];
+
+export const isKnownTitle = (title: string) => KNOWN_TITLES.some((known) => known.test(title));
 
 // First match wins, so specific causes come before the generic ones.
 const FAILURE_KINDS = [
@@ -24,14 +51,18 @@ const FAILURE_KINDS = [
   ['wasm-out-of-bounds', /out of bounds (?:memory|table|call)/i],
   ['wasm-unreachable', /unreachable code should not be executed/i],
   ['out-of-memory', /out of memory/i],
+  ['browser-launch-failed', /browserType\.launch(?:PersistentContext)?:/],
   ['webkit-internal-error', /WebKit encountered an internal error/],
   ['target-crashed', /(?:target|page) crashed/i],
   ['target-closed', /target page, context or browser has been closed/i],
   ['timeout', /timeout of \d+ms exceeded/i],
 ] as const;
 
-export function classifyFailure(message: string) {
-  const wasmExport = /\bwasm\.(wasm_bindgen__\w{1,150})\(/.exec(message)?.[1];
+export function classifyFailure(raw: string) {
+  const message = raw.slice(0, MAX_MESSAGE_LENGTH);
+  const wasmExport = /\bwasm\.(wasm_bindgen__convert__closures_____invoke__h[0-9a-f]{16})\(/.exec(
+    message,
+  )?.[1];
   const glueLocation = /\/axon_web_wasm\.js:(\d{1,7}:\d{1,7})\b/.exec(message)?.[1];
   return {
     kind: FAILURE_KINDS.find(([, pattern]) => pattern.test(message))?.[0] ?? 'other',
@@ -53,136 +84,267 @@ export function parseRunnerMemory(meminfo: string, vmstat: string) {
   };
 }
 
-function runnerMemory() {
-  const read = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '');
-  return parseRunnerMemory(read('/proc/meminfo'), read('/proc/vmstat'));
-}
+export type EvidenceIo = {
+  readText(path: string): Promise<string>;
+  digest(path: string): Promise<string>;
+  write(path: string, body: string): Promise<void>;
+  log(line: string): void;
+};
 
-type Event = {
-  type: 'page-crash' | 'page-close' | 'browser-disconnected' | 'browser-exit';
+const nodeIo: EvidenceIo = {
+  readText: (path) => readFile(path, 'utf8'),
+  digest: async (path) => {
+    const hash = createHash('sha256');
+    await pipeline(createReadStream(path), hash);
+    return hash.digest('hex');
+  },
+  write: (path, body) => writeFile(path, body),
+  log: (line) => console.log(line),
+};
+
+type Emitter = { on(event: string, listener: (value: never) => void): unknown };
+type ObservedContext = Emitter & {
+  pages(): Emitter[];
+  browser(): (Emitter & { version(): string }) | null;
+  close(...args: never[]): Promise<void>;
+};
+type FailedCase = Pick<
+  TestInfo,
+  'file' | 'line' | 'title' | 'testId' | 'retry' | 'status' | 'expectedStatus' | 'outputPath'
+> & { errors: { message?: string }[] };
+
+type EvidenceEvent = {
+  type:
+    | 'page-crash'
+    | 'page-close'
+    | 'context-close-requested'
+    | 'context-close'
+    | 'browser-disconnected'
+    | 'browser-exit';
   at_ms: number;
   exit_code?: number | null;
   signal?: string | null;
 };
 
-type Recorder = {
-  startedAt: number;
-  events: Event[];
-  browserVersion?: string;
-};
+function attempt<T>(action: () => T): T | undefined {
+  try {
+    return action();
+  } catch {
+    return undefined;
+  }
+}
 
-export const test = base.extend<
-  { webkitFailureEvidence: void },
-  { webkitRecorder: Recorder | undefined }
->({
-  // Worker scoped so that it is listening before Playwright starts the browser.
-  webkitRecorder: [
-    // eslint-disable-next-line no-empty-pattern
-    async ({}, use, workerInfo) => {
-      if (
-        process.env.AXON_WEBKIT_FAILURE_EVIDENCE !== '1' ||
-        workerInfo.project.name !== 'webkit'
-      ) {
-        await use(undefined);
-        return;
+const matched = (pattern: RegExp, value: string | null | undefined) =>
+  pattern.exec(value ?? '')?.[0] ?? null;
+
+export function createRecorder({
+  io = nodeIo,
+  executablePath,
+  probeTimeoutMs = 1_500,
+}: { io?: EvidenceIo; executablePath?: string; probeTimeoutMs?: number } = {}) {
+  let startedAt = Date.now();
+  let events: EvidenceEvent[] = [];
+  let dropped = 0;
+  let browserVersion: string | null = null;
+  let memoryAtStart: Promise<object> = Promise.resolve({});
+  // Contexts being closed on purpose. What follows from that is teardown, not evidence.
+  const closing = new WeakSet<object>();
+
+  async function probe<T>(action: () => Promise<T>, fallback: T): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        action(),
+        new Promise<T>((resolve) => {
+          timer = setTimeout(resolve, probeTimeoutMs, fallback);
+        }),
+      ]);
+    } catch {
+      return fallback;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const runnerMemory = () =>
+    probe<object>(
+      async () =>
+        parseRunnerMemory(await io.readText('/proc/meminfo'), await io.readText('/proc/vmstat')),
+      {},
+    );
+
+  function record(event: Omit<EvidenceEvent, 'at_ms'>) {
+    if (events.length >= MAX_ENTRIES) dropped++;
+    else events.push({ ...event, at_ms: Date.now() - startedAt });
+  }
+
+  function observe(observed: object) {
+    attempt(() => {
+      const context = observed as ObservedContext;
+      const on = (target: Emitter, name: string, type: EvidenceEvent['type']) =>
+        target.on(name, () => {
+          if (!closing.has(context)) record({ type });
+        });
+      const observePage = (page: Emitter) => {
+        on(page, 'crash', 'page-crash');
+        on(page, 'close', 'page-close');
+      };
+      context.pages().forEach(observePage);
+      context.on('page', observePage);
+      on(context, 'close', 'context-close');
+      const browser = context.browser();
+      if (browser) {
+        browserVersion = matched(/^\d[\d.]{0,20}$/, browser.version());
+        on(browser, 'disconnected', 'browser-disconnected');
       }
-      const recorder: Recorder = { startedAt: Date.now(), events: [] };
-      const onChildProcess = (message: unknown) => {
+      const close = context.close;
+      context.close = (...args) => {
+        if (!closing.has(context)) record({ type: 'context-close-requested' });
+        closing.add(context);
+        return close.apply(context, args);
+      };
+    });
+  }
+
+  async function collect(testCase: FailedCase) {
+    // The pipe can close just before Node reports how the process ended.
+    const has = (type: EvidenceEvent['type']) => events.some((event) => event.type === type);
+    for (let i = 0; i < 20 && has('browser-disconnected') && !has('browser-exit'); i++) {
+      await delay(50);
+    }
+    const [memoryStart, memoryFailure, digest] = await Promise.all([
+      memoryAtStart,
+      runnerMemory(),
+      probe<string | null>(() => io.digest(BUILD_WASM_PATH), null),
+    ]);
+    const file = basename(testCase.file);
+    const evidence = {
+      schema_version: 2,
+      case: {
+        file: KNOWN_FILES.includes(file) ? file : 'unlisted',
+        line: testCase.line,
+        title: isKnownTitle(testCase.title) ? testCase.title : 'unlisted',
+        test_id: matched(/^[0-9a-f]{20}-[0-9a-f]{20}$/, testCase.testId),
+        retry: testCase.retry,
+      },
+      status: testCase.status,
+      duration_ms: Date.now() - startedAt,
+      commit: matched(/^[0-9a-f]{40}$/, process.env.GITHUB_SHA),
+      wasm: {
+        // The local build output the dev server is configured to serve. It is not proof of what the
+        // browser loaded, or that it loaded anything; nothing here observes the loaded bytes.
+        expected_build_sha256: matched(/^[0-9a-f]{64}$/, digest),
+        loaded_sha256: 'unknown',
+      },
+      browser_version: browserVersion,
+      failures: testCase.errors
+        .slice(0, MAX_ENTRIES)
+        .map((error) => classifyFailure(error.message ?? '')),
+      events,
+      events_dropped: dropped,
+      runner_memory: { start: memoryStart, failure: memoryFailure },
+    };
+    attempt(() => io.log(`webkit failure evidence ${JSON.stringify(evidence)}`));
+    await probe(
+      () =>
+        io.write(
+          testCase.outputPath('webkit-failure.json'),
+          `${JSON.stringify(evidence, null, 2)}\n`,
+        ),
+      undefined,
+    );
+  }
+
+  return {
+    events: () => events,
+    begin() {
+      startedAt = Date.now();
+      events = [];
+      dropped = 0;
+      browserVersion = null;
+      memoryAtStart = runnerMemory();
+    },
+    observe,
+    release: (context: object) => void closing.add(context),
+    onChildProcess(message: unknown) {
+      attempt(() => {
         const child = (message as { process: ChildProcess }).process;
         child.once('exit', (exitCode, signal) => {
-          if (!child.spawnfile?.includes('ms-playwright')) return;
-          recorder.events.push({
+          if (!executablePath || child.spawnfile !== executablePath) return;
+          record({
             type: 'browser-exit',
-            at_ms: Date.now() - recorder.startedAt,
             exit_code: exitCode,
-            signal,
+            signal: matched(/^SIG[A-Z0-9]{1,10}$/, signal),
           });
         });
-      };
-      subscribe('child_process', onChildProcess);
-      await use(recorder);
-      unsubscribe('child_process', onChildProcess);
+      });
     },
-    { scope: 'worker', auto: true },
-  ],
-
-  webkitFailureEvidence: [
-    async ({ webkitRecorder: recorder }, use, testInfo) => {
-      if (!recorder) {
-        await use();
-        return;
-      }
-      recorder.startedAt = Date.now();
-      recorder.events = [];
-      const memoryAtStart = runnerMemory();
-      await use();
-      if (testInfo.status === testInfo.expectedStatus) return;
-
-      // The pipe can close just before Node reports how the process ended.
-      const has = (type: Event['type']) => recorder.events.some((event) => event.type === type);
-      for (let i = 0; i < 20 && has('browser-disconnected') && !has('browser-exit'); i++) {
-        await delay(50);
-      }
-      const evidence = {
-        schema_version: 1,
-        case: {
-          file: basename(testInfo.file),
-          line: testInfo.line,
-          title: testInfo.title,
-          retry: testInfo.retry,
-        },
-        status: testInfo.status,
-        duration_ms: Date.now() - recorder.startedAt,
-        commit: /^[0-9a-f]{40}$/.exec(process.env.GITHUB_SHA ?? '')?.[0] ?? null,
-        wasm_sha256: existsSync(WASM_PATH)
-          ? createHash('sha256').update(readFileSync(WASM_PATH)).digest('hex')
-          : null,
-        browser_version: recorder.browserVersion ?? null,
-        failures: testInfo.errors
-          .slice(0, MAX_ENTRIES)
-          .map((error) => classifyFailure(error.message ?? '')),
-        events: recorder.events.slice(0, MAX_ENTRIES),
-        runner_memory: { start: memoryAtStart, failure: runnerMemory() },
+    // The checkpoint specs launch a persistent context themselves, with or without a `page` fixture.
+    watchPersistentLaunches(browserType: object): () => void {
+      const target = browserType as {
+        launchPersistentContext(...args: unknown[]): Promise<ObservedContext>;
       };
-      writeFileSync(
-        testInfo.outputPath('webkit-failure.json'),
-        `${JSON.stringify(evidence, null, 2)}\n`,
+      return (
+        attempt(() => {
+          const launch = target.launchPersistentContext;
+          target.launchPersistentContext = async (...args) => {
+            const context = await launch.apply(target, args);
+            observe(context);
+            return context;
+          };
+          return () => {
+            target.launchPersistentContext = launch;
+          };
+        }) ?? (() => {})
       );
-      console.log('webkit failure evidence', JSON.stringify(evidence));
     },
-    { auto: true },
-  ],
+    async capture(testCase: FailedCase) {
+      if (testCase.status === testCase.expectedStatus) return;
+      await collect(testCase).catch(() => {});
+    },
+  };
+}
 
-  page: async ({ page, playwright, browserName, webkitRecorder: recorder }, use) => {
-    if (!recorder) {
-      await use(page);
-      return;
-    }
-    // Closing the page after the case is ordinary teardown, not evidence.
-    let running = true;
-    const record = (type: Event['type']) => () => {
-      if (running) recorder.events.push({ type, at_ms: Date.now() - recorder.startedAt });
-    };
-    const browser = page.context().browser();
-    const onDisconnected = record('browser-disconnected');
-    recorder.browserVersion = browser?.version();
-    page.on('crash', record('page-crash'));
-    page.on('close', record('page-close'));
-    browser?.on('disconnected', onDisconnected);
-    // The checkpoint specs launch their own persistent context and close it themselves, so only a
-    // crash is recorded for its pages.
-    const browserType = playwright[browserName];
-    const launchPersistentContext = browserType.launchPersistentContext;
-    browserType.launchPersistentContext = async (...args) => {
-      const context = await launchPersistentContext.apply(browserType, args);
-      const observe = (opened: Page) => opened.on('crash', record('page-crash'));
-      context.pages().forEach(observe);
-      context.on('page', observe);
-      return context;
-    };
-    await use(page);
-    running = false;
-    browserType.launchPersistentContext = launchPersistentContext;
-    browser?.off('disconnected', onDisconnected);
-  },
-});
+type Recorder = ReturnType<typeof createRecorder>;
+
+// The engine is a parameter only so that the self-check can drive this on a machine without WebKit.
+export function createEvidenceTest(engine: 'webkit' | 'chromium') {
+  return base.extend<{ webkitFailureEvidence: void }, { webkitRecorder: Recorder | undefined }>({
+    // Worker scoped so that it is listening before Playwright starts any browser.
+    webkitRecorder: [
+      async ({ playwright, browserName }, use) => {
+        if (process.env.AXON_WEBKIT_FAILURE_EVIDENCE !== '1' || browserName !== engine) {
+          await use(undefined);
+          return;
+        }
+        const browserType = playwright[browserName];
+        const recorder = createRecorder({
+          executablePath: attempt(() => browserType.executablePath()),
+        });
+        const restore = recorder.watchPersistentLaunches(browserType);
+        attempt(() => subscribe('child_process', recorder.onChildProcess));
+        await use(recorder);
+        attempt(() => unsubscribe('child_process', recorder.onChildProcess));
+        restore();
+      },
+      { scope: 'worker', auto: true },
+    ],
+
+    webkitFailureEvidence: [
+      async ({ webkitRecorder }, use, testInfo) => {
+        webkitRecorder?.begin();
+        await use();
+        await webkitRecorder?.capture(testInfo);
+      },
+      { auto: true },
+    ],
+
+    context: async ({ context, webkitRecorder }, use) => {
+      webkitRecorder?.observe(context);
+      await use(context);
+      webkitRecorder?.release(context);
+    },
+  });
+}
+
+export const test = createEvidenceTest('webkit');
