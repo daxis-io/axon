@@ -26,7 +26,8 @@ async function openDialog(page: Page, onChange: string) {
 
 test.describe('delayed timer and text', () => {
   test(REFUSED, async ({ page }) => {
-    test.setTimeout(6_000);
+    // Leaves room for a slow first page load, which took over 4 s on a hosted runner.
+    test.setTimeout(15_000);
     await openDialog(
       page,
       `setTimeout(() => {

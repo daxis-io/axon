@@ -58,7 +58,7 @@ try {
       ['passing case', 'passed'],
     ],
   );
-  for (const error of ['Test timeout of 6000ms', 'failure: blocked page', 'failure: closed page']) {
+  for (const error of ['Test timeout of 15000ms', 'failure: blocked page', 'failure: closed page']) {
     assert.ok(plain.includes(error), `${error} was replaced: ${plain}`);
   }
 
@@ -82,11 +82,12 @@ try {
   );
   const [selected, shown] = marks.map((mark) => mark.at_ms);
   assert.ok(gap.duration_ms >= 1_500 && gap.duration_ms < 4_000, `gap ${JSON.stringify(gap)}`);
-  assert.ok(shown - selected >= 2_600 && shown < 6_000, `marks ${JSON.stringify(marks)}`);
+  assert.ok(shown - selected >= 2_600, `marks ${JSON.stringify(marks)}`);
+  assert.ok(shown < delayed.page.page_read_at_ms - 1_000, 'the text appeared only at the end');
   assert.ok(Math.abs(gap.start_ms + gap.duration_ms - shown) < 700, 'gap and text disagree');
   assert.ok(ticks >= 2);
-  assert.ok(delayed.page.page_read_at_ms >= 5_900, 'the page was read before the case ended');
-  assert.ok(delayed.duration_ms >= 6_000);
+  assert.ok(delayed.page.page_read_at_ms >= 14_900, 'the page was read before the case ended');
+  assert.ok(delayed.duration_ms >= 15_000);
   assert.ok(delayed.steps.some(({ step }) => step === 'expect'));
   assert.ok(delayed.steps.some(({ step }) => step === 'After Hooks'));
 

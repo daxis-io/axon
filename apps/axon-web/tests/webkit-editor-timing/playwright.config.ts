@@ -10,6 +10,6 @@ export default defineConfig({
   testDir: '.',
   testMatch: /cases\.ts$/,
   workers: 1,
-  timeout: 10_000,
+  timeout: 30_000,
   projects: [{ name: engine, use: { browserName: engine as 'webkit' | 'chromium' } }],
 });
