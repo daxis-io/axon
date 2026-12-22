@@ -2342,6 +2342,7 @@ test.describe('editor (Phase 1 smoke)', () => {
 
   test('keeps a local Delta folder open after refusing another folder', async ({
     page,
+    folders,
   }, testInfo) => {
     const tableDir = testInfo.outputPath('table');
     cpSync(fileURLToPath(new URL('../public/fixtures/prod-like/table', import.meta.url)), tableDir, {
@@ -2359,7 +2360,9 @@ test.describe('editor (Phase 1 smoke)', () => {
       };
     });
     const registryId = await connectLocalDeltaFolder(page, tableDir, 'kernel-history', {
-      setFolderFiles: (input) => setFolderFiles(input, tableDir, testInfo.project.name),
+      setFolderFiles: (input) =>
+        folders.select(() => setFolderFiles(input, tableDir, testInfo.project.name)),
+      assertParsed: folders.assert,
     });
     // A distinct column name proves the grid shows this run and not an earlier one.
     const run = async (column: string) => {
@@ -2397,22 +2400,30 @@ test.describe('editor (Phase 1 smoke)', () => {
     const kernelError = page.waitForEvent('console', {
       predicate: (message) => message.text().includes('"code":"execution_failed"'),
     });
-    await setFolderFiles(
-      localDialog.getByLabel('One-session local Delta folder import'),
-      malformedDir,
-      testInfo.project.name,
+    await folders.select(() =>
+      setFolderFiles(
+        localDialog.getByLabel('One-session local Delta folder import'),
+        malformedDir,
+        testInfo.project.name,
+      ),
     );
-    await expect(localDialog.locator('.cc-help').filter({ hasText: 'malformed' })).toHaveText(
-      'malformed task response',
+    await folders.assert(() =>
+      expect(localDialog.locator('.cc-help').filter({ hasText: 'malformed' })).toHaveText(
+        'malformed task response',
+      ),
     );
     expect((await kernelError).text()).toContain('"message":"malformed task response"');
     await expect(localDialog).not.toContainText('Delta log parsed');
-    await setFolderFiles(
-      localDialog.getByLabel('One-session local Delta folder import'),
-      fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
-      testInfo.project.name,
+    await folders.select(() =>
+      setFolderFiles(
+        localDialog.getByLabel('One-session local Delta folder import'),
+        fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
+        testInfo.project.name,
+      ),
     );
-    await expect(localDialog).toContainText('table protocol/features are outside JSON operation tasks');
+    await folders.assert(() =>
+      expect(localDialog).toContainText('table protocol/features are outside JSON operation tasks'),
+    );
     await expect(localDialog).not.toContainText('malformed task response');
     await page.keyboard.press('Escape');
     await expect(localDialog).toHaveCount(0);
@@ -3059,6 +3070,7 @@ async function connectLocalDeltaFolder(
     parseTimeoutMs?: number;
     pagePath?: string;
     setFolderFiles?: (input: Locator) => Promise<void>;
+    assertParsed?: (assertion: () => Promise<void>) => Promise<void>;
   } = {},
 ): Promise<string> {
   await installUnavailableDirectoryPicker(page);
@@ -3073,9 +3085,12 @@ async function connectLocalDeltaFolder(
   const folderInput = localDialog.getByLabel('One-session local Delta folder import');
   if (options.setFolderFiles) await options.setFolderFiles(folderInput);
   else await folderInput.setInputFiles(tableDir);
-  await expect(localDialog).toContainText(/Delta log parsed/i, {
-    timeout: options.parseTimeoutMs,
-  });
+  const assertParsed = options.assertParsed ?? ((assertion) => assertion());
+  await assertParsed(() =>
+    expect(localDialog).toContainText(/Delta log parsed/i, {
+      timeout: options.parseTimeoutMs,
+    }),
+  );
   await localDialog.getByRole('button', { name: 'Test connection' }).click();
   await expect(localDialog).toContainText(/source check passed/i);
   await localDialog.getByRole('button', { name: /Discover tables/ }).click();
