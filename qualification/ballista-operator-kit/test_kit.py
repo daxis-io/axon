@@ -1,3 +1,4 @@
+import base64
 import copy
 from types import SimpleNamespace
 import datetime as dt
@@ -16,14 +17,16 @@ from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
 import offline_test
-from kit import main
-from live import Cloud, configs, part_form, worker_metadata
+from kit import main, protect_cleanup
+from live import Cloud, HTTPFailure, configs, part_form, worker_metadata
 from model import (
-    APPROVALS, EXPECTED, FIXTURE, HERE, LOCKDOWN_ENV, SCAN, Journal, Plan, Refused, approval, canonical,
+    APPROVALS, EXPECTED, FIXTURE, HERE, IMAGE_CONFIG, LOCKDOWN_ENV, SCAN, CredentialRejected,
+    Journal, Plan, Refused, approval, canonical,
     consume_run, digest, write_private,
 )
 from run import Attempt, classify, execute
-from watch import read_pipe
+from stage import stage, verify_workers
+from watch import read_pipe, retry_cutoff, wait_until
 
 
 class SimulatedCrash(BaseException):
@@ -45,7 +48,8 @@ def manifest():
     image = "sha256:" + "a" * 64
     return {"schema": 1, "account": "a" * 32, "commit": "b" * 40, "run_id": "1234567890abcdef",
             "diagnostic": False, "image": {"source": "ghcr.io/daxis-io/axon-ballista@" + image, "digest": image,
-                                           "build_commit": "c" * 40, "build_run": 100},
+                                           "build_commit": "c" * 40, "build_run": 100, "config_digest": IMAGE_CONFIG},
+            "worker_commit": "b" * 40, "esbuild_sha256": digest(b"synthetic-esbuild"),
             "worker_sha256": {lane + ".js": digest(lane.encode()) for lane in ("stop", "leaf", "door")},
             "scan_sha256": SCAN, "fixture_sha256": {k: v["sha256"] for k, v in FIXTURE.items()},
             "wrangler": {"version": "4.177.0", "node": "22.19.0", "cli_sha256": "d" * 64}}
@@ -94,6 +98,9 @@ class Stub:
 
     def identity(self, kind, name):
         return self.live.get((kind, name))
+
+    def owned_identity(self, kind, name, identity):
+        return self.identity(kind, name)
 
     def create(self, kind, name, payload):
         self.event("create:" + kind + ":" + name)
@@ -244,7 +251,7 @@ class KitTests(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "contains a credential"):
                 main(["run", "--manifest", str(self.manifest), "--approval", str(self.approval),
                       "--state", str(state), "--inputs", "/dummy", "--node", "/dummy",
-                      "--wrangler", "/dummy", "--skopeo", "/dummy"])
+                      "--wrangler", "/dummy", "--skopeo", "/dummy", "--esbuild", "/dummy"])
         self.assertFalse(state.exists())
 
     def test_exact_pinned_scan_worker_and_fixture_mismatches_refuse(self):
@@ -332,6 +339,121 @@ class KitTests(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "configuration mismatch"):
                 cloud.ready("owned-app", app)
 
+    def test_standard_1_named_and_expanded_reply_and_wrong_size(self):
+        cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
+        app = {"name": self.plan.names["app"], "id": "app-id", "max_instances": 1,
+               "scheduling_policy": "default", "durable_objects": {"namespace_id": "door-id"},
+               "observability": {"logs": {"enabled": True}}}
+        expanded = {"vcpu": 0.5, "memory_mib": 4096, "disk": {"size_mb": 8000}}
+        for size, accepted in [
+            ({"instance_type": "standard-1"}, True),
+            (expanded, True),
+            (dict(expanded, memory_mib=2048), False),
+            (dict(expanded, instance_type="standard-2"), False),
+            (dict(expanded, instance_type="standard-1", disk={"size_mb": 8192}), False),
+        ]:
+            with self.subTest(size=size), patch.object(cloud, "api", return_value={
+                **app, "configuration": {"image": self.plan.image_ref, **size}
+            }):
+                if accepted:
+                    self.assertEqual(cloud.ready("app-id", app)["id"], "app-id")
+                else:
+                    with self.assertRaisesRegex(Refused, "configuration mismatch"):
+                        cloud.ready("app-id", app)
+
+    def test_reviewed_image_config_pin_and_authenticated_raw_inspection(self):
+        creds = {"api_token": "synthetic-token", "registry_pull": "synthetic-pull",
+                 "ghcr_user": "test-user", "ghcr_pull": "synthetic-ghcr-token"}
+        cloud = Cloud(self.plan, creds, self.root)
+        cloud.skopeo = "/pinned/skopeo"
+        raw_config = b'{"os":"linux","architecture":"amd64"}'
+        good_pin = "sha256:" + digest(raw_config)
+        manifest_data = manifest()
+        manifest_data["image"]["config_digest"] = "sha256:" + "0" * 64
+        write_private(self.manifest, manifest_data)
+        with self.assertRaisesRegex(Refused, "image config pin"):
+            Plan(self.manifest)
+
+        for descriptor, blob, passes in [(good_pin, raw_config, True),
+                                         ("sha256:" + "0" * 64, raw_config, False),
+                                         (good_pin, b"wrong blob", False)]:
+            with self.subTest(descriptor=descriptor, blob=blob):
+                raw_manifest = canonical({"config": {"digest": descriptor}, "layers": []})
+                self.plan.data["image"].update(config_digest=good_pin, digest="sha256:" + digest(raw_manifest))
+
+                def inspect(args, *, pass_fds):
+                    self.assertNotIn(creds["ghcr_pull"], args)
+                    self.assertNotIn("--no-creds", args)
+                    self.assertIn("--raw", args)
+                    fd, = pass_fds
+                    self.assertEqual(args[args.index("--authfile") + 1], f"/dev/fd/{fd}")
+                    auth = json.loads(os.read(fd, 4096))["auths"]["ghcr.io"]["auth"]
+                    self.assertEqual(base64.b64decode(auth), b"test-user:synthetic-ghcr-token")
+                    return blob if "--config" in args else raw_manifest
+
+                with patch.object(cloud, "command", side_effect=inspect):
+                    if passes:
+                        cloud.image_source()
+                    else:
+                        with self.assertRaisesRegex(Refused, "image config"):
+                            cloud.image_source()
+
+    def test_stage_bundles_approved_git_blobs(self):
+        scan = self.root / "scan-source"
+        scan.mkdir()
+        for name in SCAN:
+            (scan / name).write_bytes(name.encode())
+        esbuild = self.root / "fake-esbuild"
+        esbuild.write_bytes(b"synthetic-esbuild")
+        output = self.root / "staged"
+        commit = self.plan.data["commit"]
+        refs = []
+
+        def git(command, ref):
+            self.assertEqual(command, "show")
+            self.assertTrue(ref.startswith(commit + ":"))
+            refs.append(ref)
+            return ("committed " + ref).encode()
+
+        def bundle(args, *, cwd, **_):
+            source = (cwd / args[1]).read_bytes()
+            self.assertIn(("committed " + commit + ":").encode(), source)
+            out = next(arg.removeprefix("--outfile=") for arg in args if arg.startswith("--outfile="))
+            (cwd / out).write_bytes(source)
+            return SimpleNamespace(returncode=0)
+
+        with patch("stage.checkout_matches"), patch("stage.git", side_effect=git), \
+             patch("stage.SCAN", {name: digest(name.encode()) for name in SCAN}), \
+             patch("stage.subprocess.run", side_effect=bundle):
+            stage(scan, esbuild, output, commit)
+        self.assertIn(commit + ":qualification/ballista-hosted-workers/door.mjs", refs)
+        pins = json.loads((output / "pins.json").read_bytes())
+        self.assertEqual(pins["worker_commit"], commit)
+        self.assertEqual(pins["worker_sha256"]["door.js"], digest((output / "workers/door.js").read_bytes()))
+
+    def test_worker_provenance_rebuild_rejects_forged_bundle_hashes(self):
+        inputs = self.root / "inputs-proof"
+        inputs.mkdir()
+        esbuild = self.root / "test-esbuild"
+        esbuild.write_bytes(b"synthetic-esbuild")
+        keys = ("worker_commit", "esbuild_sha256", "worker_sha256", "scan_sha256", "fixture_sha256")
+        pins = {key: self.plan.data[key] for key in keys}
+        write_private(inputs / "pins.json", pins)
+
+        def rebuild(_scan, _esbuild, destination, commit):
+            self.assertEqual(commit, pins["worker_commit"])
+            destination.mkdir()
+            write_private(destination / "pins.json", {**pins, "worker_sha256": {"door.js": digest(b"real bytes")}})
+
+        with patch("stage.stage", side_effect=rebuild):
+            with self.assertRaisesRegex(Refused, "approved commit rebuild"):
+                verify_workers(self.plan, inputs, esbuild)
+        with patch("stage.stage", side_effect=lambda _s, _e, d, _c: (d.mkdir(), write_private(d / "pins.json", pins))):
+            verify_workers(self.plan, inputs, esbuild)
+        write_private(inputs / "pins.json", {**pins, "worker_commit": "0" * 40})
+        with self.assertRaisesRegex(Refused, "staged Worker provenance"):
+            verify_workers(self.plan, inputs, esbuild)
+
     def test_read_only_preflight_and_existing_name_refusal(self):
         stub, attempt = self.fixture()
         attempt.preflight(self.owner)
@@ -392,6 +514,48 @@ class KitTests(unittest.TestCase):
             self.assertEqual(inventory["app"], {"first": "one", self.plan.names["app"]: "two"})
             self.assertEqual(inventory["bucket"], {"existing": "existing-id"})
             self.assertEqual(cloud.identity("app", self.plan.names["app"]), "two")
+
+    def test_registry_paginates_and_refreshes_pull_only_after_expiry(self):
+        cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
+        pages = [
+            (b'{"repositories":{"first":["attempt"]}}', {"link": '</v2/_catalog?last=first%2Btag>; rel="next"'}),
+            (b'{"repositories":{"second":["attempt"]}}', {"link": '</v2/_catalog?page_token=abc>; rel=next'}),
+            (b'{"repositories":{"first":["extra"]}}', {}),
+        ]
+        with patch.object(cloud, "registry", side_effect=pages) as registry:
+            self.assertEqual(cloud.registry_catalog(), {"first": {"attempt", "extra"}, "second": {"attempt"}})
+            self.assertEqual([call.args[1] for call in registry.call_args_list],
+                             ["_catalog?tags=true", "_catalog?tags=true&last=first%2Btag",
+                              "_catalog?tags=true&page_token=abc"])
+        cloud.pull_refresh_at = 20
+        with patch("live.time.monotonic", return_value=30), \
+             patch.object(cloud, "mint_registry", return_value="fresh-pull-password") as mint, \
+             patch("live.http", return_value=(b"", {})) as http:
+            cloud.registry("HEAD", "test")
+            mint.assert_called_once_with(("pull",))
+            header = http.call_args.kwargs["headers"]["Authorization"].split()[1]
+            self.assertEqual(base64.b64decode(header), b"v1:fresh-pull-password")
+        with patch("live.time.monotonic", return_value=35), \
+             patch.object(cloud, "mint_registry", return_value="second-pull-password") as mint, \
+             patch("live.http", side_effect=[HTTPFailure("HEAD", "/v2/test", 401), (b"", {})]) as http:
+            cloud.registry("HEAD", "test")
+            self.assertEqual(http.call_count, 2)
+            mint.assert_called_once_with(("pull",))
+
+    def test_replacement_token_only_for_cleanup_on_approved_account(self):
+        cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
+        token = {"status": "active", "id": "c" * 32}
+        now = self.clock.now() + 6000
+        resources = {"com.cloudflare.api.account." + self.plan.account: "*"}
+        policy = {"expires_on": exp(now + 2000), "policies": [{"effect": "allow", "resources": resources,
+                   "permission_groups": [{"id": self.owner["token_permissions"][0]}]}]}
+        with patch.object(cloud, "api", side_effect=lambda _m, path: token if path == "/tokens/verify" else policy):
+            self.assertEqual(cloud.verify_token(self.owner, now, cleanup=True)[0], token["id"])
+            with self.assertRaisesRegex(Refused, "identity"):
+                cloud.verify_token(self.owner, now)
+            resources["com.cloudflare.api.account." + "f" * 32] = "*"
+            with self.assertRaisesRegex(Refused, "scope differs"):
+                cloud.verify_token(self.owner, now, cleanup=True)
 
     def test_exact_door_delete_can_remove_an_active_preview_reference(self):
         cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
@@ -502,8 +666,10 @@ class KitTests(unittest.TestCase):
         self.assertNotIn(("app", self.plan.names["app"]), stub.live)
         self.assertNotIn(("worker", self.plan.names["door"]), stub.live)
         self.assertIn(("worker", self.plan.names["leaf"]), stub.live)
-        self.assertEqual(stub.calls[-4:], ["delete:app:" + self.plan.names["app"], "instances",
-                                          "delete:worker:" + self.plan.names["door"], "instances"])
+        app = stub.calls.index("delete:app:" + self.plan.names["app"])
+        door = stub.calls.index("delete:worker:" + self.plan.names["door"])
+        self.assertLess(app, door)
+        self.assertEqual(stub.calls[door + 1], "instances")
 
     def test_cutoff_still_deletes_app_and_door_when_stop_identity_changes(self):
         stub, attempt = self.fixture()
@@ -515,6 +681,163 @@ class KitTests(unittest.TestCase):
         self.assertEqual(stub.live["object", attempt.stop_name], "someone-elses-stop")
         self.assertNotIn(("app", self.plan.names["app"]), stub.live)
         self.assertNotIn(("worker", self.plan.names["door"]), stub.live)
+
+    def test_cutoff_retries_delete_and_network_outage_after_deadline_or_sleep(self):
+        for fault in ("delete", "network"):
+            with self.subTest(fault=fault):
+                stub, attempt = self.fixture()
+                attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+                original_delete, original_identity = stub.delete, stub.identity
+                app = self.plan.names["app"]
+                deadline = self.clock.now() + 3
+                recovery = deadline + 190
+                expires = deadline + 500
+                alerts = []
+
+                def identity(kind, name):
+                    if fault == "network" and self.clock.now() < recovery:
+                        raise Refused("network down")
+                    return original_identity(kind, name)
+
+                def delete(kind, name, owned):
+                    if fault == "delete" and kind == "app" and self.clock.now() < recovery:
+                        raise Refused("app delete unavailable")
+                    original_delete(kind, name, owned)
+
+                def sleep(seconds):
+                    self.clock.sleep(seconds)
+                    if self.clock.now() < deadline:
+                        self.clock.sleep(75)  # Wall clock advances while the Mac sleeps.
+
+                with patch.object(stub, "identity", side_effect=identity), patch.object(stub, "delete", side_effect=delete):
+                    wait_until(deadline, lambda: retry_cutoff(lambda: attempt.cleanup(cutoff=True), alerts.append,
+                               expires=expires, cancelled=lambda: self.clock.now() >= expires,
+                               wall=self.clock.now, sleep=sleep), wall=self.clock.now, monotonic=lambda: 0,
+                               sleep=sleep)
+                self.assertNotIn(("app", app), stub.live)
+                self.assertNotIn(("worker", self.plan.names["door"]), stub.live)
+                self.assertGreaterEqual(len(alerts), 2)
+                self.assertEqual(stub.posts, 0)
+
+    def test_cutoff_isolates_malformed_stop_app_and_door_replies(self):
+        for cutoff in (True, False):
+            for malformed in ("stop", "app", "door"):
+                with self.subTest(malformed=malformed, cutoff=cutoff):
+                    stub, attempt = self.fixture()
+                    attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+                    app, door = self.plan.names["app"], self.plan.names["door"]
+                    original = stub.identity
+                    def identity(kind, name):
+                        if (kind, name) == {"stop": ("object", attempt.stop_name),
+                                            "app": ("app", app), "door": ("worker", door)}[malformed]:
+                            raise KeyError("malformed_reply")
+                        return original(kind, name)
+                    with patch.object(stub, "identity", side_effect=identity):
+                        receipt = attempt.cleanup(cutoff=cutoff)
+                    self.assertTrue(receipt["errors"])
+                    self.assertEqual(("app", app) in stub.live, malformed == "app")
+                    self.assertEqual(("worker", door) in stub.live, malformed == "door")
+                    self.assertNotIn("malformed_reply", repr(receipt))
+
+    def test_own_polls_for_created_object_and_fails_on_changed_bytes(self):
+        stub, attempt = self.fixture()
+        key = attempt.stop_name
+        value = self.plan.stop_body
+        original = stub.identity
+        delayed = iter([True, True, False])
+
+        def read(kind, name):
+            if kind == "object" and original(kind, name) is not None and next(delayed, False):
+                return None
+            return original(kind, name)
+
+        with patch.object(stub, "identity", side_effect=read):
+            started = self.clock.now()
+            self.assertEqual(attempt.own("object", key, value), digest(value))
+            self.assertEqual(self.clock.now() - started, 2)
+
+        stub, attempt = self.fixture()
+        created = stub.create
+
+        def different(kind, name, payload):
+            identity = created(kind, name, payload)
+            stub.live[kind, name] = "replacement"
+            return identity
+
+        with patch.object(stub, "create", side_effect=different):
+            with self.assertRaisesRegex(Refused, "changed identity"):
+                attempt.own("object", attempt.stop_name, value)
+
+    def test_cutoff_polls_exact_app_and_accepts_only_known_inactive_instances(self):
+        stub, attempt = self.fixture()
+        attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+        app = self.plan.names["app"]
+        original = stub.owned_identity
+        stale = iter(["still listed"] * 3)
+        lookups = []
+
+        def observe(kind, name, owned):
+            lookups.append((kind, name, owned))
+            if kind == "app" and (kind, name) not in stub.live and next(stale, None):
+                return owned
+            return original(kind, name, owned)
+
+        with patch.object(stub, "owned_identity", side_effect=observe), \
+             patch.object(stub, "instances", return_value=[{"status": {"state": "unknown"}}]):
+            self.assertFalse(attempt.cleanup(cutoff=True)["cost_verified"])
+        self.assertEqual(sum(kind == "app" for kind, _, _ in lookups), 5)
+        self.assertNotIn(("worker", self.plan.names["door"]), stub.live)
+        for state in ("stopped", "inactive"):
+            with patch.object(stub, "instances", return_value=[{"status": {"state": state}}]):
+                self.assertTrue(attempt.cleanup(cutoff=True)["cost_verified"])
+
+    def test_cutoff_alerts_without_api_retries_after_expiry_or_rejection(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                expiry = self.clock.now() + 5
+                alerts, calls = [], []
+                stub, attempt = self.fixture()
+                attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+                original = stub.identity
+
+                def identity(kind, name):
+                    if kind != "app":
+                        return original(kind, name)
+                    if rejected:
+                        raise CredentialRejected("Cloudflare rejected the account token (HTTP 401)")
+                    raise Refused("network down")
+
+                def cycle():
+                    calls.append(self.clock.now())
+                    return attempt.cleanup(cutoff=True)
+
+                with patch.object(stub, "identity", side_effect=identity):
+                    retry_cutoff(cycle, alerts.append, expires=expiry,
+                                 cancelled=lambda: self.clock.now() >= expiry + 125,
+                                 wall=self.clock.now, sleep=self.clock.sleep)
+                self.assertEqual(len(calls), 1 if rejected else 2)
+                self.assertTrue(all(t < expiry for t in calls))
+                self.assertGreaterEqual(len([a for a in alerts if "replacement token" in a]), 2)
+
+    def test_second_interrupt_does_not_abort_cleanup(self):
+        stub, attempt = self.fixture()
+        original = stub.delete
+
+        def delete(kind, name, owned):
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGTERM)
+            original(kind, name, owned)
+
+        def interrupt(_):
+            raise KeyboardInterrupt()
+
+        with patch.object(stub, "delete", side_effect=delete):
+            result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                             interrupt, lambda _: None, protect_cleanup)
+        self.assertEqual(result["teardown"], "verified")
+        self.assertIn("operator interrupted the run", result["errors"])
+        self.assertIn("delete:app:" + self.plan.names["app"], stub.calls)
+        self.assertEqual(stub.posts, 0)
 
     def test_verdict_rejects_forced_or_interrupted_shutdown_with_correct_answer(self):
         stub, _, good = self.run_case()
@@ -550,6 +873,7 @@ class KitTests(unittest.TestCase):
                 scratch = self.root / str(kill_main)
                 scratch.mkdir()
                 write_private(scratch / "manifest.json", manifest())
+                write_private(scratch / "approval.json", approved(self.plan, SimpleNamespace(now=time.time)))
                 journal = Journal(scratch / "state", self.plan, create=True)
                 provider = Stub(self.plan, self.clock)
                 attempt = Attempt(self.plan, journal, provider, self.clock.now, self.clock.sleep)
@@ -576,9 +900,15 @@ class KitTests(unittest.TestCase):
                     master = -1
                     deadline = time.monotonic() + 7
                     receipt = scratch / "state" / "cutoff.json"
-                    while time.monotonic() < deadline and not receipt.exists():
+                    while time.monotonic() < deadline:
+                        if receipt.exists() and json.loads(receipt.read_text())["cutoff_verified"]:
+                            break
                         time.sleep(0.05)
                     self.assertTrue(json.loads(receipt.read_text())["cutoff_verified"])
+                    alert = json.loads((scratch / "alert.json").read_text())["text"]
+                    self.assertIn("Cloudflare dashboard", alert)
+                    self.assertIn("identity-" + self.plan.names["app"], alert)
+                    self.assertIn("identity-" + self.plan.names["door"], alert)
                     remaining = json.loads((scratch / "resources.json").read_text())
                     self.assertIn("object:" + attempt.stop_name, remaining)
                     self.assertNotIn("worker:" + self.plan.names["door"], remaining)

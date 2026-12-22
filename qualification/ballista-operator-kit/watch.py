@@ -24,7 +24,7 @@ def launch(command, payload, *, cwd, env=LOCKDOWN_ENV):
         os.close(incoming)
     with os.fdopen(outgoing, "wb") as pipe:
         body = canonical(payload)
-        require(len(body) <= 8192, "watchdog input exceeded pipe bound")
+        require(len(body) <= 16384, "watchdog input exceeded pipe bound")
         pipe.write(body)
     try:
         ready, _, _ = select.select([process.stdout], [], [], 12)
@@ -45,6 +45,45 @@ def wait_until(deadline, action, *, wall=time.time, monotonic=time.monotonic, sl
         sleep(min(remaining, 1))
 
 
+def retry_cutoff(action, alert, *, expires, cancelled, wall=time.time, sleep=time.sleep):
+    delay = 2
+    next_alert = 0
+    blocked = None
+    while not cancelled():
+        now = wall()
+        if now >= expires and blocked is None:
+            blocked = "The account token expired. Use a replacement token for teardown."
+            next_alert = 0
+        if blocked is None:
+            try:
+                result = action()
+            except Exception:
+                result = {}
+            if result.get("token_rejected"):
+                blocked = "Cloudflare rejected the account token. Use a replacement token for teardown."
+                next_alert = 0
+            if result.get("cost_verified"):
+                if not result.get("cutoff_verified"):
+                    alert("The app and door are gone, but STOP restoration could not be verified.")
+                return
+        now = wall()
+        if now >= next_alert:
+            alert(blocked or "The cutoff could not confirm shutdown. The watchdog will retry.")
+            next_alert = wall() + 60
+        sleep(min(delay, 60) if blocked is None else 60)
+        delay = min(delay * 2, 60)
+
+
+def mac_alert(message):
+    script = ('on run argv\n'
+              'display dialog (item 1 of argv) with title "Ballista cutoff" '
+              'buttons {"OK"} default button "OK" with icon caution giving up after 10\n'
+              'end run')
+    subprocess.run(["/usr/bin/osascript", "-e", script, message], env=LOCKDOWN_ENV,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=15, check=True)
+
+
 def prevent_sleep():
     require(os.path.isfile("/usr/bin/caffeinate"), "caffeinate is required for the operator Mac")
     power = subprocess.Popen(
@@ -61,8 +100,8 @@ def read_pipe(fd, validate=True):
     require(stat.S_ISFIFO(os.fstat(fd).st_mode) or stat.S_ISSOCK(os.fstat(fd).st_mode),
             "runtime credential FD must be an anonymous pipe or socket")
     with os.fdopen(os.dup(fd), "rb") as pipe:
-        raw = pipe.read(8193)
-    require(len(raw) <= 8192, "runtime credential input too large")
+        raw = pipe.read(16385)
+    require(len(raw) <= 16384, "runtime credential input too large")
     try:
         value = json.loads(raw)
     except (UnicodeError, ValueError):
@@ -70,10 +109,15 @@ def read_pipe(fd, validate=True):
     return credentials(value) if validate else value
 
 
-def credentials(value):
-    require(isinstance(value, dict) and set(value) == {"api_token", "registry_pull"},
-            "runtime credentials require api_token and registry_pull")
-    require(all(isinstance(secret, str) and 12 <= len(secret) <= 4096
+def credentials(value, *, source=False):
+    required = {"api_token", "registry_pull"}
+    ghcr = {"ghcr_user", "ghcr_pull"}
+    require(isinstance(value, dict) and set(value) in (required, required | ghcr)
+            and (not source or ghcr <= set(value)), "runtime credentials missing required fields")
+    require(all(isinstance(secret, str) and (1 if key == "ghcr_user" else 12) <= len(secret) <= 4096
                 and all(32 < ord(char) < 127 for char in secret)
-                for secret in value.values()), "invalid credential format")
+                for key, secret in value.items()), "invalid credential format")
+    if "ghcr_user" in value:
+        require(value["ghcr_user"].isascii() and value["ghcr_user"].replace("-", "").isalnum(),
+                "invalid GHCR username")
     return value

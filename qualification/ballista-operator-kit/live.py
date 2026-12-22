@@ -1,6 +1,7 @@
 """Cloudflare and registry adapters. Constructed only after local approval."""
 
 import base64
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -12,10 +13,10 @@ import time
 import subprocess
 import tomllib
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from model import (
-    HERE, WORKERS, LOCKDOWN_ENV, NODE, WRANGLER, IdentityMismatch, Refused, canonical, digest,
+    HERE, WORKERS, LOCKDOWN_ENV, NODE, WRANGLER, CredentialRejected, IdentityMismatch, Refused, canonical, digest,
     require, timestamp, write_private,
 )
 
@@ -44,6 +45,8 @@ def http(host, method, path, body=None, headers=None, *, port=None, absent=False
             return reply.status, raw
         if reply.status == 404 and absent:
             return None, {}
+        if host == "api.cloudflare.com" and reply.status in (401, 403):
+            raise CredentialRejected(f"Cloudflare rejected the account token (HTTP {reply.status})")
         if not 200 <= reply.status < 300:
             raise HTTPFailure(method, path, reply.status)
         return raw, {key.lower(): value for key, value in reply.getheaders()}
@@ -51,6 +54,20 @@ def http(host, method, path, body=None, headers=None, *, port=None, absent=False
         raise Refused(f"{method} {path} connection failed") from None
     finally:
         connection.close()
+
+
+@contextmanager
+def authfile(host, username, password):
+    auth = base64.b64encode((username + ":" + password).encode()).decode()
+    body = canonical({"auths": {host: {"auth": auth}}})
+    require(len(body) <= 4096, "registry credential exceeds pipe bound")
+    incoming, outgoing = os.pipe()
+    try:
+        with os.fdopen(outgoing, "wb") as pipe:
+            pipe.write(body)
+        yield incoming, f"/dev/fd/{incoming}"
+    finally:
+        os.close(incoming)
 
 
 def part_form(metadata, modules):
@@ -117,6 +134,9 @@ class Cloud:
         self.plan = plan
         self.api_token = credentials["api_token"]
         self.pull = credentials["registry_pull"]
+        self.pull_refresh_at = None
+        self.ghcr_user = credentials.get("ghcr_user")
+        self.ghcr_pull = credentials.get("ghcr_pull")
         self.work = Path(work)
         self.account = "/accounts/" + plan.account
         self.bridge_process = None
@@ -153,11 +173,23 @@ class Cloud:
         return reply if envelope else reply.get("result")
 
     def registry(self, method, path, password=None, absent=False):
-        credential = base64.b64encode(("v1:" + (password or self.pull)).encode()).decode()
-        return http("registry.cloudflare.com", method, "/v2/" + path, headers={
-            "Authorization": "Basic " + credential,
-            "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
-        }, absent=absent)
+        def request(secret):
+            credential = base64.b64encode(("v1:" + secret).encode()).decode()
+            return http("registry.cloudflare.com", method, "/v2/" + path, headers={
+                "Authorization": "Basic " + credential,
+                "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+            }, absent=absent)
+        if password is not None:
+            return request(password)
+        if self.pull_refresh_at is not None and time.monotonic() >= self.pull_refresh_at:
+            self.refresh_registry()
+        try:
+            return request(self.pull)
+        except HTTPFailure as error:
+            if self.pull_refresh_at is None or error.status not in (401, 403):
+                raise
+            self.refresh_registry()
+            return request(self.pull)
 
     def obj(self, method, name, data=None, absent=False):
         bucket, key = name.split("/", 1)
@@ -214,13 +246,31 @@ class Cloud:
         # The beta Worker resource has an immutable Worker ID, unlike the script-name API.
         return self.paging("/workers/workers")
 
+    def registry_catalog(self):
+        path = "_catalog?tags=true"
+        catalog, seen = {}, set()
+        for _ in range(100):
+            raw, headers = self.registry("GET", path)
+            for name, tags in json.loads(raw)["repositories"].items():
+                catalog.setdefault(name, set()).update(tags)
+            # Wrangler 4.177.0 nextCatalogQuery reanchors pagination to the catalog endpoint.
+            links = re.findall(r'<([^>]+)>\s*;\s*rel="?next"?(?:\s*[,;]|\s*$)', headers.get("link", ""), re.I)
+            if not links:
+                return catalog
+            require(len(links) == 1, "registry catalog has ambiguous next links")
+            cursor = [(name, value) for name, value in parse_qsl(urlsplit(links[0]).query)
+                      if name in {"last", "page_token"} and value]
+            require(len(cursor) == 1, "registry catalog has no unambiguous next cursor")
+            path = "_catalog?" + urlencode([("tags", "true"), *cursor])
+            require(path not in seen, "registry catalog pagination repeated a cursor")
+            seen.add(path)
+        raise Refused("registry catalog pagination exceeded its bound")
+
     def inventory(self):
         workers = self.workers()
         apps = self.apps()
         buckets = self.cursor_pages("/r2/buckets", "cursor", "cursor", "buckets")
-        raw, headers = self.registry("GET", "_catalog?tags=true")
-        catalog = json.loads(raw)["repositories"]
-        require("link" not in headers, "registry inventory pagination is ambiguous")
+        catalog = self.registry_catalog()
         return {
             "worker": {row["name"]: row["id"] for row in workers},
             "app": {row["name"]: row["id"] for row in apps},
@@ -232,10 +282,12 @@ class Cloud:
     def verify_token(self, owner, now, cleanup=False):
         # This kit uses an account-owned API token, not an OAuth login or global API key.
         token = self.api("GET", "/tokens/verify")
-        require(token["status"] == "active" and token["id"] == owner["token_id"], "token identity or state mismatch")
+        require(token["status"] == "active" and (cleanup or token["id"] == owner["token_id"]),
+                "token identity or state mismatch")
         policy = self.api("GET", "/tokens/" + quote(token["id"], safe=""))
-        require(timestamp(policy["expires_on"]) >= timestamp(owner["token_expires_at"])
-                and timestamp(policy["expires_on"]) > now + (0 if cleanup else 660), "token policy expires too soon")
+        expiry = timestamp(policy["expires_on"])
+        require(expiry > now + (0 if cleanup else 660)
+                and (cleanup or expiry >= timestamp(owner["token_expires_at"])), "token policy expires too soon")
         grants = set()
         for entry in policy["policies"]:
             require(entry["effect"] == "allow"
@@ -283,20 +335,33 @@ class Cloud:
         require(result.returncode == 0, f"{Path(argv[0]).name} failed; child output withheld")
         return result.stdout
 
-    def mint_registry(self):
+    def mint_registry(self, permissions=("push", "pull")):
         result = self.api("POST", "/containers/registries/registry.cloudflare.com/credentials",
-                          {"expiration_minutes": 15, "permissions": ["push", "pull"]})
+                          {"expiration_minutes": 15, "permissions": list(permissions)})
         require(isinstance(result.get("password"), str) and bool(result["password"]), "registry credential unavailable")
         return result["password"]
 
+    def refresh_registry(self):
+        expires = time.monotonic() + 14 * 60
+        self.pull = self.mint_registry(("pull",))
+        self.pull_refresh_at = expires
+
     def image_source(self):
-        raw = self.command([self.skopeo, "inspect", "--raw", "--no-creds", "docker://" + self.plan.data["image"]["source"]])
+        require(self.ghcr_user and self.ghcr_pull, "GHCR source credentials required")
+        source = "docker://" + self.plan.data["image"]["source"]
+        def inspect(*flags):
+            with authfile("ghcr.io", self.ghcr_user, self.ghcr_pull) as (fd, path):
+                return self.command([self.skopeo, "inspect", *flags, "--authfile", path, source], pass_fds=(fd,))
+        raw = inspect("--raw")
         require("sha256:" + digest(raw) == self.plan.data["image"]["digest"], "source image digest mismatch")
         manifest = json.loads(raw)
         require("config" in manifest and "layers" in manifest and "manifests" not in manifest,
                 "image must be a single linux/amd64 manifest")
-        cfg = json.loads(self.command([self.skopeo, "inspect", "--config", "--no-creds",
-                                      "docker://" + self.plan.data["image"]["source"]]))
+        pin = self.plan.data["image"]["config_digest"]
+        require(manifest["config"].get("digest") == pin, "source image config descriptor differs from reviewed #349 build")
+        raw_config = inspect("--raw", "--config")
+        require("sha256:" + digest(raw_config) == pin, "source image config bytes differ from reviewed #349 build")
+        cfg = json.loads(raw_config)
         require(cfg["os"] == "linux" and cfg["architecture"] == "amd64", "source image platform mismatch")
 
     def create(self, kind, name, value=None):
@@ -306,30 +371,16 @@ class Cloud:
             return result["creation_date"]
         if kind == "object":
             self.obj("PUT", name, value)
-            observed, _ = self.obj("GET", name)
-            require(observed == value, "uploaded object readback mismatch")
             return digest(value)
         if kind == "image":
+            require(self.ghcr_user and self.ghcr_pull, "GHCR source credentials required")
             password = self.mint_registry()
-            auth = canonical({"auths": {"registry.cloudflare.com": {
-                "auth": base64.b64encode(("v1:" + password).encode()).decode()
-            }}})
-            require(len(auth) <= 4096, "registry credential exceeds pipe bound")
-            self.pull = password
-            read_fd, write_fd = os.pipe()
-            try:
-                os.write(write_fd, auth)
-                os.close(write_fd)
-                write_fd = -1
-                self.command([self.skopeo, "copy", "--preserve-digests", "--src-no-creds",
-                              "--dest-authfile", f"/dev/fd/{read_fd}",
-                              "docker://" + self.plan.data["image"]["source"], "docker://" + self.plan.registry + name],
-                             pass_fds=(read_fd,))
-            finally:
-                os.close(read_fd)
-                if write_fd != -1:
-                    os.close(write_fd)
-            require(self.identity(kind, name) == self.plan.data["image"]["digest"], "copied image digest mismatch")
+            with authfile("ghcr.io", self.ghcr_user, self.ghcr_pull) as (src_fd, src_path), \
+                 authfile("registry.cloudflare.com", "v1", password) as (dest_fd, dest_path):
+                self.command([self.skopeo, "copy", "--preserve-digests", "--src-authfile", src_path,
+                              "--dest-authfile", dest_path, "docker://" + self.plan.data["image"]["source"],
+                              "docker://" + self.plan.registry + name], pass_fds=(src_fd, dest_fd))
+            self.refresh_registry()
             return self.plan.data["image"]["digest"]
         if kind == "worker":
             identity = self.api("POST", "/workers/workers", {"name": name, "subdomain": {
@@ -346,7 +397,7 @@ class Cloud:
     def upload_worker(self, role, private_values, expected_id):
         config = self.rendered[role]
         name = config["name"]
-        require(self.identity("worker", name) == expected_id, "Worker changed before upload")
+        require(self.owned_identity("worker", name, expected_id) == expected_id, "Worker changed before upload")
         existing = self.api("GET", "/workers/workers/" + quote(expected_id, safe=""))
         require(existing["id"] == expected_id and existing["subdomain"]["enabled"] is False
                 and existing["subdomain"]["previews_enabled"] is False, "empty Worker privacy not confirmed")
@@ -355,7 +406,7 @@ class Cloud:
             modules["index_bg.wasm"] = self.modules["scan/index_bg.wasm"]
         body, headers = part_form(worker_metadata(config, private_values), modules)
         result = self.api("PUT", "/workers/scripts/" + name, body=body, headers=headers)
-        require(result["id"] == name and self.identity("worker", name) == expected_id,
+        require(result["id"] == name and self.owned_identity("worker", name, expected_id) == expected_id,
                 "Worker identity changed during upload")
         self.private_worker(name)
 
@@ -384,11 +435,19 @@ class Cloud:
             result = self.api("GET", path, absent=True)
         require(result is not None, "Container app did not become readable")
         configuration = result["configuration"]
+        # Wrangler 4.177.0 cleanApplicationFromAPI/inferInstanceType uses this expanded tuple.
+        named = configuration.get("instance_type")
+        expanded = (configuration.get("vcpu"), configuration.get("memory_mib"),
+                    (configuration.get("disk") or {}).get("size_mb"))
+        standard = (0.5, 4096, 8000)
+        correct_size = (named is None and expanded == standard) or (
+            named == "standard-1" and all(given is None or given == expected_value
+                                         for given, expected_value in zip(expanded, standard)))
         require(result["id"] == app_id and result["name"] == expected["name"]
                 and result["durable_objects"] == expected["durable_objects"]
                 and result["max_instances"] == 1 and result["scheduling_policy"] == "default"
                 and configuration["image"] == self.plan.image_ref
-                and configuration["instance_type"] == "standard-1", "Container app configuration mismatch")
+                and correct_size, "Container app configuration mismatch")
         require(result["observability"]["logs"]["enabled"] is True, "Container application logs are disabled")
         return result
 
@@ -418,6 +477,15 @@ class Cloud:
             return matches[0] if matches else None
         raise Refused("unsupported identity")
 
+    def owned_identity(self, kind, name, identity):
+        prefix = "/workers/workers/" if kind == "worker" else "/containers/applications/"
+        row = self.api("GET", prefix + quote(identity, safe=""), absent=True)
+        if row is None:
+            return None
+        if row["id"] != identity or row["name"] != name:
+            raise IdentityMismatch("resource ID points to a different name or identity")
+        return identity
+
     def delete(self, kind, name, identity):
         if kind == "object":
             self.obj("DELETE", name, absent=True)
@@ -435,10 +503,7 @@ class Cloud:
         elif kind in {"worker", "app"}:
             prefix = "/workers/workers/" if kind == "worker" else "/containers/applications/"
             target = prefix + quote(identity, safe="")
-            row = self.api("GET", target, absent=True)
-            if row is not None:
-                if row["id"] != identity or row["name"] != name:
-                    raise IdentityMismatch("resource ID points to a different name")
+            if self.owned_identity(kind, name, identity) is not None:
                 # An authenticated Wrangler preview can still reference the exact door at cutoff.
                 force = "?force=true" if kind == "worker" and name == self.plan.names["door"] else ""
                 self.api("DELETE", target + force, absent=True)

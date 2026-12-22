@@ -1,8 +1,17 @@
 """Single-attempt control flow. Side effects are supplied by an adapter."""
 
+from contextlib import nullcontext
 import time
 
-from model import CUTOFF, EXPECTED, FIXTURE, IdentityMismatch, Refused, canonical, contains_secret, digest, require, write_private
+from model import CUTOFF, EXPECTED, FIXTURE, CredentialRejected, IdentityMismatch, Refused, canonical, contains_secret, digest, require, write_private
+
+
+def no_running_instances(rows, *, absent=False):
+    if rows is None:
+        return absent
+    return isinstance(rows, list) and all(isinstance(row, dict)
+        and isinstance(row.get("status"), dict)
+        and row["status"].get("state") in ("stopped", "inactive") for row in rows)
 
 
 class Attempt:
@@ -36,8 +45,23 @@ class Attempt:
         identity = self.cloud.create(kind, name, payload)
         require(isinstance(identity, str) and bool(identity), f"no stable identity received for {kind} {name}")
         self.journal.mark(kind, name, "created", identity)
-        self.exact(kind, name, expected=identity)
+        observe = (lambda: self.cloud.owned_identity(kind, name, identity)) if kind in {"app", "worker"} \
+            else (lambda: self.cloud.identity(kind, name))
+        self.wait_identity(kind, name, observe, before=None, after=identity)
         return identity
+
+    def wait_identity(self, kind, name, observe, *, before, after):
+        deadline = self.now() + 10
+        for _ in range(11):
+            observed = observe()
+            if observed == after:
+                return
+            if observed != before:
+                raise IdentityMismatch(f"{kind} {name} changed identity; inspect the journal")
+            if self.now() >= deadline:
+                break
+            self.sleep(1)
+        raise Refused(f"{kind} {name} did not reach its expected state before the readback deadline")
 
     def exact(self, kind, name, expected):
         value = self.cloud.identity(kind, name)
@@ -77,7 +101,7 @@ class Attempt:
         app = self.cloud.application_body()
         app_id = self.own("app", names["app"], app)
         app_ready = self.cloud.ready(app_id, app)
-        require(self.cloud.instances(app_id) == [], "new app has unexpected instances")
+        require(no_running_instances(self.cloud.instances(app_id)), "new app has unexpected running instances")
         self.evidence("app-ready", app_ready)
         self.journal.event("deployments_and_secrets_finished")
 
@@ -99,8 +123,9 @@ class Attempt:
                 "STOP did not refuse the proof request")
         require(self.cloud.bridge("GET", execution_id, door_secret) == missing, "STOP proof made a claim")
         app = self.journal.entry("app", self.plan.names["app"])
-        require(self.cloud.instances(app["identity"]) == [], "STOP proof started an instance")
-        self.evidence("stop-proof", {"post": [503, {"error": "stopped"}], "claim": None, "instances": [],
+        instances = self.cloud.instances(app["identity"])
+        require(no_running_instances(instances), "STOP proof found a running instance")
+        self.evidence("stop-proof", {"post": [503, {"error": "stopped"}], "claim": None, "instances": instances,
                                      "scan_path": "no claim or Container from which to originate a scan"})
         self.journal.event("stop_proof_passed")
 
@@ -119,7 +144,8 @@ class Attempt:
         # The journal also authorizes restoring this exact object after a lost delete response.
         self.journal.mark("object", self.stop_name, "temporarily_removed")
         self.cloud.delete("object", self.stop_name, digest(self.plan.stop_body))
-        self.exact("object", self.stop_name, None)
+        self.wait_identity("object", self.stop_name, lambda: self.cloud.identity("object", self.stop_name),
+                           before=digest(self.plan.stop_body), after=None)
         require(self.now() < cut, "cutoff elapsed before the query")
         self.journal.event("query_posting")
         try:
@@ -147,64 +173,88 @@ class Attempt:
             self.cloud.create("object", self.stop_name, self.plan.stop_body)
         elif existing != entry["identity"]:
             raise IdentityMismatch(f"STOP {self.stop_name} changed; inspect manually")
-        self.exact("object", self.stop_name, entry["identity"])
-        self.journal.mark("object", self.stop_name, "created")
+        self.wait_identity("object", self.stop_name, lambda: self.cloud.identity("object", self.stop_name),
+                           before=None, after=entry["identity"])
+        if entry["state"] == "temporarily_removed":
+            with self.journal.edit() as record:
+                current = record["resources"]["object:" + self.stop_name]
+                if current["state"] == "temporarily_removed":
+                    current["state"] = "created"
 
     def remove(self, kind, name):
         entry = self.journal.entry(kind, name)
         if not entry or entry["state"] == "deleted":
             return
-        observed = self.cloud.identity(kind, name)
-        if observed is None:
-            if kind == "app" and entry.get("identity"):
-                require(self.cloud.instances(entry["identity"]) in (None, []), "instances still reported for absent app")
-            self.journal.mark(kind, name, "deleted")
-            return
-        if not entry.get("identity") or observed != entry["identity"]:
-            raise IdentityMismatch(f"ownership unconfirmed for {kind} {name}; journal ID {entry.get('identity')}, observed {observed}")
-        if kind == "object":
-            self.check_bucket(name.split("/", 1)[0])
-        self.cloud.delete(kind, name, entry["identity"])
-        self.exact(kind, name, None)
-        if kind == "app":
-            require(self.cloud.instances(entry["identity"]) in (None, []), "instances still reported after app deletion")
+        identity = entry.get("identity")
+        observe = (lambda: self.cloud.owned_identity(kind, name, identity)) if identity and kind in {"app", "worker"} \
+            else (lambda: self.cloud.identity(kind, name))
+        observed = observe()
+        if observed is not None:
+            if not identity or observed != identity:
+                raise IdentityMismatch(f"ownership unconfirmed for {kind} {name}; inspect the journal")
+            if kind == "object":
+                self.check_bucket(name.split("/", 1)[0])
+            self.cloud.delete(kind, name, identity)
+            self.wait_identity(kind, name, observe, before=identity, after=None)
+        if kind == "app" and identity:
+            require(no_running_instances(self.cloud.instances(identity), absent=True),
+                    "instances still reported after app deletion")
         self.journal.mark(kind, name, "deleted")
 
     def cleanup(self, cutoff=False):
         errors = []
-        try:
-            self.restore_stop()
-        except IdentityMismatch as error:
-            if not cutoff:
-                return self.leftovers([str(error)])
-            errors.append(str(error))
-        except Refused as error:
-            errors.append(str(error))
-        resources = self.plan.deletion()
-        # Preserve the door and leaf's STOP authority until the app and Workers are retired.
-        for kind, name in (resources[:2] if cutoff else resources):
+        rejected = False
+
+        def step(label, action):
+            nonlocal rejected
             try:
-                self.remove(kind, name)
-            except IdentityMismatch as error:
+                action()
+                return True
+            except CredentialRejected as error:
+                rejected = True
                 errors.append(str(error))
-                break
             except Refused as error:
                 errors.append(str(error))
-                if kind in {"app", "worker"} and not cutoff:
-                    break
-        if cutoff:
-            app = self.journal.entry("app", self.plan.names["app"])
-            if app and app.get("identity"):
-                try:
-                    require(self.cloud.instances(app["identity"]) in (None, []),
-                            "instances still reported after cutoff deletions")
-                except Refused as error:
-                    errors.append(str(error))
-        return self.leftovers(errors, cutoff=cutoff)
+            except Exception:
+                errors.append(f"{label} failed; inspect the journal and dashboard")
+            return False
 
-    def leftovers(self, errors, cutoff=False):
+        app_name = self.plan.names["app"]
+        door_name = self.plan.names["door"]
+        if not cutoff:
+            step("Restore STOP", self.restore_stop)
+        app_deleted = step("Delete Container app", lambda: self.remove("app", app_name))
+        if cutoff:
+            step("Restore STOP", self.restore_stop)
+        door_deleted = step("Delete door Worker", lambda: self.remove("worker", door_name))
+
+        if not cutoff:
+            # Keep dependent resources available if any of the shutdown steps failed.
+            if not errors:
+                for kind, name in self.plan.deletion()[2:]:
+                    if not step(f"Delete {kind} {name}", lambda: self.remove(kind, name)):
+                        break
+            return self.leftovers(errors)
+
+        def verify_instances():
+            app = self.journal.entry("app", app_name)
+            if app and app.get("identity"):
+                require(no_running_instances(self.cloud.instances(app["identity"]), absent=True),
+                        "instances still reported after cutoff deletions")
+
+        instances_clear = step("Verify Container instances", verify_instances)
+        result = self.leftovers(errors, save=False)
+        result.update(cutoff_verified=not errors, cost_verified=app_deleted and door_deleted and instances_clear,
+                      token_rejected=rejected)
+        try:
+            self.evidence("cutoff", result)
+        except (OSError, Refused):
+            result["errors"].append("cutoff receipt could not be saved")
+            result["cutoff_verified"] = False
+        return result
+
+    def leftovers(self, errors, *, save=True):
         pending = self.journal.pending()
-        planned = {("app", self.plan.names["app"]), ("worker", self.plan.names["door"])}
         result = {
             "errors": errors,
             "pending": pending,
@@ -214,10 +264,8 @@ class Attempt:
                 for item in pending
             ],
         }
-        if cutoff:
-            result["cutoff_verified"] = not errors and not any(
-                (item["kind"], item["name"]) in planned for item in pending)
-        self.evidence("cutoff" if cutoff else "teardown", result)
+        if save:
+            self.evidence("teardown", result)
         return result
 
     def verify(self):
@@ -298,7 +346,7 @@ def collect_evidence(attempt, record, started):
     return bundle
 
 
-def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm):
+def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, protect_cleanup=nullcontext):
     started = attempt.now()
     baseline = attempt.preflight(owner)
     with attempt.journal.edit() as run:
@@ -318,26 +366,27 @@ def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm):
     except Exception:
         errors.append("unexpected failure; raw error withheld")
     finally:
-        try:
-            bundle = collect_evidence(attempt, record, started)
-        except Exception:
-            bundle = {"missing": ["before-delete evidence unavailable"]}
-        try:
-            attempt.cloud.close_bridge()
-        except Exception:
-            errors.append("private bridge cleanup failed; inspect its local process")
-        try:
-            teardown = attempt.cleanup()
-        except Exception:
-            teardown = attempt.leftovers(["cleanup interrupted; inspect exact journal identities"])
-        try:
-            check = attempt.verify()
-        except Exception:
-            check = {"verified": False, "pending": attempt.journal.pending(), "manual": teardown["manual"]}
-        result = classify(record, check["verified"] and not teardown["errors"])
-        result.update(errors=errors + teardown["errors"], missing=bundle["missing"],
-                      manual=list(dict.fromkeys(teardown["manual"] + check["manual"])))
-        if result["errors"]:
-            result["pass"] = False
-        attempt.evidence("verdict", result)
+        with protect_cleanup():
+            try:
+                bundle = collect_evidence(attempt, record, started)
+            except Exception:
+                bundle = {"missing": ["before-delete evidence unavailable"]}
+            try:
+                attempt.cloud.close_bridge()
+            except Exception:
+                errors.append("private bridge cleanup failed; inspect its local process")
+            try:
+                teardown = attempt.cleanup()
+            except Exception:
+                teardown = attempt.leftovers(["cleanup interrupted; inspect exact journal identities"])
+            try:
+                check = attempt.verify()
+            except Exception:
+                check = {"verified": False, "pending": attempt.journal.pending(), "manual": teardown["manual"]}
+            result = classify(record, check["verified"] and not teardown["errors"])
+            result.update(errors=errors + teardown["errors"], missing=bundle["missing"],
+                          manual=list(dict.fromkeys(teardown["manual"] + check["manual"])))
+            if result["errors"]:
+                result["pass"] = False
+            attempt.evidence("verdict", result)
     return result

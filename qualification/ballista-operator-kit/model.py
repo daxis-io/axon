@@ -24,6 +24,8 @@ SCAN = {
     "index_bg.wasm": "c57bbac08e3d56bdd2d34617d254ffcf7e99fadfdd98a1d16a209ac6734d5670",
 }
 FIXTURE = {obj["path"]: obj for obj in EXPECTED["objects"]}
+# PR #349, f1e83ec6, Actions run 51147665017, job 157959531358.
+IMAGE_CONFIG = "sha256:879bee7faa6e0c8e6277f8788dfffcc5e251975e9a4c620b2f273462b4039816"
 WORKER_FILES = {"stop.js", "leaf.js", "door.js"}
 APPROVALS = {
     "manifest",
@@ -43,6 +45,10 @@ LOCKDOWN_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 
 class Refused(Exception):
     """A short, safe refusal without raw service or child-process output."""
+
+
+class CredentialRejected(Refused):
+    """The API rejected the account token."""
 
 
 class IdentityMismatch(Refused):
@@ -103,7 +109,7 @@ class Plan:
         self.digest = digest(self.raw)
         self.data = data = json.loads(self.raw)
         require(set(data) == {"schema", "account", "commit", "run_id", "diagnostic", "image",
-                              "worker_sha256", "scan_sha256", "fixture_sha256", "wrangler"},
+                              "worker_sha256", "worker_commit", "esbuild_sha256", "scan_sha256", "fixture_sha256", "wrangler"},
                 "unexpected manifest fields")
         require(data["schema"] == 1 and sha(data["account"], 32) and sha(data["commit"], 40)
                 and sha(data["run_id"], 16) and type(data["diagnostic"]) is bool, "invalid manifest identity")
@@ -115,10 +121,11 @@ class Plan:
         self.names["image"] = prefix
         self.image_tag = prefix + ":attempt"
         image = data["image"]
-        require(set(image) == {"source", "digest", "build_run", "build_commit"}
+        require(set(image) == {"source", "digest", "config_digest", "build_run", "build_commit"}
                 and isinstance(image["digest"], str) and image["digest"].startswith("sha256:")
                 and sha(image["digest"][7:]) and sha(image["build_commit"], 40)
                 and type(image["build_run"]) is int and image["build_run"] > 0, "invalid image evidence")
+        require(image["config_digest"] == IMAGE_CONFIG, "image config pin differs from reviewed #349 build")
         require(re.fullmatch(r"ghcr\.io/daxis-io/[a-z0-9][a-z0-9-]*@" + image["digest"], image["source"]),
                 "image must be an exact daxis-io GHCR digest")
         self.registry = "registry.cloudflare.com/" + self.account + "/"
@@ -131,6 +138,8 @@ class Plan:
                 "manifest fixture hashes differ from the sealed fixture")
         require(set(data["worker_sha256"]) == WORKER_FILES and all(map(sha, data["worker_sha256"].values())),
                 "manifest must pin the three bundled Worker entrypoints")
+        require(data["worker_commit"] == data["commit"] and sha(data["esbuild_sha256"]),
+                "Worker source commit or esbuild digest mismatch")
         wrangler = data["wrangler"]
         require(set(wrangler) == {"version", "node", "cli_sha256"} and wrangler["version"] == WRANGLER
                 and wrangler["node"] == NODE and sha(wrangler["cli_sha256"]), "invalid Wrangler pin")
@@ -210,14 +219,14 @@ class Plan:
                     "GET /workers/subdomain", "GET /workers/scripts", "GET /workers/workers",
                     "GET /workers/durable_objects/namespaces", "GET /containers/usage",
                     "GET /containers/applications", "GET /r2/buckets", "GET registry /v2/_catalog?tags=true",
-                    "skopeo inspect --raw --no-creds docker://" + self.data["image"]["source"],
-                    "skopeo inspect --config --no-creds docker://" + self.data["image"]["source"],
+                    "skopeo inspect --raw --authfile <anonymous-fd> docker://" + self.data["image"]["source"],
+                    "skopeo inspect --raw --config --authfile <anonymous-fd> docker://" + self.data["image"]["source"],
                 ],
                 "creation": [
                     *[f"POST /r2/buckets name={name}" for kind, name in self.resources() if kind == "bucket"],
                     *[f"PUT then GET {self.target(kind, name)}" for kind, name in self.resources() if kind == "object"],
                     "POST /containers/registries/registry.cloudflare.com/credentials",
-                    "skopeo copy --preserve-digests --src-no-creds --dest-authfile <anonymous-fd> docker://"
+                    "skopeo copy --preserve-digests --src-authfile <anonymous-fd> --dest-authfile <anonymous-fd> docker://"
                     + self.data["image"]["source"] + " docker://" + self.registry + self.image_tag,
                     "HEAD " + self.target("image", self.image_tag),
                     *[f"POST /workers/workers name={name}; PUT /workers/scripts/{name}; GET /workers/scripts/{name}/subdomain"

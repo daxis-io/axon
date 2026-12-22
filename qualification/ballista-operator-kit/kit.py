@@ -2,19 +2,22 @@
 """Operator entry point for the one-attempt Ballista qualification."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import secrets
 import signal
+import subprocess
 import sys
 import termios
 import time
 from pathlib import Path
 
 from live import Cloud
-from model import HERE, CUTOFF, Journal, Plan, Refused, approval, canonical, checkout_matches, consume_run, contains_secret, require, timestamp, write_private
+from model import HERE, Journal, Plan, Refused, approval, canonical, checkout_matches, consume_run, contains_secret, require, timestamp, write_private
 from run import Attempt, execute
-from watch import credentials, launch, prevent_sleep, read_pipe, wait_until
+from stage import verify_workers
+from watch import credentials, launch, mac_alert, prevent_sleep, read_pipe, retry_cutoff, wait_until
 
 
 def terminal(prompt, hidden=False):
@@ -40,13 +43,30 @@ def terminal(prompt, hidden=False):
         raise Refused("operator terminal unavailable") from None
 
 
-def runtime_credentials(fd):
+def runtime_credentials(fd, *, source=False):
     if fd is not None:
-        return read_pipe(fd)
-    return credentials({
+        return credentials(read_pipe(fd, validate=False), source=source)
+    value = {
         "api_token": terminal("Short-lived Cloudflare account API token: ", hidden=True),
         "registry_pull": terminal("Short-lived Cloudflare registry pull password: ", hidden=True),
-    })
+    }
+    if source:
+        value["ghcr_user"] = terminal("GHCR user for the pull credential: ", hidden=True)
+        value["ghcr_pull"] = terminal("Read-only GHCR pull token: ", hidden=True)
+    return credentials(value, source=source)
+
+
+INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+@contextmanager
+def protect_cleanup():
+    previous = [signal.signal(sig, signal.SIG_IGN) for sig in INTERRUPTS]
+    try:
+        yield
+    finally:
+        for sig, handler in zip(INTERRUPTS, previous):
+            signal.signal(sig, handler)
 
 
 def parse(argv):
@@ -59,6 +79,7 @@ def parse(argv):
     parser.add_argument("--node", type=Path)
     parser.add_argument("--wrangler", type=Path, help="path to the pinned wrangler-dist/cli.js")
     parser.add_argument("--skopeo", type=Path)
+    parser.add_argument("--esbuild", type=Path)
     parser.add_argument("--credential-fd", type=int)
     parser.add_argument("--pipe-fd", type=int, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
@@ -72,7 +93,7 @@ def refuse_ci():
 def cutoff(args, plan):
     require(args.pipe_fd is not None and args.state is not None and args.approval is not None,
             "cutoff requires its inherited control pipe")
-    approval(args.approval, plan, time.time(), cleanup=True)
+    owner = approval(args.approval, plan, time.time(), cleanup=True)
     packet = read_pipe(args.pipe_fd, validate=False)
     journal = Journal(args.state, plan)
     require(packet["cutoff"] == journal.read()["attempt"]["cutoff"], "cutoff does not match durable attempt")
@@ -82,13 +103,35 @@ def cutoff(args, plan):
     power = prevent_sleep()
     try:
         print("armed", flush=True)
-        def expire():
-            record = journal.read()
-            if record.get("cutoff_cancelled"):
-                return {"verified": True}
-            result = attempt.cleanup(cutoff=True)
-            return {"verified": result["cutoff_verified"]}
-        return 0 if wait_until(packet["cutoff"], expire, cancelled=lambda: journal.read().get("cutoff_cancelled"))["verified"] else 1
+        def cancelled():
+            try:
+                return journal.read().get("cutoff_cancelled") is True
+            except (OSError, ValueError, KeyError, TypeError, Refused):
+                return False
+
+        def alert(reason):
+            try:
+                app = journal.entry("app", plan.names["app"]) or {}
+                door = journal.entry("worker", plan.names["door"]) or {}
+            except (OSError, ValueError, KeyError, TypeError, Refused):
+                app, door = {}, {}
+            message = (f"{reason} Open the Cloudflare dashboard for account {plan.account}. "
+                       f"Under Workers & Pages > Containers, inspect {plan.names['app']} "
+                       f"(ID {app.get('identity', 'see run.json')}). Delete only that exact app and check instances. "
+                       f"Then inspect and delete {plan.names['door']} "
+                       f"(ID {door.get('identity', 'see run.json')}) under Workers & Pages.")
+            try:
+                mac_alert(message)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    attempt.evidence("cutoff-alert", {"message": message, "shown": False})
+                except (OSError, Refused):
+                    pass
+
+        wait_until(packet["cutoff"], lambda: retry_cutoff(
+            lambda: attempt.cleanup(cutoff=True), alert, expires=timestamp(owner["token_expires_at"]),
+            cancelled=cancelled), cancelled=cancelled)
+        return 0
     finally:
         if power.poll() is None:
             power.terminate()
@@ -108,35 +151,41 @@ def main(argv=None):
     cleanup = args.command in {"teardown", "verify"}
     owner = approval(args.approval, plan, time.time(), cleanup=cleanup)
     if not cleanup:
-        require(args.inputs and args.node and args.wrangler and args.skopeo, "sealed inputs and dedicated tools required")
+        require(args.inputs and args.node and args.wrangler and args.skopeo and args.esbuild, "sealed inputs and dedicated tools required")
         checkout_matches(plan.data["commit"])
         inputs = plan.files(args.inputs)
-    creds = runtime_credentials(args.credential_fd)
-    require(not (contains_secret(canonical(owner), creds.values()) or contains_secret(plan.raw, creds.values())), "approval or manifest contains a credential")
+    creds = runtime_credentials(args.credential_fd, source=not cleanup)
+    private_values = tuple(value for key, value in creds.items() if key != "ghcr_user")
+    require(not (contains_secret(canonical(owner), private_values) or contains_secret(plan.raw, private_values)), "approval or manifest contains a credential")
     journal = Journal(args.state, plan, create=not cleanup and not args.state.exists())
     if args.command in {"run", "preflight"}:
         require("baseline" not in journal.read(), "a run has already started; use teardown or verify")
     adapter = Cloud(plan, creds, journal.dir)
     if cleanup:
-        attempt = Attempt(plan, journal, adapter, secrets=creds.values())
-        try:
-            adapter.verify_token(owner, time.time(), cleanup=True)
-        except Refused as error:
-            result = attempt.leftovers([str(error)])
-            print(json.dumps(result, indent=2))
-            return 1
-        teardown = attempt.cleanup() if args.command == "teardown" else None
-        result = attempt.verify()
-        if teardown:
-            result["manual"].extend(teardown["manual"])
-        if result["verified"]:
-            journal.event("cutoff_cancelled", cutoff_cancelled=True)
+        attempt = Attempt(plan, journal, adapter, secrets=private_values)
+        with protect_cleanup():
+            try:
+                adapter.verify_token(owner, time.time(), cleanup=True)
+            except Refused as error:
+                result = attempt.leftovers([str(error)])
+                print(json.dumps(result, indent=2))
+                return 1
+            teardown = None
+            if args.command == "teardown":
+                adapter.pull_refresh_at = 0
+                teardown = attempt.cleanup()
+            result = attempt.verify()
+            if teardown:
+                result["manual"].extend(teardown["manual"])
+            if result["verified"]:
+                journal.event("cutoff_cancelled", cutoff_cancelled=True)
         print(json.dumps(result, indent=2))
         return 0 if result["verified"] else 1
 
+    verify_workers(plan, args.inputs, args.esbuild.resolve())
     adapter.configure(inputs, args.node, args.wrangler, args.skopeo)
     door_secret, leaf_secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    attempt = Attempt(plan, journal, adapter, secrets=(*creds.values(), door_secret, leaf_secret))
+    attempt = Attempt(plan, journal, adapter, secrets=(*private_values, door_secret, leaf_secret))
     if args.command == "preflight":
         result = attempt.preflight(owner)
         print(json.dumps(result, indent=2))
@@ -154,25 +203,28 @@ def main(argv=None):
 
     def arm(deadline):
         pid = launch(
-            [sys.executable, str(HERE / "kit.py"), "_cutoff", "--manifest", str(manifest_copy),
+            [sys.executable, "-B", str(HERE / "kit.py"), "_cutoff", "--manifest", str(manifest_copy),
              "--approval", str(approval_copy), "--state", str(journal.dir)],
-            {"cutoff": deadline, "credentials": creds}, cwd=journal.dir,
+            {"cutoff": deadline, "credentials": {key: creds[key] for key in ("api_token", "registry_pull")}}, cwd=journal.dir,
         )
         journal.event("cutoff_armed", cutoff_pid=pid)
 
     def confirm(phrase):
         reply = terminal("STOP proof passed. Type exactly:\n" + phrase + "\n> ")
-        require(time.time() < timestamp(owner["expires_at"]) and
-                time.time() + CUTOFF + 60 < timestamp(owner["token_expires_at"]),
-                "approval or token expires before this attempt can be safeguarded")
+        approval(approval_copy, plan, time.time())
         return reply
 
     def interrupt(*_):
+        for sig in INTERRUPTS:
+            signal.signal(sig, signal.SIG_IGN)
         raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, interrupt)
-    signal.signal(signal.SIGHUP, interrupt)
-    result = execute(attempt, inputs, owner, door_secret, leaf_secret, confirm, arm)
+    previous = [signal.signal(sig, interrupt) for sig in INTERRUPTS]
+    try:
+        result = execute(attempt, inputs, owner, door_secret, leaf_secret, confirm, arm, protect_cleanup)
+    finally:
+        for sig, handler in zip(INTERRUPTS, previous):
+            signal.signal(sig, handler)
     if result["teardown"] == "verified":
         journal.event("cutoff_cancelled", cutoff_cancelled=True)
     print(json.dumps(result, indent=2))

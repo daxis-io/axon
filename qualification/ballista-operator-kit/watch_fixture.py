@@ -4,11 +4,12 @@ import argparse
 from pathlib import Path
 import sys
 import time
+from unittest.mock import Mock, patch
 
 import offline_test  # noqa: F401 - install the audit hook in both processes
-from model import Journal, Plan, digest, read_json, write_private
-from run import Attempt
-from watch import launch, read_pipe, wait_until
+from kit import cutoff
+from model import Journal, Plan, Refused, digest, read_json, write_private
+from watch import launch
 
 
 def main():
@@ -17,38 +18,54 @@ def main():
     parser.add_argument("scratch", type=Path)
     parser.add_argument("--pipe-fd", type=int)
     args = parser.parse_args()
+    manifest = args.scratch / "manifest.json"
+    plan = Plan(manifest)
+    journal = Journal(args.scratch / "state", plan)
     if args.role == "main":
+        deadline = time.time() + 1
+        journal.event("cutoff_armed", attempt={"cutoff": deadline})
+        credentials = {"api_token": "synthetic-account-token", "registry_pull": "synthetic-registry-password"}
         pid = launch([sys.executable, "-B", __file__, "detached", str(args.scratch)],
-                     {"deadline": time.time() + 1.0}, cwd=args.scratch)
+                     {"cutoff": deadline, "credentials": credentials}, cwd=args.scratch)
         print(f"ready {pid}", flush=True)
         time.sleep(10)
-    else:
-        packet = read_pipe(args.pipe_fd, validate=False)
-        print("armed", flush=True)
-        plan = Plan(args.scratch / "manifest.json")
-        journal = Journal(args.scratch / "state", plan)
+        return
 
-        class PersistentProvider:
-            path = args.scratch / "resources.json"
+    class PersistentProvider:
+        path = args.scratch / "resources.json"
 
-            def identity(self, kind, name):
-                return read_json(self.path).get(kind + ":" + name)
+        def check_network(self):
+            if not (args.scratch / "alert.json").exists():
+                raise Refused("network down at cutoff")
 
-            def create(self, kind, name, payload):
-                data = read_json(self.path)
-                data[kind + ":" + name] = digest(payload)
-                write_private(self.path, data)
+        def identity(self, kind, name):
+            self.check_network()
+            return read_json(self.path).get(kind + ":" + name)
 
-            def delete(self, kind, name, identity):
-                data = read_json(self.path)
-                assert data.pop(kind + ":" + name) == identity
-                write_private(self.path, data)
+        def owned_identity(self, kind, name, identity):
+            return self.identity(kind, name)
 
-            def instances(self, app_id):
-                return []
+        def create(self, kind, name, payload):
+            data = read_json(self.path)
+            data[kind + ":" + name] = digest(payload)
+            write_private(self.path, data)
 
-        attempt = Attempt(plan, journal, PersistentProvider())
-        wait_until(packet["deadline"], lambda: attempt.cleanup(cutoff=True))
+        def delete(self, kind, name, identity):
+            data = read_json(self.path)
+            assert data.pop(kind + ":" + name) == identity
+            write_private(self.path, data)
+
+        def instances(self, app_id):
+            self.check_network()
+            return []
+
+    args.manifest = manifest
+    args.approval = args.scratch / "approval.json"
+    args.state = journal.dir
+    with patch("kit.Cloud", return_value=PersistentProvider()), \
+         patch("kit.prevent_sleep", return_value=Mock(poll=lambda: 0)), \
+         patch("kit.mac_alert", side_effect=lambda message: write_private(args.scratch / "alert.json", {"text": message})):
+        raise SystemExit(cutoff(args, plan))
 
 
 if __name__ == "__main__":
