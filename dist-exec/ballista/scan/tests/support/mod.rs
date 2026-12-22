@@ -16,7 +16,7 @@ use axon_ballista_scan::{
 };
 use axon_scan_leaf::{ObjectStoreRangeReader, SystemClock, execute};
 use axon_scan_task::LeafPayloadV1;
-use axon_scan_task::v2::{LeafPayloadV2, LeafResult, ScanTask, TaskLimitsV2};
+use axon_scan_task::{LeafPayloadV2, LeafResult, ScanTask, TaskLimitsV2};
 use ballista::extension::SessionContextExt;
 use ballista_core::config::{
     BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_EXECUTION_MODE,

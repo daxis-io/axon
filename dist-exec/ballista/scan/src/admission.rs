@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use arrow::datatypes::SchemaRef;
 use axon_scan_coordinator::{Placement, ScanCoordinator, ScanRequest};
 use axon_scan_leaf::export::output_schema;
-use axon_scan_task::v2::{CONTRACT_VERSION_V2, ScanTask, ScanTaskV2, TaskLimitsV2};
+use axon_scan_task::{CONTRACT_VERSION_V2, ScanTask, ScanTaskV2, TaskLimitsV2};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{Result, TableReference};
 use datafusion::logical_expr::{Expr, TableType};

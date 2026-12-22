@@ -328,12 +328,21 @@ async fn codecs_check_pin_schema_and_slice_identity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scheduler_refuses_client_physical_plans_and_sql_writes() {
     let registry = Arc::new(AdmissionRegistry::default());
+    let table = admit(
+        &registry,
+        "fact",
+        &file_url(&fixture("multi-rg-dv")),
+        1,
+        16 << 20,
+    )
+    .await;
     let services = Loopback::start(registry.clone(), Arc::new(LocalRunner::default())).await;
     let ctx = services.context(registry, false, 1).await;
+    ctx.register_table("fact", table).unwrap();
     for sql in [
         "CREATE VIEW x AS SELECT 1",
         "CREATE EXTERNAL TABLE x STORED AS PARQUET LOCATION '/tmp/no-such-table'",
-        "INSERT INTO x VALUES (1)",
+        "INSERT INTO fact VALUES (1, 'row')",
         "COPY (SELECT 1) TO '/tmp/axon-ballista-refused-copy' STORED AS CSV",
     ] {
         assert!(query(&ctx, sql).await.is_err(), "{sql}");
@@ -447,7 +456,7 @@ impl std::io::Write for CapturedLogs {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admitted_root_and_runner_credential_stay_private() {
     use axon_ballista_scan::{ScanAttempt, ScanError, ScanRunner};
-    use axon_scan_task::v2::ScanTask;
+    use axon_scan_task::ScanTask;
     use futures::stream::BoxStream;
 
     struct RefusingRunner(String);

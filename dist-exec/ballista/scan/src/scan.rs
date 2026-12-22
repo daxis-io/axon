@@ -1,6 +1,6 @@
 use std::{fmt, io, sync::Arc};
 
-use axon_scan_task::v2::ScanTask;
+use axon_scan_task::ScanTask;
 use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result, tree_node::TreeNodeRecursion};
