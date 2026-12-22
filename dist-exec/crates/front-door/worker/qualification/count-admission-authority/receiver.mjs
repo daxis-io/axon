@@ -254,6 +254,7 @@ export default {
             return reply({ status: "unknown", attempted: true });
           }
         }
+        if (url.pathname === "/lc/stopAck" && releaseEnabled(env)) return reply(await stub.verifiedJoinedStopAck());
         if (url.pathname === "/lc/releaseJoinedStop" && releaseEnabled(env)) {
           try {
             const body = await boundedBytes(request, 256);

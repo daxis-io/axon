@@ -24,7 +24,7 @@ export async function runJoinedStopRelease({
     assert.deepEqual(after, before, name);
     const effects = stopTrace.slice(start).filter(event => ["put", "delete"].includes(event.op));
     assert.deepEqual(effects, [], name);
-    cases[name] = { result, before, after, effects };
+    cases[name] = { result, before, after, effects, bucketCalls: stopTrace.length - start };
   };
   const cases = {};
   await readOnly("changed request", () => release({ ...args, request_id: sha("wrong") }), rejected("release_stale"));
@@ -37,9 +37,21 @@ export async function runJoinedStopRelease({
   await readOnly("resume while held", () => lc("resume", { epoch: 1, stop_request_id: stop.request_id, evidence: {} }),
     { ok: false, error: "generation_active", generation: 1 });
 
-  const drift = await lc("driftForTest", { kind: "stored-fence", value: sha("wrong fence") });
-  await readOnly("corrupt digest in both receipts", release, rejected("release_unverified"));
+  const ackRows = await lc("stopAckRows");
+  const digest = sha("wrong fence");
+  const drift = await lc("driftForTest", { kind: "stored-fence", value: digest });
+  const changedAckRows = [{ ...ackRows[0], identity: JSON.stringify({ ...joinedWriter.joined.proof.stopAck, fence: digest }) }];
+  assert.deepEqual(await lc("stopAckRows"), changedAckRows, "only the stored fence digest changed");
+  const driftTrace = stopTrace.length;
+  await readOnly("digest-only trust drift", () => lc("stopAck"), { ok: true, trusted: false });
+  await readOnly("digest-only acknowledgement replay", () => admin("/lc/settleJoinedStop", stop), rejected("stop_ack_drift"));
+  await readOnly("digest-only release refusal", release, rejected("release_unverified"));
+  assert.equal(stopTrace.length, driftTrace);
+  assert.deepEqual(await lc("stopAckRows"), changedAckRows);
   await lc("driftForTest", { kind: "stored-fence", value: drift.old });
+  assert.deepEqual(await lc("stopAckRows"), ackRows);
+  await readOnly("restored acknowledgement trust", () => lc("stopAck"), { ok: true, trusted: true, ack: joinedWriter.joined.proof.stopAck });
+  await readOnly("restored acknowledgement replay", () => admin("/lc/settleJoinedStop", stop), joinedWriter.fenced);
   const originalMarker = await object(marker);
   await mutate(marker, "foreign marker");
   await readOnly("foreign marker", release, rejected("release_marker_changed"));
@@ -159,6 +171,7 @@ export async function runJoinedStopRelease({
   await readOnly("stale release after successor", release, rejected("release_stale"));
   const predecessor = await journal();
   assert.deepEqual(predecessor, settled);
+  assert.deepEqual(await lc("stopAckRows"), ackRows);
   const finalObjects = await snapshot();
   assert.deepEqual(finalObjects.output, original.output);
   assert.deepEqual(finalObjects.control.filter(row => ![marker, slot, next.reservationKey].includes(row.key)),
@@ -172,5 +185,5 @@ export async function runJoinedStopRelease({
     { target: "CONTROL", op: "put", key: slot, onlyIf: { etagMatches: held.etag }, operation: receipt.cleanup_id },
   ]);
   return { cases, effects, receipt, afterRelease, receiptOnly, newerReply, olderReply, resumed, next, final,
-    predecessorSha256: sha(JSON.stringify(predecessor)), finalObjects };
+    predecessorSha256: sha(JSON.stringify(predecessor)), stopAckRowsSha256: sha(JSON.stringify(ackRows)), finalObjects };
 }

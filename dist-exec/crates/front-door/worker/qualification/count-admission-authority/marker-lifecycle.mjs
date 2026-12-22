@@ -259,7 +259,27 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       terminal_sha256: row.terminal_sha256 }, exit, stopAck };
   }
 
-  joinedWriterProof() {
+  async verifiedJoinedStopAck() {
+    const observed = this.stopAck();
+    if (!observed.trusted) return observed;
+    const rows = executionJournal(this.ctx.storage.sql);
+    const { ack } = observed;
+    const exact = rows.every(row => row.state === "settled") &&
+      ack.fence === await fenceEvidence({ part: rows[15], terminal: rows.at(-1) }) &&
+      JSON.stringify(executionJournal(this.ctx.storage.sql)) === JSON.stringify(rows) &&
+      JSON.stringify(this.stopAck()) === JSON.stringify(observed);
+    return exact ? observed : { ok: true, trusted: false };
+  }
+
+  async joinedWriterProof() {
+    if (!releaseEnabled(this.env)) return this.#joinedWriterProof();
+    const verified = await this.verifiedJoinedStopAck();
+    const joined = this.#joinedWriterProof();
+    return verified.trusted && JSON.stringify(verified.ack) === JSON.stringify(joined.proof?.stopAck)
+      ? joined : { ok: true, trusted: false };
+  }
+
+  #joinedWriterProof() {
     const untrusted = { ok: true, trusted: false };
     if (!writerEnabled(this.env)) return untrusted;
     const stored = this.#writer()?.proof;
@@ -395,7 +415,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
         epoch, args.request_id, stop.seq, generation).toArray()[0];
       if (stored) {
-        if (writerEnabled(env) && !this.joinedWriterProof().trusted) return rejected("writer_proof_drift");
+        if (releaseEnabled(env) && !(await this.verifiedJoinedStopAck()).trusted) return rejected("stop_ack_drift");
+        if (writerEnabled(env) && !this.#joinedWriterProof().trusted) return rejected("writer_proof_drift");
         return this.#replayStop(stored, scope, stop, args.request_id);
       }
       if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
@@ -477,7 +498,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
 
   #releaseEvidence(args) {
     const status = this.status();
-    const joined = this.joinedWriterProof();
+    const joined = this.#joinedWriterProof();
     const scope = markerScope(this.env);
     const ack = joined.proof?.stopAck;
     const slot = this.#step(1);
@@ -530,20 +551,23 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (this.#releasingStop) return rejected("release_in_progress");
     this.#releasingStop = true;
     try {
+      const verified = await this.verifiedJoinedStopAck();
+      if (!verified.trusted) return rejected("release_unverified");
       const evidence = this.#releaseEvidence(args);
-      if (!evidence) return rejected("release_unverified");
+      if (!evidence || JSON.stringify(verified.ack) !== JSON.stringify(evidence.proof.stopAck)) {
+        return rejected("release_unverified");
+      }
       const { proof, rows, marker, slot, markerOp } = evidence;
       const scope = markerScope(this.env);
       const bucket = this.env.CONTROL;
       const snapshot = JSON.stringify(evidence);
       const current = () => JSON.stringify(this.#releaseEvidence(args)) === snapshot;
-      const fence = await fenceEvidence({ part: rows[15], terminal: rows.at(-1) });
       const id = await sha256Hex(encoder.encode(snapshot));
       const reservation = await bounded(bucket, proof.reservation.object_key, maxMarker);
       const result = this.ctx.storage.sql.exec("SELECT result FROM operations WHERE operation_id = ?",
         proof.reservation.operation_id).one().result;
       const exit = await observeWriterExit(this.env, proof.writer);
-      if (fence !== proof.stopAck.fence || JSON.stringify(exit) !== JSON.stringify(proof.exit) ||
+      if (JSON.stringify(exit) !== JSON.stringify(proof.exit) ||
           !reservation || reservation.operation !== proof.reservation.operation_id ||
           reservation.etag !== JSON.parse(result).etag || reservation.bytes.length !== proof.reservation.bytes ||
           await sha256Hex(reservation.bytes) !== proof.reservation.record_sha256 ||
@@ -692,7 +716,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       sql.exec("UPDATE execution_effects SET body_hex = ? WHERE seq = ?", value ?? terminal.body_hex, terminal.seq);
       return { ok: true, old: terminal.body_hex };
     }
-    if (kind === "stored-owner" || kind === "stored-fence") {
+    if (kind === "stored-owner" || kind === "stored-fence" && releaseEnabled(this.env)) {
       const row = sql.exec("SELECT epoch, stop_request_id, stop_seq, generation, identity FROM stop_ack").toArray()[0];
       const ack = JSON.parse(row.identity);
       const field = kind === "stored-owner" ? "owner" : "fence";
@@ -700,11 +724,6 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       ack[field] = value ?? old;
       sql.exec("UPDATE stop_ack SET identity = ? WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
         JSON.stringify(ack), row.epoch, row.stop_request_id, row.stop_seq, row.generation);
-      if (kind === "stored-fence" && releaseEnabled(this.env)) {
-        const proof = JSON.parse(this.#writer().proof);
-        proof.stopAck.fence = ack.fence;
-        sql.exec("UPDATE joined_writer SET proof = ? WHERE id = 1", JSON.stringify(proof));
-      }
       return { ok: true, old };
     }
     return rejected("unknown_drift");

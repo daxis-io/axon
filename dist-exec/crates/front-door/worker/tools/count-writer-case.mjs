@@ -112,6 +112,16 @@ export async function runJoinedWriter({
   const heldFiles = await snapshot();
   const heldWrites = await lc("writeCount");
   const releaseLiveWriter = await testReleaseRefusal("release_unverified");
+  let genericCleanup;
+  if (releaseCase) {
+    const credential = { "x-axon-count-writer-token": writerOwner.token, "x-axon-count-writer-boot": writer.boot_id };
+    const calls = dispatches();
+    const trace = stopTrace.length;
+    genericCleanup = await wire("remove", { key: marker.slice(marker.indexOf("_ops/")) }, credential);
+    assert.deepEqual(genericCleanup, { status: "rejected", reason: "capture_release_unsettled" });
+    assert.deepEqual(dispatches(), calls);
+    assert.deepEqual(stopTrace.slice(trace).filter(event => ["delete", "put"].includes(event.op)), []);
+  }
   const beforeExit = await settle();
   assert.deepEqual(beforeExit, { status: "rejected", reason: "writer_exit_unverified" });
   assert.deepEqual(await settle({ ...stop, exit: { listener_closed: true } }), { status: "rejected", reason: "stop_identity" });
@@ -185,7 +195,7 @@ export async function runJoinedWriter({
   const beforeDrift = { writes: await lc("writeCount"), dispatches: dispatches(), trace: stopTrace.length };
   assert.deepEqual(await read(), untrusted);
   const driftedReplay = await settle();
-  assert.deepEqual(driftedReplay, { status: "rejected", reason: "writer_proof_drift" });
+  assert.deepEqual(driftedReplay, { status: "rejected", reason: releaseCase ? "stop_ack_drift" : "writer_proof_drift" });
   assert.deepEqual({ writes: await lc("writeCount"), dispatches: dispatches(), trace: stopTrace.length }, beforeDrift);
   assert.deepEqual(await releaseGeneration(), releaseDenied);
   assert.equal((await lc("status")).generation.active, 1);
@@ -193,5 +203,5 @@ export async function runJoinedWriter({
   assert.deepEqual(await read(), joined);
   return { writer, copied, replacementBoot, replacementQuery, deniedEffects, deniedDispatches, writes, deniedWrites,
     wrongBearer: readiness.status, laneReplies: laneReplies(), stop, installed, atStop, beforeTerminal, query, nativeCalls, beforeExit, driftedExit, wrongStop, admission,
-    releasePendingTask, releaseLiveWriter, releaseReplacementExit, exit, fenced, fenceTrace, joined, joinedAfterRestart, settled, physical, status, releaseDenied, replay, beforeReplay, afterReplay, driftedReplay };
+    releasePendingTask, releaseLiveWriter, releaseReplacementExit, genericCleanup, exit, fenced, fenceTrace, joined, joinedAfterRestart, settled, physical, status, releaseDenied, replay, beforeReplay, afterReplay, driftedReplay };
 }

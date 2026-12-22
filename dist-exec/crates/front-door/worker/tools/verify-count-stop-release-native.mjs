@@ -55,7 +55,9 @@ for (const [name, count] of Object.entries({ tests: 9, pass: 9, fail: 0, skipped
 assert.doesNotMatch(tap, /^\s*not ok\b|^\s*ok\b.*#\s*(?:SKIP|TODO)\b/im);
 
 const commonCases = ["changed request", "stale generation", "stale install sequence", "caller evidence refused",
-  "duplicate STOP", "updated STOP", "resume while held", "corrupt digest in both receipts", "foreign marker"];
+  "duplicate STOP", "updated STOP", "resume while held", "digest-only trust drift",
+  "digest-only acknowledgement replay", "digest-only release refusal",
+  "restored acknowledgement trust", "restored acknowledgement replay", "foreign marker"];
 for (const mode of modes.slice(2)) {
   const result = input.results[mode];
   const { release, joined: { trusted, proof }, settled, nativeCalls, atStop } = result;
@@ -80,6 +82,7 @@ for (const mode of modes.slice(2)) {
   for (const key of ["releasePendingTask", "releaseLiveWriter", "releaseReplacementExit"]) {
     assert.deepEqual(result[key], { status: "rejected", reason: "release_unverified" });
   }
+  assert.deepEqual(result.genericCleanup, { status: "rejected", reason: "capture_release_unsettled" });
   assert.deepEqual(result.beforeReplay, result.afterReplay);
   const lost = mode.endsWith("-delete-lost");
   assert.deepEqual(Object.keys(release.cases), [...commonCases, ...(lost ? ["lost DELETE acknowledgement"] :
@@ -87,6 +90,15 @@ for (const mode of modes.slice(2)) {
   for (const record of Object.values(release.cases)) {
     assert.deepEqual(record.before, record.after);
     assert.deepEqual(record.effects, []);
+  }
+  const cases = release.cases;
+  assert.deepEqual(cases["digest-only trust drift"].result, { ok: true, trusted: false });
+  assert.deepEqual(cases["digest-only acknowledgement replay"].result, { status: "rejected", reason: "stop_ack_drift" });
+  assert.deepEqual(cases["digest-only release refusal"].result, { status: "rejected", reason: "release_unverified" });
+  assert.deepEqual(cases["restored acknowledgement replay"].result, result.fenced);
+  assert.deepEqual(cases["restored acknowledgement trust"].result, { ok: true, trusted: true, ack: proof.stopAck });
+  for (const name of commonCases.filter(name => name.startsWith("digest-only") || name.startsWith("restored"))) {
+    assert.equal(cases[name].bucketCalls, 0);
   }
   assert.equal(release.effects[0].op, "delete");
   assert.match(release.effects[0].key, /\/_ops\/running\//);
