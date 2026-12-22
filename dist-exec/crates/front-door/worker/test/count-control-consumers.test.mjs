@@ -211,7 +211,17 @@ async function boot(t, { admission = true } = {}) {
     if (faults.malformedReply) return res.end('{"ok":true,"admitted":true,"disposition":"admitted","epoch":1,"generation":1,"extra":true}');
     res.end(JSON.stringify(entry.reply));
   });
-  const spies = await startDispatchSpy(t, ["s3", "control", "output", "table", "leaf", "native"]);
+  const spies = await startDispatchSpy(t, ["s3", "output", "table", "leaf", "native"]);
+  const directControl = [];
+  const controlEndpoint = await serve(t, async (req, res) => {
+    directControl.push({ method: req.method, path: req.url });
+    req.resume();
+    res.writeHead(403, { "content-type": "application/xml" }).end("<Error><Code>AccessDenied</Code></Error>");
+  });
+  const selfCheck = await fetch(controlEndpoint + "/self-check");
+  assert.equal(selfCheck.status, 403);
+  await selfCheck.arrayBuffer();
+  assert.deepEqual(directControl.splice(0), [{ method: "GET", path: "/self-check" }]);
   await spies.selfCheck();
   const children = [];
   const spawn = async (useStock = false) => {
@@ -220,7 +230,7 @@ async function boot(t, { admission = true } = {}) {
     const configDir = join(worker, "../config");
     const env = {
       AXON_COUNT_QUALIFICATION_CONTROL_ENDPOINT: relay,
-      AWS_ENDPOINT_URL_S3: spies.endpoints.s3, CONTROL_AWS_ENDPOINT: spies.endpoints.control,
+      AWS_ENDPOINT_URL_S3: spies.endpoints.s3, CONTROL_AWS_ENDPOINT: controlEndpoint,
       OUTPUT_AWS_ENDPOINT: spies.endpoints.output, TABLE_AWS_ENDPOINT: spies.endpoints.table,
       LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
       ...(useStock && {
@@ -230,7 +240,6 @@ async function boot(t, { admission = true } = {}) {
         OUTPUT_URI_PREFIX: scope, CONTROL_BUCKET: "control", LEAF_SHARED_SECRET: "fixture-only",
         COUNT_DISPATCH_HMAC_KEY: "d".repeat(64),
         PRICING_CONFIG: join(configDir, "pricing.json"), SPEND_GUARD_CONFIG: join(configDir, "spend-guard.local.json"),
-        AWS_MAX_RETRIES: "0",
       }),
     };
     const child = startBoundedChild(t, "/usr/bin/strace", ["-D", "-f", "-e", "trace=openat,openat2", "-o",
@@ -266,13 +275,10 @@ async function boot(t, { admission = true } = {}) {
     assert.equal(audits.some(a => a.tableOpens.length > 0), localTableOpens, JSON.stringify(audits));
     assert.ok(audits.every(a => a.credentialNames.length === (stockControl ? 2 : 0)));
     assert.deepEqual(storeArrivals, []);
-    if (stockControl) {
-      assert.ok(spies.counts.control.some(call => call.method === "GET" && call.path.endsWith("/control/" + stopKey)),
-        JSON.stringify(spies.counts));
-      assert.equal(spies.total(), spies.counts.control.length);
-    } else assert.equal(spies.total(), 0, JSON.stringify(spies.counts));
+    assert.equal(spies.total(), 0, JSON.stringify(spies.counts));
+    assert.deepEqual(directControl, stockControl ? [{ method: "GET", path: "/control/" + stopKey }] : []);
     const state = await snapshot();
-    results[name] = { ...details, calls, nativeAudits: audits, direct: spies.counts, storeArrivals, ...state };
+    results[name] = { ...details, calls, nativeAudits: audits, direct: { ...spies.counts, control: directControl }, storeArrivals, ...state };
   };
   return { spawn, faults, calls, trace, inspect, install, stopStatus, snapshot, record, control, claims,
     async replay() {
