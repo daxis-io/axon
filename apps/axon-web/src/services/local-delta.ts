@@ -117,6 +117,9 @@ type LocalDeltaRegistryFileRecord = LocalDeltaHandleFileRecord;
 type LocalDeltaRegistryRecord = LocalDeltaHandleStoreRecord<LocalFileSystemDirectoryHandle>;
 
 type ResolvedSnapshot = {
+  snapshot_reader?: string;
+  kernel_schema?: string;
+  partition_columns?: string[];
   table_uri: string;
   snapshot_version: number;
   partition_column_types?: Partial<Record<string, ResolvedPartitionColumnType>>;
@@ -408,6 +411,7 @@ async function buildLocalDeltaRuntime(
   }
   throwIfLocalDeltaAborted(options.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
+  const kernelSnapshot = snapshot.snapshot_reader === 'delta_kernel' ? snapshot : undefined;
   const browserCompatibility = generatedCapabilityReport(
     snapshot.browser_compatibility,
     invalidResolvedCapabilities,
@@ -417,13 +421,10 @@ async function buildLocalDeltaRuntime(
     invalidResolvedCapabilities,
   );
   rejectNativeOnlyLocalCapabilities(snapshot);
-  const partitionTypes =
-    snapshot.partition_column_types ??
-    partitionTypesFromSchema(facts.schemaString, facts.partitionColumns);
+  const kernelPartitionColumns = kernelSnapshot?.partition_columns;
   const descriptor = create(BrowserHttpSnapshotDescriptorSchema, {
     tableUri: snapshot.table_uri,
     snapshotVersion: BigInt(snapshot.snapshot_version),
-    partitionColumnTypes: generatedPartitionColumnTypes(partitionTypes),
     browserCompatibility,
     requiredCapabilities,
     activeFiles: snapshot.active_files.map((file) => {
@@ -458,6 +459,12 @@ async function buildLocalDeltaRuntime(
         stats: file.stats,
       });
     }),
+    partitionColumnTypes: generatedPartitionColumnTypes(
+      kernelPartitionColumns === undefined
+        ? (snapshot.partition_column_types ??
+            partitionTypesFromSchema(facts.schemaString, facts.partitionColumns))
+        : kernelPartitionTypes(kernelPartitionColumns, snapshot.partition_column_types),
+    ),
   });
 
   return {
@@ -469,7 +476,7 @@ async function buildLocalDeltaRuntime(
     schemaName,
     storageLabel: `Local folder: ${table.tableRootName}`,
     descriptor,
-    catalogMetadata: catalogMetadataFromRuntimeFacts(descriptor, facts),
+    catalogMetadata: catalogMetadataFromRuntimeFacts(descriptor, facts, kernelSnapshot),
     commits: buildDeltaCommitHistory(facts.commitLogs, snapshot.snapshot_version),
   };
 }
@@ -963,6 +970,7 @@ function invalidResolvedCapabilities(): LocalDeltaError {
 function catalogMetadataFromRuntimeFacts(
   descriptor: BrowserHttpSnapshotDescriptor,
   facts: LocalLogFacts,
+  kernelSnapshot?: Pick<ResolvedSnapshot, 'kernel_schema' | 'partition_columns'>,
 ): TableMetadata {
   const rows = descriptor.activeFiles.reduce((total, file) => {
     const statsRows = rowsFromStats(file.stats);
@@ -976,9 +984,22 @@ function catalogMetadataFromRuntimeFacts(
     throw new LocalDeltaError('invalid_delta_log', 'Resolved Delta row count was invalid.');
   }
 
+  const { kernel_schema: kernelSchema, partition_columns: kernelPartitionColumns } =
+    kernelSnapshot ?? {};
+  const fromKernel = kernelSchema !== undefined;
+  const columns = catalogColumnsFromSchema(
+    fromKernel ? kernelSchema : facts.schemaString,
+    fromKernel,
+  );
+  if (fromKernel && columns === undefined) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Resolved Delta snapshot reported an invalid Kernel schema.',
+    );
+  }
   return create(TableMetadataSchema, {
-    columns: catalogColumnsFromSchema(facts.schemaString),
-    partitionColumns: [...facts.partitionColumns],
+    columns: columns ?? [],
+    partitionColumns: [...(kernelPartitionColumns ?? facts.partitionColumns)],
     rowCount: BigInt(rows),
     sizeBytes,
     fileCount: BigInt(descriptor.activeFiles.length),
@@ -989,11 +1010,25 @@ function catalogMetadataFromRuntimeFacts(
   });
 }
 
-function catalogColumnsFromSchema(schemaString: string | undefined) {
-  if (!schemaString) return [];
+function catalogColumnsFromSchema(schemaString: string | undefined, fromKernel: boolean) {
+  if (typeof schemaString !== 'string') return undefined;
   try {
     const schema = JSON.parse(schemaString) as unknown;
-    if (!isRecord(schema) || !Array.isArray(schema.fields)) return [];
+    if (!isRecord(schema) || !Array.isArray(schema.fields)) return undefined;
+    if (
+      fromKernel &&
+      (schema.type !== 'struct' ||
+        !schema.fields.every(
+          (field: unknown) =>
+            isRecord(field) &&
+            typeof field.name === 'string' &&
+            typeof field.nullable === 'boolean' &&
+            (typeof field.type === 'string' ||
+              (isRecord(field.type) && typeof field.type.type === 'string')),
+        ))
+    ) {
+      return undefined;
+    }
     return schema.fields.filter(isRecord).map((field) =>
       create(ColumnNodeSchema, {
         name: stringField(field, 'name') ?? 'column',
@@ -1002,7 +1037,7 @@ function catalogColumnsFromSchema(schemaString: string | undefined) {
       }),
     );
   } catch {
-    return [];
+    return undefined;
   }
 }
 
@@ -1016,6 +1051,40 @@ function rowsFromStats(stats: string | undefined): number | undefined {
   } catch {
     return undefined;
   }
+}
+
+function kernelPartitionTypes(
+  partitionColumns: string[],
+  partitionTypes: ResolvedSnapshot['partition_column_types'],
+): Partial<Record<string, ResolvedPartitionColumnType>> {
+  if (
+    !Array.isArray(partitionColumns) ||
+    partitionColumns.some((name: unknown) => typeof name !== 'string')
+  ) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Resolved Delta snapshot reported invalid Kernel partition columns.',
+    );
+  }
+  if (partitionColumns.length === 0) return {};
+
+  const names = new Set(partitionColumns);
+  if (
+    !isRecord(partitionTypes) ||
+    names.size !== partitionColumns.length ||
+    Object.keys(partitionTypes).length !== names.size ||
+    Object.entries(partitionTypes).some(
+      ([name, type]) =>
+        !names.has(name) ||
+        (type !== 'string' && type !== 'boolean' && type !== 'int64' && type !== 'unsupported'),
+    )
+  ) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Resolved Delta snapshot reported invalid Kernel partition column types.',
+    );
+  }
+  return partitionTypes;
 }
 
 function partitionTypesFromSchema(

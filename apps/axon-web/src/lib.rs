@@ -751,7 +751,7 @@ pub async fn resolve_delta_snapshot_from_manifest(
         snapshot_version.map(|version| version as u64),
         manifest.objects,
     );
-    let (snapshot, kernel_schema, kernel_replay_usage) = match cancel {
+    let (snapshot, kernel_schema, partition_columns, kernel_replay_usage) = match cancel {
         Some(cancel) => {
             use futures_util::future::{select, Either};
             let abort = wasm_bindgen_futures::JsFuture::from(cancel);
@@ -770,6 +770,7 @@ pub async fn resolve_delta_snapshot_from_manifest(
     struct KernelSnapshot {
         snapshot_reader: &'static str,
         kernel_schema: String,
+        partition_columns: Vec<String>,
         kernel_replay_usage: KernelReplayUsage,
         #[serde(flatten)]
         snapshot: query_contract::ResolvedSnapshotDescriptor,
@@ -777,6 +778,7 @@ pub async fn resolve_delta_snapshot_from_manifest(
     serde_json::to_string(&KernelSnapshot {
         snapshot_reader: "delta_kernel",
         kernel_schema,
+        partition_columns,
         kernel_replay_usage,
         snapshot,
     })
