@@ -7,11 +7,13 @@ import {
   type BrowserContext,
   type Page,
   type Response,
+  type Route,
 } from '@playwright/test';
 import type {
   AxonBrowserClient,
   BrowserSnapshotResolver,
   BrowserWorkerExternalMemoryMetrics,
+  BrowserWorkerRangeReadMetricsEvent,
   QueryError,
 } from '../src/axon-browser-sdk.ts';
 import {
@@ -28,6 +30,7 @@ import {
   canonicalRequestsByPhase,
   expectedSpillForcingRows,
   forbiddenSpillViolations,
+  parseSingleRange,
   positiveFreshWrites,
   runGatedSteps,
   settleTeardown,
@@ -117,6 +120,11 @@ const EXPECTED_QUOTA_QUERY_ERROR = {
   target: 'browser_wasm',
   resource_details: { resource: 'spill_storage', reason: 'quota_exceeded' },
 } satisfies QueryError;
+
+const IDENTITY_SQL =
+  'SELECT SUM(event_id) AS event_id_sum FROM spill_forcing_events WHERE segment = 0';
+const FIXTURE_ETAG = `"${PINS.dataObjectSha256}"`;
+const WRONG_FIXTURE_ETAG = '"storage-fault-wrong-object"';
 
 type SpillMetrics = {
   bytes_written: number | null;
@@ -218,7 +226,7 @@ type RunEvidence = {
   };
   fresh_outcome?: QueryOutcome;
   context?: { initial_page_count: number; closed?: boolean };
-  wasm_responses?: Partial<Record<'quota' | 'fresh', ObservedWasm>>;
+  wasm_responses?: Partial<Record<'quota' | 'fault' | 'fresh', ObservedWasm>>;
   teardown_error?: string;
   probes: Array<SpillProbe & { phase: string; held: number }>;
   events: ScheduleEvent[];
@@ -226,12 +234,19 @@ type RunEvidence = {
 };
 
 // Page-side globals the replay reads and writes. They are set only by the functions below.
+type IdentityQueryEvents = {
+  published_chunks: number;
+  range_reads?: BrowserWorkerRangeReadMetricsEvent;
+  spill?: BrowserWorkerExternalMemoryMetrics;
+};
+
 interface FaultReplayGlobals {
   __axonStorageFaultClient?: AxonBrowserClient;
   __axonStorageFaultQueryId?: string;
   __axonStorageFaultPromise?: Promise<QueryOutcome>;
   __axonStorageFaultTerminated?: boolean;
   __axonStorageFaultSpill?: BrowserWorkerExternalMemoryMetrics;
+  __axonStorageIdentityEvents?: IdentityQueryEvents;
   __axonStorageFaultQueryDone?: (requestId: string) => unknown;
 }
 
@@ -241,7 +256,7 @@ interface FaultReplayGlobals {
 async function openDeltaStoredClient(
   page: Page,
   label: string,
-  captureQuotaMetrics = false,
+  observe?: 'quota' | 'identity',
 ): Promise<OpenEvidence> {
   return withDeadline(
     page.evaluate(
@@ -321,7 +336,9 @@ async function openDeltaStoredClient(
           type: 'module',
           name: `storage-fault-${input.label}`,
         });
-        const client = input.captureQuotaMetrics
+        const identityEvents: IdentityQueryEvents = { published_chunks: 0 };
+        if (input.observe === 'identity') globals.__axonStorageIdentityEvents = identityEvents;
+        const client = input.observe
           ? sdk.createAxonBrowserClient({
               worker,
               onEvent: (event) => {
@@ -331,6 +348,20 @@ async function openDeltaStoredClient(
                     globals.__axonStorageFaultQueryId
                 ) {
                   globals.__axonStorageFaultSpill = event.owned_memory_metrics.external_memory;
+                  if (input.observe === 'identity') {
+                    identityEvents.spill = event.owned_memory_metrics.external_memory;
+                  }
+                }
+                const requestId = globals.__axonStorageFaultQueryId;
+                if (input.observe !== 'identity') return;
+                if ('arrow_ipc_chunk' in event && event.arrow_ipc_chunk.request_id === requestId) {
+                  identityEvents.published_chunks += 1;
+                }
+                if (
+                  'range_read_metrics' in event &&
+                  event.range_read_metrics.context.request_id === requestId
+                ) {
+                  identityEvents.range_reads = event.range_read_metrics;
                 }
               },
             })
@@ -362,7 +393,7 @@ async function openDeltaStoredClient(
           ...resolved,
         };
       },
-      { label, pins: PINS, captureQuotaMetrics },
+      { label, pins: PINS, observe },
     ),
     OPEN_TIMEOUT_MS,
     `open ${label}`,
@@ -373,11 +404,12 @@ async function openDeltaStoredClient(
 // request id is the only key the completion hook carries back to the schedule controller.
 async function startStoredQuery(
   page: Page,
-  controller: RangeScheduleController,
+  controller: RangeScheduleController | undefined,
   label: string,
+  sql = SPILL_FORCING_SQL,
 ): Promise<void> {
   const requestId = `query-${label}`;
-  controller.expectQuery(requestId);
+  controller?.expectQuery(requestId);
   await page.evaluate(
     (input) => {
       const globals = window as unknown as FaultReplayGlobals;
@@ -441,7 +473,7 @@ async function startStoredQuery(
           },
         );
     },
-    { requestId, sql: SPILL_FORCING_SQL },
+    { requestId, sql },
   );
 }
 
@@ -546,12 +578,13 @@ async function writeRunEvidence(label: string, body: unknown): Promise<void> {
 
 // Hash the upstream response to the browser's actual WASM request then fulfill that request
 // with the same bytes. Chromium's inspector cache evicts this response before body() can read it.
-async function openQuotaReplayClient(
+async function openObservedReplayClient(
   page: Page,
   label: string,
-  phase: 'quota' | 'fresh',
-  evidence: RunEvidence,
+  phase: 'quota' | 'fault' | 'fresh',
+  evidence: Pick<RunEvidence, 'wasm_responses'>,
   runtime: StorageFaultRuntimeIdentity,
+  observe?: 'identity',
 ): Promise<OpenEvidence> {
   const context = page.context();
   const wasmUrl = new URL(WASM_PATH, page.url()).href;
@@ -611,7 +644,11 @@ async function openQuotaReplayClient(
       ROUTE_CONTINUE_TIMEOUT_MS,
       'install WASM observation route',
     );
-    opened = await openDeltaStoredClient(page, `${label}-${phase}`, phase === 'quota');
+    opened = await openDeltaStoredClient(
+      page,
+      `${label}-${phase}`,
+      phase === 'quota' ? 'quota' : observe,
+    );
   } finally {
     context.off('response', onResponse);
     const error = await settleTeardown(
@@ -724,7 +761,7 @@ async function runQuotaFault(
     );
 
     controller.beginPhase('quota-open', 'pass');
-    evidence.opens.quota = await openQuotaReplayClient(page, label, 'quota', evidence, runtime);
+    evidence.opens.quota = await openObservedReplayClient(page, label, 'quota', evidence, runtime);
     assertOpenPinned(evidence.opens.quota);
     await persist();
 
@@ -816,7 +853,7 @@ async function runQuotaFault(
   return boundary;
 }
 
-function quotaRuntimePins(browser: Browser) {
+function replayRuntimePins(browser: Browser) {
   const playwright = JSON.parse(
     readFileSync(new URL('../node_modules/@playwright/test/package.json', import.meta.url), 'utf8'),
   ) as { version: string };
@@ -837,7 +874,7 @@ async function runReplay(
   baseURL: string,
   label: string,
   pinnedObject: Buffer,
-  quotaRuntime?: ReturnType<typeof quotaRuntimePins>,
+  quotaRuntime?: ReturnType<typeof replayRuntimePins>,
   probeBoundary?: QuotaBoundaryProbe,
 ): Promise<RunEvidence> {
   const controller = new RangeScheduleController(pinnedObject);
@@ -1023,7 +1060,7 @@ async function runReplay(
     // Taken before the fresh worker starts, so every namespace it creates is absent from the baseline.
     const baseline = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'baseline spill probe');
     evidence.opens.fresh = quotaRuntime
-      ? await openQuotaReplayClient(page, label, 'fresh', evidence, quotaRuntime)
+      ? await openObservedReplayClient(page, label, 'fresh', evidence, quotaRuntime)
       : await openDeltaStoredClient(page, `${label}-fresh`);
     assertOpenPinned(evidence.opens.fresh);
     await persist();
@@ -1210,6 +1247,213 @@ function readPinnedObject(): Buffer {
   return pinnedObject;
 }
 
+async function runIdentityReplay(
+  browser: Browser,
+  baseURL: string,
+  label: string,
+  object: Buffer,
+  runtime: StorageFaultRuntimeIdentity,
+) {
+  const evidence: Pick<RunEvidence, 'wasm_responses'> & {
+    status: 'running' | 'passed' | 'failed';
+    phases: Array<{
+      phase: 'fault' | 'fresh';
+      open?: OpenEvidence;
+      outcome?: QueryOutcome;
+      events?: IdentityQueryEvents;
+      before?: SpillProbe;
+      after?: SpillProbe;
+      requests: Array<{
+        url: string;
+        method: string;
+        range: string | null;
+        if_range: string | null;
+        occurrence?: number;
+        status: number;
+        headers: Record<string, string>;
+        delivered_bytes: number;
+        body_sha256: string;
+      }>;
+    }>;
+    error?: string;
+    teardown_error?: string;
+  } = { status: 'running', phases: [] };
+  const context = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+  const witnesses: (typeof evidence.phases)[number]['requests'] = [];
+  try {
+    const page = await context.newPage();
+    await page.goto('/');
+    // One fulfilled range changes only the ETag. All fixture responses carry the pinned bytes,
+    // and every request still originates from the real worker's HTTP reader.
+    for (const phase of ['fault', 'fresh'] as const) {
+      const trace: (typeof evidence.phases)[number] = { phase, requests: [] };
+      evidence.phases.push(trace);
+      const serveFixture = async (route: Route) => {
+        const request = route.request();
+        const range = request.headers().range ?? null;
+        const window = parseSingleRange(range, object.byteLength);
+        if (window === undefined) {
+          await route.abort('failed');
+          throw new Error(`invalid fixture Range ${range}`);
+        }
+        const occurrence =
+          range === PINS.faultRange
+            ? trace.requests.filter((entry) => entry.range === range).length + 1
+            : undefined;
+        const wrong = phase === 'fault' && occurrence === PINS.faultOccurrence;
+        const method = request.method();
+        const status = range === null ? 200 : 206;
+        const length = window.end - window.start + 1;
+        const body =
+          method === 'HEAD' ? Buffer.alloc(0) : object.subarray(window.start, window.end + 1);
+        const headers = {
+          'accept-ranges': 'bytes',
+          'cache-control': 'no-store',
+          'content-length': String(length),
+          'content-type': 'application/octet-stream',
+          ...(range === null
+            ? {}
+            : { 'content-range': `bytes ${window.start}-${window.end}/${object.byteLength}` }),
+          etag: wrong ? WRONG_FIXTURE_ETAG : FIXTURE_ETAG,
+        };
+        trace.requests.push({
+          url: request.url(),
+          method,
+          range,
+          if_range: request.headers()['if-range'] ?? null,
+          occurrence,
+          status,
+          headers,
+          delivered_bytes: body.byteLength,
+          body_sha256: sha256Hex(body),
+        });
+        await route.fulfill({ status, headers, body });
+      };
+      await context.route(DATA_ROUTE, serveFixture);
+      trace.before = await withDeadline(
+        probeSpill(page),
+        PROBE_TIMEOUT_MS,
+        'pre-query spill probe',
+      );
+      trace.open = await openObservedReplayClient(
+        page,
+        label,
+        phase,
+        evidence,
+        runtime,
+        'identity',
+      );
+      assertOpenPinned(trace.open);
+      await startStoredQuery(page, undefined, `${label}-${phase}`, IDENTITY_SQL);
+      trace.outcome = await withDeadline(
+        awaitStoredQuery(page),
+        QUERY_OUTCOME_TIMEOUT_MS,
+        'identity query',
+      );
+      trace.events = await page.evaluate(
+        () => (window as unknown as FaultReplayGlobals).__axonStorageIdentityEvents,
+      );
+      trace.after = await withDeadline(
+        probeSpill(page),
+        PROBE_TIMEOUT_MS,
+        'post-query spill probe',
+      );
+      await withDeadline(
+        terminateStoredClient(page),
+        TERMINATE_TIMEOUT_MS,
+        'terminate identity worker',
+      );
+      await context.unroute(DATA_ROUTE, serveFixture);
+
+      const ranges = trace.requests.filter(
+        ({ range, occurrence }) => range === PINS.faultRange && occurrence === PINS.faultOccurrence,
+      );
+      expect(ranges).toHaveLength(1);
+      const [read] = ranges;
+      expect(read).toMatchObject({
+        url: new URL(PINS.dataObjectUrlPath, baseURL).href,
+        method: 'GET',
+        if_range: FIXTURE_ETAG,
+        status: 206,
+        delivered_bytes: PINS.faultRequestedBytes,
+        headers: {
+          etag: phase === 'fault' ? WRONG_FIXTURE_ETAG : FIXTURE_ETAG,
+          'content-length': String(PINS.faultRequestedBytes),
+          'content-range': `bytes ${PINS.faultRange.slice('bytes='.length)}/${PINS.dataObjectBytes}`,
+        },
+      });
+      const trailerStart = object.byteLength - 8;
+      const footerStart = trailerStart - object.readUInt32LE(trailerStart);
+      const beforeData = trace.requests.slice(0, trace.requests.indexOf(read));
+      for (const range of [
+        `bytes=${trailerStart}-${object.byteLength - 1}`,
+        `bytes=${footerStart}-${trailerStart - 1}`,
+      ]) {
+        expect(beforeData).toContainEqual(
+          expect.objectContaining({
+            range,
+            if_range: null,
+            status: 206,
+            headers: expect.objectContaining({ etag: FIXTURE_ETAG }),
+          }),
+        );
+      }
+      expect(trace.requests.filter(({ headers }) => headers.etag === WRONG_FIXTURE_ETAG)).toEqual(
+        phase === 'fault' ? [read] : [],
+      );
+      for (const probe of [trace.before, trace.after]) expect(probe.identities).toEqual([]);
+      expect(trace.events?.spill).toMatchObject({
+        backend: 'opfs',
+        bytes_read: 0,
+        bytes_written: 0,
+        active_files: 0,
+      });
+      if (phase === 'fault') {
+        expect(trace.outcome).toMatchObject({
+          status: 'failed',
+          name: 'AxonWorkerError',
+          query_error: {
+            code: PINS.faultCode,
+            target: 'browser_wasm',
+            message: expect.stringContaining(
+              `expected ETag ${FIXTURE_ETAG}, but the response returned ${WRONG_FIXTURE_ETAG}`,
+            ),
+          },
+        });
+        expect(trace.events?.published_chunks).toBe(0);
+        await page.reload({ timeout: RELOAD_TIMEOUT_MS });
+      } else {
+        expect(trace.outcome).toMatchObject({
+          status: 'completed',
+          columns: ['event_id_sum'],
+          rows: [['2147450880']], // Sum of the fixture's event IDs 0 through 65535 in segment 0.
+          row_count: 1,
+        });
+        expect(trace.events?.published_chunks).toBeGreaterThan(0);
+        expect(trace.events?.range_reads?.identity_present_range_reads).toBeGreaterThan(0);
+      }
+      witnesses.push(read);
+    }
+    const [fault, fresh] = witnesses;
+    expect(fresh).toEqual({ ...fault, headers: { ...fault.headers, etag: FIXTURE_ETAG } });
+    evidence.status = 'passed';
+  } catch (error) {
+    evidence.status = 'failed';
+    evidence.error = String(error);
+    throw error;
+  } finally {
+    evidence.teardown_error = await settleTeardown(
+      'close identity replay context',
+      () => context.close(),
+      CONTEXT_CLOSE_TIMEOUT_MS,
+    );
+    if (evidence.teardown_error) evidence.status = 'failed';
+    await writeRunEvidence(label, { runtime, pins: PINS, sql: IDENTITY_SQL, ...evidence });
+  }
+  if (evidence.teardown_error) throw new Error(evidence.teardown_error);
+  return witnesses[0];
+}
+
 // The quota interception, worker network observation and ordinary replay run in Chromium only.
 test.skip(({ browserName }) => browserName !== 'chromium', 'Chromium storage fault replay lane');
 
@@ -1286,7 +1530,7 @@ test('an injected OPFS append quota failure leaves a fresh Delta query correct t
   test.setTimeout(20 * 60_000);
   if (typeof baseURL !== 'string') throw new Error('Playwright baseURL is required');
 
-  const runtime = quotaRuntimePins(browser);
+  const runtime = replayRuntimePins(browser);
   await writeRunEvidence('quota-runtime', { runtime, pins: PINS });
   expect(runtime.browser_version).toBe(runtime.chromium_pin?.browserVersion);
   assertStorageFaultRuntimeIdentity(runtime);
@@ -1325,12 +1569,40 @@ test('an injected OPFS append quota failure leaves a fresh Delta query correct t
   expect(second.fresh?.outcome.spill.bytes_read).toBe(first.fresh?.outcome.spill.bytes_read);
 });
 
+test('a valid Delta data range with the wrong ETag publishes nothing and a fresh worker recovers twice', async ({
+  browser,
+  baseURL,
+}) => {
+  if (typeof baseURL !== 'string') throw new Error('Playwright baseURL is required');
+  const runtime = replayRuntimePins(browser);
+  const object = readPinnedObject();
+  await writeRunEvidence('identity-runtime', {
+    runtime,
+    pins: PINS,
+    expected_etag: FIXTURE_ETAG,
+    wrong_etag: WRONG_FIXTURE_ETAG,
+  });
+  expect(runtime.browser_version).toBe(runtime.chromium_pin?.browserVersion);
+  assertStorageFaultRuntimeIdentity(runtime);
+  const results = [];
+  const errors: unknown[] = [];
+  for (const label of ['identity-1', 'identity-2']) {
+    try {
+      results.push(await runIdentityReplay(browser, baseURL, label, object, runtime));
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length > 0) throw new AggregateError(errors, errors.map(String).join('\n'));
+  expect(results[1]).toEqual(results[0]);
+});
+
 test('the quota probe error stays primary when both parked cleanups reject', async ({
   browser,
   baseURL,
 }) => {
   if (typeof baseURL !== 'string') throw new Error('Playwright baseURL is required');
-  const runtime = quotaRuntimePins(browser);
+  const runtime = replayRuntimePins(browser);
   assertStorageFaultRuntimeIdentity(runtime);
   const probeError = 'intentional quota sampler failure';
   const quotaCleanupError = 'intentional quota parked cleanup failure';
