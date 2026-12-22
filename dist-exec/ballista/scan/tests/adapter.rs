@@ -532,18 +532,29 @@ async fn assert_push_refused(
         ..ExecuteQueryParams::default()
     });
     insert_version_header(request.metadata_mut());
-    let error = client.execute_query_push(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    let error = client
+        .execute_query_push(request)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("expected scheduler refusal {expected}, got acceptance"));
     assert!(
-        error.message().contains(expected),
-        "expected {expected}: {error}"
+        error.code() == tonic::Code::InvalidArgument && error.message().contains(expected),
+        "expected scheduler refusal {expected}, got {error}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scheduler_refuses_raw_writes_and_unadmitted_scans() {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::logical_expr::{JoinType, LogicalPlan};
+
+    enum Case {
+        Write,
+        Direct,
+        InExpression(fn(&LogicalPlan) -> bool),
+        Decorrelate,
+    }
+    use Case::{Decorrelate, Direct, InExpression, Write};
 
     let fixture = fixture("multi-rg-dv");
     let registry = Arc::new(AdmissionRegistry::default());
@@ -568,32 +579,63 @@ async fn scheduler_refuses_raw_writes_and_unadmitted_scans() {
         .await
         .unwrap();
 
-    for (sql, writes, hidden_listing) in [
+    for (sql, case) in [
         (
             format!("COPY (SELECT id FROM fact) TO '{root}copy.csv' STORED AS CSV"),
-            true,
-            false,
+            Write,
         ),
-        ("INSERT INTO fact VALUES (1, 'row')".into(), true, false),
-        ("CREATE VIEW v AS SELECT id FROM fact".into(), true, false),
+        ("INSERT INTO fact VALUES (1, 'row')".into(), Write),
+        ("CREATE VIEW v AS SELECT id FROM fact".into(), Write),
         (
             format!("CREATE EXTERNAL TABLE ext (id BIGINT) STORED AS PARQUET LOCATION '{root}'"),
-            true,
-            false,
+            Write,
         ),
-        ("SELECT id FROM listed".into(), false, false),
         (
             "SELECT id FROM fact WHERE id > (SELECT MIN(id) FROM listed)".into(),
-            false,
-            true,
+            InExpression(|node| matches!(node, LogicalPlan::Filter(_))),
+        ),
+        ("SELECT id FROM listed".into(), Direct),
+        (
+            "SELECT id + (SELECT MIN(id) FROM listed) FROM fact".into(),
+            InExpression(|node| matches!(node, LogicalPlan::Projection(_))),
+        ),
+        (
+            "SELECT a.id FROM fact a JOIN fact b ON a.id = b.id AND a.id > (SELECT MIN(id) FROM listed)".into(),
+            InExpression(|node| matches!(node, LogicalPlan::Join(_))),
+        ),
+        (
+            "SELECT SUM(id + (SELECT MIN(id) FROM listed)) FROM fact".into(),
+            InExpression(|node| matches!(node, LogicalPlan::Aggregate(_))),
+        ),
+        (
+            "SELECT id FROM fact WHERE id IN (SELECT id FROM listed)".into(),
+            Decorrelate,
+        ),
+        (
+            "SELECT id FROM fact WHERE EXISTS (SELECT 1 FROM listed WHERE listed.id = fact.id)".into(),
+            Decorrelate,
         ),
     ] {
-        // Construct and decode the protobuf with the stock path before sending
-        // it. This exercises the same decoder with the ingress checks absent.
-        let plan = local.state().create_logical_plan(&sql).await.unwrap();
-        let bytes = logical_plan_to_bytes_with_extension_codec(&plan, &codec).unwrap();
+        let state = local.state();
+        let plan = state
+            .create_logical_plan(&sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let plan = if matches!(case, Decorrelate) {
+            // Raw IN (subquery) and EXISTS cannot arrive over gRPC. DataFusion 56
+            // rejects both in datafusion-proto/src/logical_plan/to_proto.rs:453-459.
+            let error = logical_plan_to_bytes_with_extension_codec(&plan, &codec).unwrap_err();
+            assert!(error.to_string().contains("is not yet supported"), "{sql}: {error}");
+            state.optimize(&plan).unwrap_or_else(|error| panic!("{sql}: {error}"))
+        } else {
+            plan
+        };
+        let bytes = logical_plan_to_bytes_with_extension_codec(&plan, &codec)
+            .unwrap_or_else(|error| panic!("{sql} did not serialize: {error}"));
+        // Verify the stock decode path accepts these bytes before testing the ingress.
         let stock = logical_plan_from_bytes_with_extension_codec(&bytes, &local.task_ctx(), &codec)
             .unwrap_or_else(|error| panic!("{sql} did not survive stock decoding: {error}"));
+        let writes = matches!(case, Write);
         assert_eq!(
             read_only_sql_options().verify_plan(&stock).is_err(),
             writes,
@@ -601,21 +643,26 @@ async fn scheduler_refuses_raw_writes_and_unadmitted_scans() {
         );
         let listing = |plan: &LogicalPlan| matches!(plan, LogicalPlan::TableScan(scan) if scan.table_name.table() == "listed");
         let mut top_level_listing = false;
+        let mut semi_join = false;
+        let mut listing_in_expression = false;
         stock
             .apply(|plan| {
                 top_level_listing |= listing(plan);
+                semi_join |= matches!(plan, LogicalPlan::Join(join) if join.join_type == JoinType::LeftSemi);
+                if let InExpression(at) = case
+                    && at(plan)
+                {
+                    plan.apply_subqueries(|subquery| subquery.apply_with_subqueries(|node| {
+                        listing_in_expression |= listing(node);
+                        Ok(TreeNodeRecursion::Continue)
+                    }))?;
+                }
                 Ok(TreeNodeRecursion::Continue)
             })
             .unwrap();
-        assert_eq!(top_level_listing, !writes && !hidden_listing, "{sql}");
-        let mut any_listing = false;
-        stock
-            .apply_with_subqueries(|plan| {
-                any_listing |= listing(plan);
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .unwrap();
-        assert_eq!(any_listing, !writes, "{sql}");
+        assert_eq!(top_level_listing, matches!(case, Direct | Decorrelate), "{sql}");
+        assert_eq!(listing_in_expression, matches!(case, InExpression(_)), "{sql}");
+        assert_eq!(semi_join, matches!(case, Decorrelate), "{sql}");
         let expected = if writes {
             "client logical plan must be read-only"
         } else {
