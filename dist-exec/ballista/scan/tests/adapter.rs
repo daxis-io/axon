@@ -322,6 +322,7 @@ async fn dropping_a_scan_stream_releases_the_runner_permit() {
             &self,
             _: ScanAttempt,
             _: ScanTask,
+            _: arrow::datatypes::SchemaRef,
         ) -> Result<BoxStream<'static, Result<arrow::array::RecordBatch, ScanError>>, ScanError>
         {
             if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -801,6 +802,7 @@ async fn admitted_root_and_runner_credential_stay_private() {
             &self,
             _: ScanAttempt,
             _: ScanTask,
+            _: arrow::datatypes::SchemaRef,
         ) -> Result<BoxStream<'static, Result<arrow::array::RecordBatch, ScanError>>, ScanError>
         {
             assert!(!self.0.is_empty());
