@@ -313,7 +313,7 @@ async fn delay_transient<T>(deadline: Instant, result: ScanResult<T>) -> ScanRes
 }
 
 fn transport_error(error: hyper::Error) -> ScanError {
-    if error.is_canceled() || error.is_incomplete_message() {
+    if error.is_incomplete_message() {
         return ScanError::Transient;
     }
     let mut source = error.source();
@@ -579,10 +579,18 @@ mod tests {
                 .unwrap();
             drop(listener.accept().await.unwrap());
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
-            tokio::spawn(connection).await.unwrap().unwrap();
-            let request = Request::post(PATH).body(Full::new(Bytes::new())).unwrap();
+            let _ = tokio::spawn(connection).await.unwrap();
+            let request = || Request::post(PATH).body(Full::new(Bytes::new())).unwrap();
             assert!(
-                matches!(send(&mut sender, request, deadline).await, Err(err) if err == expected)
+                sender
+                    .send_request(request())
+                    .await
+                    .unwrap_err()
+                    .is_canceled()
+            );
+            assert_eq!(
+                send(&mut sender, request(), deadline).await.unwrap_err(),
+                expected
             );
         }
     }
