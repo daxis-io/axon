@@ -19,6 +19,7 @@ assert.equal(provenance.parent, process.env.PARENT);
 git("merge-base", "--is-ancestor", provenance.parent, provenance.candidate);
 
 const qual = "qualification/count-admission-authority";
+const fullSuccessor = process.env.AXON_COUNT_FULL_SUCCESSOR_PROOF === "1";
 const sources = Object.keys(input.runtimeSources).sort();
 assert.deepEqual(sources, [
   ...["receiver.mjs", "marker-lifecycle.mjs", "execution-probe.mjs", "harness.mjs", "gate.js",
@@ -29,6 +30,7 @@ assert.deepEqual(sources, [
   "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js", "test/count-receiver-admission.test.mjs",
   "tools/count-stop-release-case.mjs", "tools/count-writer-case.mjs", "tools/count-writer-owner.mjs",
   "tools/bounded-child.mjs", "tools/dispatch-spy.mjs", "src/count-receiver-readiness.js",
+  ...(fullSuccessor ? ["tools/count-fixture-reads.py"] : []),
 ].sort());
 for (const path of sources) assert.equal(input.runtimeSources[path], fileHash(path), path);
 for (const [name, hashFile] of [["joined-leaf.mjs", `${qual}/joined-leaf.mjs`],
@@ -46,7 +48,6 @@ for (const path of ["build/index.js", "build/index_bg.wasm"]) {
 }
 
 const tap = read("test.tap");
-const fullSuccessor = process.env.AXON_COUNT_FULL_SUCCESSOR_PROOF === "1";
 const outcomes = {
   resume: ["stale slot ETag after CAS", "exact release replay", "stale release after successor",
     "stale predecessor boot at successor gate", "reused boot with successor profile"],
@@ -239,8 +240,13 @@ for (const mode of modes.slice(2)) {
 }
 function verifySuccessor({ full: proof, writer, execution, reservationKey, evidence }) {
   const { beforeShort, beforeReplay, afterReplay, effects, journal, response, binding } = proof;
+  assert.deepEqual(proof.oldBearer, [403, { error: "access_denied" }]);
+  assert.deepEqual(proof.afterOldBearer, beforeShort);
   assert.deepEqual(proof.short, [413, { error: "read_limit_exceeded" }]);
   assert.deepEqual(proof.afterShort, beforeShort);
+  assert.deepEqual(proof.oldBearerReads, []);
+  assert.deepEqual(proof.shortReads, []);
+  assert.ok(proof.planningReads.some(event => event.file === "00000000000000000000.json" && event.op === "access"));
   assert.deepEqual(proof.replay, [409, { error: "execution_used" }]);
   assert.deepEqual(proof.oldCAS, { status: "rejected", reason: "execution_grant" });
   assert.deepEqual(proof.oldNativeReply, [403, { error: "native_grant" }]);
@@ -332,7 +338,8 @@ function verifySuccessor({ full: proof, writer, execution, reservationKey, evide
   const oracleInput = JSON.parse(read("full-successor/capture-joined-exchange.json"));
   for (const key of ["journal", "nativeCalls", "events", "response"]) assert.deepEqual(oracleInput[key], proof[key]);
   console.log(JSON.stringify({ execution, epoch: identity.epoch, generation: identity.generation,
-    beforeShort, beforeReplay, afterReplay, bucketPuts: effects.filter(row => row.op === "put").length,
+    beforeShort, beforeReplay, afterReplay, shortFixtureEvents: proof.shortReads.length,
+    planningFixtureEvents: proof.planningReads.length, bucketPuts: effects.filter(row => row.op === "put").length,
     bucketDeletes: effects.filter(row => row.op === "delete").length, leafDispatches: proof.dispatches.filter(row =>
       row.path === "/probe-leaf/v3/count").length, reducerDispatches: proof.nativeCalls.length,
     publication: proof.published.provenance }));

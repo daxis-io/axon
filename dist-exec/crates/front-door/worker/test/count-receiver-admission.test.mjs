@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -259,6 +259,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       "test/count-receiver-admission.test.mjs", "tools/count-stop-release-case.mjs",
       "tools/count-writer-case.mjs", "tools/count-writer-owner.mjs", "tools/dispatch-spy.mjs",
       "tools/bounded-child.mjs", "src/count-receiver-readiness.js",
+      ...(successorProof ? ["tools/count-fixture-reads.py"] : []),
     ].map(async file => [file, sha(await readFile(join(worker, file)))]))),
   };
   const priorModules = (commit, names) => modules.map((module, index) => {
@@ -879,6 +880,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               .map(({ status, reply }) => ({ status, reply })),
             dispatches, releaseCase,
           });
+          if (fullSuccessor) {
+            joinedWriter.nativeCalls = [...joinedWriter.nativeCalls];
+            joinedWriter.nativeStoreCalls = [...joinedWriter.nativeStoreCalls];
+          }
           results[mode] = joinedWriter;
           if (releaseCase) {
             results[mode].release = await runJoinedStopRelease({
@@ -923,20 +928,38 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                     nativeCalls: nativeCalls.length, nativeStoreCalls: nativeStoreCalls.length, events: events.length,
                     external: [spies.total(), s3.calls.length],
                   });
+                  const fixtureFiles = [...paths, log1, "new-data.parquet"];
+                  const fixtureBytes = [...sourceBytes, Buffer.from(v1), sourceBytes[1]];
+                  const source = successorProfile.source_directory;
+                  await mkdir(join(source, "_delta_log"), { recursive: true });
+                  await Promise.all(fixtureFiles.map((file, i) => writeFile(join(source, file), fixtureBytes[i])));
+                  const watcher = startBoundedChild(st, "/usr/bin/python3", [
+                    join(worker, "tools/count-fixture-reads.py"), ...fixtureFiles.map(file => join(source, file)),
+                  ], { spawnFn: (bin, args, options) => spawn(bin, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }) });
+                  assert.equal(await watcher.announce(line => line), "ready");
+                  const fileAccess = () => {
+                    const events = watcher.announce(JSON.parse, 2000);
+                    watcher.child.stdin.write("\n");
+                    return events;
+                  };
                   const beforeShort = await observe();
+                  const oldBearer = await requestCount(caseCap, successorDeadline, successorBinding, bearer, address);
+                  assert.deepEqual(oldBearer, [403, { error: "access_denied" }]);
+                  const afterOldBearer = await observe();
+                  const oldBearerReads = await fileAccess();
+                  assert.deepEqual(afterOldBearer, beforeShort);
+                  assert.deepEqual(oldBearerReads, []);
                   const short = await requestCount(caseCap - 1, successorDeadline, successorBinding, successorBearer, address);
                   assert.deepEqual(short, [413, { error: "read_limit_exceeded" }]);
                   const afterShort = await observe();
+                  const shortReads = await fileAccess();
                   assert.deepEqual(afterShort, beforeShort);
-                  await assert.rejects(readdir(successorProfile.source_directory), { code: "ENOENT" });
-                  await mkdir(join(successorProfile.source_directory, "_delta_log"), { recursive: true });
-                  const fixtureFiles = [...paths, log1, "new-data.parquet"];
-                  const fixtureBytes = [...sourceBytes, Buffer.from(v1), sourceBytes[1]];
-                  await Promise.all(fixtureFiles.map((file, i) =>
-                    writeFile(join(successorProfile.source_directory, file), fixtureBytes[i])));
+                  assert.deepEqual(shortReads, []);
                   const [status, result, headers] = await requestCount(caseCap, successorDeadline, successorBinding, successorBearer, address);
+                  const planningReads = await fileAccess();
+                  watcher.child.stdin.end();
                   const diagnostic = {
-                    status, response: Buffer.isBuffer(result) ? { sha256: sha(result), headers } : result,
+                    status, planningReads, shortReads, oldBearerReads, response: Buffer.isBuffer(result) ? { sha256: sha(result), headers } : result,
                     calls: successorRelay.calls.map(({ path, status, reply }) => ({ path, status, reply })),
                     journal: await (await forward(new URL("/marker-journal", base), { method: "POST" })).json(),
                     nativeCalls: nativeCalls.slice(beforeShort.nativeCalls), events: events.slice(beforeShort.events),
@@ -945,6 +968,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   await mkdir(join(receipts, "fixture", "_delta_log"), { recursive: true });
                   await writeFile(join(receipts, "capture-joined-exchange.json"), JSON.stringify(diagnostic, null, 2));
                   assert.equal(status, 200, JSON.stringify(diagnostic.response));
+                  assert.ok(planningReads.some(event => event.file === log0.split("/").at(-1) && event.op === "access"));
+                  assert.deepEqual(await watcher.exited, { code: 0, signal: null });
                   await writeFile(join(receipts, "result.arrow"), result);
                   await Promise.all(fixtureFiles.map((file, i) => writeFile(join(receipts, "fixture", file), fixtureBytes[i])));
                   const row = diagnostic.journal.execution.at(-1);
@@ -977,7 +1002,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   assert.ok(exit && reducerExit.confirmed && !reducerExit.escalated);
                   const evidence = await (await forward(new URL("/receiver-evidence", base))).json();
                   const reservationKey = root + `_ops/count-admission-v1/${owner}/${successorExecution}`;
-                  return { full: { ...diagnostic, published, beforeShort, short, afterShort, beforeReplay, afterReplay, replay,
+                  return { full: { ...diagnostic, published, oldBearer, afterOldBearer, beforeShort, short, afterShort,
+                    beforeReplay, afterReplay, replay,
                     oldCAS, oldNativeReply, effects, exit, reducerExit, binding: successorBinding, markerOwner: successorMarkerOwner,
                     slot: await read(`_ops/owners/${successorExecution}`),
                     marker: await read(`_ops/running/${successorExecution}~${successorMarkerOwner}`),
