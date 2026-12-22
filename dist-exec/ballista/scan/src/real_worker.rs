@@ -4,7 +4,7 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,13 +22,14 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel_default_engine::{DefaultEngineBuilder, storage::insert_url_handler};
 use futures::TryStreamExt;
-use object_store::{Error, local::LocalFileSystem};
+use object_store::{Error, limit::LimitStore, local::LocalFileSystem};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep, timeout};
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::{
     HostQuery, HttpScanRunner, QueryEvent, ScanAttempt, ScanRunner, TableSpec, TrustedQuery,
@@ -38,6 +39,9 @@ const SECRET: &str = "test-private-leaf-canary";
 const DEADLINE: Duration = Duration::from_secs(75);
 const CONTROL_LIMIT: Duration = Duration::from_secs(20);
 const FINISH_LIMIT: Duration = Duration::from_secs(12);
+const NEXT_SCAN_LIMIT: Duration = Duration::from_secs(5);
+const SHORT_SCAN_MS: u64 = 2500;
+const SHORT_PLANNER_DEADLINE: Duration = Duration::from_millis(1500);
 const MIB: usize = 1 << 20;
 const RSS_LIMIT: usize = 175 * MIB;
 const SLOTS: usize = 3;
@@ -51,6 +55,7 @@ static CHANGED: Notify = Notify::const_new();
 static HOLD_SEND: AtomicBool = AtomicBool::new(false);
 static SEND_WAITING: Notify = Notify::const_new();
 static SEND_RELEASE: Notify = Notify::const_new();
+static STALL_OPENED: Notify = Notify::const_new();
 
 pub(crate) async fn before_send() {
     if HOLD_SEND.swap(false, Ordering::AcqRel) {
@@ -78,6 +83,8 @@ pub(crate) fn received_failure(id: &Identity, code: FailureCode) {
 struct Request {
     identity: Identity,
     groups: usize,
+    frames: usize,
+    at_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +120,13 @@ impl Rig {
                     });
                 }
                 let store = LocalFileSystem::new_with_prefix(backing.parent().unwrap())?;
+                if url.path() == "/fixtures/stalled/" {
+                    STALL_OPENED.notify_one();
+                    return Ok((
+                        Box::new(LimitStore::new(store, 0)),
+                        object_store::path::Path::default(),
+                    ));
+                }
                 Ok((Box::new(store), object_store::path::Path::default()))
             }),
         )
@@ -182,7 +196,9 @@ impl Rig {
     fn spec(&self, table: &str, pin: u64) -> TableSpec {
         let columns: &[&str] = match table {
             "multi-rg-dv" | "many" => &["id", "value"],
-            "slow" | "generated" => &["id", "event_ts", "amount", "payload"],
+            "slow" | "generated" | "private-stage-c-root-canary" => {
+                &["id", "event_ts", "amount", "payload"]
+            }
             "memory" | "empty" => &["id", "payload"],
             _ => panic!("specify special columns from the oracle"),
         };
@@ -430,12 +446,25 @@ fn i64_rows(batches: &[RecordBatch]) -> Vec<i64> {
 }
 
 async fn follow(rig: &Rig) {
-    let (_, rows) = collect(start(
+    let before = rig.gets().await;
+    let reads = Arc::new(AtomicU64::new(0));
+    let recorded = reads.clone();
+    let query = TrustedQuery::start(
         rig.options(rig.spec("multi-rg-dv", 1), "SELECT COUNT(*) FROM fact"),
-    ))
-    .await
+        move |_, metrics| {
+            recorded.fetch_add(metrics.table_gets, Ordering::Relaxed);
+        },
+    )
     .unwrap();
+    let (_, rows) = collect(query).await.unwrap();
     assert_eq!(i64_rows(&rows), [105]);
+    let gets = rig.gets().await - before;
+    assert!(gets > 0);
+    assert_eq!(
+        gets,
+        reads.load(Ordering::Relaxed),
+        "GETs outside the following query"
+    );
 }
 
 fn slow_spec(rig: &Rig) -> TableSpec {
@@ -597,8 +626,13 @@ async fn busy(rig: &Rig) {
             .all(|r| r.identity.task_attempt == 0)
     );
 
-    drop(occupied);
+    assert!(
+        state.requests[1..]
+            .windows(2)
+            .all(|w| (900..=1500).contains(&(w[1].at_ms - w[0].at_ms)))
+    );
     rig.command("release/body").await;
+    while occupied.try_next().await.unwrap().is_some() {}
     let (_, rows) = collect(blocked).await.unwrap();
     assert_eq!(i64_rows(&rows), [105]);
     assert!(
@@ -640,13 +674,15 @@ async fn cancellation_and_stop(rig: &Rig) {
         limited > 0 && limited < full_gets,
         "LIMIT made {limited}/{full_gets} GETs"
     );
+    timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
     rig.command("release/body").await;
-    follow(rig).await;
 
     for drop_handle in [false, true] {
         rig.reset("body").await;
         let before = rig.gets().await;
-        let mut query = start(rig.options(slow_spec(rig), FULL));
+        let mut spec = slow_spec(rig);
+        spec.limits.deadline_ms = SHORT_SCAN_MS;
+        let mut query = start(rig.options(spec, FULL));
         wait_batch(|_| true).await;
         if drop_handle {
             drop(query);
@@ -660,10 +696,10 @@ async fn cancellation_and_stop(rig: &Rig) {
         }
         let used = rig.gets().await - before;
         assert!(used > 0 && used < full_gets);
-        rig.command("release/body").await;
-        timeout(FINISH_LIMIT, follow(rig))
+        timeout(NEXT_SCAN_LIMIT, follow(rig))
             .await
             .expect("host or Worker slot was not released");
+        rig.command("release/body").await;
         let after = rig.gets().await;
         assert!(after > before + used);
         assert!(
@@ -683,6 +719,7 @@ async fn cancellation_and_stop(rig: &Rig) {
     let before = rig.gets().await;
     let query = start(rig.options(slow_spec(rig), FULL));
     wait_batch(|_| true).await;
+    assert!(rig.state().await.requests[0].frames > 0);
     let stopped_at = rig.gets().await;
     assert!(stopped_at > before && stopped_at - before < full_gets);
     rig.command("stop").await;
@@ -726,19 +763,24 @@ async fn slices_and_surface(rig: &Rig) {
         let mut native = rig.spec("multi-rg-dv", 1);
         native.name = "blocked".into();
         native.limits.max_buffered_bytes = 1;
-        let mut query = rig.options(
-            rig.spec("multi-rg-dv", 1),
-            "SELECT id FROM fact UNION ALL SELECT id FROM blocked",
-        );
-        query.tables.push(native);
-        query.adaptive = adaptive;
-        assert!(
-            collect(start(query))
-                .await
-                .unwrap_err()
-                .contains("admitted Worker slices")
-        );
-        assert!(rig.state().await.requests.is_empty());
+        let mut oversize =
+            rig.spec_with_columns("oversized", 0, vec!["number".into(), "letter".into()]);
+        oversize.name = "blocked".into();
+        for (spec, column) in [(native, "id"), (oversize, "number")] {
+            let mut query = rig.options(
+                rig.spec("multi-rg-dv", 1),
+                &format!("SELECT id FROM fact UNION ALL SELECT {column} FROM blocked"),
+            );
+            query.tables.push(spec);
+            query.adaptive = adaptive;
+            assert!(
+                collect(start(query))
+                    .await
+                    .unwrap_err()
+                    .contains("admitted Worker slices")
+            );
+            assert!(rig.state().await.requests.is_empty());
+        }
     }
 
     for sql in [
@@ -767,8 +809,11 @@ async fn sql_retry_stop_and_cancellation() {
     parity(&rig).await;
     transport(&rig).await;
     busy(&rig).await;
+    busy_exit(&rig).await;
     cancellation_and_stop(&rig).await;
     slices_and_surface(&rig).await;
+    host_shutdown(&rig).await;
+    logs(&rig).await;
 }
 
 fn peak_rss() -> usize {
@@ -806,13 +851,24 @@ async fn slow_consumer_host_rss() {
     let mut input = rig.options(rig.spec("memory", 0), "SELECT payload FROM fact");
     input.max_concurrent_scans = NonZeroUsize::new(SLOTS).unwrap();
     input.one_slice_per_task = true;
-    let mut query = start(input);
     let scratch = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
+    let disk = Arc::new(AtomicU64::new(0));
+    let sampler = tokio::spawn({
+        let disk = disk.clone();
+        let scratch = scratch.clone();
+        async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                interval.tick().await;
+                disk.fetch_max(scratch_bytes(&scratch), Ordering::Relaxed);
+            }
+        }
+    });
+    let mut query = start(input);
     let mut payload = 0;
     let mut rows = 0;
-    let mut disk = 0;
     while let Some(event) = query.next_event().await {
-        disk = disk.max(scratch_bytes(&scratch));
+        disk.fetch_max(scratch_bytes(&scratch), Ordering::Relaxed);
         if let QueryEvent::Batch(batch) = event {
             let values = batch
                 .column(0)
@@ -827,6 +883,9 @@ async fn slow_consumer_host_rss() {
         }
     }
     query.finish().await.unwrap();
+    sampler.abort();
+    let _ = sampler.await;
+    let disk = disk.load(Ordering::Relaxed);
     let peak = peak_rss();
     let frame = MAX_BATCH.load(Ordering::Relaxed);
     let state = rig.state().await;
@@ -840,4 +899,212 @@ async fn slow_consumer_host_rss() {
     assert!(peak <= RSS_LIMIT, "host RSS {peak} exceeds {RSS_LIMIT}");
     assert!(disk > 0);
     assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+}
+
+async fn busy_exit(rig: &Rig) {
+    rig.reset("body").await;
+    let spec = slow_spec(rig);
+    let (_, oracle) = oracle(&rig.fixtures.join("slow"), 0);
+    let schema = Arc::new(oracle.schema().project(&[3]).unwrap());
+    let plan = ScanCoordinator::try_new(&spec.root)
+        .unwrap()
+        .plan_scan(ScanRequest {
+            query_id: "blocked-slot".into(),
+            snapshot_version: Some(0),
+            projection: vec!["payload".into()],
+            predicate: None,
+            aggregate: None,
+            limits: limits(),
+            output_partitions: None,
+            target_task_bytes: spec.target_task_bytes,
+        })
+        .await
+        .unwrap();
+    let worker =
+        HttpScanRunner::new(rig.worker, SECRET, Instant::now() + DEADLINE, |_, _| {}).unwrap();
+    let mut held = worker
+        .scan(
+            ScanAttempt {
+                job: "held".into(),
+                stage: 1,
+                stage_attempt: 0,
+                task: 1,
+                task_attempt: 0,
+                scan: 1,
+                slice: 0,
+            },
+            plan.tasks.into_iter().next().unwrap().task,
+            schema,
+        )
+        .await
+        .unwrap();
+    assert!(held.try_next().await.unwrap().is_some());
+    let gets = rig.gets().await;
+
+    let mut cancelled = start(rig.options(rig.spec("multi-rg-dv", 1), "SELECT COUNT(*) FROM fact"));
+    let state = rig.wait_state(|s| s.busy > 0).await;
+    let now = Instant::now();
+    cancelled.cancel();
+    let error = timeout(Duration::from_secs(2), cancelled.finish())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("query cancelled"));
+    assert_eq!(rig.state().await.busy, state.busy);
+    assert!(now.elapsed() < Duration::from_secs(2));
+
+    let mut options = rig.options(rig.spec("multi-rg-dv", 1), "SELECT COUNT(*) FROM fact");
+    options.deadline = Instant::now() + SHORT_PLANNER_DEADLINE;
+    assert!(
+        timeout(Duration::from_secs(3), start(options).finish())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let after = rig.state().await;
+    assert!(after.busy > state.busy);
+    assert_eq!(rig.gets().await, gets);
+    assert!(after.requests.iter().all(|r| r.identity.task_attempt == 0));
+    rig.command("release/body").await;
+    while held.try_next().await.unwrap().is_some() {}
+    timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
+}
+
+fn scratch_empty() {
+    assert_eq!(
+        fs::read_dir(std::env::var_os("TMPDIR").unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+async fn host_shutdown(rig: &Rig) {
+    for cancel in [true, false] {
+        let mut spec = rig.spec("empty", 0);
+        spec.root = "s3://tables/fixtures/stalled/".into();
+        let mut opts = rig.options(spec, "SELECT * FROM fact");
+        if !cancel {
+            opts.deadline = Instant::now() + SHORT_PLANNER_DEADLINE;
+        }
+        let mut query = start(opts);
+        timeout(Duration::from_secs(3), STALL_OPENED.notified())
+            .await
+            .unwrap();
+        if cancel {
+            query.cancel();
+        }
+        let err = timeout(Duration::from_secs(4), query.finish())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("cancelled")
+                || err.to_string().contains("deadline")
+                || err.to_string().contains("Delta planning failed"),
+            "{err}"
+        );
+        scratch_empty();
+        timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
+        scratch_empty();
+    }
+
+    rig.reset("normal").await;
+    let (release, released) = oneshot::channel();
+    let query = TrustedQuery::launch(
+        rig.options(rig.spec("multi-rg-dv", 1), "SELECT COUNT(*) FROM fact"),
+        |_, _| {},
+        move |addresses, registry, _, _| {
+            release.send((addresses, Arc::downgrade(registry))).unwrap();
+            panic!("deterministic host shutdown test panic");
+        },
+    )
+    .unwrap();
+    let (addresses, registry) = released.await.unwrap();
+    let error = timeout(FINISH_LIMIT, query.finish())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("host query panicked"));
+    assert!(registry.upgrade().is_none());
+    for port in addresses {
+        assert!(TcpStream::connect(port).await.is_err());
+    }
+    assert!(rig.state().await.requests.is_empty());
+    scratch_empty();
+    timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
+}
+
+#[derive(Clone)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn logs(rig: &Rig) {
+    const ROOT: &str = "private-stage-c-root-canary";
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer = output.clone();
+    crate::host::logging::subscriber(move || Captured(writer.clone()))
+        .try_init()
+        .unwrap();
+    tracing::trace!("stage-c-trace-must-not-appear");
+    let mut spec = rig.spec(ROOT, 0);
+    spec.target_task_bytes = 128 * MIB as u64;
+    let (_, explain) = collect(start(
+        rig.options(rig.spec(ROOT, 0), "EXPLAIN SELECT id FROM fact"),
+    ))
+    .await
+    .unwrap();
+    let rendered = format!("{explain:?}");
+    assert!(rendered.contains("AxonDeltaScan"));
+    let (_, rows) = collect(start(
+        rig.options(rig.spec(ROOT, 0), "SELECT COUNT(*) FROM fact"),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(i64_rows(&rows), [32_768]);
+    let plan_failure = collect(start(
+        rig.options(rig.spec(ROOT, 500), "SELECT id FROM fact"),
+    ))
+    .await
+    .unwrap_err();
+
+    rig.reset("transient").await;
+    let transient = collect(start(
+        rig.options(rig.spec(ROOT, 0), "SELECT COUNT(*) FROM fact"),
+    ))
+    .await
+    .unwrap_err();
+    assert!(transient.contains("failed 4 times"));
+
+    rig.reset("body").await;
+    let query = start(rig.options(spec, "SELECT id, payload FROM fact"));
+    wait_batch(|_| true).await;
+    rig.command("stop").await;
+    rig.command("release/body").await;
+    let stopped = collect(query).await.unwrap_err();
+    rig.command("resume").await;
+    assert!(
+        FAILURES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, code)| *code == FailureCode::Stopped)
+    );
+    let capture = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(capture.contains("Planning an admitted Ballista query"));
+    assert!(!capture.contains("stage-c-trace-must-not-appear"));
+    for data in [rendered, plan_failure, transient, stopped, capture] {
+        assert!(
+            !data.contains(ROOT) && !data.contains(SECRET),
+            "host logging exposed private metadata"
+        );
+    }
 }

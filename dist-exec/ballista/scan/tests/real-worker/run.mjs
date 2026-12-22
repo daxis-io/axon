@@ -124,11 +124,37 @@ function choose(request) {
         next = "body";
         state.selected = id;
     }
-    state.requests.push({
-        identity: id,
+    const trace = {
+        identity: id, frames: 0,
         groups: request.task.files.reduce((count, file) => count + file.row_groups.length, 0),
+        at_ms: Date.now(),
+    };
+    state.requests.push(trace);
+    return [next, trace];
+}
+
+function observeFrames(reply, trace) {
+    const header = Buffer.alloc(5);
+    let used = 0, tag = 0, left = 0;
+    reply.on("data", bytes => {
+        let offset = 0;
+        while (offset < bytes.length) {
+            if (!left) {
+                const copied = Math.min(5 - used, bytes.length - offset);
+                bytes.copy(header, used, offset, offset + copied);
+                offset += copied;
+                used += copied;
+                if (used < 5) break;
+                tag = header[0];
+                left = header.readUInt32LE(1);
+                used = 0;
+            }
+            const count = Math.min(left, bytes.length - offset);
+            offset += count;
+            left -= count;
+            if (left === 0 && tag === 2) trace.frames++;
+        }
     });
-    return next;
 }
 
 const proxy = createServer(async (req, res) => {
@@ -140,7 +166,7 @@ const proxy = createServer(async (req, res) => {
         for await (const bytes of req) chunks.push(bytes);
         const body = Buffer.concat(chunks);
         assert.ok(body.length <= (1 << 20));
-        const mode = choose(JSON.parse(body));
+        const [mode, trace] = choose(JSON.parse(body));
         if (starting) await starting;
         if (res.destroyed) return;
         const headers = {"content-type": "application/json", "content-length": body.length,
@@ -161,6 +187,7 @@ const proxy = createServer(async (req, res) => {
                 });
             } else {
                 res.writeHead(reply.statusCode, headers);
+                if (reply.statusCode === 200) observeFrames(reply, trace);
                 reply.on("aborted", () => res.destroy());
                 reply.on("error", () => res.destroy());
                 reply.pipe(res);

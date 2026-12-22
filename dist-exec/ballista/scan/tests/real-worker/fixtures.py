@@ -76,3 +76,18 @@ for index in range(1, 192):
     shutil.copyfile(memory / "part-000.parquet", memory / name)
     files.append((name, rows))
 delta_table("memory", schema, files)
+
+shutil.copytree(scratch / "slow", scratch / "private-stage-c-root-canary")
+partitioned = fixture_dir / "basic_partitioned"
+oversized = scratch / "oversized"
+(oversized / "_delta_log").mkdir(parents=True)
+log_path = "_delta_log/00000000000000000000.json"
+actions = [json.loads(line) for line in (partitioned / log_path).read_text().splitlines()]
+addition = next(action for action in actions if "add" in action)
+file = addition["add"]["path"]
+(oversized / file).parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(partitioned / file, oversized / file)
+addition["add"]["partitionValues"]["letter"] = "x" * (1 << 20)
+(oversized / log_path).write_text("".join(
+    json.dumps(action) + "\n" for action in [*actions[:2], addition]
+))
