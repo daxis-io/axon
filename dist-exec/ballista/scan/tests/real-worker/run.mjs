@@ -1,0 +1,247 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, readdir, readFile } from "node:fs/promises";
+import { createServer, request as upstream } from "node:http";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const crates = fileURLToPath(new URL("../../../../crates/", import.meta.url));
+const leafPath = join(crates, "scan-leaf-worker");
+const {Miniflare, convertV4MiniflareOptions} = createRequire(join(leafPath, "package.json"))("miniflare");
+const fixtures = join(process.env.AXON_STAGE_C, "fixtures");
+const secret = "test-private-leaf-canary";
+const output = "s3://output/control/";
+const artifact = join(leafPath, "build");
+const module = (file, type, contents) => ({type, path: join(artifact, file), contents});
+const leafModules = [
+    module("stage-c-leaf.mjs", "ESModule", await readFile(new URL("./leaf-wrapper.mjs", import.meta.url))),
+    module("index.js", "ESModule", await readFile(join(artifact, "index.js"))),
+    module("index_bg.wasm", "CompiledWasm", await readFile(join(artifact, "index_bg.wasm"))),
+];
+const stopModules = [
+    module("stage-c-stop.js", "ESModule", `
+        import { stopStatus } from "./stop-lib.js";
+        export default { async fetch(request, env) {
+            const response = await stopStatus(request, env);
+            if (response.status === 423) await env.TEST_CONTROL.fetch("http://barrier/stopped");
+            return response;
+        } };
+    `),
+    module("stop-lib.js", "ESModule", await readFile(join(crates, "front-door/worker/src/lib.js"))),
+];
+
+let mf, target, state, starting, concurrency;
+let waiters = new Map();
+const live = new Set();
+const common = {
+    compatibilityDate: "2026-11-01",
+    modulesRoot: artifact,
+    outboundService: () => new Response(null, {status: 403}),
+};
+
+function release(action) {
+    const wait = waiters.get(action) ?? [];
+    waiters.delete(action);
+    for (const done of wait) done();
+}
+
+function rendezvous(request) {
+    const action = new URL(request.url).pathname.slice(1);
+    state.barriers[action] = (state.barriers[action] ?? 0) + 1;
+    if (action === "stopped") return new Response(null, {status: 204});
+    if (action === "concurrency") {
+        const simultaneous = (waiters.get(action)?.length ?? 0) + 1;
+        state.peakConcurrent = Math.max(state.peakConcurrent, simultaneous);
+    }
+    if (action === "concurrency" && state.barriers[action] >= concurrency) {
+        release(action);
+        return new Response(null, {status: 204});
+    }
+    return new Promise(resolve => {
+        const old = waiters.get(action) ?? [];
+        old.push(() => resolve(new Response(null, {status: 204})));
+        waiters.set(action, old);
+    });
+}
+
+async function startWorker(slots) {
+    concurrency = slots;
+    mf = new Miniflare(convertV4MiniflareOptions({
+        host: "127.0.0.1", port: 0, cf: false, telemetry: {enabled: false},
+        workers: [
+            {...common, name: "leaf", modules: leafModules,
+                r2Buckets: {TABLES: "tables"},
+                serviceBindings: {STOP_STATUS: "stop", TEST_CONTROL: rendezvous},
+                bindings: {
+                    TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
+                    LEAF_SHARED_SECRET: secret, ENABLE_SCAN_STREAM: "1",
+                    MAX_CONCURRENT_SCANS: String(slots),
+                    MAX_BUFFERED_BYTES: String(slots * (64 << 20)),
+                }},
+            {...common, name: "stop", modules: stopModules,
+                r2Buckets: {CONTROL: "control"}, serviceBindings: {TEST_CONTROL: rendezvous},
+                bindings: {
+                    ALLOW_HOSTED: "1", SPEND_CAP_USD: "1", STOP_OWNER: "local-proof",
+                    CLOUDFLARE_ACCOUNT_ID: "0".repeat(32), OUTPUT_URI_PREFIX: output,
+                    CONTROL_BUCKET: "control", BUCKET_ALLOWLIST: "output,control",
+                }},
+        ],
+    }));
+    target = await mf.ready;
+    const tables = await mf.getR2Bucket("TABLES", "leaf");
+    for (const table of await readdir(fixtures)) {
+        if (slots === 1 && table === "memory") continue;
+        for (const file of await readdir(join(fixtures, table), {recursive: true})) {
+            if (/\.(parquet|bin)$/.test(file)) {
+                await tables.put(`fixtures/${table}/${file}`, await readFile(join(fixtures, table, file)));
+            }
+        }
+    }
+}
+
+function reset(mode) {
+    for (const action of waiters.keys()) release(action);
+    waiters = new Map();
+    state = {mode, requests: [], busy: 0, barriers: {}, selected: null, peakConcurrent: 0};
+}
+
+function choose(request) {
+    const {identity: id} = request;
+    const same = previous => (
+        previous.job === id.job && previous.scan === id.scan && previous.stage === id.stage &&
+        previous.stage_attempt === id.stage_attempt && previous.task === id.task &&
+        previous.task_attempt === id.task_attempt && previous.slice !== id.slice
+    );
+    let next;
+    if (state.mode === "transient" || state.mode === "concurrency") {
+        next = state.mode;
+    } else if (state.requests.length === 0 && ["headers", "body"].includes(state.mode)) {
+        next = state.mode;
+    } else if (state.mode === "bundle" && !state.selected && id.task_attempt === 0 &&
+        state.requests.some(previous => same(previous.identity))) {
+        next = "body";
+        state.selected = id;
+    }
+    state.requests.push({
+        identity: id,
+        groups: request.task.files.reduce((count, file) => count + file.row_groups.length, 0),
+    });
+    return next;
+}
+
+const proxy = createServer(async (req, res) => {
+    try {
+        assert.equal(req.url, "/v1/scan-stream");
+        assert.equal(req.method, "POST");
+        assert.equal(req.headers["x-leaf-shared-secret"], secret);
+        const chunks = [];
+        for await (const bytes of req) chunks.push(bytes);
+        const body = Buffer.concat(chunks);
+        assert.ok(body.length <= (1 << 20));
+        const mode = choose(JSON.parse(body));
+        if (starting) await starting;
+        if (res.destroyed) return;
+        const headers = {"content-type": "application/json", "content-length": body.length,
+            "x-leaf-shared-secret": secret, connection: "close"};
+        if (mode) headers["x-axon-stage-c"] = mode;
+        const reqToWorker = upstream(new URL(req.url, target), {method: req.method, headers}, reply => {
+            const headers = {...reply.headers};
+            delete headers["transfer-encoding"];
+            if (reply.statusCode === 503) {
+                const parts = [];
+                reply.on("data", bytes => parts.push(bytes));
+                reply.on("end", () => {
+                    const refusal = Buffer.concat(parts);
+                    try {
+                        if (JSON.parse(refusal).error === "busy") state.busy++;
+                    } catch { /* The real response is still forwarded. */ }
+                    if (!res.destroyed) res.writeHead(reply.statusCode, headers).end(refusal);
+                });
+            } else {
+                res.writeHead(reply.statusCode, headers);
+                reply.on("aborted", () => res.destroy());
+                reply.on("error", () => res.destroy());
+                reply.pipe(res);
+            }
+        });
+        res.on("close", () => reqToWorker.destroy());
+        reqToWorker.on("error", () => res.destroy());
+        reqToWorker.end(body);
+    } catch (err) {
+        if (err.code !== "ECONNRESET" && !res.destroyed) console.error("fixture proxy:", err.message);
+        res.destroy();
+    }
+});
+proxy.on("connection", socket => {
+    live.add(socket);
+    socket.on("close", () => live.delete(socket));
+});
+
+const control = createServer(async (req, res) => {
+    try {
+        const [, command, argument] = req.url.split("/");
+        if (command === "reset") reset(argument);
+        else if (command === "release") release(argument);
+        else if (command === "stop") await (await mf.getR2Bucket("CONTROL", "stop")).put("control/_ops/stop.json", "{}");
+        else if (command === "resume") await (await mf.getR2Bucket("CONTROL", "stop")).delete("control/_ops/stop.json");
+        else if (command === "restart") {
+            state.mode = "normal";
+            starting = (async () => {
+                for (const connection of live) connection.destroy();
+                for (const action of waiters.keys()) release(action);
+                await mf.dispose();
+                await startWorker(1);
+            })();
+            await starting;
+            starting = undefined;
+        } else if (command === "metrics") {
+            const response = await fetch(new URL("/v1/metrics", target), {headers: {"x-leaf-shared-secret": secret}});
+            assert.equal(response.status, 200);
+            res.setHeader("Connection", "close");
+            res.end(JSON.stringify(await response.json()));
+            return;
+        } else assert.equal(command, "state");
+        res.setHeader("Connection", "close");
+        res.end(JSON.stringify({...state, openSockets: live.size}));
+    } catch (err) {
+        console.error("fixture control:", err.message);
+        res.writeHead(500).end("{}");
+    }
+});
+
+async function run(name, slots) {
+    reset("normal");
+    await startWorker(slots);
+    try {
+        const tmp = join(process.env.AXON_STAGE_C, name);
+        await mkdir(tmp);
+        const child = spawn(process.env.AXON_STAGE_C_BINARY, ["--ignored", "--exact",
+            `real_worker::${name}`, "--nocapture"], {
+            stdio: "inherit",
+            env: {...process.env, TMPDIR: tmp, AXON_STAGE_C_PROXY: String(proxy.address().port),
+                AXON_STAGE_C_CONTROL: String(control.address().port)},
+        });
+        const [code] = await once(child, "exit");
+        assert.equal(code, 0, name);
+        assert.deepEqual(await readdir(tmp), [], "host scratch leaked");
+    } finally {
+        for (const action of waiters.keys()) release(action);
+        await mf.dispose();
+    }
+}
+
+try {
+    for (const listener of [proxy, control]) {
+        listener.listen(0, "127.0.0.1");
+        await once(listener, "listening");
+    }
+    await run("sql_retry_stop_and_cancellation", 1);
+    await run("slow_consumer_host_rss", 3);
+} finally {
+    for (const listener of [proxy, control]) {
+        listener.closeAllConnections();
+        if (listener.listening) await new Promise(done => listener.close(done));
+    }
+}

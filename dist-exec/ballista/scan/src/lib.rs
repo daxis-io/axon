@@ -29,3 +29,6 @@ use datafusion::common::DataFusionError;
 fn rejected(message: &'static str) -> DataFusionError {
     DataFusionError::Plan(message.into())
 }
+
+#[cfg(test)]
+mod real_worker;

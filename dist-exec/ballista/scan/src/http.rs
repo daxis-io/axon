@@ -210,6 +210,8 @@ impl HttpScanRunner {
             }
         }));
 
+        #[cfg(test)]
+        crate::real_worker::before_send().await;
         request.remaining_ms = self.remaining_ms()?;
         encode_request(request, body)?;
         let request = Request::builder()
@@ -459,6 +461,8 @@ impl Frames {
         let (kind, size) = self.body.header().await?;
         match kind {
             BATCH => {
+                #[cfg(test)]
+                let wire_size = size;
                 let batch = self
                     .read_ipc(size, true)
                     .await?
@@ -468,6 +472,8 @@ impl Frames {
                     .checked_add(batch.num_rows() as u64)
                     .ok_or(ScanError::Terminal)?;
                 self.batches = self.batches.checked_add(1).ok_or(ScanError::Terminal)?;
+                #[cfg(test)]
+                crate::real_worker::received_batch(&self.identity, wire_size);
                 Ok(Some(batch))
             }
             SUCCESS => {
@@ -492,6 +498,8 @@ impl Frames {
                 if !self.body.pending.is_empty() {
                     return Err(ScanError::Terminal);
                 }
+                #[cfg(test)]
+                crate::real_worker::received_failure(&self.identity, frame.code);
                 (self.record_metrics)(&self.identity, frame.metrics);
                 Err(match frame.code {
                     FailureCode::StorageUnavailable => ScanError::Transient,

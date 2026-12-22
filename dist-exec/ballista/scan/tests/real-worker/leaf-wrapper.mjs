@@ -1,0 +1,77 @@
+// Test-only barriers wrap the actual Worker entry and its emulated bindings.
+import Leaf from "./index.js";
+
+async function rendezvous(env, action) {
+    const reply = await env.TEST_CONTROL.fetch(`http://barrier/${action}`);
+    if (!reply.ok) throw new Error("fixture barrier failed");
+}
+
+function firstBatchGate(response, env) {
+    const reader = response.body.getReader();
+    const header = new Uint8Array(5);
+    let used = 0, left = 0, tag = 0, reached = false, released = false;
+    const stream = new ReadableStream({
+        async pull(controller) {
+            if (reached && !released) {
+                await rendezvous(env, "body");
+                released = true;
+            }
+            const {value, done} = await reader.read();
+            if (done) {
+                controller.close();
+                return;
+            }
+            if (!reached) {
+                let offset = 0;
+                while (offset < value.length) {
+                    if (!left) {
+                        const count = Math.min(5 - used, value.length - offset);
+                        header.set(value.subarray(offset, offset + count), used);
+                        offset += count;
+                        used += count;
+                        if (used < 5) break;
+                        tag = header[0];
+                        left = new DataView(header.buffer).getUint32(1, true);
+                        used = 0;
+                    }
+                    const count = Math.min(value.length - offset, left);
+                    left -= count;
+                    offset += count;
+                    if (left === 0 && tag === 2) {
+                        reached = true;
+                        break;
+                    }
+                }
+            }
+            controller.enqueue(value);
+        },
+        cancel(reason) { return reader.cancel(reason); },
+    }, {highWaterMark: 0});
+    return new Response(stream, response);
+}
+
+export default {
+    async fetch(request, env, ctx) {
+        const mode = request.headers.get("x-axon-stage-c");
+        if (mode === "headers") await rendezvous(env, "headers");
+        if (mode === "transient" || mode === "concurrency") {
+            let first = true;
+            const bucket = env.TABLES;
+            env = {...env, TABLES: new Proxy(bucket, {
+                get(target, key) {
+                    if (key !== "get") return Reflect.get(target, key);
+                    return async (...args) => {
+                        if (mode === "transient") throw new Error("fixture unavailable (10043)");
+                        if (first) {
+                            first = false;
+                            await rendezvous(env, "concurrency");
+                        }
+                        return bucket.get(...args);
+                    };
+                },
+            })};
+        }
+        const reply = await new Leaf(ctx, env).fetch(request);
+        return mode === "body" && reply.ok ? firstBatchGate(reply, env) : reply;
+    },
+};
