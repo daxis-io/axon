@@ -24,13 +24,10 @@ use query_contract::{
     BrowserAccessMode, BrowserHttpFileDescriptor, BrowserHttpParquetDatasetDescriptor,
     BrowserHttpSnapshotDescriptor, CapabilityKey, CapabilityReport, CapabilityState,
     ExecutionTarget, FallbackReason, PageIndexMode, PartitionColumnType, QueryErrorCode,
-    QueryRequest, ResolvedFileDescriptor, ResolvedSnapshotDescriptor, SnapshotResolutionRequest,
+    QueryRequest, ResolvedFileDescriptor, ResolvedSnapshotDescriptor,
 };
 use serde::Deserialize;
 use support::TestTableFixture;
-use wasm_delta_snapshot::{
-    DefaultJsonHandler, DefaultParquetHandler, LocalFileStorageHandler, SnapshotResolver,
-};
 use wasm_http_object_store::{HttpByteRange, HttpRangeReader};
 use wasm_query_runtime::{
     runtime_target, BootstrappedBrowserFile, BootstrappedBrowserSnapshot, BrowserAggregateFunction,
@@ -1684,51 +1681,6 @@ fn runtime_prunes_files_from_delta_snapshot_before_opening_parquet() {
         "bootstrap duration should be populated for prepared browser execution"
     );
     assert_eq!(result.rows().len(), 2);
-}
-
-#[test]
-fn resolve_delta_snapshot_preserves_legacy_file_stats() {
-    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
-        .expect("default config should be supported");
-    let fixture = TestTableFixture::create_partitioned();
-    let expected = partitioned_fixture_descriptor(&fixture);
-    let resolver = SnapshotResolver::new(
-        LocalFileStorageHandler::default(),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
-    );
-    let resolved = runtime()
-        .block_on(session.resolve_delta_snapshot(
-            &resolver,
-            SnapshotResolutionRequest {
-                table_uri: fixture.raw_table_path(),
-                snapshot_version: None,
-            },
-        ))
-        .expect("delta snapshot should resolve");
-
-    assert_eq!(resolved.snapshot_version, expected.snapshot_version);
-    assert_eq!(resolved.active_files.len(), expected.active_files.len());
-    for (actual, expected) in resolved.active_files.iter().zip(&expected.active_files) {
-        assert_eq!(actual.path, expected.path);
-        let actual: serde_json::Value = serde_json::from_str(
-            actual
-                .stats
-                .as_deref()
-                .expect("Delta add should have stats"),
-        )
-        .expect("Delta add stats should parse");
-        let expected: serde_json::Value = serde_json::from_str(
-            expected
-                .stats
-                .as_deref()
-                .expect("fixture should have stats"),
-        )
-        .expect("fixture stats should parse");
-        assert_eq!(actual["numRecords"], expected["numRecords"]);
-        assert_eq!(actual["minValues"]["value"], expected["minValues"]["value"]);
-        assert_eq!(actual["maxValues"]["value"], expected["maxValues"]["value"]);
-    }
 }
 
 #[test]

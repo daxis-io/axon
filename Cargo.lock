@@ -5836,7 +5836,6 @@ dependencies = [
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-test",
- "wasm-delta-snapshot",
  "wasm-http-object-store",
  "wasm-parquet-engine",
 ]

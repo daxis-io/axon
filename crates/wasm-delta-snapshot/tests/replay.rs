@@ -61,6 +61,35 @@ fn reconstructs_active_files_with_paths_sizes_and_partition_values() {
         native_snapshot.required_capabilities
     );
     assert_active_file_facts_match(&snapshot.active_files, &fixture.expected_active_files(None));
+
+    let stats_by_category = snapshot
+        .active_files
+        .iter()
+        .map(|file| {
+            let category = file.partition_values["category"]
+                .as_deref()
+                .expect("fixture files should have a category value");
+            let stats: serde_json::Value =
+                serde_json::from_str(file.stats.as_deref().expect("Delta add should have stats"))
+                    .expect("Delta add stats should parse");
+            (
+                category,
+                [
+                    stats["numRecords"].clone(),
+                    stats["minValues"]["value"].clone(),
+                    stats["maxValues"]["value"].clone(),
+                ],
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        stats_by_category,
+        BTreeMap::from([
+            ("A", [json!(2), json!(10), json!(30)]),
+            ("B", [json!(3), json!(20), json!(50)]),
+            ("C", [json!(1), json!(60), json!(60)]),
+        ])
+    );
 }
 
 #[test]

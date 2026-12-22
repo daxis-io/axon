@@ -7,10 +7,15 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 127
 fi
 
-tree="$(cargo tree -p browser-engine-worker --target wasm32-unknown-unknown --locked)"
+tree="$(cargo tree -p browser-engine-worker --target wasm32-unknown-unknown --locked --edges normal)"
 
 if rg -n '(^|[[:space:]])wasm-datafusion-poc v|(^|[[:space:]])datafusion v' <<<"$tree"; then
   echo "browser-engine-worker must not pull DataFusion in the default shipped worker graph" >&2
+  exit 1
+fi
+
+if rg -n '(^|[[:space:]])wasm-delta-snapshot v' <<<"$tree"; then
+  echo "browser-engine-worker must exclude wasm-delta-snapshot from its normal wasm32 dependency graph" >&2
   exit 1
 fi
 

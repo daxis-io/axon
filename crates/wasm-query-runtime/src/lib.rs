@@ -26,7 +26,7 @@ use query_contract::{
     BrowserHttpSnapshotDescriptor, BrowserObjectUrlPolicy, CapabilityKey, CapabilityReport,
     CapabilityState, ExecutionTarget, FallbackReason, PageIndexMode, ParquetInspectionSummary,
     PartitionColumnType, PartitionLiteralValue, QueryError, QueryErrorCode, QueryMetricsSummary,
-    QueryRequest, ResolvedFileDescriptor, ResolvedSnapshotDescriptor, SnapshotResolutionRequest,
+    QueryRequest, ResolvedFileDescriptor, ResolvedSnapshotDescriptor,
 };
 use reqwest::Url;
 use sqlparser::ast::{
@@ -39,10 +39,6 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
-use wasm_delta_snapshot::{
-    JsonHandler as DeltaJsonHandler, ParquetHandler as DeltaParquetHandler,
-    SnapshotResolver as DeltaSnapshotResolver, StorageHandler as DeltaStorageHandler,
-};
 use wasm_http_object_store::{HttpByteRange, HttpRangeReadResult, HttpRangeReader};
 
 #[cfg(target_arch = "wasm32")]
@@ -1622,19 +1618,6 @@ impl BrowserRuntimeSession {
         let analyzed = analyze_browser_query(&request.sql)?;
         let planned = self.plan_query_from_analyzed(snapshot, &analyzed)?;
         lower_browser_execution_plan(analyzed.query.as_ref(), snapshot, &planned)
-    }
-
-    pub async fn resolve_delta_snapshot<S, J, P>(
-        &self,
-        resolver: &DeltaSnapshotResolver<S, J, P>,
-        request: SnapshotResolutionRequest,
-    ) -> Result<ResolvedSnapshotDescriptor, QueryError>
-    where
-        S: DeltaStorageHandler,
-        J: DeltaJsonHandler,
-        P: DeltaParquetHandler,
-    {
-        resolver.resolve_snapshot(request).await
     }
 
     pub async fn execute_plan(
