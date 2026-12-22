@@ -96,6 +96,9 @@ type SpillFileState = {
   readonly name: string;
   readonly file: OpfsFile;
   size: number;
+  retiring?: boolean;
+  deleteTask?: Promise<void>;
+  deleteFailure?: { error: unknown };
 };
 
 type SpillOperationName =
@@ -156,7 +159,11 @@ export class OpfsSpillExecution {
   #errorName: string | undefined;
   #finished = false;
   #finishPromise: Promise<void> | undefined;
-  #cleanupError: Error | undefined;
+  readonly #cleanupErrors = new Map<
+    SpillFileState | undefined,
+    { operation: string; error: unknown }
+  >();
+  #cleanupSealed = false;
 
   constructor(
     versionDirectory: OpfsDirectory,
@@ -261,24 +268,45 @@ export class OpfsSpillExecution {
   }
 
   retireFile(fileId: number): void {
-    if (this.#finished) return;
+    const file = this.#files.get(fileId);
+    if (this.#finished || !file || file.retiring) return;
+    file.retiring = true;
     const pendingReaders = [...this.#pendingOperationTasks]
       .filter(([, readerFileId]) => readerFileId === fileId)
       .map(([task]) => task);
     const task = settlePendingSpillOperations(pendingReaders)
-      .then(() => this.#deleteFile(fileId))
-      .catch((error: unknown) => this.#recordCleanupError('delete_file', error));
+      .then(() => (this.#files.has(fileId) ? this.#deleteFile(fileId) : undefined))
+      .catch((error: unknown) => {
+        if (!(error instanceof SpillCleanupTimeout) || this.#files.has(fileId)) {
+          this.#recordCleanupError('delete_file', error, file);
+        }
+      });
     this.#retirements.add(task);
     void task.then(() => this.#retirements.delete(task));
   }
 
   async #deleteFile(fileId: number): Promise<void> {
     const file = this.#requireFile(fileId);
+    if (file.deleteTask) return file.deleteTask;
     if ([...this.#handles.values()].some((registered) => registered.fileId === fileId)) {
       throw new Error('spill file still has an open handle');
     }
-    await withinSpillCleanupTimeout(this.#executionDirectory.removeEntry(file.name));
-    if (this.#files.delete(fileId)) {
+    file.deleteTask = withinSpillCleanupTimeout(this.#removeFile(file));
+    return file.deleteTask;
+  }
+
+  async #removeFile(file: SpillFileState): Promise<void> {
+    try {
+      await this.#executionDirectory.removeEntry(file.name);
+    } catch (error) {
+      if (!this.#cleanupSealed) file.deleteFailure = { error };
+      throw error;
+    }
+    if (this.#cleanupSealed) return;
+    if (this.#cleanupErrors.get(file)?.error instanceof SpillCleanupTimeout) {
+      this.#cleanupErrors.delete(file);
+    }
+    if (this.#files.delete(file.id)) {
       this.#activeBytes -= file.size;
       this.#filesDeleted += 1;
     }
@@ -449,22 +477,37 @@ export class OpfsSpillExecution {
       settlePendingSpillOperations([...this.#pendingOperationTasks.keys()]),
       ...this.#retirements,
     ]);
-    await this.#closeDataHandles();
-    if (this.#handles.has(this.#leaseHandleId)) this.close(this.#leaseHandleId);
     try {
-      await withinSpillCleanupTimeout(
-        this.#versionDirectory.removeEntry(this.#namespace, { recursive: true }),
-      );
-    } catch (error) {
-      this.#recordIoError('delete_scope', error);
-      this.#abandonedScopes = 1;
-      throw normalizeSyncIoError(error, 'delete_scope');
+      await this.#closeDataHandles();
+      if (this.#handles.has(this.#leaseHandleId)) this.close(this.#leaseHandleId);
+      try {
+        await withinSpillCleanupTimeout(
+          this.#versionDirectory.removeEntry(this.#namespace, { recursive: true }),
+        );
+      } catch (error) {
+        this.#recordIoError('delete_scope', error);
+        this.#abandonedScopes = 1;
+        throw normalizeSyncIoError(error, 'delete_scope');
+      }
+      this.#filesDeleted += this.#files.size;
+      this.#scopesDeleted = 1;
+      this.#files.clear();
+      this.#activeBytes = 0;
+      const first = this.#cleanupErrors.entries().next().value;
+      if (first) {
+        const [file, { operation, error }] = first;
+        // A native rejection can arrive after the local wait timed out.
+        const cause =
+          error instanceof SpillCleanupTimeout && file?.deleteFailure
+            ? file.deleteFailure.error
+            : error;
+        this.#recordIoError(operation, cause);
+        throw normalizeSyncIoError(cause, operation);
+      }
+    } finally {
+      this.#cleanupSealed = true;
+      this.#cleanupErrors.clear();
     }
-    this.#filesDeleted += this.#files.size;
-    this.#scopesDeleted = 1;
-    this.#files.clear();
-    this.#activeBytes = 0;
-    if (this.#cleanupError) throw this.#cleanupError;
   }
 
   #startOperation(
@@ -534,10 +577,9 @@ export class OpfsSpillExecution {
     }
   }
 
-  #recordCleanupError(operation: string, error: unknown): void {
-    this.#recordIoError(operation, error);
-    const normalized = normalizeSyncIoError(error, operation);
-    this.#cleanupError ??= normalized;
+  #recordCleanupError(operation: string, error: unknown, file?: SpillFileState): void {
+    if (this.#cleanupSealed || this.#cleanupErrors.has(file)) return;
+    this.#cleanupErrors.set(file, { operation, error });
   }
 
   #recordIoError(operation: string, error: unknown): void {
@@ -1141,16 +1183,19 @@ async function removeSpillEntryUnlessMissing(
   }
 }
 
+class SpillCleanupTimeout extends DOMException {
+  constructor() {
+    super('spill cleanup timed out', 'TimeoutError');
+  }
+}
+
 async function withinSpillCleanupTimeout<T>(operation: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       operation,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new DOMException('spill cleanup timed out', 'TimeoutError')),
-          SPILL_CLEANUP_TIMEOUT_MS,
-        );
+        timer = setTimeout(() => reject(new SpillCleanupTimeout()), SPILL_CLEANUP_TIMEOUT_MS);
       }),
     ]);
   } finally {
