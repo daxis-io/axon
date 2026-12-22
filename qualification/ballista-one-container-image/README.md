@@ -38,13 +38,14 @@ The reused loader verifier, synthetic public CA, task bindings, and expected
 fixture answer come from Axon commit
 `4d49aad5c9628c512479a2af8ad10375f58b8f8d`. Individual source digests
 are checked in `stage.py`. The ELF comes from build source commit
-`b34ae81a090e24e95ed9495ab94a6c763273190f`. The Go and Noble base images
-are pinned to their amd64 manifests. Source files for the supervisor come
+`b34ae81a090e24e95ed9495ab94a6c763273190f`. The Go, BuildKit and Noble
+images are pinned to their amd64 manifests. Source files for the supervisor come
 from the workflow checkout. The build uses a fixed epoch, normalized staged
 file metadata, a fixed Go toolchain and architecture baseline, and a
-path-trimmed build with an empty build ID. The runner's Docker/BuildKit
-versions are selected by the GitHub runner image and are outside the input
-pins. Cross-version byte identity of the exported image is unverified.
+path-trimmed build with an empty build ID. The pinned exporter rewrites
+added-layer timestamps to the fixed epoch. The Docker daemon and Buildx
+client come from the GitHub runner. Cross-run byte identity of the output
+archive is unverified.
 
 ## Linux qualification
 

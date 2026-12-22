@@ -53,10 +53,16 @@ jobs:
       - name: Lint, test and build the local image
         run: |
           scratch="$RUNNER_TEMP/ballista-one-container-image"
-          docker buildx build --load --platform linux/amd64 --network none --provenance=false \
+          builder=ballista-one-container-ci
+          docker buildx create --name "$builder" --driver docker-container \
+            --driver-opt image=moby/buildkit:v0.27.1@sha256:f5bf1331bda8069997e7d7d4f8977d6c0e5e6f12f770ec06015a34f8bc0f5428
+          trap 'docker buildx rm "$builder"' EXIT
+          docker buildx build --builder "$builder" --platform linux/amd64 --network none --provenance=false \
+            --output "type=docker,dest=$scratch/image.tar,rewrite-timestamp=true" \
             --build-context "sealed-noble=oci-layout://$scratch/noble@sha256:2140be0697550cece940bb3679675ceee34f44b5d750a6caee35f8ef904d31d1" \
             --build-arg SOURCE_DATE_EPOCH=0 --progress plain --tag ballista-one-container:ci \
             "$scratch/context"
+          docker load -i "$scratch/image.tar"
 
       - name: Qualify the default image command in an isolated bridge
         run: |
