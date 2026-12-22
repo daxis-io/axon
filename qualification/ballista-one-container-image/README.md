@@ -26,9 +26,13 @@ The workflow downloads the public release asset ID 923139925 from tag
 `qualification/ballista-elf-50558697070-1`, checks the ZIP length and SHA-256
 before extraction, then uses the existing loader verification for the XZ, tar
 member, source identity, ELF length, and ELF SHA-256. The runtime starts with
-the exact linux/amd64 Ubuntu Noble base from the sealed loader. Its ELF layer
-repackages the same verified executable in the same path. The supervisor, CA,
-and bindings are copied in a separate layer.
+the loader's exact derived Noble OCI image
+(`sha256:2140be0697550cece940bb3679675ceee34f44b5d750a6caee35f8ef904d31d1`).
+CI recreates and verifies that layout from the release asset and digest-pinned
+Ubuntu Noble blobs, then supplies the layout to BuildKit as a local named
+context. The supervisor, CA, and bindings are copied in a single additional
+layer. The runner verifies that the loaded image preserves both sealed
+filesystem layers.
 
 The reused loader verifier, synthetic public CA, task bindings, and expected
 fixture answer come from Axon commit

@@ -15,6 +15,7 @@ IMAGE = "ballista-one-container:ci"
 STUB = "python:3.13.5-slim-bookworm@sha256:a7cb177dc60dfa77b223192cd0d9e6ce1aac7cf9a569023d68e7c91b6371a718"
 ELF_SHA = "881844a108b0148ce42f47b590462a7cd0676d73ea6deec5ff11a925945947fc"
 NETWORK = "ballista-one-container-ci"
+NOBLE_MANIFEST = "2140be0697550cece940bb3679675ceee34f44b5d750a6caee35f8ef904d31d1"
 
 
 def docker(*args, timeout=30):
@@ -138,7 +139,9 @@ def qualify_case(mode, scratch, fifo):
                 assert config["Path"] == "/opt/axon/bin/supervisor" and config["Args"] == []
                 assert docker("exec", name, "id", "-u") == "65532"
                 assert docker("exec", name, "id", "-g") == "65532"
-                assert config["NetworkSettings"]["Ports"] == {"8080/tcp": None}
+                assert config["Config"]["ExposedPorts"] == {"8080/tcp": {}}
+                assert not config["HostConfig"]["PortBindings"]
+                assert not any((config["NetworkSettings"]["Ports"] or {}).values())
                 assert docker("exec", name, "sha256sum", "/opt/axon/bin/axon-ballista-spike").split()[0] == ELF_SHA
                 routes = docker("exec", name, "cat", "/proc/net/route").splitlines()[1:]
                 assert all(line.split()[1] != "00000000" for line in routes), routes
@@ -203,7 +206,13 @@ def qualify_case(mode, scratch, fifo):
 def main(scratch):
     docker("pull", "--platform", "linux/amd64", STUB, timeout=120)
     image = inspect(IMAGE)
-    print(json.dumps({"case": "image", "id": image["Id"], "image_size_bytes": image["Size"]}))
+    blobs = scratch / "noble/blobs/sha256"
+    manifest = json.loads((blobs / NOBLE_MANIFEST).read_bytes())
+    base_config = json.loads((blobs / manifest["config"]["digest"][7:]).read_bytes())
+    layers = image["RootFS"]["Layers"]
+    assert len(layers) == 3 and layers[:2] == base_config["rootfs"]["diff_ids"]
+    print(json.dumps({"case": "image", "id": image["Id"], "image_size_bytes": image["Size"],
+                      "sealed_base": "sha256:" + NOBLE_MANIFEST, "layer_diff_ids": layers}))
     docker("network", "create", "--internal", NETWORK)
     try:
         network = json.loads(docker("network", "inspect", NETWORK))[0]

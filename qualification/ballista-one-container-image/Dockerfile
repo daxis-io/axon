@@ -8,10 +8,8 @@ RUN test -z "$(gofmt -l .)" && go vet main.go main_test.go && go test -v main.go
     chmod 0555 /overlay/bin/supervisor && install -m 0444 ca.pem bindings.json /overlay/ && \
     touch -d @0 /overlay /overlay/bin /overlay/bin/supervisor /overlay/ca.pem /overlay/bindings.json
 
-FROM ubuntu:noble@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486 AS sealed
-COPY --chmod=0555 axon-ballista-spike /opt/axon/bin/axon-ballista-spike
-
-FROM sealed
+# The workflow supplies the verified OCI layout at its sealed manifest digest.
+FROM sealed-noble
 COPY --from=build /overlay/ /opt/axon/
 ENV SSL_CERT_FILE=/opt/axon/ca.pem
 USER 65532:65532
