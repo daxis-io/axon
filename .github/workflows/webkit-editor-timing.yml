@@ -5,12 +5,8 @@ name: WebKit editor timing
 on:
   workflow_dispatch:
     inputs:
-      wasm_run_id:
-        description: CI run whose browser-qualification-wasm artifact to use (kept for 7 days)
-        type: string
-        required: true
       wasm_artifact_id:
-        description: ID of that artifact. A re-run CI run holds several with the same name
+        description: ID of a browser-qualification-wasm artifact from a CI run (kept for 7 days)
         type: string
         required: true
   pull_request:
@@ -38,17 +34,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: actions/download-artifact@v4
-        with:
-          # The default is the build that hit the malformed-folder timeout. It expires on 2026-12-29.
-          artifact-ids: ${{ inputs.wasm_artifact_id || '17597341529' }}
-          path: apps/axon-web/src/wasm
-          merge-multiple: true
-          run-id: ${{ inputs.wasm_run_id || '51172232412' }}
-          github-token: ${{ github.token }}
-      - name: Verify the WASM digest and install WebKit
+      # By ID, because a re-run CI run holds several artifacts with this name and download-artifact
+      # only sees the newest. The default is the build that hit the malformed-folder timeout. It
+      # expires on 2026-12-29.
+      - name: Download the WASM and verify its digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.wasm_artifact_id || '17597341529' }}
         run: |
-          (cd src/wasm && sha256sum -c SHA256SUMS)
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/wasm.zip"
+          unzip -q "$RUNNER_TEMP/wasm.zip" -d src/wasm
+          (cd src/wasm && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+      - name: Install WebKit
+        run: |
           npm ci
           npx playwright install --with-deps webkit
       - name: Check the probe against forced failures
