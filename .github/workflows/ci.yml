@@ -421,19 +421,72 @@ jobs:
         env:
           AXON_CI_BUILD_COMMIT: ${{ github.sha }}
         run: |
+          consumer="$RUNNER_TEMP/sdk-preview-consumer"
+          mkdir "$consumer"
+          log="$consumer/verification.log"
+          printf 'commit=%s\nrun_id=%s\nrun_attempt=%s\nbrowsers=chromium firefox webkit\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$log"
+          trap 'printf "exit_code=%s\n" "$?" >> "$log"' EXIT
+          echo 'stage=worker-asset-tests' >> "$log"
           node --test packages/browser-engine/worker-assets.test.mjs
+          echo 'stage=pack' >> "$log"
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
+          echo 'stage=generate-loopback-fixture' >> "$log"
           fixture="$RUNNER_TEMP/sdk-range-fixture"
           env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
             cargo run --locked -p axon-web-wasm --features fixture-generator \
               --bin generate-s3-perf-fixture -- "$fixture"
-          AXON_SDK_LOCAL_FIXTURE_ROOT="$fixture" \
+          echo 'stage=verify-installed-package-on-loopback' >> "$log"
+          env -u AXON_SDK_VERIFY_LIVE_S3 TMPDIR="$consumer" AXON_SDK_LOCAL_FIXTURE_ROOT="$fixture" \
             node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
-          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
-            AXON_SDK_VERIFY_LIVE_S3=1 \
-              node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
-          fi
           sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
+
+      - name: Encrypt failed preview verification diagnostics
+        id: encrypt_sdk_diagnostics
+        if: ${{ !cancelled() && steps.installed_sdk.outcome == 'failure' }}
+        shell: bash
+        env:
+          RECIPIENT_CERT: ${{ vars.AXON_SDK_DIAGNOSTICS_RECIPIENT_CERT }}
+        run: |
+          if [[ -z "$RECIPIENT_CERT" ]]; then
+            echo '::warning::Set AXON_SDK_DIAGNOSTICS_RECIPIENT_CERT to retain encrypted SDK failure diagnostics.'
+            exit 0
+          fi
+
+          cd "$RUNNER_TEMP"
+          shopt -s nullglob
+          files=()
+          bytes=0
+          for file in sdk-preview/axon-browser-engine-*.tgz \
+              sdk-preview/pack-receipt.json \
+              sdk-range-fixture/s3-perf-{fixture-manifest,provenance}.json \
+              sdk-range-fixture/s3-perf-object-sha256.txt \
+              sdk-preview-consumer/verification.log \
+              sdk-preview-consumer/axon-sdk-consumer-*/{install-receipt,snapshot,browser-receipt,browser-receipt-firefox,browser-receipt-webkit}.json; do
+            [[ -f "$file" && ! -L "$file" ]] || continue
+            files+=("$file")
+            bytes=$((bytes + $(stat -c %s -- "$file")))
+          done
+          if (( ${#files[@]} == 0 || bytes > 64 * 1024 * 1024 )); then
+            echo '::warning::SDK failure diagnostics have no allowlisted files or exceed 64 MiB.'
+            exit 0
+          fi
+
+          # Artifacts in the public repository require encryption before upload.
+          tar -czf - -- "${files[@]}" | openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+            -out sdk-preview-failure.tar.gz.cms -recip <(printf '%s\n' "$RECIPIENT_CERT") \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+      - name: Retain encrypted preview failure diagnostics
+        if: ${{ !cancelled() && steps.installed_sdk.outcome == 'failure' && steps.encrypt_sdk_diagnostics.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-engine-ci-preview-failure-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-preview-failure.tar.gz.cms
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
       - name: Retain the tested CI preview tarball
         if: ${{ !cancelled() && steps.installed_sdk.outcome == 'success' }}

@@ -100,7 +100,27 @@ AXON_SDK_LOCAL_FIXTURE_ROOT="$SDK_FIXTURE" node packages/browser-engine/verify.m
 AXON_SDK_VERIFY_LIVE_S3=1 node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit
 ```
 
-The verifier needs public npm and S3 access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory under the system temporary directory. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
+The verifier needs public npm access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). The explicit live smoke also needs public S3 access. A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory under the system temporary directory. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
+
+### CI preview failure replay
+
+CI verifies the exact clean build's installed SDK on loopback in Chromium, Firefox, and WebKit. The operator runs the explicit live S3 command above. After a preview verification failure, CI retains a separate encrypted artifact for seven days when `AXON_SDK_DIAGNOSTICS_RECIPIENT_CERT` contains the operator's PEM-encoded RSA X.509 public certificate. Keep the matching private key outside GitHub Actions. The bundle includes the files available when verification stopped, up to 64 MiB of inputs. The pack receipt records the exact tarball digest and build provenance. The fixture manifest, provenance, and object checksums identify the generated data. The stage log identifies the Actions run with the full verifier output, and the install and completed browser receipts record identities checked before the failure.
+
+Download `browser-engine-ci-preview-failure-<attempt>` from the failed run and decrypt it with OpenSSL 3 using the matching certificate and private key. Extract into a fresh directory after decryption succeeds.
+
+```sh
+openssl cms -decrypt -binary -inform DER -in sdk-preview-failure.tar.gz.cms \
+  -recip "$CERT_PEM" -inkey "$KEY_PEM" -out sdk-preview-failure.tar.gz && \
+  tar -xzf sdk-preview-failure.tar.gz
+```
+
+Check out the recorded commit, check the retained tarball against `pack-receipt.json`, and run the fixture generator above with that checkout's pinned toolchain. If generation settings were overridden, use the values in `s3-perf-provenance.json` for the corresponding `AXON_S3_PERF_FIXTURE_*` variables. Compare the regenerated manifest and provenance with the retained copies and run `sha256sum -c` against the retained object list from the regenerated fixture root. Set `TGZ` to the retained tarball and replay with the original CI identity check enabled.
+
+```sh
+env -u AXON_SDK_VERIFY_LIVE_S3 AXON_CI_BUILD_COMMIT="$COMMIT" \
+  AXON_SDK_LOCAL_FIXTURE_ROOT="$SDK_FIXTURE" \
+  node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit
+```
 
 ## Publishing
 
