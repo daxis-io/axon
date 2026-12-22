@@ -109,9 +109,12 @@ async function create(env, store, request, text, writer) {
   if (Date.now() >= receipt.deadline_at_ms) return reply({ status: "rejected", reason: "deadline" });
 
   storeCalls.push({ op: "create", key });
-  const outcome = await admit(env, counts, {
-    key, body, epoch: env.COUNT_RELEASE_RESERVATION_ONLY === "1" ? 2 : 1,
-    generation: env.COUNT_RELEASE_RESERVATION_ONLY === "1" ? 2 : 1, writer,
+  const successor = env.COUNT_RELEASE_RESERVATION_ONLY === "1";
+  if (successor && env.COUNT_QUALIFICATION_FAULT === "stop-before-successor-authority") {
+    await (await env.HOLD.fetch("http://hold/successor-admission")).arrayBuffer();
+  }
+  const outcome = successor ? await lifecycleStub(env).admitSuccessor({ key, body }, writer) : await admit(env, counts, {
+    key, body, epoch: 1, generation: 1, writer,
     fault: env.COUNT_QUALIFICATION_FAULT || null,
     beforePut: async () => {
       admissionDispatches++;
@@ -120,6 +123,10 @@ async function create(env, store, request, text, writer) {
       }
     },
   });
+  if (successor) {
+    counts.puts += outcome.writes;
+    admissionDispatches += outcome.dispatches;
+  }
   admissions.push({ body, ...outcome });
   if (outcome.status === "crashed" && outcome.stage === "after-put") {
     return new Response("{", { headers: { "content-type": "application/json" } });

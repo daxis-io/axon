@@ -1,6 +1,6 @@
 // Only the loopback test may boot this entrypoint. All bucket side effects still use real R2.
-import { env as bindings } from "cloudflare:workers";
-import { verifier } from "../gate.js";
+import { reservationKey } from "../gate.js";
+import { lockReleaseControl, markerScope, releaseEnabled } from "../marker-lifecycle.mjs";
 import receiver, { CountCoordinatorStore, MarkerAdmissionLifecycle } from "../receiver.mjs";
 import harness from "../harness.mjs";
 import { executionJournal } from "../execution-probe.mjs";
@@ -14,17 +14,58 @@ async function trace(env, event) {
 }
 
 export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
-  static verifier = {
-    ...verifier,
-    async resume(identity, evidence) {
-      if (bindings.COUNT_JOINED_STOP_RELEASE !== "1") return verifier.resume(identity, evidence);
-      const response = await bindings.COUNT_RESUME_OBSERVER.fetch("http://observer/resume", {
-        method: "POST", body: JSON.stringify({ identity, authorization: evidence.authorization }),
-      });
-      if (!response.ok || await bindings.CONTROL.head(bindings.COUNT_STORE_ROOT + "_ops/stop.json")) return null;
-      return response.json();
-    },
-  };
+  #controlLocked = false;
+
+  // This capability is wired only in the isolated local graph. All fixture writes to the
+  // held keys or physical STOP go through this DO, and the coordinator Store is read-only.
+  [lockReleaseControl]() {
+    if (this.env.STOP_RELEASE_CONTROL !== "authority-only" || this.#controlLocked) return null;
+    this.#controlLocked = true;
+    return () => { this.#controlLocked = false; };
+  }
+
+  async releaseFixture({ op, object, body, writer, state }) {
+    if (!releaseEnabled(this.env)) return { ok: false };
+    const scope = markerScope(this.env);
+    if (op === "try-successor") {
+      return this.admitSuccessor({ key: reservationKey({ ...this.env,
+        COUNT_STORE_EXECUTION_ID: this.env.COUNT_RELEASE_SUCCESSOR.execution }), body }, writer);
+    }
+    const unlock = this[lockReleaseControl]();
+    if (!unlock) return { ok: false };
+    try {
+      if (op === "pending-read") {
+        if (!["issued", "complete"].includes(state)) return { ok: false };
+        const sql = this.ctx.storage.sql;
+        const { key } = sql.exec("SELECT key FROM joined_table_reads ORDER BY key LIMIT 1").one();
+        sql.exec("UPDATE joined_table_reads SET state = ? WHERE key = ?", state, key);
+        return { ok: true };
+      }
+      const rows = executionJournal(this.ctx.storage.sql);
+      const key = { marker: scope.prefix + scope.marker, slot: scope.prefix + scope.slot,
+        stop: scope.prefix + "_ops/stop.json", part: rows[15]?.key,
+        reservation: scope.prefix + reservationKey(this.env) }[object];
+      if (!key) return { ok: false };
+      const bucket = object === "part" ? this.env.OUTPUT : this.env.CONTROL;
+      if (op === "inspect") {
+        const found = await bucket.get(key);
+        return found ? { text: await new Response(found.body).text(), etag: found.etag, version: found.version,
+          metadata: found.customMetadata } : null;
+      }
+      if (op === "replace" && ["marker", "slot", "part", "reservation"].includes(object) &&
+          this.status().stop.installed && this.status().generation.active === 1) {
+        const landed = await bucket.put(key, body);
+        return { etag: landed.etag, version: landed.version };
+      }
+      if (op === "stop" && object === "stop") {
+        const landed = await bucket.put(key, body, { onlyIf: { etagDoesNotMatch: "*" } });
+        return landed ? { etag: landed.etag, version: landed.version } : null;
+      }
+      return { ok: false };
+    } finally {
+      unlock();
+    }
+  }
 
   constructor(ctx, env) {
     const wrap = name => {
@@ -43,6 +84,9 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
         },
         async get(key, ...args) {
           await trace(env, { target: name, op: "get", key });
+          if (name === "CONTROL" && env.STOP_RELEASE_FAULT === "marker-unreadable" && key.includes("/_ops/running/")) {
+            throw new Error("fixture could not read the marker");
+          }
           const object = await bucket.get(key, ...args);
           if (name === "CONTROL" && env.STOP_RELEASE_FAULT && key.includes("/_ops/owners/")) {
             const row = ctx.storage.sql.exec("SELECT * FROM joined_stop_release WHERE epoch = 1").toArray()[0];
@@ -53,7 +97,7 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
               throw new Error("fixture interrupted release after the durable CAS acknowledgement");
             }
             if (row?.slot_etag && object && env.STOP_RELEASE_FAULT === "slot-etag-drift") {
-              return { size: object.size, etag: "f".repeat(32), customMetadata: object.customMetadata,
+              return { size: object.size, etag: "f".repeat(32), version: object.version, customMetadata: object.customMetadata,
                 arrayBuffer: () => object.arrayBuffer() };
             }
           }
@@ -77,6 +121,11 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
             await trace(env, { target: name, op: "drop_ack", key, operation, landedETag: landed.etag });
             await (await env.HOLD.fetch("http://hold/native-part-ack")).arrayBuffer();
             throw new Error("fixture lost the R2 response before the authority received its ETag");
+          }
+          if (landed && name === "CONTROL" && key.includes("/_ops/owners/") &&
+              options?.onlyIf?.etagMatches && env.STOP_RELEASE_FAULT === "slot-ack-lost") {
+            await trace(env, { target: name, op: "drop_ack", key, operation, landedETag: landed.etag });
+            throw new Error("fixture lost the owner-slot CAS acknowledgement");
           }
           return landed;
         },
@@ -113,6 +162,10 @@ export class WritableStopStore extends CountCoordinatorStore {
 export default {
   fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/lc/releaseFixture" && !url.search && releaseEnabled(env)) {
+      return request.json().then(args => env.COUNT_LIFECYCLE.getByName(env.COUNT_LIFECYCLE_SCOPE).releaseFixture(args))
+        .then(data => Response.json(data));
+    }
     if (request.method === "POST" && url.pathname === "/lc/resume" && !url.search) {
       return harness.fetch(request, env);
     }

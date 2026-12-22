@@ -8,7 +8,7 @@ const unknown = { status: "unknown", attempted: true };
 
 export async function runJoinedStopRelease({
   mode, scope, lc, admin, journal, restart, snapshot, dispatches, joinedWriter, stopTrace,
-  stopKey, marker, slot, mutate, resumeAuthorizations, successor,
+  stopKey, marker, slot, fixture, driftExit, resumeAuthorizations, successor, finishSlotAck,
 }) {
   const stop = joinedWriter.stop;
   const args = { ...stop, generation: 1, stop_seq: joinedWriter.installed.seq };
@@ -52,31 +52,107 @@ export async function runJoinedStopRelease({
   assert.deepEqual(await lc("stopAckRows"), ackRows);
   await readOnly("restored acknowledgement trust", () => lc("stopAck"), { ok: true, trusted: true, ack: joinedWriter.joined.proof.stopAck });
   await readOnly("restored acknowledgement replay", () => admin("/lc/settleJoinedStop", stop), joinedWriter.fenced);
-  const originalMarker = await object(marker);
-  await mutate(marker, "foreign marker");
-  await readOnly("foreign marker", release, rejected("release_marker_changed"));
-  assert.equal((await object(marker)).text, "foreign marker");
-  await mutate(marker, originalMarker.text);
-  assert.deepEqual(await snapshot(), original);
-
-  const countEffects = start => stopTrace.slice(start).filter(event => ["put", "delete"].includes(event.op))
+  const countEffects = start => stopTrace.slice(start).filter(event =>
+    [marker, slot].includes(event.key) && ["put", "delete"].includes(event.op))
     .map(({ target, op, key, onlyIf, operation }) => ({ target, op, key, onlyIf, operation }));
-  const start = stopTrace.length;
+  const inspect = object => fixture("inspect", object);
+  const originalMarker = await inspect("marker");
+  const originalSlot = await inspect("slot");
   const beforeDispatch = dispatches();
-  if (mode.endsWith("-delete-lost")) {
-    await restart("delete-ack-lost");
-    assert.deepEqual(await release(), unknown);
+  if (mode.endsWith("-marker-replaced") || mode.endsWith("-slot-replaced")) {
+    const isMarker = mode.endsWith("-marker-replaced");
+    const name = isMarker ? "marker" : "slot";
+    const prior = isMarker ? originalMarker : originalSlot;
+    const reason = isMarker ? "release_marker_changed" : "release_slot_changed";
+    const exercise = async (label, body, expected) => {
+      await fixture("replace", name, { body });
+      const before = await inspect(name);
+      await readOnly(label, release, expected);
+      const after = await inspect(name);
+      assert.deepEqual(after, before);
+      assert.notEqual(before.version, prior.version);
+      assert.equal(before.text, body);
+      cases[label].object = { prior, before, after };
+    };
+    if (isMarker) {
+      await restart("marker-unreadable");
+      await readOnly("unreadable marker", release, unknown);
+      await restart();
+      await exercise("oversized marker", "x".repeat(4097), unknown);
+    }
+    await exercise(`foreign ${name}`, "foreign object", rejected(reason));
+    await exercise(`same-byte ${name} replacement`, prior.text, rejected(reason));
+    assert.equal(cases[`same-byte ${name} replacement`].object.before.etag, prior.etag);
+    assert.equal((await lc("status")).generation.active, 1);
+    return { cases, effects: [], state: await lc("status") };
+  }
+
+  if (mode.endsWith("-evidence-drift")) {
+    assert.deepEqual(await fixture("pending-read", undefined, { state: "issued" }), { ok: true });
+    await readOnly("pending Store read after acknowledgement", release, rejected("release_unverified"));
+    assert.deepEqual(await fixture("pending-read", undefined, { state: "complete" }), { ok: true });
+    driftExit(joinedWriter.replacementBoot.boot_id);
+    await readOnly("changed exit after acknowledgement", release, rejected("release_unverified"));
+    driftExit(undefined);
+    for (const name of ["part", "reservation"]) {
+      const prior = await inspect(name);
+      await fixture("replace", name, { body: "foreign object" });
+      const before = await inspect(name);
+      assert.notEqual(prior.version, before.version);
+      const trace = stopTrace.length;
+      await readOnly(`changed ${name} after acknowledgement`, release, rejected("release_unverified"));
+      assert.deepEqual(await inspect(name), before);
+      const readKey = name === "part" ? joinedWriter.fenced.recovered.key : joinedWriter.joined.proof.reservation.object_key;
+      assert.ok(stopTrace.slice(trace).some(event => event.op === "get" && event.key === readKey));
+    }
+    assert.equal((await lc("status")).generation.active, 1);
+    return { cases, effects: [], state: await lc("status") };
+  }
+
+  const start = stopTrace.length;
+  if (mode.endsWith("-delete-lost") || mode.endsWith("-slot-lost")) {
+    const lostSlot = mode.endsWith("-slot-lost");
+    await restart(lostSlot ? "slot-ack-lost" : "delete-ack-lost");
+    let concurrent;
+    if (lostSlot) {
+      const pending = release();
+      void pending.catch(() => {});
+      try {
+        await waitUntil(() => stopTrace.some(event => event.op === "drop_ack" && event.key === slot), 2500);
+        concurrent = {
+          stop: await fixture("stop", "stop", { body: "concurrent STOP writer" }),
+          replacement: await fixture("replace", "slot", { body: "concurrent slot writer" }),
+        };
+        assert.deepEqual(concurrent, { stop: { ok: false }, replacement: { ok: false } });
+      } finally {
+        finishSlotAck();
+      }
+      assert.deepEqual(await pending, unknown);
+    } else {
+      assert.deepEqual(await release(), unknown);
+    }
     assert.deepEqual(await object(marker), { observed: "absent" });
+    const landedSlot = await inspect("slot");
+    if (lostSlot) {
+      assert.equal(landedSlot.text, `released:${joinedWriter.joined.proof.capture.owner}`);
+      assert.notEqual(landedSlot.version, originalSlot.version);
+    } else {
+      assert.deepEqual(landedSlot, originalSlot);
+    }
     await restart();
-    await readOnly("lost DELETE acknowledgement", release, rejected("release_delete_pending"));
-    await mutate(stopKey, "a physical STOP stays installed");
-    await readOnly("physical STOP remains installed", release, rejected("release_store_stop"));
-    assert.equal((await object(stopKey)).text, "a physical STOP stays installed");
+    const label = lostSlot ? "lost slot CAS acknowledgement" : "lost DELETE acknowledgement";
+    await readOnly(label, release, rejected(lostSlot ? "release_cleanup_unverified" : "release_delete_pending"));
+    assert.deepEqual(await inspect("slot"), landedSlot);
+    if (!lostSlot) {
+      await fixture("stop", "stop", { body: "a physical STOP stays installed" });
+      await readOnly("physical STOP remains installed", release, rejected("release_store_stop"));
+      assert.equal((await object(stopKey)).text, "a physical STOP stays installed");
+    }
     assert.deepEqual(dispatches(), beforeDispatch);
     assert.equal((await lc("status")).generation.active, 1);
-    assert.deepEqual(countEffects(start), [{ target: "CONTROL", op: "delete", key: marker,
-      onlyIf: undefined, operation: undefined }]);
-    return { cases, effects: countEffects(start), state: await lc("status") };
+    const effects = countEffects(start);
+    assert.deepEqual(effects.map(effect => effect.op), lostSlot ? ["delete", "put"] : ["delete"]);
+    return { cases, effects, landedSlot, originalSlot, concurrent, state: await lc("status") };
   }
 
   await restart("after-delete");
@@ -89,20 +165,22 @@ export async function runJoinedStopRelease({
   await restart("after-slot");
   assert.deepEqual(await release(), unknown);
   assert.equal((await lc("status")).generation.active, 1);
-  const releasedSlot = await object(slot);
+  const releasedSlot = await inspect("slot");
   assert.equal(releasedSlot.text, `released:${joinedWriter.joined.proof.capture.owner}`);
   await restart("slot-etag-drift");
   await readOnly("stale slot ETag after CAS", release, rejected("release_cleanup_unverified"));
   await restart();
   const released = await release();
+  const origin = { marker: originalMarker, slot: originalSlot, releasedSlot };
   assert.equal(released.status, "released");
   const receipt = released.receipt;
   assert.deepEqual(receipt, {
     ...joinedWriter.joined.proof.stopAck, execution: joinedWriter.joined.proof.capture.execution,
     reservation: joinedWriter.joined.proof.reservation.operation_id,
     writer_id: joinedWriter.writer.writer_id, terminal_sha256: joinedWriter.joined.proof.native.terminal_sha256,
-    cleanup_id: releasedSlot.provenance, marker_etag: originalMarker.etag,
-    held_slot_etag: held.etag, released_slot_etag: releasedSlot.etag,
+    cleanup_id: releasedSlot.metadata.operation, marker_etag: originalMarker.etag, marker_version: originalMarker.version,
+    held_slot_etag: held.etag, held_slot_version: originalSlot.version,
+    released_slot_etag: releasedSlot.etag, released_slot_version: releasedSlot.version,
   });
   const afterRelease = await lc("status");
   assert.deepEqual(afterRelease, { ...joinedWriter.status, generation: { active: null } });
@@ -127,6 +205,30 @@ export async function runJoinedStopRelease({
     return { approval, reply: resume(key) };
   };
   const barrier = Promise.withResolvers();
+  if (mode.endsWith("-resume-stopped")) {
+    const paused = admitResume(2, { publicationFenced: true, providerDrained: true }, barrier.promise);
+    void paused.reply.catch(() => {});
+    try {
+      await waitUntil(() => paused.approval.entered, 2500);
+      await fixture("stop", "stop", { body: "STOP arrived while resume verification awaited" });
+      barrier.resolve();
+      const refused = await paused.reply;
+      assert.deepEqual(refused, { ok: false, error: "evidence_unverified" });
+      const state = await lc("status");
+      assert.deepEqual(state.stop, afterRelease.stop);
+      assert.equal(state.epoch, 1);
+      assert.equal(state.generation.active, null);
+      assert.deepEqual(await lc("acquireGeneration", { epoch: 1 }), { ok: false, error: "stopped" });
+      await restart();
+      await readOnly("physical STOP prevents another resume", () => resume(undefined),
+        { ok: false, error: "release_or_store_stop" });
+      assert.deepEqual(await lc("status"), state);
+      return { cases, effects: countEffects(start), receipt, origin, afterRelease, receiptOnly, refused, state };
+    } finally {
+      barrier.resolve();
+    }
+  }
+
   const older = admitResume(2, { publicationFenced: true, providerDrained: true }, barrier.promise);
   void older.reply.catch(() => {});
   let newerReply, olderReply;
@@ -151,6 +253,19 @@ export async function runJoinedStopRelease({
   assert.notEqual(next.writer.launch_id, joinedWriter.writer.launch_id);
   assert.notEqual(next.writer.writer_id, joinedWriter.writer.writer_id);
   assert.notEqual(next.execution, receipt.execution);
+  if (mode.endsWith("-successor-stopped")) {
+    assert.deepEqual(next.query, [503, { error: "stopped" }]);
+    assert.deepEqual(next.evidence.counts, { puts: 0, deletes: 0 });
+    assert.equal(next.evidence.admissionDispatches, 0);
+    assert.equal(next.evidence.admissions[0].reason, "stopped");
+    assert.deepEqual(next.object, { observed: "absent" });
+    const state = await lc("status");
+    assert.equal(state.epoch, 2);
+    assert.equal(state.generation.active, 2);
+    assert.equal(state.retained, afterRelease.retained);
+    assert.equal((await object(stopKey)).text, "STOP at successor admission");
+    return { cases, effects: countEffects(start), receipt, origin, afterRelease, receiptOnly, resumed, next, state };
+  }
   assert.deepEqual(next.query, [502, { error: "outcome_unknown" }]);
   assert.equal(next.calls.at(-1).reply.reason, "successor_reservation_only");
   assert.equal(next.evidence.admissionDispatches, 1);
@@ -172,6 +287,12 @@ export async function runJoinedStopRelease({
   assert.equal(final.retained, afterRelease.retained + 1);
   assert.equal(final.stop.installed, false);
   await readOnly("stale release after successor", release, rejected("release_stale"));
+  const tried = { status: "refused", stage: "authority", reason: "successor_identity", writes: 0, dispatches: 0 };
+  await readOnly("stale predecessor boot at successor gate",
+    () => fixture("try-successor", undefined, { writer: joinedWriter.writer, body: next.object.text }), tried);
+  await readOnly("reused boot with successor profile",
+    () => fixture("try-successor", undefined, { writer: { ...next.writer, boot_id: joinedWriter.writer.boot_id },
+      body: next.object.text }), tried);
   const predecessor = await journal();
   assert.deepEqual(predecessor, settled);
   assert.deepEqual(await lc("stopAckRows"), ackRows);
@@ -187,6 +308,6 @@ export async function runJoinedStopRelease({
     { target: "CONTROL", op: "delete", key: marker, onlyIf: undefined, operation: undefined },
     { target: "CONTROL", op: "put", key: slot, onlyIf: { etagMatches: held.etag }, operation: receipt.cleanup_id },
   ]);
-  return { cases, effects, receipt, afterRelease, receiptOnly, newerReply, olderReply, resumed, next, final,
+  return { cases, effects, receipt, origin, afterRelease, receiptOnly, newerReply, olderReply, resumed, next, final,
     predecessorSha256: sha(JSON.stringify(predecessor)), stopAckRowsSha256: sha(JSON.stringify(ackRows)), finalObjects };
 }

@@ -388,8 +388,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     assert.ok(reducerBin && leafBuild && exchangeReceipts && receiptPath);
     modes.splice(0, modes.length, "capture-joined-exchange-native-settlement-same-writer",
       "capture-joined-exchange-native-settlement-writer-stopped");
-    if (releaseProof) modes.push("capture-joined-exchange-native-settlement-release-resume",
-      "capture-joined-exchange-native-settlement-release-delete-lost");
+    if (releaseProof) modes.push(...["resume", "delete-lost", "slot-lost", "marker-replaced",
+      "slot-replaced", "resume-stopped", "successor-stopped", "evidence-drift"]
+      .map(name => `capture-joined-exchange-native-settlement-release-${name}`));
   }
   for (const mode of modes) {
     await t.test(mode, async st => {
@@ -414,6 +415,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const interruptedSettlement = mode.endsWith("-settlement-interrupted");
       const lostBucketAck = mode.endsWith("-settlement-no-bucket-ack");
       const stopTrace = [];
+      const slotAck = Promise.withResolvers();
+      st.after(slotAck.resolve);
       const exchangeStop = mode === "capture-joined-exchange-stop";
       const stopBeforeNative = mode === "capture-joined-exchange-stop-before-native";
       const storeStopAtNative = mode === "capture-joined-exchange-native-store-stop";
@@ -503,6 +506,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ...(settleNative && { COUNT_JOINED_STOP_SETTLEMENT: "1" }),
             ...(writerOwner && { COUNT_JOINED_WRITER: "1" }),
             ...(releaseCase && { COUNT_JOINED_STOP_RELEASE: "1",
+              ...(stopObserver && !stopObserver.writable && { STOP_RELEASE_CONTROL: "authority-only" }),
               COUNT_RELEASE_SUCCESSOR: { execution: successorExecution,
                 profile_sha256: successorSha, receipt_sha256: successorCapture?.receipt_sha256 ?? null },
               ...(releaseFault && { STOP_RELEASE_FAULT: releaseFault }) }),
@@ -541,7 +545,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             STORE_COORDINATOR: { name: "receiver",
               entrypoint: stopObserver?.writable ? "WritableStopStore" : "CountCoordinatorStore" },
             ...(stopObserver && { STOP_TRACE: async request => {
-              stopTrace.push(await request.json());
+              const event = await request.json();
+              stopTrace.push(event);
+              if (releaseFault === "slot-ack-lost" && event.op === "drop_ack" && event.target === "CONTROL") {
+                await slotAck.promise;
+              }
               return new Response(null, { status: 204 });
             } }),
             ...(joined && {
@@ -583,6 +591,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             COUNT_EXECUTION_PROBE: "1", COUNT_JOINED_DISPATCH: "1", COUNT_JOINED_EXCHANGE: "1", COUNT_JOINED_STOP_SETTLEMENT: "1",
             COUNT_JOINED_WRITER: "1", COUNT_JOINED_STOP_RELEASE: "1", COUNT_RELEASE_RESERVATION_ONLY: "1",
             COUNT_CAPTURE_IDENTITY: JSON.stringify(successorCapture),
+            ...(mode.endsWith("-successor-stopped") && { COUNT_QUALIFICATION_FAULT: "stop-before-successor-authority" }),
           },
           r2Buckets: { CONTROL: "CONTROL", OUTPUT: "OUTPUT" },
           durableObjects: { COUNT_LIFECYCLE: {
@@ -591,6 +600,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           serviceBindings: {
             COUNT_WRITER_OWNER: request => successorOwner.service(request),
             STORE_COORDINATOR: { name: "successor", entrypoint: "CountCoordinatorStore" },
+            ...(mode.endsWith("-successor-stopped") && { HOLD: async request => {
+              assert.equal(new URL(request.url).pathname, "/successor-admission");
+              const stop = await admin("/lc/releaseFixture", { op: "stop", object: "stop", body: "STOP at successor admission" });
+              assert.ok(stop.version);
+              return new Response(null, { status: 204 });
+            } }),
           },
         }] : []), ...(joined ? [{
           name: "leaf", modules: leafModules, modulesRoot: leafBuild, compatibilityDate: "2026-11-01",
@@ -633,11 +648,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         "capture-joined-exchange-stop": "hold-exchange-ack",
         "capture-joined-exchange-native-settlement": "hold-native-part-ack",
         "capture-joined-exchange-native-settlement-same-writer": "hold-native-part-ack",
-        "capture-joined-exchange-native-settlement-release-resume": "hold-native-part-ack",
-        "capture-joined-exchange-native-settlement-release-delete-lost": "hold-native-part-ack",
         "capture-joined-exchange-native-settlement-invalid": "hold-native-part-ack",
         "capture-joined-exchange-native-settlement-interrupted": "hold-native-part-ack",
-      }[mode] ?? "", executionProbe, legacyModules);
+      }[mode] ?? (releaseCase ? "hold-native-part-ack" : ""), executionProbe, legacyModules);
       let disposal;
       const dispose = () => disposal ??= mf.dispose();
       st.after(async () => {
@@ -845,8 +858,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             results[mode].release = await runJoinedStopRelease({
               mode, scope, lc, admin, journal, restart, snapshot, dispatches, joinedWriter, stopTrace, stopKey,
               marker: root + marker, slot: root + slot,
-              mutate: (key, value, options) => control.put(key, value, options),
-              resumeAuthorizations,
+              fixture: (op, object, options) => admin("/lc/releaseFixture", { op, object, ...options }),
+              driftExit: boot => { driftExitBoot = boot; }, resumeAuthorizations, finishSlotAck: slotAck.resolve,
               async successor() {
                 const successorDeadline = Date.now() + 8000;
                 const successorReceipt = JSON.stringify({

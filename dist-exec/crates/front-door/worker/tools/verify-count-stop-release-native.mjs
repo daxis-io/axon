@@ -46,19 +46,43 @@ for (const path of ["build/index.js", "build/index_bg.wasm"]) {
 }
 
 const tap = read("test.tap");
-const modes = ["same-writer", "writer-stopped", "release-resume", "release-delete-lost"]
-  .map(mode => `capture-joined-exchange-native-settlement-${mode}`);
+const outcomes = {
+  resume: ["stale slot ETag after CAS", "exact release replay", "stale release after successor",
+    "stale predecessor boot at successor gate", "reused boot with successor profile"],
+  "delete-lost": ["lost DELETE acknowledgement", "physical STOP remains installed"],
+  "slot-lost": ["lost slot CAS acknowledgement"],
+  "marker-replaced": ["unreadable marker", "oversized marker", "foreign marker", "same-byte marker replacement"],
+  "slot-replaced": ["foreign slot", "same-byte slot replacement"],
+  "resume-stopped": ["stale slot ETag after CAS", "exact release replay", "physical STOP prevents another resume"],
+  "successor-stopped": ["stale slot ETag after CAS", "exact release replay"],
+  "evidence-drift": ["pending Store read after acknowledgement", "changed exit after acknowledgement",
+    "changed part after acknowledgement", "changed reservation after acknowledgement"],
+};
+const prefix = "capture-joined-exchange-native-settlement-";
+const modes = ["same-writer", "writer-stopped", ...Object.keys(outcomes).map(name => "release-" + name)]
+  .map(mode => prefix + mode);
+const expectedTests = 15;
 assert.deepEqual(Object.keys(input.results).sort(), [...modes].sort());
-for (const mode of modes) assert.equal(tap.match(new RegExp(`^    ok \\d+ - ${mode}$`, "gm"))?.length, 1);
-for (const [name, count] of Object.entries({ tests: 9, pass: 9, fail: 0, skipped: 0, cancelled: 0, todo: 0 })) {
-  assert.match(tap, new RegExp(`^# ${name} ${count}$`, "m"));
-}
-assert.doesNotMatch(tap, /^\s*not ok\b|^\s*ok\b.*#\s*(?:SKIP|TODO)\b/im);
+const roots = [
+  "the joined table facade exposes one exact bounded GET per pinned object",
+  "the joined table facade rejects an overlong or truncated underlying body",
+  "the preflight bridge is the exact reviewed \\#290 file",
+  "native authorized COUNT uses one scoped reservation and an opt-in capture grant",
+];
+const children = ["native route requires literal true from the authority RPC", ...modes];
+const events = tap.split("\n").filter(line =>
+  /^\s*(?:TAP version\b|# Subtest:|(?:not )?ok\b|\d+\.\.|Bail out!|# (?:tests|suites|pass|fail|cancelled|skipped|todo)\b)/i.test(line));
+const entry = (name, index, indent = "") => [`${indent}# Subtest: ${name}`, `${indent}ok ${index} - ${name}`];
+const expected = ["TAP version 13", ...roots.slice(0, 3).flatMap((name, i) => entry(name, i + 1)),
+  `# Subtest: ${roots[3]}`, ...children.flatMap((name, i) => entry(name, i + 1, "    ")),
+  `    1..${children.length}`, `ok 4 - ${roots[3]}`, "1..4", `# tests ${expectedTests}`, "# suites 0",
+  `# pass ${expectedTests}`, "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"];
+assert.deepEqual(events, expected, "unexpected COUNT release TAP events");
 
 const commonCases = ["changed request", "stale generation", "stale install sequence", "caller evidence refused",
   "duplicate STOP", "updated STOP", "resume while held", "digest-only trust drift",
   "digest-only acknowledgement replay", "digest-only release refusal",
-  "restored acknowledgement trust", "restored acknowledgement replay", "foreign marker"];
+  "restored acknowledgement trust", "restored acknowledgement replay"];
 for (const mode of modes.slice(2)) {
   const result = input.results[mode];
   const { release, joined: { trusted, proof }, settled, nativeCalls, atStop } = result;
@@ -89,9 +113,8 @@ for (const mode of modes.slice(2)) {
   }
   assert.deepEqual(result.genericCleanup, { status: "rejected", reason: "capture_release_unsettled" });
   assert.deepEqual(result.beforeReplay, result.afterReplay);
-  const lost = mode.endsWith("-delete-lost");
-  assert.deepEqual(Object.keys(release.cases), [...commonCases, ...(lost ? ["lost DELETE acknowledgement", "physical STOP remains installed"] :
-    ["stale slot ETag after CAS", "exact release replay", "stale release after successor"])]);
+  const outcome = mode.slice((prefix + "release-").length);
+  assert.deepEqual(Object.keys(release.cases), [...commonCases, ...outcomes[outcome]]);
   for (const record of Object.values(release.cases)) {
     assert.deepEqual(record.before, record.after);
     assert.deepEqual(record.effects, []);
@@ -105,13 +128,51 @@ for (const mode of modes.slice(2)) {
   for (const name of commonCases.filter(name => name.startsWith("digest-only") || name.startsWith("restored"))) {
     assert.equal(cases[name].bucketCalls, 0);
   }
-  assert.equal(release.effects[0].op, "delete");
-  assert.match(release.effects[0].key, /\/_ops\/running\//);
-  if (lost) {
-    assert.deepEqual(release.cases["lost DELETE acknowledgement"].result, { status: "rejected", reason: "release_delete_pending" });
-    assert.equal(release.cases["physical STOP remains installed"].result.reason, "release_store_stop");
+  if (outcome.endsWith("-replaced")) {
+    const name = outcome.slice(0, -"-replaced".length);
+    for (const label of [`foreign ${name}`, `same-byte ${name} replacement`]) {
+      const record = cases[label];
+      assert.equal(record.result.reason, `release_${name}_changed`);
+      assert.deepEqual(record.object.before, record.object.after);
+      assert.notEqual(record.object.prior.version, record.object.before.version);
+      assert.deepEqual(record.effects, []);
+    }
+    const { prior, before } = cases[`same-byte ${name} replacement`].object;
+    assert.equal(before.text, prior.text);
+    assert.equal(before.etag, prior.etag);
+    if (name === "marker") {
+      for (const label of ["unreadable marker", "oversized marker"]) {
+        assert.deepEqual(cases[label].result, { status: "unknown", attempted: true });
+      }
+    }
+    assert.deepEqual(release.effects, []);
     assert.equal(release.state.generation.active, 1);
-    assert.equal(release.effects.length, 1);
+    continue;
+  }
+  if (outcome === "evidence-drift") {
+    for (const label of outcomes[outcome]) assert.equal(cases[label].result.reason, "release_unverified");
+    assert.deepEqual(release.effects, []);
+    assert.equal(release.state.generation.active, 1);
+    continue;
+  }
+  assert.equal(release.effects[0].op, "delete");
+  assert.equal(release.effects[0].key, settled.effects[1].key);
+  if (outcome.endsWith("-lost")) {
+    const lostSlot = outcome === "slot-lost";
+    const name = lostSlot ? "lost slot CAS acknowledgement" : "lost DELETE acknowledgement";
+    assert.deepEqual(cases[name].result,
+      { status: "rejected", reason: lostSlot ? "release_cleanup_unverified" : "release_delete_pending" });
+    assert.deepEqual(release.effects.map(effect => effect.op), lostSlot ? ["delete", "put"] : ["delete"]);
+    if (lostSlot) {
+      assert.deepEqual(release.concurrent, { stop: { ok: false }, replacement: { ok: false } });
+      assert.notEqual(release.landedSlot.version, release.originalSlot.version);
+      assert.equal(release.landedSlot.text, `released:${proof.capture.owner}`);
+    } else {
+      assert.equal(cases["physical STOP remains installed"].result.reason, "release_store_stop");
+      assert.deepEqual(release.landedSlot, release.originalSlot);
+    }
+    assert.equal(release.state.generation.active, 1);
+    assert.equal(release.state.stop.installed, true);
     continue;
   }
   const { receipt, afterRelease, next } = release;
@@ -121,13 +182,37 @@ for (const mode of modes.slice(2)) {
   assert.deepEqual(receipt, { ...proof.stopAck, execution: proof.capture.execution,
     reservation: proof.reservation.operation_id, writer_id: proof.writer.writer_id,
     terminal_sha256: proof.native.terminal_sha256, marker_etag: settled.effects[1].etag,
-    held_slot_etag: settled.effects[0].etag, cleanup_id: receipt.cleanup_id, released_slot_etag: receipt.released_slot_etag });
+    marker_version: release.origin.marker.version, held_slot_etag: settled.effects[0].etag,
+    held_slot_version: release.origin.slot.version, cleanup_id: release.origin.releasedSlot.metadata.operation,
+    released_slot_etag: release.origin.releasedSlot.etag, released_slot_version: release.origin.releasedSlot.version });
   assert.match(receipt.cleanup_id, /^[\da-f]{64}$/);
   assert.match(receipt.released_slot_etag, /^[\da-f]{32}$/);
   assert.deepEqual(afterRelease, { ...result.status, generation: { active: null } });
   assert.deepEqual(release.cases["exact release replay"].result, { status: "released", receipt });
-  assert.equal(release.cases["stale release after successor"].result.reason, "release_stale");
+  assert.equal(release.cases["exact release replay"].bucketCalls, 0);
   assert.equal(release.receiptOnly.error, "evidence_unverified");
+  if (outcome === "resume-stopped") {
+    assert.deepEqual(release.refused, { ok: false, error: "evidence_unverified" });
+    assert.deepEqual(release.state.stop, afterRelease.stop);
+    assert.equal(release.state.epoch, 1);
+    assert.equal(release.state.generation.active, null);
+    continue;
+  }
+  if (outcome === "successor-stopped") {
+    assert.deepEqual(release.resumed, { ok: true, resumed: true, epoch: 2 });
+    assert.deepEqual(next.query, [503, { error: "stopped" }]);
+    assert.deepEqual(next.evidence.counts, { puts: 0, deletes: 0 });
+    assert.equal(next.evidence.admissions[0].reason, "stopped");
+    assert.deepEqual(next.object, { observed: "absent" });
+    assert.equal(release.state.generation.active, 2);
+    assert.equal(release.state.retained, afterRelease.retained);
+    continue;
+  }
+  assert.equal(release.cases["stale release after successor"].result.reason, "release_stale");
+  for (const name of ["stale predecessor boot at successor gate", "reused boot with successor profile"]) {
+    assert.equal(cases[name].result.reason, "successor_identity");
+    assert.equal(cases[name].bucketCalls, 0);
+  }
   assert.equal(release.newerReply.error, "resume_not_verified");
   assert.deepEqual(release.olderReply, { ok: false, error: "superseded_attempt", attempt_seq: 3 });
   assert.deepEqual(release.resumed, { ok: true, resumed: true, epoch: 2 });
@@ -149,4 +234,4 @@ for (const mode of modes.slice(2)) {
   assert.equal(next.object.etag, nextOp.receipt.etag);
   assert.equal(nextOp.boundary.record_sha256, sha(next.object.text));
 }
-console.log(JSON.stringify({ ...provenance, modes, successfulTestCases: 9, localOnly: true }));
+console.log(JSON.stringify({ ...provenance, modes, successfulTestCases: expectedTests, localOnly: true }));
