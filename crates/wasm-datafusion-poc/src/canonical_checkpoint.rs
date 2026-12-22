@@ -1157,7 +1157,7 @@ pub async fn resolve_kernel_snapshot(
     let schema_json = serde_json::to_string(snapshot.schema().as_ref())
         .map_err(|error| snapshot_execution_error(error.to_string()))?;
     let (partition_column_types, mut capabilities) =
-        wasm_delta_snapshot::classify_snapshot_metadata(
+        crate::snapshot_admission::classify_snapshot_metadata(
             serde_json::to_value(snapshot.protocol())
                 .map_err(|error| snapshot_execution_error(error.to_string()))?,
             schema_json.clone(),

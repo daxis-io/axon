@@ -787,6 +787,10 @@ impl ParquetHandler for DefaultParquetHandler {
 }
 
 /// Applies the browser admission policy to metadata already selected by Kernel.
+///
+/// Production admission now runs the copy in `wasm-datafusion-poc::snapshot_admission`.
+/// This copy is retained only as the differential oracle and for the legacy resolver until
+/// that resolver is retired.
 pub fn classify_snapshot_metadata(
     protocol: serde_json::Value,
     schema_string: String,

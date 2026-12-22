@@ -28,12 +28,14 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.10.9"
 url = "=2.5.8"
-wasm-delta-snapshot = { path = "../wasm-delta-snapshot" }
 wasm-http-object-store = { path = "../wasm-http-object-store" }
 wasm-parquet-engine = { path = "../wasm-parquet-engine" }
 
 [dev-dependencies]
+# Legacy handwritten resolver: test-only oracle for the admission classifier and
+# resolver-backed scan tests. Production code no longer depends on it.
 parquet = { version = "=59.3.0", default-features = false }
+wasm-delta-snapshot = { path = "../wasm-delta-snapshot" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "=1.52.3", features = ["macros", "rt-multi-thread"] }
