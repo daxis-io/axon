@@ -430,6 +430,7 @@ describe('CI wiring', () => {
     expect(upload).toContain("steps.storage-fault-replay.outcome == 'success'");
     expect(upload).toContain("steps.storage-fault-replay.outcome == 'failure'");
     expect(upload).toContain('path: apps/axon-web/test-results-storage-fault-replay');
+    expect(upload).toContain('if-no-files-found: error');
   });
 
   it('invokes the lockfile-installed Playwright CLI and checks its version first', () => {
