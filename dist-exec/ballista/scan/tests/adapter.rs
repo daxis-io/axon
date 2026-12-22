@@ -17,6 +17,7 @@ use ballista_core::serde::protobuf::{
 };
 use ballista_core::version::insert_version_header;
 use datafusion::common::stats::Precision;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning, displayable};
 use datafusion::prelude::SessionContext;
 use datafusion_proto::bytes::physical_plan_to_bytes;
@@ -283,7 +284,10 @@ async fn codecs_check_pin_schema_and_slice_identity() {
     );
     assert!(scan.output_ordering().is_none());
     assert_eq!(
-        scan.partition_statistics(None).unwrap().num_rows,
+        StatisticsContext::new()
+            .compute(scan.as_ref(), &StatisticsArgs::new())
+            .unwrap()
+            .num_rows,
         Precision::Absent
     );
     let resolver = ScanSliceResolver;
