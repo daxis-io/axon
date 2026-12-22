@@ -164,10 +164,29 @@ const testCase = {
   errors: [] as { message: string }[],
   outputPath: (name: string) => `/out/${name}`,
 };
-const fakePage = () => ({
-  exposeBinding: vi.fn<(name: string, callback: unknown) => Promise<void>>(async () => {}),
-  addInitScript: vi.fn(async () => {}),
-});
+const registration = () => ({ dispose: vi.fn(async () => {}) });
+const fakePage = () => {
+  const binding = registration();
+  const script = registration();
+  return {
+    binding,
+    script,
+    exposeBinding: vi.fn<(name: string, callback: unknown) => Promise<typeof binding>>(
+      async () => binding,
+    ),
+    addInitScript: vi.fn(async () => script),
+    evaluate: vi.fn(async () => {}),
+  };
+};
+type Receive = (source: unknown, value: unknown) => void;
+const receiverOf = (page: ReturnType<typeof fakePage>) =>
+  page.exposeBinding.mock.calls[0]![1] as Receive;
+const held = <T>(value: T) => {
+  let release!: () => void;
+  const promise = new Promise<T>((resolve) => (release = () => resolve(value)));
+  return { promise, release };
+};
+const CHANGE = { mark: 'input-change', selection: 1, page_ms: 3 };
 
 test('keeps a healthy trace apart from failures, tied to the build, run and browser', async () => {
   vi.stubEnv('GITHUB_RUN_ID', '51172232412');
@@ -180,7 +199,7 @@ test('keeps a healthy trace apart from failures, tied to the build, run and brow
   recorder.begin();
   const page = fakePage();
   const timing = await recorder.traceFolders(page);
-  const receive = page.exposeBinding.mock.calls[0]![1] as (source: unknown, v: unknown) => void;
+  const receive = receiverOf(page);
   await timing.select(async () => {});
   receive({}, { mark: 'input-change', selection: 1, page_ms: 3 });
   await recorder.capture(testCase);
@@ -214,13 +233,119 @@ test('puts the trace of a failed case in its failure evidence', async () => {
   expect(written).toHaveLength(1);
 });
 
-test.each([
-  ['refuses', () => Promise.reject(new Error(SECRET))],
-  ['hangs', () => new Promise<never>(() => {})],
-])('still runs the case when the page %s to be observed', async (_name, exposeBinding) => {
-  const recorder = createRecorder({ io: io().sink, probeTimeoutMs: 20 });
+test('reports an observer that was installed in time, and how long that took', async () => {
+  const recorder = createRecorder({ io: io().sink });
   recorder.begin();
-  const timing = await recorder.traceFolders({ ...fakePage(), exposeBinding });
+  const page = fakePage();
+  const timing = await recorder.traceFolders(page);
+  expect(timing.report()).toMatchObject({
+    observer_setup: 'installed',
+    observer_setup_ms: expect.any(Number),
+  });
+  expect(page.binding.dispose).not.toHaveBeenCalled();
+});
+
+test('gives up on a refused setup and still runs the case', async () => {
+  const recorder = createRecorder({ io: io().sink });
+  recorder.begin();
+  const page = fakePage();
+  page.addInitScript.mockRejectedValue(new Error(SECRET));
+  const timing = await recorder.traceFolders(page);
   expect(await timing.select(async () => 7)).toBe(7);
-  expect(timing.report().page_observer).toBe('not-observed');
+  expect(timing.report()).toMatchObject({
+    observer_setup: 'failed',
+    page_observer: 'not-observed',
+  });
+  expect(page.binding.dispose).toHaveBeenCalledOnce();
+});
+
+test('removes a binding that is registered after setup timed out, and goes no further', async () => {
+  const recorder = createRecorder({ io: io().sink });
+  recorder.begin();
+  const page = fakePage();
+  const late = held(page.binding);
+  page.exposeBinding.mockReturnValue(late.promise);
+  const timing = await recorder.traceFolders(page, 20);
+  expect(await timing.select(async () => 7)).toBe(7);
+  late.release();
+  await vi.waitFor(() => expect(page.binding.dispose).toHaveBeenCalledOnce());
+  expect(page.addInitScript).not.toHaveBeenCalled();
+  receiverOf(page)({}, CHANGE);
+  const report = timing.report();
+  expect(report.observer_setup).toBe('timed-out');
+  expect(report.marks.map(({ mark }) => mark)).toEqual(['input-requested', 'input-returned']);
+});
+
+test('stops the page and removes a script that is registered after setup timed out', async () => {
+  const recorder = createRecorder({ io: io().sink });
+  recorder.begin();
+  const page = fakePage();
+  const late = held(page.script);
+  page.addInitScript.mockReturnValue(late.promise);
+  const timing = await recorder.traceFolders(page, 20);
+  expect(page.binding.dispose).toHaveBeenCalledOnce();
+  late.release();
+  await vi.waitFor(() => expect(page.script.dispose).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(page.evaluate).toHaveBeenCalledTimes(2));
+  receiverOf(page)({}, CHANGE);
+  expect(timing.report()).toMatchObject({ observer_setup: 'timed-out', marks: [] });
+});
+
+test('can be cancelled while it is being set up', async () => {
+  const { timing } = clocked();
+  const page = fakePage();
+  const late = held(page.binding);
+  page.exposeBinding.mockReturnValue(late.promise);
+  const setup = timing.observe(page);
+  timing.retire('cancelled');
+  late.release();
+  await setup;
+  expect(page.binding.dispose).toHaveBeenCalledOnce();
+  expect(page.addInitScript).not.toHaveBeenCalled();
+  receiverOf(page)({}, CHANGE);
+  expect(timing.report()).toMatchObject({ observer_setup: 'cancelled', marks: [] });
+});
+
+test('takes no more marks once retired, and survives a page that cannot be cleaned up', async () => {
+  const { timing } = clocked();
+  const page = fakePage();
+  page.evaluate.mockRejectedValue(new Error(SECRET));
+  page.binding.dispose.mockRejectedValue(new Error(SECRET));
+  page.script.dispose.mockImplementation(() => {
+    throw new Error(SECRET);
+  });
+  await timing.observe(page);
+  receiverOf(page)({}, CHANGE);
+  timing.retire();
+  timing.retire();
+  receiverOf(page)({}, { ...CHANGE, selection: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(page.binding.dispose).toHaveBeenCalledOnce();
+  expect(timing.report()).toMatchObject({
+    observer_setup: 'installed',
+    marks: [{ mark: 'input-change', selection: 1 }],
+  });
+});
+
+test('retires the timing of the previous case', async () => {
+  const recorder = createRecorder({ io: io().sink });
+  recorder.begin();
+  const page = fakePage();
+  const timing = await recorder.traceFolders(page);
+  recorder.begin();
+  receiverOf(page)({}, CHANGE);
+  expect(timing.report().marks).toEqual([]);
+});
+
+test('calls Kernel unknown when its marks were ambiguous, whatever else arrived', () => {
+  const { timing } = clocked();
+  for (const mark of ['kernel-started', 'kernel-unknown', 'kernel-completed']) {
+    timing.receive({ mark, selection: 1, page_ms: 1 });
+  }
+  timing.receive({ mark: 'kernel-completed', selection: 2, page_ms: 1 });
+  expect(timing.report().selections.map(({ kernel }) => kernel)).toEqual([
+    'unknown',
+    'completed',
+    'not-observed',
+  ]);
 });

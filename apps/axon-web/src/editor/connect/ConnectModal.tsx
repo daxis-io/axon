@@ -1,4 +1,4 @@
-import { resolveKernelSnapshot } from '../../kernel-snapshot.ts';
+import { markFolderOpen, resolveKernelSnapshot } from '../../kernel-snapshot.ts';
 // Connect-Catalog modal — 3-step workflow:
 //   1. Pick a source (Local · Object storage · Unity Catalog · Delta Sharing)
 //   2. Configure (varies by source) + Test connection
@@ -644,6 +644,7 @@ function ConfigLocal({
     discoveryController.current?.abort();
     const controller = new AbortController();
     discoveryController.current = controller;
+    markFolderOpen(controller.signal);
     setOver(false);
     setPicking(true);
     setError(null);

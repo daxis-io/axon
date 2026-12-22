@@ -33,6 +33,7 @@ const BUILD_WASM_PATH = fileURLToPath(
   new URL('../../src/wasm/axon_web_wasm_bg.wasm', import.meta.url),
 );
 const MAX_ENTRIES = 20;
+const FOLDER_SETUP_TIMEOUT_MS = 1_500;
 const MAX_MESSAGE_LENGTH = 20_000;
 
 const KNOWN_FILES = [
@@ -278,6 +279,7 @@ export function createRecorder({
     events: () => events,
     begin() {
       startedAt = performance.now();
+      folders?.retire();
       folders = undefined;
       events = [];
       dropped = 0;
@@ -318,10 +320,22 @@ export function createRecorder({
         }) ?? (() => {})
       );
     },
-    async traceFolders(page: ObservablePage) {
+    // Waits for a bounded time. A setup that is still running then is retired: it adds no marks, and
+    // removes whatever it manages to register later.
+    async traceFolders(page: ObservablePage, setupTimeoutMs = FOLDER_SETUP_TIMEOUT_MS) {
       const timing = createFolderTiming(elapsed);
       folders = timing;
-      await probe<unknown>(() => timing.observe(page), undefined);
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        timing.observe(page),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timing.retire('timed-out');
+            resolve();
+          }, setupTimeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
       return timing;
     },
     async capture(testCase: FailedCase) {
@@ -334,7 +348,10 @@ export function createRecorder({
 type Recorder = ReturnType<typeof createRecorder>;
 
 // The engine is a parameter only so that the self-check can drive this on a machine without WebKit.
-export function createEvidenceTest(engine: 'webkit' | 'chromium') {
+export function createEvidenceTest(
+  engine: 'webkit' | 'chromium',
+  folderSetupTimeoutMs = FOLDER_SETUP_TIMEOUT_MS,
+) {
   return base.extend<
     { webkitFailureEvidence: void; folders: FolderSteps },
     { webkitRecorder: Recorder | undefined }
@@ -368,9 +385,16 @@ export function createEvidenceTest(engine: 'webkit' | 'chromium') {
       { auto: true },
     ],
 
-    folders: async ({ page, webkitRecorder }, use) => {
-      await use(webkitRecorder ? await webkitRecorder.traceFolders(page) : untimedFolders);
-    },
+    // A fixture with its own timeout spends none of the case's. Setup always gives up before that
+    // timeout, so it cannot fail the case either. The case's own limit stays as configured.
+    folders: [
+      async ({ page, webkitRecorder }, use) => {
+        const timing = await webkitRecorder?.traceFolders(page, folderSetupTimeoutMs);
+        await use(timing ?? untimedFolders);
+        timing?.retire();
+      },
+      { timeout: folderSetupTimeoutMs + 5_000 },
+    ],
 
     context: async ({ context, webkitRecorder }, use) => {
       webkitRecorder?.observe(context);

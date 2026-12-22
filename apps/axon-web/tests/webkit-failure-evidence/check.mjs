@@ -49,7 +49,8 @@ async function run(name, grep, env = {}) {
   assert.ok(existsSync(report), log);
   const cases = new Map(
     JSON.parse(readFileSync(report, 'utf8'))
-      .suites.flatMap((suite) => suite.specs)
+      .suites.flatMap((suite) => [suite, ...(suite.suites ?? [])])
+      .flatMap((suite) => suite.specs)
       .map((spec) => {
         const [result] = spec.tests[0].results;
         const lines = result.stdout
@@ -57,7 +58,14 @@ async function run(name, grep, env = {}) {
           .filter((text) => /^webkit (?:failure evidence|folder timing) /.test(text));
         return [
           spec.title,
-          { id: spec.id, status: result.status, errors: result.errors, lines, files: [] },
+          {
+            id: spec.id,
+            status: result.status,
+            duration: result.duration,
+            errors: result.errors,
+            lines,
+            files: [],
+          },
         ];
       }),
   );
@@ -214,6 +222,7 @@ try {
     assert.deepEqual(failures, []);
     if (engine === 'webkit') assert.match(revision, /^webkit-\d+$/);
     assert.equal(timing.page_observer, 'ready');
+    assert.equal(timing.observer_setup, 'installed');
     assert.deepEqual(orderOf(timing, 1), ACCEPTED);
     assert.deepEqual(orderOf(timing, 2), REFUSED);
     assert.deepEqual(
@@ -235,6 +244,55 @@ try {
       dialog: 'pending',
       assertion: 'failed',
     });
+  });
+
+  // A passing case that keeps its trace. Returns it with one short row for each selection.
+  const traced = (title) => {
+    const { status, files, errors } = forced.cases.get(title);
+    assert.equal(status, 'passed', JSON.stringify(errors));
+    assert.equal(files.length, 1);
+    assert.ok(!files[0].includes('SENTINEL_SECRET'));
+    const { folder_timing: timing } = JSON.parse(files[0]);
+    console.log(`${title}: ${JSON.stringify(timing)}`);
+    return { timing, kernel: timing.selections.map(({ kernel }) => kernel) };
+  };
+  const NONE = 'not-observed';
+  check('folders that end out of order', () => {
+    const { timing, kernel } = traced('folders that end out of order');
+    assert.deepEqual(kernel, ['completed', 'refused', NONE]);
+    assert.deepEqual(
+      timing.marks
+        .filter(({ mark }) => /^kernel-(?!started)/.test(mark))
+        .map(({ mark, selection }) => [mark, selection]),
+      [
+        ['kernel-refused', 2],
+        ['kernel-completed', 1],
+      ],
+    );
+  });
+  check('folder without a number', () => {
+    assert.deepEqual(traced('folder without a number').kernel, ['unknown', NONE, NONE]);
+  });
+  check('slow setup leaves the case its whole limit', () => {
+    const { timing } = traced('leaves the case its whole limit');
+    assert.equal(timing.observer_setup, 'timed-out');
+    assert.ok(timing.observer_setup_ms >= 6_000);
+    assert.equal(timing.page_observer, NONE);
+    assert.deepEqual(
+      timing.marks.map(({ mark }) => mark),
+      ['input-requested', 'input-returned', 'assertion-started', 'assertion-passed'],
+    );
+  });
+  check('slow setup does not extend the limit', () => {
+    const { status, errors, files } = forced.cases.get('does not extend the limit');
+    assert.equal(status, 'timedOut');
+    assert.match(errors[0].message, /Test timeout of 5000ms exceeded/);
+    const { duration_ms: total, folder_timing: timing } = JSON.parse(files[0]);
+    const body = total - timing.marks[0].at_ms;
+    console.log(
+      `slow setup does not extend the limit: setup ${timing.observer_setup_ms} ms, body ${body} ms`,
+    );
+    assert.ok(body > 3_000 && body < 6_500, `the case ran for ${body} ms`);
   });
 
   const missing = join(root, 'missing-install');

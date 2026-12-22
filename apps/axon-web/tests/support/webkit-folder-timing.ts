@@ -6,15 +6,21 @@
 //   different times. A gap between two marks that is larger in at_ms than in page_ms was spent
 //   delivering the mark, not producing it.
 //
-// Names, paths, file contents, query text and messages never leave the page.
+// The clocks are never combined. Names, paths, file contents, query text and messages never leave the
+// page.
 //
-// "not-observed" only means that no mark arrived. A Kernel that failed says "refused" or "cancelled".
+// Kernel marks count only when they carry the number that the editor gave to this folder open. Kernel
+// work for a query has no such number and is ignored, even while a folder is open. "unknown" means
+// that the marks could not be tied to one folder open. "not-observed" means that no mark arrived; a
+// Kernel that failed says "refused" or "cancelled".
 
 import type { Page } from '@playwright/test';
 
 const SELECTIONS = 3;
 const MAX_MARKS = 40;
 const BINDING = '__axonFolderTiming';
+const STOP_EVENT = 'axon-folder-timing-stop';
+const FOLDER_OPEN = 'axon.local_delta.folder_open';
 
 const PAGE_MARKS = [
   'page-ready',
@@ -23,6 +29,7 @@ const PAGE_MARKS = [
   'kernel-completed',
   'kernel-refused',
   'kernel-cancelled',
+  'kernel-unknown',
   'dialog-pending',
   'dialog-accepted',
   'dialog-refused-malformed',
@@ -42,11 +49,13 @@ type Mark = { mark: PageMark | TestMark; selection: number; at_ms: number; page_
 // The messages stay in the page: only the label of the one that matched is reported.
 const PAGE_OPTIONS = {
   binding: BINDING,
-  kernelMarks: {
-    'axon.delta_kernel.snapshot.started': 'kernel-started',
-    'axon.delta_kernel.snapshot': 'kernel-completed',
-    'axon.delta_kernel.snapshot.refused': 'kernel-refused',
-    'axon.delta_kernel.snapshot.cancelled': 'kernel-cancelled',
+  stopEvent: STOP_EVENT,
+  folderOpen: FOLDER_OPEN,
+  kernelSteps: {
+    [`${FOLDER_OPEN}.kernel_started`]: 'kernel-started',
+    [`${FOLDER_OPEN}.kernel_completed`]: 'kernel-completed',
+    [`${FOLDER_OPEN}.kernel_refused`]: 'kernel-refused',
+    [`${FOLDER_OPEN}.kernel_cancelled`]: 'kernel-cancelled',
   } as Record<string, PageMark>,
   refusals: [
     ['dialog-refused-malformed', 'malformed task response'],
@@ -55,24 +64,53 @@ const PAGE_OPTIONS = {
 };
 
 // Runs in the page. It only listens: the input, Kernel and the dialog behave as they do without it.
-function observePage({ binding, kernelMarks, refusals }: typeof PAGE_OPTIONS) {
-  if (window !== window.top) return;
-  const send = (window as unknown as Record<string, (mark: unknown) => Promise<void>>)[binding]!;
-  const report = (mark: PageMark, selection: number, at: number) => {
-    void send({ mark, selection, page_ms: Math.round(at) }).catch(() => {});
+function observePage({
+  binding,
+  stopEvent,
+  folderOpen,
+  kernelSteps,
+  refusals,
+}: typeof PAGE_OPTIONS) {
+  const send = (window as unknown as Record<string, unknown>)[binding];
+  if (window !== window.top || typeof send !== 'function') return;
+  const listening = new AbortController();
+  const { signal } = listening;
+  const stop = () => listening.abort();
+  window.addEventListener(stopEvent, stop, { signal });
+  const report = async (mark: PageMark, selection: number, at: number) => {
+    if (signal.aborted) return;
+    try {
+      await (send as (mark: unknown) => Promise<void>)({
+        mark,
+        selection,
+        page_ms: Math.round(at),
+      });
+    } catch {
+      stop();
+    }
   };
-  const changedAt: number[] = [];
-  const settledAt: number[] = [];
-  let stop = () => {};
+  const isFolderInput = (target: EventTarget | null): target is HTMLInputElement =>
+    target instanceof HTMLInputElement && target.hasAttribute('webkitdirectory');
+  const latestOpen = () => {
+    const mark = performance.getEntriesByName(folderOpen, 'mark').at(-1) as PerformanceMark;
+    return Number(mark?.detail?.open ?? 0);
+  };
+
+  let selection = 0;
+  let openBefore = 0;
+  let unwatch = () => {};
+  signal.addEventListener('abort', () => unwatch());
+  // What each folder open belongs to, and the last Kernel step seen for it.
+  const opens = new Map<number, { selection: number; step?: PageMark }>();
 
   window.addEventListener(
     'change',
     ({ target: input }) => {
-      if (!(input instanceof HTMLInputElement) || !input.hasAttribute('webkitdirectory')) return;
-      stop();
-      const at = performance.now();
-      const selection = changedAt.push(at);
-      report('input-change', selection, at);
+      if (!isFolderInput(input)) return;
+      unwatch();
+      const current = ++selection;
+      openBefore = latestOpen();
+      void report('input-change', current, performance.now());
       const dialog = input.closest('[role="dialog"]');
       if (!dialog) return;
       // The dialog disables its input while it opens a folder, and shows the outcome when it
@@ -83,40 +121,59 @@ function observePage({ binding, kernelMarks, refusals }: typeof PAGE_OPTIONS) {
         const now = performance.now();
         if (!pending) {
           pending = true;
-          report('dialog-pending', selection, now);
+          void report('dialog-pending', current, now);
           return;
         }
         observer.disconnect();
-        settledAt[selection - 1] = now;
         const text = dialog.textContent ?? '';
         const outcome = dialog.querySelector('.cc-detected')
           ? 'dialog-accepted'
           : refusals.find(([, message]) => text.includes(message))?.[0];
-        report(outcome ?? 'dialog-settled-other', selection, now);
+        void report(outcome ?? 'dialog-settled-other', current, now);
       });
       observer.observe(dialog, { subtree: true, attributes: true, attributeFilter: ['disabled'] });
-      stop = () => observer.disconnect();
+      unwatch = () => observer.disconnect();
     },
-    true,
+    { capture: true, signal },
+  );
+  // The editor numbers the open while it handles this same event, so exactly one new number between
+  // the two listeners is this selection's.
+  window.addEventListener(
+    'change',
+    ({ target }) => {
+      if (!isFolderInput(target)) return;
+      const open = latestOpen();
+      if (open === openBefore + 1) opens.set(open, { selection });
+      else void report('kernel-unknown', selection, performance.now());
+    },
+    { signal },
   );
 
-  // A Kernel mark belongs to the selection that was open when it was made. Queries also use Kernel,
-  // but only while no selection is open.
-  new PerformanceObserver((list) => {
-    for (const { name, startTime } of list.getEntries()) {
-      const mark = kernelMarks[name];
-      const selection = changedAt.filter((at) => at <= startTime).length;
-      if (mark && selection && !(settledAt[selection - 1]! < startTime)) {
-        report(mark, selection, startTime);
-      }
+  const steps = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      const step = kernelSteps[entry.name];
+      const open = opens.get(Number((entry as PerformanceMark).detail?.open));
+      if (!step || !open) continue;
+      // One start and then one end. Anything else cannot be told apart.
+      const expected = step === 'kernel-started' ? undefined : 'kernel-started';
+      void report(
+        open.step === expected ? step : 'kernel-unknown',
+        open.selection,
+        entry.startTime,
+      );
+      open.step = step;
     }
-  }).observe({ entryTypes: ['mark'] });
-  report('page-ready', 0, performance.now());
+  });
+  steps.observe({ entryTypes: ['mark'] });
+  signal.addEventListener('abort', () => steps.disconnect());
+  void report('page-ready', 0, performance.now());
 }
 
+type Registration = { dispose(): Promise<void> };
 export type ObservablePage = {
-  exposeBinding(...args: Parameters<Page['exposeBinding']>): Promise<unknown>;
-  addInitScript(script: typeof observePage, options: typeof PAGE_OPTIONS): Promise<unknown>;
+  exposeBinding(...args: Parameters<Page['exposeBinding']>): Promise<Registration>;
+  addInitScript(script: typeof observePage, options: typeof PAGE_OPTIONS): Promise<Registration>;
+  evaluate(stop: (event: string) => void, event: string): Promise<unknown>;
 };
 
 export type FolderSteps = {
@@ -135,6 +192,30 @@ export function createFolderTiming(now: () => number) {
   const marks: Mark[] = [];
   let dropped = 0;
   let current = 0;
+  let setup: 'pending' | 'installed' | 'failed' | 'timed-out' | 'cancelled' = 'pending';
+  let setupStartedAt = 0;
+  let setupMs: number | undefined;
+  let retired = false;
+  let observed: ObservablePage | undefined;
+  const registrations: Registration[] = [];
+
+  function remove(registration: Registration) {
+    // In the background and in any order: the page may be stuck, closed or never have loaded.
+    const quietly = async (action: () => Promise<unknown> | undefined) => {
+      await Promise.resolve()
+        .then(action)
+        .catch(() => {});
+    };
+    void quietly(() =>
+      observed?.evaluate((event) => void dispatchEvent(new Event(event)), STOP_EVENT),
+    );
+    void quietly(() => registration.dispose());
+  }
+
+  function keep(registration: Registration) {
+    if (retired) remove(registration);
+    else registrations.push(registration);
+  }
 
   function add(mark: Omit<Mark, 'at_ms'>) {
     if (marks.length >= MAX_MARKS) dropped++;
@@ -173,11 +254,31 @@ export function createFolderTiming(now: () => number) {
     assert<T>(action: () => Promise<T>) {
       return timed(['assertion-started', 'assertion-passed', 'assertion-failed'], action);
     },
+    // Setup can finish after it was given up on. Whatever it registered by then is removed again.
     async observe(page: ObservablePage) {
-      await page.exposeBinding(BINDING, (_source, value) => this.receive(value));
-      await page.addInitScript(observePage, PAGE_OPTIONS);
+      observed = page;
+      setupStartedAt = now();
+      try {
+        keep(await page.exposeBinding(BINDING, (_source, value) => this.receive(value)));
+        if (retired) return;
+        keep(await page.addInitScript(observePage, PAGE_OPTIONS));
+        if (!retired) setup = 'installed';
+      } catch {
+        this.retire('failed');
+      } finally {
+        setupMs ??= now() - setupStartedAt;
+      }
+    },
+    /** Takes no more marks from the page, and stops and removes what was put there. Never waits. */
+    retire(reason: 'failed' | 'timed-out' | 'cancelled' = 'cancelled') {
+      if (retired) return;
+      retired = true;
+      if (setup === 'pending') setup = reason;
+      setupMs ??= now() - setupStartedAt;
+      registrations.splice(0).forEach(remove);
     },
     receive(value: unknown) {
+      if (retired) return;
       const { mark, selection, page_ms } = (value ?? {}) as Record<string, unknown>;
       const known = PAGE_MARKS.find((name) => name === mark);
       if (!known || typeof selection !== 'number' || typeof page_ms !== 'number') return;
@@ -186,6 +287,8 @@ export function createFolderTiming(now: () => number) {
       add({ mark: known, selection, page_ms });
     },
     report: () => ({
+      observer_setup: setup,
+      observer_setup_ms: setupMs ?? null,
       page_observer: marks.some(({ mark }) => mark === 'page-ready') ? 'ready' : 'not-observed',
       selections: Array.from({ length: SELECTIONS }, (_, index) => {
         const selection = index + 1;
@@ -193,7 +296,11 @@ export function createFolderTiming(now: () => number) {
           selection,
           input: reached(selection, /^input-(?!change)/),
           change: reached(selection, /^input-change/) || 'observed',
-          kernel: reached(selection, /^kernel-/),
+          kernel: marks.some(
+            (mark) => mark.selection === selection && mark.mark === 'kernel-unknown',
+          )
+            ? 'unknown'
+            : reached(selection, /^kernel-/),
           dialog: reached(selection, /^dialog-/),
           assertion: reached(selection, /^assertion-/),
         };
