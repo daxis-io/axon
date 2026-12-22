@@ -631,7 +631,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-datafusion-session",
- "wasm-delta-snapshot",
  "wasm-http-object-store",
  "wasm-parquet-engine",
  "wasm-query-runtime",
