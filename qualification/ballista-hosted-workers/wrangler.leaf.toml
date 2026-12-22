@@ -1,0 +1,28 @@
+# PLACEHOLDERS ONLY. Operator kit must render unique names and supply pinned leaf-build/.
+name = "<operator-leaf-name>"
+main = "leaf.mjs"
+compatibility_date = "2026-11-08"
+workers_dev = false
+preview_urls = false
+
+[vars]
+# The native request retains the pinned URI. Only its path is used in the temporary TABLES bucket.
+TABLE_URI_PREFIX = "r2://axon-dist-bench-fixtures/engine-smoke-20261210/paid-revenue/"
+OUTPUT_URI_PREFIX = "r2://<operator-output-bucket>/qualification/"
+MAX_CONCURRENT_SCANS = "2"
+MAX_BUFFERED_BYTES = "16777216"
+MAX_SCAN_LEASE_MS = "120000"
+# Secret binding supplied by the operator: LEAF_SHARED_SECRET.
+
+[[r2_buckets]]
+binding = "TABLES"
+bucket_name = "<operator-tables-bucket>"
+
+[[r2_buckets]]
+binding = "OUTPUT"
+bucket_name = "<operator-output-bucket>"
+
+[[services]]
+binding = "STOP_STATUS"
+service = "<operator-stop-name>"
+entrypoint = "StopStatus"
