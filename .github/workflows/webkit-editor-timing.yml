@@ -9,6 +9,10 @@ on:
         description: CI run whose browser-qualification-wasm artifact to use (kept for 7 days)
         type: string
         required: true
+      wasm_artifact_id:
+        description: ID of that artifact. A re-run CI run holds several with the same name
+        type: string
+        required: true
   pull_request:
     paths:
       - .github/workflows/webkit-editor-timing.yml
@@ -36,9 +40,10 @@ jobs:
           node-version: 24
       - uses: actions/download-artifact@v4
         with:
-          name: browser-qualification-wasm
+          # The default is the build that hit the malformed-folder timeout. It expires on 2026-12-29.
+          artifact-ids: ${{ inputs.wasm_artifact_id || '17597341529' }}
           path: apps/axon-web/src/wasm
-          # The default is the run that hit the malformed-folder timeout. It expires on 2026-12-29.
+          merge-multiple: true
           run-id: ${{ inputs.wasm_run_id || '51172232412' }}
           github-token: ${{ github.token }}
       - name: Verify the WASM digest and install WebKit
