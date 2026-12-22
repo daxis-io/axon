@@ -158,6 +158,11 @@ class FakeOperator(launch.Operator):
     def bridge_start(self):
         return self.stage("bridge")
 
+    def wait_bridge_ready(self):
+        self.bridge_start()
+        self.start_guest_forward()
+        self.stage("bridge-ready")
+
     def local_drain(self):
         return self.stage("listeners", True)
 
@@ -178,6 +183,8 @@ class FakeOperator(launch.Operator):
         return self.stage("listing")
 
     def deploy(self, role):
+        if role == "active":
+            self.may_activate = True
         self.stage("deploy-" + role)
 
     def serving_active(self):
@@ -238,7 +245,8 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(result["closure_verified"])
         self.assertEqual(result["result"], "verified_with_billing_pending")
         self.assertTrue(result["billing_reconciliation"]["reserve_held"])
-        for before, after in (("aws-preflight", "seed"), ("seed", "deploy-active"), ("claim-fresh", "resume"),
+        for before, after in (("aws-preflight", "seed"), ("seed", "bridge-ready"), ("bridge-ready", "deploy-active"),
+                              ("verify-serving", "claim-fresh"), ("claim-fresh", "resume"),
                               ("resume", "benchmark"), ("profile-stop", "rollback"),
                               ("rollback", "drain"), ("drain", "fence"), ("fence", "revoke"),
                               ("drain", "meter")):
@@ -265,6 +273,160 @@ class Lifecycle(unittest.TestCase):
                 if scenario == "aws-preflight":
                     self.assertNotIn("seed", calls)
                 self.assertFalse(held)
+
+    def test_bridge_readiness_gates_activation_and_preserves_seed(self):
+        for scenario, expected in (
+            ("bridge-exit", {"step": "bridge-start", "category": "process-exit", "exit_code": 7}),
+            ("guest-occupied", {"step": "guest-vacancy", "category": "unverified"}),
+            ("guest-unconfirmed", {"step": "guest-forward", "category": "confirmation-missing"}),
+            ("guest-stall", {"step": "guest-listener", "category": "listener-stalled"}),
+            ("guest-wildcard", {"step": "guest-listener", "category": "listener-stalled"}),
+            ("no-spare-time", {"step": "bridge-start", "category": "deadline"}),
+            ("health-stall", {"step": "door-health", "category": "listener-stalled"}),
+            ("bad-status", {"step": "door-health", "category": "invalid-reply", "http_status": 503}),
+            ("bad-body", {"step": "door-health", "category": "invalid-reply", "http_status": 200}),
+            ("bad-guest-reply", {"step": "door-health", "category": "invalid-reply"}),
+            ("closed-drift", {"step": "closed-serving", "category": "unverified"}),
+            ("ready", None),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as root:
+                cfg = configuration(Path(root))
+                cfg.update(door="offline-door", versions={"closed": {"id": "offline-closed"}},
+                           handoff_seconds=1)
+                if scenario != "health-stall":
+                    cfg["guest"] = {"ssh": "/offline/ssh", "config": "/offline/config", "host": "offline-guest",
+                                    "python": "/offline/python", "launcher": "/offline/launcher"}
+                op = FakeOperator(cfg, Path(root))
+                clock = time.monotonic()
+                if scenario == "no-spare-time":
+                    op.end = clock + launch.WORK + launch.TAIL + cfg["handoff_seconds"]
+
+                def sleep(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                def start_bridge():
+                    op.bridge = Mock(poll=Mock(return_value=7 if scenario == "bridge-exit" else None))
+
+                def transport(args, env, timeout, *, payload=None):
+                    self.assertGreater(timeout, 0)
+                    if "seed" in op.calls:
+                        self.assertLessEqual(timeout, cfg["handoff_seconds"])
+                    self.assertIn("offline-guest", args)
+                    if args[-1].endswith("--guest-listeners"):
+                        if op.forward is None:
+                            op.calls.append("guest-vacancy")
+                            if scenario == "guest-occupied" and "seed" in op.calls:
+                                return [f"127.0.0.1:{cfg['port']}"]
+                            return []
+                        op.calls.append("guest-listeners")
+                        if scenario == "guest-stall":
+                            return []
+                        address = "0.0.0.0" if scenario == "guest-wildcard" else "127.0.0.1"
+                        return [f"{address}:{cfg['port']}"]
+                    self.assertTrue(args[-1].endswith("--guest-bridge-health"))
+                    self.assertEqual(op.calls[-1], "guest-listeners")
+                    self.assertEqual(launch.decode(payload)["port"], cfg["port"])
+                    self.assertLessEqual(launch.decode(payload)["timeout"], timeout)
+                    op.calls.append("door-health")
+                    if scenario == "bad-status":
+                        return [503, False]
+                    if scenario == "bad-body":
+                        return [200, False]
+                    if scenario == "bad-guest-reply":
+                        return {"private": "http://address.invalid/?secret=never-retain"}
+                    return [200, True]
+
+                def start_forward():
+                    self.assertEqual(op.calls[-1], "guest-vacancy")
+                    op.calls.append("guest-forward")
+                    op.forward = Mock(poll=Mock(return_value=None))
+                    if scenario != "guest-unconfirmed":
+                        op.forward_ready.set()
+
+                def serves(door, version):
+                    self.assertEqual((door, version), ("offline-door", "offline-closed"))
+                    return op.stage("verify-closed-serving", scenario != "closed-drift")
+
+                with patch.object(op, "wait_bridge_ready", launch.Operator.wait_bridge_ready.__get__(op)), \
+                        patch.object(op, "bridge_start", side_effect=start_bridge), \
+                        patch.object(op, "start_guest_forward", side_effect=start_forward), \
+                        patch.object(op, "serves", side_effect=serves), \
+                        patch.object(launch, "run_command", side_effect=transport), \
+                        patch.object(launch, "bridge_health", side_effect=TimeoutError("private address")), \
+                        patch.object(launch.time, "monotonic", side_effect=lambda: clock), \
+                        patch.object(launch.time, "sleep", side_effect=sleep):
+                    self.assertEqual(op.run(), 2 if expected else 0)
+                receipt = op.dir / "bridge-readiness-failure.json"
+                self.assertEqual((op.dir / "seed.json").read_bytes(), b"{}")
+                if expected:
+                    self.assertEqual(launch.get_json(op.dir / "interrupted-phase.json"), "bridge-readiness")
+                    self.assertTrue({"listeners", "revoke"} <= set(op.calls))
+                    self.assertTrue({"deploy-active", "resume", "benchmark"}.isdisjoint(op.calls))
+                    if scenario in ("guest-occupied", "guest-unconfirmed"):
+                        self.assertTrue({"guest-listeners", "door-health"}.isdisjoint(op.calls))
+                        self.assertEqual("guest-forward" in op.calls, scenario == "guest-unconfirmed")
+                    for name in ("activation-intent", "resume-intent", "benchmark-intent"):
+                        self.assertFalse((op.dir / f"{name}.json").exists())
+                    self.assertFalse(op.interlock.exists())
+                    doc = launch.get_json(receipt)
+                    elapsed = doc.pop("elapsed_ms")
+                    self.assertIs(type(elapsed), int)
+                    self.assertLessEqual(0, elapsed)
+                    self.assertLessEqual(elapsed, 1000)
+                    self.assertEqual(doc, expected)
+                else:
+                    self.assertFalse(receipt.exists())
+                    order = ["seed", "guest-forward", "guest-listeners", "door-health",
+                             "verify-closed-serving", "deploy-active",
+                             "verify-serving", "claim-fresh", "resume", "benchmark"]
+                    self.assertEqual([stage for stage in op.calls if stage in order], order)
+
+    def test_activation_budget_is_rechecked_after_durable_writes_and_at_dispatch(self):
+        for delay in ("activation-intent", "interlock", "dispatch"):
+            with self.subTest(delay=delay), tempfile.TemporaryDirectory() as root:
+                directory = Path(root)
+                cfg = configuration(directory)
+                cfg.update(door="offline-door", versions={"active": {"id": "offline-active"}},
+                           wrangler="/offline/wrangler")
+                op = FakeOperator(cfg, directory)
+                wall = launch.now_ms()
+                monotonic = time.monotonic()
+                write_receipt = launch.write_receipt
+
+                def write(path, data):
+                    nonlocal wall, monotonic
+                    write_receipt(path, data)
+                    if delay == path.stem:
+                        if delay == "activation-intent":
+                            wall += 100_000
+                        else:
+                            monotonic += 100
+
+                def dispatch_timeout(seconds):
+                    nonlocal monotonic
+                    if delay == "dispatch":
+                        monotonic += 100
+                    return launch.Operator.operation_timeout(op, seconds)
+
+                with patch.object(op, "deploy", wraps=launch.Operator.deploy.__get__(op)) as deploy, \
+                        patch.object(op, "operation_timeout", side_effect=dispatch_timeout), \
+                        patch.object(launch, "write_receipt", side_effect=write), \
+                        patch.object(launch, "now_ms", side_effect=lambda: wall), \
+                        patch.object(launch.time, "monotonic", side_effect=lambda: monotonic), \
+                        patch.object(launch, "run_command") as command:
+                    self.assertEqual(op.run(), 2)
+                self.assertEqual(deploy.call_count, int(delay == "dispatch"))
+                command.assert_not_called()
+                self.assertFalse(op.may_activate)
+                self.assertTrue({"resume", "benchmark", "claim-fresh"}.isdisjoint(op.calls))
+                self.assertTrue({"listeners", "revoke"} <= set(op.calls))
+                self.assertEqual((directory / "seed.json").read_bytes(), b"{}")
+                self.assertTrue((directory / "activation-intent.json").exists())
+                self.assertTrue(op.interlock.exists())
+                self.assertFalse((directory / "resume-intent.json").exists())
+                self.assertFalse((directory / "benchmark-intent.json").exists())
+                self.assertEqual(launch.get_json(directory / "interrupted-phase.json"), "activate")
 
     def test_mutation_errors_still_restore(self):
         for scenario in ("deploy-active", "verify-serving", "claim-fresh", "resume", "profile-stop"):
@@ -907,6 +1069,62 @@ class AppContract(unittest.TestCase):
 
 
 class Protocol(unittest.TestCase):
+    def test_guest_forward_accepts_only_exact_protocol_ack_on_its_debug_pipe(self):
+        cfg = configuration(Path("/"))
+        cfg["guest"] = {"ssh": "/offline/ssh", "config": "/offline/config", "host": "offline-guest"}
+        endpoint = f"127.0.0.1:{cfg['port']}"
+        ack = f"debug1: remote forward success for: listen {endpoint}, connect {endpoint}".encode()
+        for message, confirmed in (
+            (ack + b"\r\n", True),
+            (ack + b"\n", True),
+            (ack.replace(b"success", b"failure") + b"\n", False),
+            (ack.replace(endpoint.encode(), b"127.0.0.1:1", 1) + b"\n", False),
+            (b"x" * 4096 + ack + b"\n", False),
+            (ack, False),
+        ):
+            with self.subTest(message=message[:90]):
+                op = FakeOperator(cfg, Path("/"))
+                log = io.BytesIO(message)
+                with patch.object(launch.subprocess, "Popen", return_value=Mock(stdout=log)) as popen, \
+                        patch.object(launch.threading, "Thread") as thread:
+                    op.start_guest_forward()
+                args = popen.call_args.args[0]
+                for flag in ("StrictHostKeyChecking=yes", "ExitOnForwardFailure=yes", "ControlPath=none",
+                             "ControlMaster=no", "ForkAfterAuthentication=no", "PermitLocalCommand=no"):
+                    self.assertIn(flag, args)
+                self.assertEqual(args[args.index("-R") + 1], f"{endpoint}:{endpoint}")
+                self.assertEqual(args[args.index("-E") + 1], "/dev/fd/1")
+                self.assertEqual(popen.call_args.kwargs["stdout"], subprocess.PIPE)
+                self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+                worker = thread.call_args.kwargs
+                worker["target"](*worker["args"])
+                self.assertEqual(op.forward_ready.is_set(), confirmed)
+
+    def test_bridge_health_requires_exact_unauthenticated_door_reply(self):
+        for status, body, ready in ((200, b"ok", True), (200, b"ok\n", False), (503, b"ok", False)):
+            with self.subTest(status=status, body=body):
+                calls = []
+
+                class HealthHandler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        calls.append((self.path, self.headers.get("x-axon-coordinator-secret")))
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def log_message(self, _format, *_args):
+                        pass
+
+                with HTTPServer(("127.0.0.1", 0), HealthHandler) as server:
+                    thread = threading.Thread(target=server.handle_request, daemon=True)
+                    thread.start()
+                    try:
+                        self.assertEqual(launch.bridge_health(server.server_port, 2), [status, ready])
+                    finally:
+                        thread.join(timeout=2)
+                self.assertEqual(calls, [("/healthz", None)])
+
     def test_loopback_response_and_drop_after_receipt(self):
         for ambiguous in (False, True):
             with self.subTest(ambiguous=ambiguous), tempfile.TemporaryDirectory() as root:

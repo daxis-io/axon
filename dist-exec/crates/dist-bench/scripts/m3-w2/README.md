@@ -31,9 +31,13 @@ a bootstrap that hashes the guest script and executes the verified bytes from
 memory. The worker binary digest is checked again inside the guest before
 execution. The guest
 uses `ss`, an IPv4 loopback-only reverse forward, and a process timeout. The
-launcher checks the port before it starts the forward and verifies the listener
-again at teardown. Keep the working directory clear of ambient Wrangler
-configuration and use a private, pinned SSH config with known host keys.
+launcher rechecks that the port is vacant immediately before starting OpenSSH.
+It requires that client's acknowledgement of the exact reverse forward before
+checking the listener or sending the guest health probe. An SSH client that
+cannot emit the expected acknowledgement to the private, unretained diagnostic
+pipe fails closed. The launcher checks that the listener is gone at teardown.
+Keep the working directory clear of ambient Wrangler configuration and use a
+private, pinned SSH config with known host keys.
 
 Supply two owned 0600 JSON files outside the checkout. Keep both files, binaries,
 and all evidence private. The launcher uses fixed provider origins and exact
@@ -185,15 +189,33 @@ instance before writing the STOP seed, and keeps the lock through drain. This
 guarantee covers cooperating campaign launchers. Manual and external AWS
 starts are outside its scope.
 
-The detached owner records activation and resume intent, seeds STOP once with
-`If-None-Match: *`, and compares the bytes before opening the fresh root. It
-invokes the single-shot benchmark once. The scorecard and submission receipt
-use real paths in the private evidence directory. The Worker cutoff and the
+The detached owner seeds STOP once with `If-None-Match: *` and compares the
+bytes before opening the fresh root. Before recording activation intent, it
+requires HTTP 200 with the exact `ok` body from the pinned Door binding's
+unauthenticated `GET /healthz`. With SSH, the probe goes through the verified
+guest reverse listener. A serving-version readback confirms the closed pin
+before deployment. The readiness cutoff is capped by the configured handoff
+margin and by time available outside the activation handoff, work window, and
+STOP reserve.
+A readiness failure leaves the seed in place and records only the step,
+category, elapsed milliseconds, and a process exit code or HTTP status when
+available in `bridge-readiness-failure.json`. The launcher rechecks the full
+wall-clock and monotonic reserves after persisting activation intent and the
+campaign marker, and again at deploy dispatch. If the full reserve is unavailable, the
+seed and marker remain and the operator drains its local processes and revokes
+the attempt's leases. After activation, the authenticated fresh-profile check
+must pass before the launcher records resume intent or removes STOP. It invokes
+the single-shot benchmark once. The scorecard and submission receipt use real
+paths in the private evidence directory. The Worker cutoff and the
 local monotonic timeout leave the separate STOP reserve intact. The controller
 makes one authenticated profile STOP delivery and checks the durable receipt,
 leaving alarm/fallback capacity available. The 60 seconds are reserved for
 the profile STOP and alarm. The detached owner bounds subsequent provider
-closeout independently to nine minutes after the absolute deadline. Rollback
+closeout independently to nine minutes after the absolute deadline. The
+scheduled watchdog fires after the preactivation cutoff, so its readiness
+exception cannot lead to activation. An early externally delivered SIGALRM
+falls outside the detached operator's cancellation contract.
+Rollback
 reads the account-scoped [Worker deployments API](https://developers.cloudflare.com/api/workers/deployments/methods/list/),
 which identifies the serving deployment as `result.deployments[0]` on
 unfiltered page 1. Wrangler 4.169.1 displays deployment history in ascending
