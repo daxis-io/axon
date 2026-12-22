@@ -24,7 +24,11 @@ import {
   type StorageFaultRuntimeIdentity,
 } from './support/storage-fault-runtime.ts';
 import { QUOTA_SAMPLE_PATH, type QuotaBoundary } from './support/opfs-quota-fault.ts';
-import { STORAGE_FAULT_REPLAY_PINS as PINS } from './support/storage-fault-replay-pins.ts';
+import {
+  STORAGE_FAULT_REPLAY_FIXTURE as FIXTURE,
+  STORAGE_FAULT_REPLAY_PINS as PINS,
+  STORAGE_IDENTITY_REPLAY_PINS as IDENTITY_PINS,
+} from './support/storage-fault-replay-pins.ts';
 import {
   RangeScheduleController,
   canonicalRequestsByPhase,
@@ -123,8 +127,6 @@ const EXPECTED_QUOTA_QUERY_ERROR = {
 
 const IDENTITY_SQL =
   'SELECT SUM(event_id) AS event_id_sum FROM spill_forcing_events WHERE segment = 0';
-const FIXTURE_ETAG = `"${PINS.dataObjectSha256}"`;
-const WRONG_FIXTURE_ETAG = '"storage-fault-wrong-object"';
 
 type SpillMetrics = {
   bytes_written: number | null;
@@ -393,7 +395,7 @@ async function openDeltaStoredClient(
           ...resolved,
         };
       },
-      { label, pins: PINS, observe },
+      { label, pins: FIXTURE, observe },
     ),
     OPEN_TIMEOUT_MS,
     `open ${label}`,
@@ -1254,8 +1256,10 @@ async function runIdentityReplay(
   object: Buffer,
   runtime: StorageFaultRuntimeIdentity,
 ) {
+  const expectedFault = IDENTITY_PINS.fault;
   const evidence: Pick<RunEvidence, 'wasm_responses'> & {
     status: 'running' | 'passed' | 'failed';
+    verified_fault?: typeof expectedFault;
     phases: Array<{
       phase: 'fault' | 'fresh';
       open?: OpenEvidence;
@@ -1271,18 +1275,28 @@ async function runIdentityReplay(
         occurrence?: number;
         status: number;
         headers: Record<string, string>;
-        delivered_bytes: number;
+        requested_bytes: number;
+        scripted_bytes: number;
+        delivery: 'pending' | 'fulfilled' | 'failed';
+        delivered_bytes?: number;
         body_sha256: string;
+        fulfill_error?: string;
+        abort_error?: string;
       }>;
     }>;
     error?: string;
     teardown_error?: string;
   } = { status: 'running', phases: [] };
-  const context = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
   const witnesses: (typeof evidence.phases)[number]['requests'] = [];
+  let context: BrowserContext | undefined;
+  let writeError: string | undefined;
   try {
-    const page = await context.newPage();
-    await page.goto('/');
+    const replayContext = (context = await browser.newContext({
+      baseURL,
+      ignoreHTTPSErrors: true,
+    }));
+    const page = await replayContext.newPage();
+    await page.goto('/', { timeout: RELOAD_TIMEOUT_MS });
     // One fulfilled range changes only the ETag. All fixture responses carry the pinned bytes,
     // and every request still originates from the real worker's HTTP reader.
     for (const phase of ['fault', 'fresh'] as const) {
@@ -1297,10 +1311,10 @@ async function runIdentityReplay(
           throw new Error(`invalid fixture Range ${range}`);
         }
         const occurrence =
-          range === PINS.faultRange
+          range === expectedFault.range
             ? trace.requests.filter((entry) => entry.range === range).length + 1
             : undefined;
-        const wrong = phase === 'fault' && occurrence === PINS.faultOccurrence;
+        const wrong = phase === 'fault' && occurrence === expectedFault.occurrence;
         const method = request.method();
         const status = range === null ? 200 : 206;
         const length = window.end - window.start + 1;
@@ -1314,9 +1328,9 @@ async function runIdentityReplay(
           ...(range === null
             ? {}
             : { 'content-range': `bytes ${window.start}-${window.end}/${object.byteLength}` }),
-          etag: wrong ? WRONG_FIXTURE_ETAG : FIXTURE_ETAG,
+          etag: wrong ? expectedFault.wrong_etag : expectedFault.expected_etag,
         };
-        trace.requests.push({
+        const receipt: (typeof trace.requests)[number] = {
           url: request.url(),
           method,
           range,
@@ -1324,12 +1338,35 @@ async function runIdentityReplay(
           occurrence,
           status,
           headers,
-          delivered_bytes: body.byteLength,
+          requested_bytes: length,
+          scripted_bytes: body.byteLength,
+          delivery: 'pending',
           body_sha256: sha256Hex(body),
-        });
-        await route.fulfill({ status, headers, body });
+        };
+        trace.requests.push(receipt);
+        const fulfillError = await settleTeardown(
+          'fulfill identity fixture response',
+          () => route.fulfill({ status, headers, body }),
+          ROUTE_CONTINUE_TIMEOUT_MS,
+        );
+        if (fulfillError === undefined) {
+          receipt.delivery = 'fulfilled';
+          receipt.delivered_bytes = body.byteLength;
+        } else {
+          receipt.delivery = 'failed';
+          receipt.fulfill_error = fulfillError;
+          receipt.abort_error = await settleTeardown(
+            'abort identity fixture response',
+            () => route.abort('failed'),
+            ABANDON_TIMEOUT_MS,
+          );
+        }
       };
-      await context.route(DATA_ROUTE, serveFixture);
+      await withDeadline(
+        replayContext.route(DATA_ROUTE, serveFixture),
+        ROUTE_CONTINUE_TIMEOUT_MS,
+        'install identity fixture route',
+      );
       trace.before = await withDeadline(
         probeSpill(page),
         PROBE_TIMEOUT_MS,
@@ -1344,44 +1381,51 @@ async function runIdentityReplay(
         'identity',
       );
       assertOpenPinned(trace.open);
-      await startStoredQuery(page, undefined, `${label}-${phase}`, IDENTITY_SQL);
+      await withDeadline(
+        startStoredQuery(page, undefined, `${label}-${phase}`, IDENTITY_SQL),
+        PROBE_TIMEOUT_MS,
+        'start identity query',
+      );
       trace.outcome = await withDeadline(
         awaitStoredQuery(page),
         QUERY_OUTCOME_TIMEOUT_MS,
         'identity query',
       );
-      trace.events = await page.evaluate(
-        () => (window as unknown as FaultReplayGlobals).__axonStorageIdentityEvents,
+      trace.events = await withDeadline(
+        page.evaluate(() => (window as unknown as FaultReplayGlobals).__axonStorageIdentityEvents),
+        PROBE_TIMEOUT_MS,
+        'read identity query events',
       );
+      const ranges = trace.requests.filter(
+        ({ range, occurrence }) =>
+          range === expectedFault.range && occurrence === expectedFault.occurrence,
+      );
+      expect(ranges).toHaveLength(1);
+      const [read] = ranges;
+      expect(read).toMatchObject({
+        url: new URL(IDENTITY_PINS.dataObjectUrlPath, baseURL).href,
+        method: 'GET',
+        range: expectedFault.range,
+        occurrence: expectedFault.occurrence,
+        if_range: expectedFault.expected_etag,
+        status: 206,
+        delivery: 'fulfilled',
+        requested_bytes: expectedFault.requested_bytes,
+        scripted_bytes: expectedFault.delivered_bytes,
+        delivered_bytes: expectedFault.delivered_bytes,
+        body_sha256: expectedFault.body_sha256,
+        headers: {
+          etag: phase === 'fault' ? expectedFault.wrong_etag : expectedFault.expected_etag,
+          'content-length': String(expectedFault.delivered_bytes),
+          'content-range': `bytes ${expectedFault.range.slice('bytes='.length)}/${IDENTITY_PINS.dataObjectBytes}`,
+        },
+      });
+      if (phase === 'fault') evidence.verified_fault = expectedFault;
       trace.after = await withDeadline(
         probeSpill(page),
         PROBE_TIMEOUT_MS,
         'post-query spill probe',
       );
-      await withDeadline(
-        terminateStoredClient(page),
-        TERMINATE_TIMEOUT_MS,
-        'terminate identity worker',
-      );
-      await context.unroute(DATA_ROUTE, serveFixture);
-
-      const ranges = trace.requests.filter(
-        ({ range, occurrence }) => range === PINS.faultRange && occurrence === PINS.faultOccurrence,
-      );
-      expect(ranges).toHaveLength(1);
-      const [read] = ranges;
-      expect(read).toMatchObject({
-        url: new URL(PINS.dataObjectUrlPath, baseURL).href,
-        method: 'GET',
-        if_range: FIXTURE_ETAG,
-        status: 206,
-        delivered_bytes: PINS.faultRequestedBytes,
-        headers: {
-          etag: phase === 'fault' ? WRONG_FIXTURE_ETAG : FIXTURE_ETAG,
-          'content-length': String(PINS.faultRequestedBytes),
-          'content-range': `bytes ${PINS.faultRange.slice('bytes='.length)}/${PINS.dataObjectBytes}`,
-        },
-      });
       const trailerStart = object.byteLength - 8;
       const footerStart = trailerStart - object.readUInt32LE(trailerStart);
       const beforeData = trace.requests.slice(0, trace.requests.indexOf(read));
@@ -1394,13 +1438,14 @@ async function runIdentityReplay(
             range,
             if_range: null,
             status: 206,
-            headers: expect.objectContaining({ etag: FIXTURE_ETAG }),
+            delivery: 'fulfilled',
+            headers: expect.objectContaining({ etag: expectedFault.expected_etag }),
           }),
         );
       }
-      expect(trace.requests.filter(({ headers }) => headers.etag === WRONG_FIXTURE_ETAG)).toEqual(
-        phase === 'fault' ? [read] : [],
-      );
+      expect(
+        trace.requests.filter(({ headers }) => headers.etag === expectedFault.wrong_etag),
+      ).toEqual(phase === 'fault' ? [read] : []);
       for (const probe of [trace.before, trace.after]) expect(probe.identities).toEqual([]);
       expect(trace.events?.spill).toMatchObject({
         backend: 'opfs',
@@ -1416,12 +1461,11 @@ async function runIdentityReplay(
             code: PINS.faultCode,
             target: 'browser_wasm',
             message: expect.stringContaining(
-              `expected ETag ${FIXTURE_ETAG}, but the response returned ${WRONG_FIXTURE_ETAG}`,
+              `expected ETag ${expectedFault.expected_etag}, but the response returned ${expectedFault.wrong_etag}`,
             ),
           },
         });
         expect(trace.events?.published_chunks).toBe(0);
-        await page.reload({ timeout: RELOAD_TIMEOUT_MS });
       } else {
         expect(trace.outcome).toMatchObject({
           status: 'completed',
@@ -1431,26 +1475,51 @@ async function runIdentityReplay(
         });
         expect(trace.events?.published_chunks).toBeGreaterThan(0);
         expect(trace.events?.range_reads?.identity_present_range_reads).toBeGreaterThan(0);
+        expect(trace.events?.range_reads?.range_cache_bytes_reused).toBe(0);
       }
       witnesses.push(read);
+      await withDeadline(
+        terminateStoredClient(page),
+        TERMINATE_TIMEOUT_MS,
+        'terminate identity worker',
+      );
+      await withDeadline(
+        replayContext.unroute(DATA_ROUTE, serveFixture),
+        ROUTE_CONTINUE_TIMEOUT_MS,
+        'remove identity fixture route',
+      );
+      if (phase === 'fault') await page.reload({ timeout: RELOAD_TIMEOUT_MS });
     }
     const [fault, fresh] = witnesses;
-    expect(fresh).toEqual({ ...fault, headers: { ...fault.headers, etag: FIXTURE_ETAG } });
+    expect(fresh).toEqual({
+      ...fault,
+      headers: { ...fault.headers, etag: expectedFault.expected_etag },
+    });
     evidence.status = 'passed';
   } catch (error) {
     evidence.status = 'failed';
     evidence.error = String(error);
     throw error;
   } finally {
-    evidence.teardown_error = await settleTeardown(
-      'close identity replay context',
-      () => context.close(),
-      CONTEXT_CLOSE_TIMEOUT_MS,
-    );
+    if (context) {
+      const replayContext = context;
+      evidence.teardown_error = await settleTeardown(
+        'close identity replay context',
+        () => replayContext.close(),
+        CONTEXT_CLOSE_TIMEOUT_MS,
+      );
+    }
     if (evidence.teardown_error) evidence.status = 'failed';
-    await writeRunEvidence(label, { runtime, pins: PINS, sql: IDENTITY_SQL, ...evidence });
+    writeError = await settleTeardown(
+      'write identity replay evidence',
+      () =>
+        writeRunEvidence(label, { runtime, pins: IDENTITY_PINS, sql: IDENTITY_SQL, ...evidence }),
+      PROBE_TIMEOUT_MS,
+    );
+    if (writeError) console.error(writeError);
   }
   if (evidence.teardown_error) throw new Error(evidence.teardown_error);
+  if (writeError) throw new Error(writeError);
   return witnesses[0];
 }
 
@@ -1573,14 +1642,13 @@ test('a valid Delta data range with the wrong ETag publishes nothing and a fresh
   browser,
   baseURL,
 }) => {
+  test.setTimeout(20 * 60_000);
   if (typeof baseURL !== 'string') throw new Error('Playwright baseURL is required');
   const runtime = replayRuntimePins(browser);
   const object = readPinnedObject();
   await writeRunEvidence('identity-runtime', {
     runtime,
-    pins: PINS,
-    expected_etag: FIXTURE_ETAG,
-    wrong_etag: WRONG_FIXTURE_ETAG,
+    pins: IDENTITY_PINS,
   });
   expect(runtime.browser_version).toBe(runtime.chromium_pin?.browserVersion);
   assertStorageFaultRuntimeIdentity(runtime);
