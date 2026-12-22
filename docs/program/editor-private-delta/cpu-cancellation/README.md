@@ -74,7 +74,7 @@ An exit of zero from the diff is the harness source equality proof for the evide
 
 ## Rerun locally
 
-Use Node 25.4.0, the locked Playwright 1.57.0 browsers, `uv` with Python 3.11, and MinIO on PATH. Use a clean checkout. No staging operator credentials, UC, cloud deployment or provisioning are needed.
+Use a clean checkout of the pinned gate source (`78d2fc1fcbfaf25c2b9c427067d81ae2f18c3619`). Its lockfile selects Playwright 1.57.0 for this historical rerun. Use Node 25.4.0, `uv` with Python 3.11, and MinIO on PATH. No staging operator credentials, UC, cloud deployment or provisioning are needed.
 
 ```bash
 # From the worktree root. Use a new evidence directory and an empty app dist.

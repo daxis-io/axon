@@ -57,7 +57,7 @@ The [receipts](receipts.tar.gz) include store hashes, manifest entries, mutation
 | Trino Java source at `2cdf8023efb31ad264af6b8ae4dd64928e54da03` | `d3f8e5c3060edcca9f02c5f4cd6e04cc8586becc9a2ab40f8cc47c37c9f95a68`. [Fixture Git blob IDs](trino-blobs.tsv) |
 | Native Kernel `ce6b798ab6de5e508a219f44e4a9a26b59a61f94`, Cargo.lock | `303fe6e13203f0ec2b4cd4ac76951d73366241a992b6fecb771b357c6452bdd5` |
 
-On the assigned machine run the following from the task worktree root. For a fresh Playwright installation, run `uvx --from playwright==1.57.0 playwright install chromium firefox webkit` first (on supported Linux hosts add `--with-deps`). The recorded revisions were Chromium 1200, Firefox 1497 and WebKit 2227. For a different checkout, set `proof` to the retained #165 `.proof` directory. The [#165 toolchain and build instructions](../README.md#v2-file-action-placement) and [semantic build script](../build.sh) describe how to produce the package with `poc/roeap-browser/build.sh --semantic`. This campaign requires the release WASM and JS digests above and reused both.
+On the assigned machine run the following from the task worktree root. For a fresh Playwright installation, run `uvx --from playwright==1.61.0 playwright install chromium firefox webkit` first (on supported Linux hosts add `--with-deps`). The original campaign used Playwright 1.57.0 with Chromium 1200, Firefox 1497 and WebKit 2227. For a different checkout, set `proof` to the retained #165 `.proof` directory. The [#165 toolchain and build instructions](../README.md#v2-file-action-placement) and [semantic build script](../build.sh) describe how to produce the package with `poc/roeap-browser/build.sh --semantic`. This campaign requires the release WASM and JS digests above and reused both.
 
 ```sh
 cd poc/roeap-browser/conformance
@@ -93,7 +93,7 @@ cp native.rs "$trial/kernel/kernel/tests/dat_conformance.rs"
   cargo +1.91.1 shared clippy --locked -p delta_kernel --features arrow-58 --test dat_conformance -j 2 -- -D warnings
 )
 rustfmt +1.91.1 --edition 2021 --check native.rs
-uv run --python 3.11 --with playwright==1.57.0 --with pyarrow==22.0.0 python -B -m unittest -v test_campaign
+uv run --python 3.11 --with playwright==1.61.0 --with pyarrow==22.0.0 python -B -m unittest -v test_campaign
 uvx --from ruff==0.14.8 ruff check campaign.py test_campaign.py
 uvx --from ruff==0.14.8 ruff format --check --line-length 108 campaign.py test_campaign.py
 node --input-type=module --check < worker.js

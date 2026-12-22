@@ -1,6 +1,6 @@
 # Kernel #13 browser qualification
 
-This read-only workflow qualifies the registered Roeap facade on GitHub-hosted Ubuntu 24.04 x86_64 with the headless Chromium, Firefox and WebKit builds distributed by Playwright 1.57.0. It uses the existing #171 anonymous read of the pinned public S3 fixture.
+This read-only workflow qualifies the registered Roeap facade on GitHub-hosted Ubuntu 24.04 x86_64 with the headless Chromium, Firefox and WebKit builds distributed by Playwright 1.61.0. It uses the existing #171 anonymous read of the pinned public S3 fixture.
 
 The [retained snapshot qualification](SNAPSHOT-EVIDENCE.md) reports source pins, output hashes, gate verdicts and compact receipt replay. The [earlier qualification record](EVIDENCE.md) describes the preceding hosted build.
 

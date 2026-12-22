@@ -9,6 +9,6 @@
     "verify": "node run.mjs"
   },
   "devDependencies": {
-    "playwright": "1.57.0"
+    "playwright": "1.61.0"
   }
 }

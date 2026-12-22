@@ -100,7 +100,7 @@ AXON_SDK_LOCAL_FIXTURE_ROOT="$SDK_FIXTURE" node packages/browser-engine/verify.m
 AXON_SDK_VERIFY_LIVE_S3=1 node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit
 ```
 
-The verifier needs public npm access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). The explicit live smoke also needs public S3 access. A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory under the system temporary directory. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
+The verifier needs public npm access and the selected Playwright 1.61.0 browsers (install with `npx --yes playwright@1.61.0 install chromium firefox webkit` if needed). The explicit live smoke also needs public S3 access. A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory under the system temporary directory. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
 
 ### CI preview failure replay
 
