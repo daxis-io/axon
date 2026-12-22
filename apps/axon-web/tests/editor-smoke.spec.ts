@@ -49,6 +49,7 @@ import {
   resultPageFromPreview,
   sameQueryResultPageRun,
 } from '../src/services/query-pagination.ts';
+import { registerEditorTiming } from './support/webkit-editor-timing.ts';
 
 const APP_ORIGIN = new URL(process.env.PLAYWRIGHT_BASE_URL ?? 'https://127.0.0.1:5174').origin;
 
@@ -62,6 +63,8 @@ test.beforeEach(async ({ context }) => {
     }),
   );
 });
+
+registerEditorTiming(test);
 
 // Console noise that says nothing about the app under test.
 const IGNORABLE_CONSOLE_ERRORS = [
