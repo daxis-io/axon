@@ -2396,12 +2396,31 @@ test.describe('editor (Phase 1 smoke)', () => {
 
     const connections = await page.evaluate(() => localStorage.getItem('axon.connect.catalogs.v1'));
     const localDialog = await openLocalDeltaConnectDialog(page);
+    // Kernel rejects this folder with a serialized error. The dialog shows only its message, and
+    // the console keeps the whole error.
+    const malformedDir = testInfo.outputPath('malformed');
+    cpSync(tableDir, malformedDir, { recursive: true });
+    writeFileSync(join(malformedDir, '_delta_log', '00000000000000000003.json'), '{unreadable\n');
+    const kernelError = page.waitForEvent('console', {
+      predicate: (message) => message.text().includes('"code":"execution_failed"'),
+    });
+    await setFolderFiles(
+      localDialog.getByLabel('One-session local Delta folder import'),
+      malformedDir,
+      testInfo.project.name,
+    );
+    await expect(localDialog.locator('.cc-help').filter({ hasText: 'malformed' })).toHaveText(
+      'malformed task response',
+    );
+    expect((await kernelError).text()).toContain('"message":"malformed task response"');
+    await expect(localDialog).not.toContainText('Delta log parsed');
     await setFolderFiles(
       localDialog.getByLabel('One-session local Delta folder import'),
       fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
       testInfo.project.name,
     );
     await expect(localDialog).toContainText('table protocol/features are outside JSON operation tasks');
+    await expect(localDialog).not.toContainText('malformed task response');
     await page.keyboard.press('Escape');
     await expect(localDialog).toHaveCount(0);
 
