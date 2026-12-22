@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'node:events';
-import { rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 
 import type {
   BrowserContext,
@@ -111,8 +111,8 @@ test('default page trap', async ({ page }) => {
 
 test('unwritable evidence file', async ({ browserName }, testInfo) => {
   expect(browserName).toBeTruthy();
-  rmSync(testInfo.outputPath(), { recursive: true });
-  writeFileSync(testInfo.outputDir, '');
+  // Block only the evidence file. Playwright itself still needs the output directory.
+  mkdirSync(testInfo.outputPath('webkit-failure.json'));
   throw new Error('original failure');
 });
 
