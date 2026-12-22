@@ -133,9 +133,32 @@ jobs:
       - name: Verify the exact same-writer receipt and case coverage
         working-directory: dist-exec/crates/front-door/worker
         run: |
+          set -euo pipefail
           receipts="$RUNNER_TEMP/count-writer-boot"
-          node tools/verify-count-writer-native.mjs "$receipts" "$AXON_COUNT_ADMISSION_RECEIVER_BIN" \
-            "$AXON_COUNT_JOINED_REDUCER_BIN" "$AXON_COUNT_JOINED_LEAF_BUILD" | tee "$receipts/gate.log"
+          verify_receipt() {
+            node tools/verify-count-writer-native.mjs "$1" "$AXON_COUNT_ADMISSION_RECEIVER_BIN" \
+              "$AXON_COUNT_JOINED_REDUCER_BIN" "$AXON_COUNT_JOINED_LEAF_BUILD" 2>&1 | tee "$2"
+          }
+          verify_receipt "$receipts" "$receipts/gate.log"
+
+          negative="$(mktemp -d)"
+          cp "$receipts/joined.json" "$receipts/provenance.json" "$receipts/native-sha256.txt" \
+            "$receipts/default-receiver-sha256.txt" "$receipts/leaf-sha256.txt" "$negative/"
+          # Drop each case in turn and keep TAP internally consistent with six passes and no skips.
+          for omitted in 'native route requires literal true from the authority RPC' \
+            'capture-joined-exchange-native-settlement-writer-stopped'; do
+            sed -e "/^    # Subtest: $omitted\$/,/^      \.\.\.\$/d" \
+              -e 's/^    1\.\.3$/    1..2/' -e 's/^# tests 7$/# tests 6/' -e 's/^# pass 7$/# pass 6/' \
+              "$receipts/test.tap" | awk '/^    ok / { sub(/^    ok [0-9]+/, "    ok " ++child) } { print }' \
+              > "$negative/test.tap"
+            if verify_receipt "$negative" "$negative/verifier.log"; then
+              echo "Reduced TAP passed after removing $omitted" >&2
+              exit 1
+            else
+              printf 'Verifier pipeline exit status %s after removing %s\n' "$?" "$omitted"
+            fi
+            grep -F 'unexpected COUNT writer TAP events' "$negative/verifier.log" || exit 1
+          done | tee "$receipts/gate-negative.log"
       - name: Hash the receipts
         if: always()
         run: |

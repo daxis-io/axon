@@ -10,17 +10,44 @@ assert.ok(directory && receiver && reducer && leaf);
 const read = name => readFileSync(join(directory, name), "utf8");
 const sha = body => createHash("sha256").update(body).digest("hex");
 const fileHash = path => sha(readFileSync(path));
-const input = JSON.parse(read("joined.json"));
-const provenance = JSON.parse(read("provenance.json"));
-const tap = read("test.tap");
-assert.match(tap, /^# fail 0$/m);
-assert.match(tap, /^# cancelled 0$/m);
-assert.match(tap, /^# skipped 0$/m);
-assert.doesNotMatch(tap, /^\s*not ok\b|^\s*ok\b.*#\s*(?:SKIP|TODO)\b/im);
 const prefix = "capture-joined-exchange-native-settlement-";
 const modes = [prefix + "same-writer", prefix + "writer-stopped"];
+const tap = read("test.tap");
+const expectedTap = [
+  "TAP version 13",
+  "# Subtest: the joined table facade exposes one exact bounded GET per pinned object",
+  "ok 1 - the joined table facade exposes one exact bounded GET per pinned object",
+  "# Subtest: the joined table facade rejects an overlong or truncated underlying body",
+  "ok 2 - the joined table facade rejects an overlong or truncated underlying body",
+  "# Subtest: the preflight bridge is the exact reviewed \\#290 file",
+  "ok 3 - the preflight bridge is the exact reviewed \\#290 file",
+  "# Subtest: native authorized COUNT uses one scoped reservation and an opt-in capture grant",
+  "    # Subtest: native route requires literal true from the authority RPC",
+  "    ok 1 - native route requires literal true from the authority RPC",
+  `    # Subtest: ${modes[0]}`,
+  `    ok 2 - ${modes[0]}`,
+  `    # Subtest: ${modes[1]}`,
+  `    ok 3 - ${modes[1]}`,
+  "    1..3",
+  "ok 4 - native authorized COUNT uses one scoped reservation and an opt-in capture grant",
+  "1..4",
+  "# tests 7",
+  "# suites 0",
+  "# pass 7",
+  "# fail 0",
+  "# cancelled 0",
+  "# skipped 0",
+  "# todo 0",
+];
+// Check labels, completed results, plans, and counters in order. TAP diagnostics and the
+// loopback interface line are incidental. A subtest label alone proves no result.
+const events = tap.split("\n").filter(line =>
+  /^\s*(?:TAP version\b|# Subtest:|(?:not )?ok\b|\d+\.\.|Bail out!|# (?:tests|suites|pass|fail|cancelled|skipped|todo)\b)/i.test(line));
+assert.deepEqual(events, expectedTap, "unexpected COUNT writer TAP events");
+
+const input = JSON.parse(read("joined.json"));
+const provenance = JSON.parse(read("provenance.json"));
 assert.deepEqual(Object.keys(input.results).sort(), modes);
-for (const mode of modes) assert.equal(tap.match(new RegExp(`^    ok \\d+ - ${mode}$`, "gm"))?.length, 1);
 const hashes = name => Object.fromEntries(read(name).trim().split("\n").map(line => {
   const match = /^([a-f0-9]{64})  (.+)$/.exec(line);
   assert.ok(match, line);
