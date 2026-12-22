@@ -1,0 +1,36 @@
+# COUNT CONTROL AUTHORITY - PLACEHOLDERS ONLY. NOT DEPLOYED. CLOSED AS COMMITTED. NO CONSUMER IS WIRED.
+#
+# A private Worker with three named entrypoints, reached only through Service bindings:
+#   CountControlOperator     install STOP, status
+#   CountControlCoordinator  admit one pinned execution, status
+#   CountControlStop         GET /v1/status (204 / 423 / 503)
+# No route, no workers.dev, no preview URL, and its default handler answers 404. It alone binds the
+# bucket and the Durable Object class below. This file cannot stop an account administrator, another
+# R2 token or another deployment from reaching them: see
+# qualification/count-control-authority/README.md for what must be proven before any deployment.
+name = "axon-count-control-authority"
+main = "src/count-control-entry.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+# Anything but "1" refuses every call before the Durable Object or the bucket is used.
+COUNT_CONTROL_ENABLED = "0"
+# Anything but "1" refuses admission and keeps an unstopped STOP read at 503. STOP still installs.
+COUNT_CONTROL_ADMISSION = "0"
+# The authorized root (trailing slash), one execution (64 hex) and its never-reused owner token.
+COUNT_CONTROL_SCOPE = "r2://<EXCHANGE_BUCKET>/<COUNT_ROOT>/"
+COUNT_CONTROL_EXECUTION_ID = "<EXECUTION_ID>"
+COUNT_CONTROL_OWNER = "<OWNER_TOKEN>"
+
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "axon-count-control-authority-placeholder"
+
+[durable_objects]
+bindings = [{ name = "COUNT_CONTROL_AUTHORITY", class_name = "CountControlAuthority" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CountControlAuthority"]
