@@ -20,8 +20,8 @@ STOP authority refuses the answer. STOP and Container APIs are separate systems.
 A STOP written between the last check and the start call can still race the
 start. The door uses port 8080 with fixed requests for `GET /healthz`, empty
 `POST /query`, and `GET /result`. Readiness is bounded by 60 seconds from start
-and the query by 40 seconds from submission, with result polls scheduled 500 ms
-apart. The door saves the first terminal answer or failure and records whether
+and the query by 40 seconds from submission. Result polls are scheduled 400 ms
+apart to leave room for runtime scheduling within the 500 ms budget. The door saves the first terminal answer or failure and records whether
 it asked for shutdown. It gives SIGTERM at least six seconds before forcing
 destruction. A zero exit code alone gives no query verdict. The image may report
 `shutdown` after child loss. Join the saved answer, the door's stop request,
@@ -46,8 +46,9 @@ destination, request method, body, or header through to the Container. The
 Workers have no route, workers.dev address or preview URL. The application
 Container publishes no host port. The Docker runner checks direct TCP
 connections to 15000-15003 on host loopback and the application's bridge IP.
-The emulator's own privileged ingress lives on the runner. These checks cover
-direct application-port exposure.
+The emulator's sidecar publishes its own control-plane ingress to the runner.
+A caller with access to that ingress or the Docker daemon is within the
+emulator's trust boundary. The probe covers direct application-port exposure.
 
 An operator may set `OBSERVE_BALLISTA_PORTS = "1"` at configuration time. The
 door then makes a separate, read-only TCP connection observation for ports
@@ -71,13 +72,17 @@ leaf result and before returning it to the Container. The scan gate case
 injects requests through the same outbound handler and writes real WASM/R2
 receipts. The runner confirms that credentials stay out of application
 environment, images' runtime logs, and receipts. A reachable runner-local
-HTTP witness gives the blocked-egress case an independent positive control.
+HTTP witness outside the Docker bridge subnet gives the blocked-egress case an
+independent positive control without contacting a public endpoint.
 
 The pinned emulator omits resource limits when it creates the Docker app.
 The runner applies 0.5 CPU and 4 GiB with Docker once it sees the app and records
 whether Docker accepted the settings. Its first moments of startup are outside
-that limit. The test app and emulator are stopped before inventory comparison
-and removal of runner-local resources. Only bounded receipts are retained.
+that limit. The runner also disables Docker's automatic restart policy on the
+emulated app and checks that exits stay terminal. Hosted restart behavior still
+requires the hosted run. The test app and emulator are stopped before inventory
+comparison and removal of runner-local resources. Only bounded receipts are
+retained.
 
 Hosted startup and placement, performance at the actual hosted instance
 limits, outbound interception with internet disabled, private service-binding
@@ -95,7 +100,8 @@ loopback bridge to the private door. Keep the diagnostic flag off by default.
 
 The kit must verify merged source, artifact and fixture identities, available
 allowances, unused resource names, and private bridge access. Deploy the three
-Workers in STOP, scan, door order with STOP present. First prove STOP refuses
+Workers in STOP, scan, door order with STOP present. Probe the bridge with
+GET for an unused execution ID and expect `404 no_claim`. First prove STOP refuses
 with no claim, start, or scan. Remove STOP for one request with a fresh ID and
 read back under that ID. Save receipt evidence before cleanup, including both
 scan receipts, typed answer, DO timings, requested stop, process events and exit

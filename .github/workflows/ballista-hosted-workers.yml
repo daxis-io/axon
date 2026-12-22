@@ -109,7 +109,8 @@ jobs:
           test -s "$leaf/index_bg.wasm"
           grep -aFq STOP_STATUS "$leaf/index_bg.wasm"
           sha256sum "$leaf"/{index.js,index_bg.wasm}
-          node --input-type=module --check < "$leaf/index.js"
+          "$ESBUILD_BIN" "$leaf/index.js" --format=esm --log-level=error \
+            --outfile="$RUNNER_TEMP/ballista-leaf-syntax.mjs"
 
       - name: Run the emulated query and fault cases
         working-directory: qualification/ballista-hosted-workers

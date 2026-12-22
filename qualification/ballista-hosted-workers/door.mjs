@@ -13,7 +13,7 @@ export { ScanOutbound } from "./outbound.mjs";
 const RUN = "run";
 const READY_MS = 60_000;
 const QUERY_MS = 40_000;
-const POLL_MS = 500;
+const POLL_MS = 400;
 const SHUTDOWN_MS = 6_000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const failure = (reason) => ({ ok: false, reason });
@@ -75,6 +75,9 @@ export class Door extends DurableObject {
   stopping = false;
   exited = false;
   expired = false;
+  pollCount = 0;
+  lastPollAt = 0;
+  maxPollGapMs = 0;
 
   update(change) {
     return this.ctx.storage.transaction(async (tx) => {
@@ -231,12 +234,21 @@ export class Door extends DurableObject {
       if (submitted.status !== 202) return failure("query_refused");
       while (!this.exited && !this.expired && Date.now() < deadline) {
         const polledAt = Date.now();
+        if (this.lastPollAt) {
+          this.maxPollGapMs = Math.max(
+            this.maxPollGapMs,
+            polledAt - this.lastPollAt,
+          );
+        }
+        this.lastPollAt = polledAt;
+        this.pollCount++;
         const result = await containerCall(
           container,
           "result",
-          Math.min(450, deadline - polledAt),
+          Math.min(POLL_MS, deadline - polledAt),
         );
         if (Date.now() >= deadline) break;
+        if (this.exited) return failure("container_exited");
         if (result.status !== 202) {
           if (result.status === 200) {
             return typedAnswer(result.body)
@@ -265,7 +277,6 @@ export class Door extends DurableObject {
     await this.update((run) => {
       if (run.answer || this.expired || Date.now() >= run.hardStopAt) return;
       if (stopped) outcome = failure(stopped);
-      else if (this.exited && outcome.ok) outcome = failure("container_exited");
       else if (
         outcome.ok &&
         (run.scans.length !== 2 || run.scans.some((scan) => !scan.receipt?.ok))
@@ -274,6 +285,8 @@ export class Door extends DurableObject {
       }
       run.answer = outcome;
       run.savedAt = Date.now();
+      run.resultPolls = this.pollCount;
+      run.maxPollGapMs = this.maxPollGapMs;
     });
   }
 
@@ -322,30 +335,27 @@ export class Door extends DurableObject {
         if (!run.shutdown) {
           run.shutdown = {
             by,
-            asked: Boolean(container?.running),
+            asked: false,
             at: Date.now(),
           };
         }
         return run.shutdown;
       });
       if (!stop || stop.finishedAt) return;
-      if (container && stop.asked) {
-        if (container.running) {
-          try {
-            container.signal(15);
-          } catch {
-            /* An exit can race SIGTERM. */
-          }
-          const termAt = Date.now();
-          await this.update((run) => {
-            run.shutdown.termAt = termAt;
-          });
-          await sleep(Math.max(0, termAt + SHUTDOWN_MS - Date.now()));
-        } else {
-          await sleep(
-            Math.max(0, (stop.termAt ?? stop.at) + SHUTDOWN_MS - Date.now()),
-          );
+      if (container?.running) {
+        try {
+          container.signal(15);
+        } catch {
+          // An exit can race SIGTERM.
         }
+        const termAt = Date.now();
+        await this.update((run) => {
+          run.shutdown.asked = true;
+          run.shutdown.termAt = termAt;
+        });
+        await sleep(Math.max(0, termAt + SHUTDOWN_MS - Date.now()));
+      } else if (stop.asked) {
+        await sleep(Math.max(0, stop.termAt + SHUTDOWN_MS - Date.now()));
       }
       if (container) await container.destroy();
       await this.update((run) => {

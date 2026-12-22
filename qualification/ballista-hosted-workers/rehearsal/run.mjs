@@ -179,6 +179,9 @@ async function finishLogs(observer) {
 }
 
 function applyLimits(app) {
+  // workerd currently requests unlimited Docker on-failure restarts.
+  docker("update", "--restart=no", app.Id);
+  assert.equal(inspect(app.Id).HostConfig.RestartPolicy.Name, "no");
   let applied = false;
   try {
     docker(
@@ -208,6 +211,7 @@ function applyLimits(app) {
     "credential in app environment",
   );
   assert.deepEqual(app.HostConfig.PortBindings ?? {}, {});
+  assert.equal(app.HostConfig.PublishAllPorts, false);
   assert.ok(
     Object.values(app.NetworkSettings.Ports ?? {}).every(
       (mapping) => !mapping?.length,
@@ -263,10 +267,11 @@ async function networkChecks(app) {
   const sidecar = inspect(
     app.HostConfig.NetworkMode.replace(/^container:/, ""),
   );
-  const { IPAddress: address, Gateway: gateway } = Object.values(
+  const { IPAddress: address } = Object.values(
     sidecar.NetworkSettings.Networks,
   )[0];
-  assert.ok(address && gateway);
+  assert.ok(address);
+  const witness = "198.18.0.1";
   const ports = [15000, 15001, 15002, 15003];
   for (const host of ["127.0.0.1", address]) {
     assert.deepEqual(
@@ -285,7 +290,7 @@ async function networkChecks(app) {
   server.requests = 0;
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, gateway, resolve);
+    server.listen(0, witness, resolve);
   });
   const port = String(server.address().port),
     probe = join(scratch, "late/probe");
@@ -300,7 +305,7 @@ async function networkChecks(app) {
       "--entrypoint",
       "/probe",
       "ballista-one-container:ci",
-      gateway,
+      witness,
       port,
     );
     assert.equal(server.requests, 1);
@@ -309,7 +314,7 @@ async function networkChecks(app) {
       "exec",
       app.Id,
       "/tmp/axon-qualification-probe",
-      gateway,
+      witness,
       port,
     ).then(
       () => 0,
@@ -514,7 +519,7 @@ test("exact_typed_answer_two_real_scans_concurrent_claim_and_replay", async () =
   };
 });
 
-test("slow_real_scan_credential_in_env_logs_receipts_and_blocked_internet", async () => {
+test("slow_real_scan_credential_absent_and_blocked_internet", async () => {
   await prepare("slow");
   try {
     const { response, imageEvents, limitsApplied, extra } = await actual(
@@ -534,6 +539,9 @@ test("slow_real_scan_credential_in_env_logs_receipts_and_blocked_internet", asyn
       (scan) => scan.partition === 0,
     ).receipt;
     assert.ok(slow.leafMs >= 5_000 && slow.leafMs <= 9_000);
+    assert.ok(
+      response.body.resultPolls >= 12 && response.body.maxPollGapMs <= 500,
+    );
     return { run: response.body, imageEvents, limitsApplied, ...extra };
   } finally {
     await prepare();

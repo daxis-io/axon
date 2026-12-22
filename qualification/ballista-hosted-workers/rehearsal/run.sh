@@ -26,6 +26,7 @@ inventory image > "$work/images.before"
 volumes > "$work/volumes.before"
 [[ -z $(listeners) ]]
 pid=
+witness=0
 
 cleanup() {
   local status=$? failed=0 id
@@ -59,6 +60,9 @@ cleanup() {
   diff -q "$work/volumes.before" <(volumes) || failed=1
   diff -q "$work/images.before" <(inventory image) || failed=1
   [[ -z $(listeners) ]] || failed=1
+  if [[ $witness == 1 ]]; then
+    sudo ip address del 198.18.0.1/32 dev lo || failed=1
+  fi
   # Never publish raw logs. Inspect them, then print only a scrubbed bounded tail on failure.
   python3 rehearsal/scrub.py "$work" "$status" || failed=1
   printf '{"test":"runner_cleanup","result":"%s","suiteExit":%d}\n' \
@@ -75,6 +79,9 @@ docker load -i "$RUNNER_TEMP/ballista-image/image.tar"
 python3 rehearsal/config.py "$work"
 cc -static -O2 -Wall -Wextra -Werror rehearsal/probe.c -o "$work/late/probe"
 chmod 755 "$work/late/probe"
+# Outside Docker bridge IPAM. The endpoint exists only on this runner.
+sudo ip address add 198.18.0.1/32 dev lo
+witness=1
 setsid node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 18787 \
   --config "$work/door/wrangler.json" --config "$work/leaf/wrangler.json" --config "$work/stop/wrangler.json" \
   --persist-to "$work/state" > "$work/dev.log" 2>&1 &
