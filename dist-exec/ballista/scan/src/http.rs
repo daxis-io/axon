@@ -9,6 +9,7 @@ use arrow::buffer::Buffer;
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamDecoder;
 use arrow::ipc::{MessageHeader, MetadataVersion, root_as_message};
+use axon_scan_leaf::BATCH_ROWS;
 use axon_scan_task::ScanTask;
 use axon_scan_task::stream::{
     BATCH, CONTENT_TYPE, FAILURE, Failure, FailureCode, Identity, MAX_FRAME_BYTES, MAX_ROW_GROUPS,
@@ -19,8 +20,10 @@ use futures::stream::{self, BoxStream};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
-use hyper::header::{CONNECTION, CONTENT_TYPE as CONTENT_TYPE_HEADER, HOST, HeaderValue};
-use hyper::{Method, Request, StatusCode};
+use hyper::header::{
+    CONNECTION, CONTENT_ENCODING, CONTENT_TYPE as CONTENT_TYPE_HEADER, HOST, HeaderValue,
+};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::TcpStream;
@@ -33,13 +36,14 @@ const MAX_REQUEST: usize = 1 << 20;
 const MAX_CONTROL: usize = 1024;
 const MAX_HTTP_BUFFER: usize = 64 << 10;
 const BUSY_DELAY: Duration = Duration::from_secs(1);
+const TRANSIENT_DELAY: Duration = Duration::from_millis(200);
 const IPC_END: [u8; 8] = [255, 255, 255, 255, 0, 0, 0, 0];
 
 type ScanResult<T> = Result<T, ScanError>;
 type RecordMetrics = dyn Fn(&Identity, Metrics) + Send + Sync;
 
-/// A query-scoped runner for the private scan Worker. Each call owns one
-/// HTTP/1 connection and leaves task retries to Ballista.
+/// A query-scoped runner for the private scan Worker. An explicit busy refusal
+/// waits for admission within the current attempt. Ballista owns task retries.
 pub struct HttpScanRunner {
     worker: SocketAddr,
     secret: HeaderValue,
@@ -89,9 +93,10 @@ impl ScanRunner for HttpScanRunner {
         task: ScanTask,
         schema: SchemaRef,
     ) -> ScanResult<BoxStream<'static, ScanResult<RecordBatch>>> {
-        timeout_at(self.deadline, self.open(attempt, task, schema))
+        let result = timeout_at(self.deadline, self.open(attempt, task, schema))
             .await
-            .map_err(|_| ScanError::Terminal)?
+            .map_err(|_| ScanError::Terminal)?;
+        delay_transient(self.deadline, result).await
     }
 }
 
@@ -134,60 +139,20 @@ impl HttpScanRunner {
         let mut body = RequestBody(Vec::new());
         encode_request(&request, &mut body)?;
 
-        let tcp = TcpStream::connect(self.worker)
-            .await
-            .map_err(|_| ScanError::Transient)?;
-        let (mut sender, connection) = http1::Builder::new()
-            .max_buf_size(MAX_HTTP_BUFFER)
-            .handshake(TokioIo::new(tcp))
-            .await
-            .map_err(transport_error)?;
-        let deadline = self.deadline;
-        let connection = Connection(tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = sleep_until(deadline) => {}
-                _ = connection => {}
+        let (parts, body) = loop {
+            let (parts, mut response) = self.request_once(&mut request, &mut body).await?;
+            if parts.headers.contains_key(CONTENT_ENCODING) {
+                return Err(ScanError::Terminal);
             }
-        }));
-
-        request.remaining_ms = self.remaining_ms()?;
-        encode_request(&request, &mut body)?;
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(PATH)
-            .header(HOST, self.worker.to_string())
-            .header(CONNECTION, "close")
-            .header(CONTENT_TYPE_HEADER, "application/json")
-            .header("accept", CONTENT_TYPE)
-            .header("x-leaf-shared-secret", self.secret.clone())
-            .body(Full::new(Bytes::from(body.0)))
-            .map_err(|_| ScanError::Terminal)?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(transport_error)?;
-        let (parts, body) = response.into_parts();
-        let mut body = Body {
-            incoming: body,
-            pending: Bytes::new(),
-            deadline,
-            _connection: connection,
-        };
-        match parts.status {
-            StatusCode::SERVICE_UNAVAILABLE => {
-                let busy = body.read_busy().await?;
-                drop(body);
-                if !busy {
-                    return Err(ScanError::Terminal);
+            match parts.status {
+                StatusCode::SERVICE_UNAVAILABLE if response.read_busy().await? => {
+                    drop(response);
+                    sleep(BUSY_DELAY).await;
                 }
-                sleep(BUSY_DELAY).await;
-                self.remaining_ms()?;
-                return Err(ScanError::Transient);
+                StatusCode::OK => break (parts, response),
+                _ => return Err(ScanError::Terminal),
             }
-            StatusCode::OK => {}
-            _ => return Err(ScanError::Terminal),
-        }
+        };
         let mut content_types = parts.headers.get_all(CONTENT_TYPE_HEADER).iter();
         if content_types
             .next()
@@ -211,9 +176,63 @@ impl HttpScanRunner {
         }
         scan.read_ipc(size, false).await?;
         Ok(Box::pin(stream::try_unfold(scan, |mut scan| async move {
-            let batch = scan.next_batch().await?;
-            Ok(batch.map(|batch| (batch, scan)))
+            match scan.next_batch().await {
+                Ok(batch) => Ok(batch.map(|batch| (batch, scan))),
+                Err(error) => {
+                    let deadline = scan.body.deadline;
+                    drop(scan);
+                    delay_transient(deadline, Err(error)).await
+                }
+            }
         })))
+    }
+
+    async fn request_once(
+        &self,
+        request: &mut ScanRequest,
+        body: &mut RequestBody,
+    ) -> ScanResult<(hyper::http::response::Parts, Body)> {
+        request.remaining_ms = self.remaining_ms()?;
+        let tcp = TcpStream::connect(self.worker)
+            .await
+            .map_err(|_| ScanError::Transient)?;
+        let (mut sender, connection) = http1::Builder::new()
+            .max_buf_size(MAX_HTTP_BUFFER)
+            .handshake(TokioIo::new(tcp))
+            .await
+            .map_err(transport_error)?;
+        let deadline = self.deadline;
+        let connection = Connection(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {}
+                _ = connection => {}
+            }
+        }));
+
+        request.remaining_ms = self.remaining_ms()?;
+        encode_request(request, body)?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(PATH)
+            .header(HOST, self.worker.to_string())
+            .header(CONNECTION, "close")
+            .header(CONTENT_TYPE_HEADER, "application/json")
+            .header("accept", CONTENT_TYPE)
+            .header("x-leaf-shared-secret", self.secret.clone())
+            .body(Full::new(Bytes::from(std::mem::take(&mut body.0))))
+            .map_err(|_| ScanError::Terminal)?;
+        let response = send(&mut sender, request, self.deadline).await?;
+        let (parts, body) = response.into_parts();
+        Ok((
+            parts,
+            Body {
+                incoming: body,
+                pending: Bytes::new(),
+                deadline,
+                _connection: connection,
+            },
+        ))
     }
 }
 
@@ -265,8 +284,36 @@ impl Drop for Connection {
     }
 }
 
+async fn send(
+    sender: &mut http1::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    deadline: Instant,
+) -> ScanResult<Response<Incoming>> {
+    check_deadline(deadline)?;
+    let result = sender.send_request(request).await;
+    check_deadline(deadline)?;
+    result.map_err(transport_error)
+}
+
+fn check_deadline(deadline: Instant) -> ScanResult<()> {
+    if Instant::now() >= deadline {
+        return Err(ScanError::Terminal);
+    }
+    Ok(())
+}
+
+async fn delay_transient<T>(deadline: Instant, result: ScanResult<T>) -> ScanResult<T> {
+    if matches!(result, Err(ScanError::Transient)) {
+        timeout_at(deadline, sleep(TRANSIENT_DELAY))
+            .await
+            .map_err(|_| ScanError::Terminal)?;
+        check_deadline(deadline)?;
+    }
+    result
+}
+
 fn transport_error(error: hyper::Error) -> ScanError {
-    if error.is_incomplete_message() {
+    if error.is_canceled() || error.is_incomplete_message() {
         return ScanError::Transient;
     }
     let mut source = error.source();
@@ -295,10 +342,7 @@ struct Body {
 
 impl Body {
     fn check_deadline(&self) -> ScanResult<()> {
-        if Instant::now() >= self.deadline {
-            return Err(ScanError::Terminal);
-        }
-        Ok(())
+        check_deadline(self.deadline)
     }
 
     async fn available(&mut self) -> ScanResult<bool> {
@@ -422,15 +466,14 @@ impl Frames {
                 if frame.identity != self.identity {
                     return Err(ScanError::Terminal);
                 }
-                let end = self.body.eof().await;
-                if end.is_ok() {
-                    (self.record_metrics)(&self.identity, frame.metrics);
-                }
-                if frame.code != FailureCode::StorageUnavailable {
+                if !self.body.pending.is_empty() {
                     return Err(ScanError::Terminal);
                 }
-                end?;
-                Err(ScanError::Transient)
+                (self.record_metrics)(&self.identity, frame.metrics);
+                Err(match frame.code {
+                    FailureCode::StorageUnavailable => ScanError::Transient,
+                    _ => ScanError::Terminal,
+                })
             }
             _ => Err(ScanError::Terminal),
         }
@@ -496,10 +539,10 @@ fn check_ipc_layout(mut bytes: &[u8], expect_batch: bool) -> ScanResult<()> {
                 }
             }
             MessageHeader::RecordBatch if schema && !batch && expect_batch => {
-                if message
-                    .header_as_record_batch()
-                    .is_none_or(|data| data.compression().is_some())
-                {
+                if message.header_as_record_batch().is_none_or(|data| {
+                    data.compression().is_some()
+                        || !(1..=BATCH_ROWS as i64).contains(&data.length())
+                }) {
                     return Err(ScanError::Terminal);
                 }
                 batch = true;
@@ -511,4 +554,36 @@ fn check_ipc_layout(mut bytes: &[u8], expect_batch: bool) -> ScanResult<()> {
         return Err(ScanError::Terminal);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_connection_before_send_is_transient_unless_expired() {
+        for (deadline, expected) in [
+            (
+                Instant::now() + Duration::from_secs(5),
+                ScanError::Transient,
+            ),
+            (Instant::now() - Duration::from_secs(1), ScanError::Terminal),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            drop(listener.accept().await.unwrap());
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            tokio::spawn(connection).await.unwrap().unwrap();
+            let request = Request::post(PATH).body(Full::new(Bytes::new())).unwrap();
+            assert!(
+                matches!(send(&mut sender, request, deadline).await, Err(err) if err == expected)
+            );
+        }
+    }
 }

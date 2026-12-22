@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use arrow::ipc::writer::StreamWriter;
+use arrow::ipc::CompressionType;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use axon_ballista_scan::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+use axon_scan_leaf::BATCH_ROWS;
 use axon_scan_task::stream::{
     BATCH, CONTENT_TYPE, FAILURE, MAX_FRAME_BYTES, Request, SCHEMA, SUCCESS,
 };
@@ -222,10 +224,10 @@ async fn accepts_an_empty_stream_and_a_zero_column_batch() {
     let zero_columns = RecordBatch::try_new_with_options(
         schema.clone(),
         vec![],
-        &arrow::array::RecordBatchOptions::new().with_row_count(Some(4)),
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(BATCH_ROWS)),
     )
     .unwrap();
-    for (expected, rows) in [(vec![], 0), (vec![zero_columns], 4)] {
+    for (expected, rows) in [(vec![], 0), (vec![zero_columns], BATCH_ROWS)] {
         let mut body = frame(SCHEMA, &ipc(&schema, &[]));
         if !expected.is_empty() {
             body.extend(frame(BATCH, &ipc(&schema, &expected)));
@@ -244,6 +246,8 @@ async fn accepts_an_empty_stream_and_a_zero_column_batch() {
             unreachable!()
         };
         plan.projection.clear();
+        plan.files[0].num_records = Some(BATCH_ROWS as u64);
+        plan.files[0].row_groups[0].num_rows = BATCH_ROWS as u64;
         let actual: Vec<RecordBatch> = runner
             .scan(attempt(), task, schema.clone())
             .await
@@ -401,7 +405,6 @@ async fn rejects_wrong_order_schema_ipc_and_bytes_after_final() {
         ]
         .concat(),
         [valid_frames().concat(), vec![1]].concat(),
-        [worker_output("storage_unavailable"), vec![1]].concat(),
     ] {
         assert_reply(body, ScanError::Terminal).await;
     }
@@ -500,8 +503,10 @@ async fn socket_reset_after_a_batch_is_transient() {
         HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
     let mut stream = runner.scan(attempt(), task(), schema()).await.unwrap();
     assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
+    let started = Instant::now();
     reset.send(()).unwrap();
     assert_eq!(stream.try_next().await.unwrap_err(), ScanError::Transient);
+    assert!(started.elapsed() >= Duration::from_millis(200));
     server.await.unwrap();
 }
 
@@ -550,20 +555,14 @@ async fn classifies_failures_after_provisional_rows_and_redacts_remote_text() {
 }
 
 #[tokio::test]
-async fn http_status_busy_delay_and_no_redirect() {
+async fn http_status_and_no_redirect() {
     let second = listener().await;
     let redirect = format!(
         "Location: http://{}/v1/scan-stream\r\n",
         second.local_addr().unwrap()
     );
     for (status, headers, body, expected) in [
-        (
-            503,
-            String::new(),
-            br#"{"error":"busy"}"#.as_slice(),
-            ScanError::Transient,
-        ),
-        (503, String::new(), b"busy", ScanError::Terminal),
+        (503, String::new(), b"busy".as_slice(), ScanError::Terminal),
         (
             503,
             String::new(),
@@ -594,9 +593,6 @@ async fn http_status_busy_delay_and_no_redirect() {
         let started = Instant::now();
         let runner = HttpScanRunner::new(address, SECRET, started + TEST_TIME, |_, _| {}).unwrap();
         assert_eq!(collect(&runner).await.unwrap_err(), expected);
-        if expected == ScanError::Transient {
-            assert!(started.elapsed() >= Duration::from_secs(1));
-        }
         server.await.unwrap();
     }
     assert!(
@@ -618,7 +614,9 @@ async fn http_status_busy_delay_and_no_redirect() {
     drop(closed);
     let runner =
         HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
+    let start = Instant::now();
     assert_eq!(collect(&runner).await.unwrap_err(), ScanError::Transient);
+    assert!(start.elapsed() >= Duration::from_millis(200));
 }
 
 #[tokio::test]
@@ -646,4 +644,219 @@ async fn preflight_rejects_oversize_before_connecting() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn busy_waits_over_four_seconds_inside_one_attempt_and_can_be_dropped() {
+    let listener = listener().await;
+    let address = listener.local_addr().unwrap();
+    let runner =
+        HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME * 2, |_, _| {}).unwrap();
+    let started = Instant::now();
+    let server = tokio::spawn(async move {
+        let mut previous_remaining = u64::MAX;
+        for n in 0..=5 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (_, body) = read_request(&mut socket).await;
+            let request: Request = serde_json::from_slice(&body).unwrap();
+            assert_eq!(serde_json::to_value(request.identity).unwrap(), identity());
+            assert!(request.remaining_ms < previous_remaining);
+            previous_remaining = request.remaining_ms;
+            if n < 5 {
+                socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}").await.unwrap();
+            } else {
+                let body = valid_frames().concat();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\n\r\n",
+                            stream_type(),
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        }
+    });
+    assert_eq!(collect(&runner).await.unwrap(), [batch()]);
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    server.await.unwrap();
+
+    let waiting_listener = self::listener().await;
+    let runner = HttpScanRunner::new(
+        waiting_listener.local_addr().unwrap(),
+        SECRET,
+        Instant::now() + TEST_TIME,
+        |_, _| {},
+    )
+    .unwrap();
+    let attempt = tokio::spawn(async move { collect(&runner).await });
+    let (mut socket, _) = waiting_listener.accept().await.unwrap();
+    read_request(&mut socket).await;
+    socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}").await.unwrap();
+    assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+    attempt.abort();
+    assert!(attempt.await.unwrap_err().is_cancelled());
+    assert!(
+        timeout(Duration::from_millis(1100), waiting_listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn raw_reply(response: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
+    let listener = listener().await;
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(&response).await.unwrap();
+    });
+    (address, server)
+}
+
+#[tokio::test]
+async fn chunked_stream_after_informational_response_requires_http_end() {
+    let body = valid_frames().concat();
+    let mut response = format!(
+        "HTTP/1.1 103 Early Hints\r\nLink: </local>\r\n\r\nHTTP/1.1 200 OK\r\n{}Transfer-Encoding: chunked\r\n\r\n",
+        stream_type()
+    ).into_bytes();
+    for bytes in body.chunks(11) {
+        response.extend(format!("{:x}\r\n", bytes.len()).as_bytes());
+        response.extend(bytes);
+        response.extend(b"\r\n");
+    }
+    for end in [true, false] {
+        let mut wire = response.clone();
+        if end {
+            wire.extend(b"0\r\n\r\n");
+        }
+        let (address, server) = raw_reply(wire).await;
+        let runner =
+            HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
+        assert_eq!(
+            collect(&runner).await,
+            if end {
+                Ok(vec![batch()])
+            } else {
+                Err(ScanError::Transient)
+            }
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn refuses_missing_duplicate_content_type_and_content_encoding() {
+    for headers in [
+        String::new(),
+        stream_type().repeat(2),
+        format!("{}Content-Encoding: gzip\r\n", stream_type()),
+    ] {
+        let body = valid_frames().concat();
+        let (address, server) = reply(200, headers, body.clone(), body.len()).await;
+        let runner =
+            HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
+        assert_eq!(collect(&runner).await.unwrap_err(), ScanError::Terminal);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn refuses_compressed_ipc_and_excessive_zero_column_rows() {
+    let options = IpcWriteOptions::default()
+        .try_with_compression(Some(CompressionType::LZ4_FRAME))
+        .unwrap();
+    let mut compressed =
+        StreamWriter::try_new_with_options(Vec::new(), &schema(), options).unwrap();
+    compressed.write(&batch()).unwrap();
+    assert_reply(
+        [
+            schema_frame(),
+            frame(BATCH, &compressed.into_inner().unwrap()),
+            control(SUCCESS, &success()),
+        ]
+        .concat(),
+        ScanError::Terminal,
+    )
+    .await;
+
+    let schema = Arc::new(Schema::empty());
+    let rows = BATCH_ROWS + 1;
+    let invalid = RecordBatch::try_new_with_options(
+        schema.clone(),
+        vec![],
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .unwrap();
+    let body = [
+        frame(SCHEMA, &ipc(&schema, &[])),
+        frame(BATCH, &ipc(&schema, &[invalid])),
+        control(
+            SUCCESS,
+            &json!({"identity": identity(), "rows": rows, "batches": 1, "metrics": metrics()}),
+        ),
+    ]
+    .concat();
+    let (address, server) = reply(200, stream_type(), body.clone(), body.len()).await;
+    let runner =
+        HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
+    let mut stream = runner.scan(attempt(), task(), schema).await.unwrap();
+    assert_eq!(stream.try_next().await.unwrap_err(), ScanError::Terminal);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_headers_close_at_deadline() {
+    let listener = listener().await;
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+    });
+    let runner = HttpScanRunner::new(
+        address,
+        SECRET,
+        Instant::now() + Duration::from_millis(300),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(collect(&runner).await.unwrap_err(), ScanError::Terminal);
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn healthy_drop_and_failure_frame_close_without_eof() {
+    for code in [None, Some("stopped"), Some("storage_unavailable")] {
+        let prefix = code.map_or_else(|| [schema_frame(), batch_frame()].concat(), worker_output);
+        let (address, server) = hold_open(prefix).await;
+        let runner =
+            HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
+        let mut stream = runner.scan(attempt(), task(), schema()).await.unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
+        if let Some(code) = code {
+            let result = timeout(Duration::from_secs(1), stream.try_next())
+                .await
+                .unwrap();
+            let expected = if code == "stopped" {
+                ScanError::Terminal
+            } else {
+                ScanError::Transient
+            };
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        drop(stream);
+        timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
