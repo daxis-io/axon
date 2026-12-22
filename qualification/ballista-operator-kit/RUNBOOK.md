@@ -18,14 +18,19 @@ directory and a terminal you control. The kit refuses CI.
    app, one image, three buckets, the authenticated Wrangler bridge session,
    the token policy, the diagnostic setting, and deletion of everything the
    kit creates. Approve one attempt and a ten-minute cutoff with $1 of expected
-   new usage. That dollar figure cannot cap the account's invoice. Check the
-   Workers, R2 and Containers allowances and any spending restrictions in the
-   dashboard. Put those recent read-only observations in the approval.
+   new usage. Ten minutes at full standard-1 CPU, memory and disk would cost
+   about $0.013 at published overage rates, plus Workers, Durable Objects, logs,
+   R2 and any image charges. The $1 estimate cannot cap the invoice. Record recent
+   dashboard allowances and spending restrictions in the approval.
+   [Container pricing](https://github.com/cloudflare/cloudflare-docs/blob/production/src/content/docs/containers/platform/pricing.mdx)
 
 3. **Approve image publication separately.** The input is one GitHub-built
-   linux/amd64 PR 1 supervisor image, published by an owner-approved build to
-   `ghcr.io/daxis-io/axon-ballista:<owner-selected-tag>`. Record its GitHub run,
-   build commit and manifest digest. The kit only accepts the source by digest.
+   linux/amd64 PR 1 supervisor image. After separate approval, use the PR 1
+   staged inputs, pinned BuildKit and release build flags on a GitHub runner.
+   Have that publish job push one amd64 manifest without attestations or a
+   manifest index to `ghcr.io/daxis-io/axon-ballista:<owner-selected-tag>`.
+   Supply package-write permission only to that job. Record its GitHub run,
+   build commit and the published manifest digest. The kit only accepts the source by digest.
    Its separate copy approval covers exactly that manifest and its referenced
    blobs at the unique tag printed by dry run under
    `registry.cloudflare.com/<account>/axon-ballista-<run-id>:attempt`. Skopeo

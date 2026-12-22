@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from live import Cloud
-from model import HERE, CUTOFF, Journal, Plan, Refused, approval, canonical, checkout_matches, consume_run, require, timestamp, write_private
+from model import HERE, CUTOFF, Journal, Plan, Refused, approval, canonical, checkout_matches, consume_run, contains_secret, require, timestamp, write_private
 from run import Attempt, execute
 from watch import credentials, launch, prevent_sleep, read_pipe, wait_until
 
@@ -112,8 +112,7 @@ def main(argv=None):
         checkout_matches(plan.data["commit"])
         inputs = plan.files(args.inputs)
     creds = runtime_credentials(args.credential_fd)
-    require(not any(secret.encode() in canonical(owner) or secret.encode() in plan.raw
-                    for secret in creds.values()), "approval or manifest contains a credential")
+    require(not (contains_secret(canonical(owner), creds.values()) or contains_secret(plan.raw, creds.values())), "approval or manifest contains a credential")
     journal = Journal(args.state, plan, create=not cleanup and not args.state.exists())
     if args.command in {"run", "preflight"}:
         require("baseline" not in journal.read(), "a run has already started; use teardown or verify")

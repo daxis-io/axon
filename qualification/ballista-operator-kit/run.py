@@ -2,7 +2,7 @@
 
 import time
 
-from model import CUTOFF, EXPECTED, FIXTURE, IdentityMismatch, Refused, canonical, digest, require, write_private
+from model import CUTOFF, EXPECTED, FIXTURE, IdentityMismatch, Refused, canonical, contains_secret, digest, require, write_private
 
 
 class Attempt:
@@ -16,7 +16,7 @@ class Attempt:
 
     def evidence(self, name, value):
         raw = canonical(value)
-        require(not any(secret.encode() in raw for secret in self.secrets), f"secret-pattern match in {name}")
+        require(not contains_secret(raw, self.secrets), f"secret-pattern match in {name}")
         write_private(self.journal.dir / (name + ".json"), value)
 
     def preflight(self, owner):

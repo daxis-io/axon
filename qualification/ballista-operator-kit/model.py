@@ -62,6 +62,10 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+def contains_secret(raw, secrets):
+    return any(secret.encode() in raw or canonical(secret)[1:-1] in raw for secret in secrets if secret)
+
+
 def read_json(path):
     return json.loads(Path(path).read_bytes())
 
@@ -227,7 +231,8 @@ class Plan:
                     "GET app instances, usage, and inventory; POST dry read-only observability query",
                     "PUT then GET " + self.target("object", f"{self.names['control']}/{self.stop_key}"),
                 ],
-                "exact_deletions": ["DELETE " + self.target(kind, name) for kind, name in self.deletion()],
+                "exact_deletions": ["DELETE " + self.target(kind, name) + ("?force=true" if name == self.names["door"] else "")
+                                    for kind, name in self.deletion()],
             },
             "cutoff": {"seconds": CUTOFF, "delete": self.deletion()[:2]},
             "deletion_order": self.deletion(),

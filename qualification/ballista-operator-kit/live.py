@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 import sys
 import time
 import subprocess
@@ -27,8 +28,13 @@ class HTTPFailure(Refused):
 
 def http(host, method, path, body=None, headers=None, *, port=None, absent=False, return_status=False, timeout=None):
     # No redirects, implicit proxy discovery, credential discovery or retries.
-    connection = (http.client.HTTPConnection(host, port, timeout=timeout or 8) if port
-                  else http.client.HTTPSConnection(host, timeout=timeout or 12))
+    if port:
+        connection = http.client.HTTPConnection(host, port, timeout=timeout or 8)
+    else:
+        # The python.org Mac installation can lack its own CA bundle.
+        ca = "/etc/ssl/cert.pem" if sys.platform == "darwin" else None
+        connection = http.client.HTTPSConnection(host, timeout=timeout or 12,
+                                                 context=ssl.create_default_context(cafile=ca))
     try:
         connection.request(method, path, body=body, headers=headers or {})
         reply = connection.getresponse()
@@ -180,14 +186,38 @@ class Cloud:
                 return results
         raise Refused("inventory pagination exceeded its bound")
 
+    def cursor_pages(self, path, token_name, response_key, items_key=None):
+        rows, seen = [], set()
+        query = "?per_page=100"
+        for _ in range(100):
+            page = self.api("GET", path + query, envelope=True)
+            result = page["result"]
+            entries = result[items_key] if items_key else result
+            require(isinstance(entries, list), "inventory response shape changed")
+            rows.extend(entries)
+            info = page.get("result_info") or {}
+            token = info.get(response_key)
+            if not token:
+                require(info.get("total_count", len(rows)) <= len(rows), "inventory cursor missing")
+                return rows
+            require(isinstance(token, str) and token not in seen, "inventory cursor repeated or malformed")
+            seen.add(token)
+            query = "?per_page=100&" + token_name + "=" + quote(token, safe="")
+        raise Refused("inventory pagination exceeded its bound")
+
+    def apps(self, name=None):
+        path = "/containers/applications"
+        rows = self.cursor_pages(path, "page_token", "next_page_token")
+        return rows if name is None else [row for row in rows if row["name"] == name]
+
     def workers(self):
         # The beta Worker resource has an immutable Worker ID, unlike the script-name API.
         return self.paging("/workers/workers")
 
     def inventory(self):
         workers = self.workers()
-        apps = self.api("GET", "/containers/applications")
-        buckets = self.paging("/r2/buckets", "buckets")
+        apps = self.apps()
+        buckets = self.cursor_pages("/r2/buckets", "cursor", "cursor", "buckets")
         raw, headers = self.registry("GET", "_catalog?tags=true")
         catalog = json.loads(raw)["repositories"]
         require("link" not in headers, "registry inventory pagination is ambiguous")
@@ -381,7 +411,7 @@ class Cloud:
                 return headers["docker-content-digest"]
             return None
         if kind in {"app", "worker"}:
-            rows = self.workers() if kind == "worker" else self.api("GET", "/containers/applications")
+            rows = self.workers() if kind == "worker" else self.apps(name)
             matches = [row["id"] for row in rows if row["name"] == name]
             if len(matches) > 1 or any(not item for item in matches):
                 raise IdentityMismatch("resource name has ambiguous identity")
@@ -409,7 +439,9 @@ class Cloud:
             if row is not None:
                 if row["id"] != identity or row["name"] != name:
                     raise IdentityMismatch("resource ID points to a different name")
-                self.api("DELETE", target, absent=True)
+                # An authenticated Wrangler preview can still reference the exact door at cutoff.
+                force = "?force=true" if kind == "worker" and name == self.plan.names["door"] else ""
+                self.api("DELETE", target + force, absent=True)
         else:
             raise Refused("unsupported deletion")
 

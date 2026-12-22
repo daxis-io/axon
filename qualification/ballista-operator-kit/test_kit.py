@@ -183,7 +183,7 @@ class KitTests(unittest.TestCase):
         journal = Journal(self.root / f"run-{self.counter}", self.plan, create=True)
         stub = Stub(self.plan, self.clock, fail=fault)
         attempt = Attempt(self.plan, journal, stub, self.clock.now, self.clock.sleep,
-                          secrets=("secret-runtime-value", "secret-leaf-value"))
+                          secrets=("secret-runtime-value", "secret-leaf-value", 'masked "credential"'))
         return stub, attempt
 
     def run_case(self, fault=None, confirm=lambda phrase: phrase, cleanup_check=True):
@@ -341,6 +341,74 @@ class KitTests(unittest.TestCase):
             attempt.preflight(self.owner)
         self.assertFalse(attempt.journal.pending())
 
+    def test_preflight_reads_account_token_capacity_without_mutation(self):
+        cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
+        resources = {"com.cloudflare.api.account." + self.plan.account: "*"}
+        calls = {
+            "": {"id": self.plan.account},
+            "/tokens/verify": {"status": "active", "id": self.owner["token_id"]},
+            "/tokens/" + self.owner["token_id"]: {
+                "expires_on": self.owner["token_expires_at"],
+                "policies": [{"effect": "allow", "resources": resources,
+                              "permission_groups": [{"id": self.owner["token_permissions"][0]}]}],
+            },
+            "/workers/subdomain": {"subdomain": "test"},
+            "/workers/scripts": [],
+            "/workers/durable_objects/namespaces?per_page=100&page=1": {"result": []},
+            "/containers/usage": {
+                "maximum": {"vcpus": 1, "memory_mib": 5000, "disk_mb": 9000},
+                "usage": {"vcpus": 0, "memory_mib": 0, "disk_mb": 0},
+            },
+        }
+
+        def read_only(method, path, **_):
+            self.assertEqual(method, "GET")
+            return calls[path]
+
+        with patch.object(cloud, "api", side_effect=read_only):
+            self.assertEqual(cloud.preflight(self.owner, self.clock.now())["account"], self.plan.account)
+            calls["/containers/usage"]["usage"]["vcpus"] = 0.6
+            with self.assertRaisesRegex(Refused, "insufficient live Container"):
+                cloud.preflight(self.owner, self.clock.now())
+            resources["com.cloudflare.api.account.*"] = "*"
+            with self.assertRaisesRegex(Refused, "scope differs"):
+                cloud.preflight(self.owner, self.clock.now())
+
+    def test_inventory_follows_app_and_bucket_cursors(self):
+        cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
+        replies = {
+            "/containers/applications?per_page=100": {"result": [{"name": "first", "id": "one"}],
+                                                      "result_info": {"next_page_token": "sent+by/server"}},
+            "/containers/applications?per_page=100&page_token=sent%2Bby%2Fserver": {
+                "result": [{"name": self.plan.names["app"], "id": "two"}]},
+            "/r2/buckets?per_page=100": {"result": {"buckets": []}, "result_info": {"cursor": "next"}},
+            "/r2/buckets?per_page=100&cursor=next": {
+                "result": {"buckets": [{"name": "existing", "creation_date": "existing-id"}]}},
+        }
+        with patch.object(cloud, "api", side_effect=lambda method, path, **_: replies[path]), \
+             patch.object(cloud, "workers", return_value=[]), \
+             patch.object(cloud, "registry", return_value=(b'{"repositories":{}}', {})):
+            inventory = cloud.inventory()
+            self.assertEqual(inventory["app"], {"first": "one", self.plan.names["app"]: "two"})
+            self.assertEqual(inventory["bucket"], {"existing": "existing-id"})
+            self.assertEqual(cloud.identity("app", self.plan.names["app"]), "two")
+
+    def test_exact_door_delete_can_remove_an_active_preview_reference(self):
+        cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
+        door = self.plan.names["door"]
+        calls = []
+        def api(method, path, **_):
+            calls.append((method, path))
+            return {"name": door, "id": "owned-id"}
+        with patch.object(cloud, "api", side_effect=api):
+            cloud.delete("worker", door, "owned-id")
+            self.assertEqual(calls, [("GET", "/workers/workers/owned-id"),
+                                     ("DELETE", "/workers/workers/owned-id?force=true")])
+        with patch.object(cloud, "api", return_value={"name": "another-worker", "id": "owned-id"}) as adapter:
+            with self.assertRaisesRegex(Refused, "different name"):
+                cloud.delete("worker", door, "owned-id")
+            self.assertEqual(adapter.call_count, 1)
+
     def test_order_stop_proof_one_post_and_evidence_before_deletion(self):
         stub, attempt, verdict = self.run_case()
         self.assertTrue(verdict["pass"])
@@ -473,6 +541,8 @@ class KitTests(unittest.TestCase):
         _, attempt = self.fixture()
         with self.assertRaisesRegex(Refused, "secret-pattern"):
             attempt.evidence("blocked", {"result": "secret-runtime-value"})
+        with self.assertRaisesRegex(Refused, "secret-pattern"):
+            attempt.evidence("blocked", {"result": 'masked "credential"'})
 
     def test_detached_cutoff_survives_main_sigkill_and_terminal_close(self):
         for kill_main in (True, False):
