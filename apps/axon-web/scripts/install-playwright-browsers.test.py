@@ -77,6 +77,29 @@ if mode == "unreleasable":
     os._exit(1)
 '''
 
+# Runs the helper with os.killpg observed. The leader's PID, and so the group ID, is reserved only
+# until the leader is reaped. REUSED_GROUP then stands in for an unrelated group given the same ID.
+OBSERVER = r'''
+import json, os, runpy, sys
+
+killpg, reused = os.killpg, os.environ.get("REUSED_GROUP")
+
+def observed_killpg(group, signum):
+    try:
+        os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        owned = True
+    except ChildProcessError:
+        owned = False
+    if signum:
+        with open(os.path.join(os.environ["MOCK_ROOT"], "signals"), "a") as signals:
+            signals.write(json.dumps([int(signum), owned]) + "\n")
+    killpg(int(reused) if reused and not owned else group, signum)
+
+os.killpg = observed_killpg
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
 
 class InstallPlaywrightBrowsersTest(unittest.TestCase):
     def setUp(self):
@@ -87,12 +110,12 @@ class InstallPlaywrightBrowsersTest(unittest.TestCase):
         self.playwright.write_text(f"#!{sys.executable}\n{MOCK}")
         self.playwright.chmod(0o755)
 
-    def install(self, mode, *options):
+    def install(self, mode, *options, **environment):
         """Run the helper; its output goes to a file because survivors may keep it open."""
         with open(self.root / "output", "w") as output:
             result = subprocess.run(
-                [sys.executable, HELPER, "--playwright", self.playwright, *options],
-                env={**os.environ, "MOCK_ROOT": str(self.root), "MOCK_MODE": mode},
+                [sys.executable, "-c", OBSERVER, HELPER, "--playwright", self.playwright, *options],
+                env={**os.environ, "MOCK_ROOT": str(self.root), "MOCK_MODE": mode, **environment},
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 timeout=40,
@@ -101,6 +124,22 @@ class InstallPlaywrightBrowsersTest(unittest.TestCase):
 
     def events(self):
         return [json.loads(line) for line in (self.root / "events").read_text().splitlines()]
+
+    def assert_signalled_only_before_reap(self):
+        signals = [json.loads(line) for line in (self.root / "signals").read_text().splitlines()]
+        self.assertIn([signal.SIGKILL, True], signals)
+        self.assertEqual([entry for entry in signals if not entry[1]], [])
+
+    def start_sentinel(self):
+        """Start an unrelated process, in its own group, that looks like apt."""
+        sentinel = subprocess.Popen(
+            ["apt-get", "-c", "import time; time.sleep(60)"],
+            executable=sys.executable,
+            start_new_session=True,
+        )
+        self.addCleanup(sentinel.wait)
+        self.addCleanup(sentinel.kill)
+        return sentinel
 
     def kill_later(self, name):
         pid = int((self.root / name).read_text())
@@ -125,16 +164,10 @@ class InstallPlaywrightBrowsersTest(unittest.TestCase):
         self.assertEqual(self.events(), [["deps", *BROWSERS]])
 
     def assert_retry_follows_release(self, mode):
-        # An unrelated process that looks like apt and holds its own lock must be left alone.
-        sentinel = subprocess.Popen(
-            ["apt-get", "-c", "import time; time.sleep(60)"],
-            executable=sys.executable,
-            start_new_session=True,
-        )
-        self.addCleanup(sentinel.wait)
-        self.addCleanup(sentinel.kill)
-        sentinel_lock = self.root / "lock-frontend"
-        sentinel_lock.write_text("sentinel")
+        sentinel = self.start_sentinel()
+        # Only a file: nothing locks it. It shows that the helper deletes no apt-style lock file.
+        sentinel_file = self.root / "lock-frontend"
+        sentinel_file.write_text("sentinel")
 
         code, output = self.install(mode, "--download-timeout", "2", "--stop-timeout", "2")
         self.assertEqual(code, 0, output)
@@ -150,7 +183,8 @@ class InstallPlaywrightBrowsersTest(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.root / "child.pid").read_text()), 0)
         self.assertIsNone(sentinel.poll())
-        self.assertEqual(sentinel_lock.read_text(), "sentinel")
+        self.assertEqual(sentinel_file.read_text(), "sentinel")
+        self.assert_signalled_only_before_reap()
 
     def test_stalled_attempt_releases_its_lock_before_the_retry(self):
         self.assert_retry_follows_release("stall-with-lock")
@@ -158,12 +192,32 @@ class InstallPlaywrightBrowsersTest(unittest.TestCase):
     def test_failed_attempt_with_a_surviving_child_is_released_before_the_retry(self):
         self.assert_retry_follows_release("fail-with-lock")
 
+    def assert_reused_group_is_not_signalled(self, mode):
+        sentinel = self.start_sentinel()
+        code, output = self.install(
+            mode,
+            *("--download-timeout", "2", "--stop-timeout", "1"),
+            REUSED_GROUP=str(sentinel.pid),
+        )
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("not released", output)
+        self.assertEqual(self.events(), [["deps", *BROWSERS], ["download", *BROWSERS]])
+        self.assertIsNone(sentinel.poll())
+        self.assert_signalled_only_before_reap()
+
+    def test_group_id_reused_after_a_stalled_attempt_fails_closed(self):
+        self.assert_reused_group_is_not_signalled("stall-with-lock")
+
+    def test_group_id_reused_after_a_failed_attempt_fails_closed(self):
+        self.assert_reused_group_is_not_signalled("fail-with-lock")
+
     def test_unreleased_attempt_fails_closed_without_a_retry(self):
         code, output = self.install("unreleasable", "--stop-timeout", "1")
         self.kill_later("parent.pid")
         self.assertNotEqual(code, 0, output)
         self.assertIn("not released", output)
         self.assertEqual(self.events(), [["deps", *BROWSERS], ["download", *BROWSERS]])
+        self.assert_signalled_only_before_reap()
 
     def test_exhausted_downloads_stop_after_exactly_three_attempts(self):
         code, output = self.install("exhausted")
