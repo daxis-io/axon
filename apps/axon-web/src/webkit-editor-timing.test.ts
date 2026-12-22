@@ -120,6 +120,8 @@ function reporterCase({ status = 'timedOut', attachments = [] as object[], proje
         step(`Navigate to "${SECRET}"`, 'pw:api', 50, 10),
         step(SECRET, 'expect', 1_500, 11),
         step(SECRET, SECRET, -1, 12),
+        step(`Set input files ${SECRET}`, 'pw:api', 50_000, 13),
+        { ...step(`Expect "toHaveText" ${SECRET}`, 'expect', 1, 14), error: { message: SECRET } },
       ],
     },
   };
@@ -165,6 +167,9 @@ test('reports the case, its slow and unfinished steps, and the page on one clock
       { step: 'Fixture "context"', duration_ms: 20 },
       { step: 'expect', line: 11, duration_ms: 1_500 },
       { step: 'other', line: 12, duration_ms: null },
+      { step: 'Set input files', line: 13, duration_ms: 50_000 },
+      // Short, but it is where Playwright puts the blame.
+      { step: 'expect', line: 14, duration_ms: 1, failed: true },
     ],
     page: {
       status: 'captured',

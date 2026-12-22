@@ -30,6 +30,8 @@ const SLOW_STEP_MS = 1_000;
 const MAX_STEPS = 60;
 const LIFECYCLE_STEP =
   /^(?:Before Hooks|After Hooks|Worker Cleanup|(?:Fixture "|Launch |Close )?(?:browser|context|page)"?)$/;
+// Names the call without its arguments.
+const API_STEP = /^(?:Set input files|Wait for event|Navigate|Click|Fill|Press|Evaluate)\b/;
 const CATEGORIES = ['hook', 'fixture', 'expect', 'pw:api', 'test.step', 'test.attach'];
 const STATUSES = ['passed', 'failed', 'timedOut', 'skipped', 'interrupted'];
 
@@ -50,20 +52,29 @@ function attempt<T>(action: () => T): T | null {
   }
 }
 
-/** Keeps lifecycle steps, slow steps and steps that never ended. Titles can hold URLs and paths. */
+/** Keeps lifecycle, slow, failed and unfinished steps. Titles can hold URLs and paths. */
 function reduceSteps(steps: TestStep[], origin: number) {
-  const kept: { step: string; line?: number; start_ms: number; duration_ms: number | null }[] = [];
+  const kept: {
+    step: string;
+    line?: number;
+    start_ms: number;
+    duration_ms: number | null;
+    failed?: true;
+  }[] = [];
   const visit = (step: TestStep) => {
     const lifecycle = LIFECYCLE_STEP.test(step.title);
-    if (lifecycle || step.duration < 0 || step.duration >= SLOW_STEP_MS) {
+    if (lifecycle || step.error || step.duration < 0 || step.duration >= SLOW_STEP_MS) {
       const { file, line } = step.location ?? {};
       kept.push({
         step: lifecycle
           ? step.title
-          : (CATEGORIES.find((category) => category === step.category) ?? 'other'),
+          : (API_STEP.exec(step.title)?.[0] ??
+            CATEGORIES.find((category) => category === step.category) ??
+            'other'),
         ...(file && basename(file) === 'editor-smoke.spec.ts' ? { line } : {}),
         start_ms: step.startTime.getTime() - origin,
         duration_ms: step.duration < 0 ? null : step.duration,
+        ...(step.error ? { failed: true } : {}),
       });
     }
     step.steps.forEach(visit);
