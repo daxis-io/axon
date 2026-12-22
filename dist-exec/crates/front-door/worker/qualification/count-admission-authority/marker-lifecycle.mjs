@@ -62,8 +62,9 @@ async function bounded(bucket, key, maxBytes) {
 export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   static markerStorage = env => env.markerReader();
   #settlingStop = false;
-  #laneContext;
-  get ctx() { return this.#laneContext ?? super.ctx; }
+  #journalContext;
+  #successorLane;
+  get ctx() { return this.#journalContext; }
   static verifier = {
     ...verifier,
     resume: (identity, evidence) => evidence[verifyResume]?.(identity) ?? verifier.resume(identity, evidence),
@@ -72,9 +73,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   constructor(ctx, env, laneContext) {
     // Workerd requires the real DO context. Only the execution journal uses the scoped SQL view.
     super(ctx, { ...env, markerReader: () => this.#markerReader() }, Boolean(laneContext));
-    this.#laneContext = laneContext;
-    const successorLane = Boolean(laneContext);
-    ctx = this.ctx;
+    this.#journalContext = laneContext ?? ctx;
+    this.#successorLane = Boolean(laneContext);
+    ctx = this.#journalContext;
     ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS marker_effects (
         seq INTEGER PRIMARY KEY, op TEXT NOT NULL, key TEXT NOT NULL,
@@ -109,7 +110,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       if (settlementEnabled(env)) {
         sql.exec("CREATE TABLE IF NOT EXISTS joined_native_drain (task TEXT PRIMARY KEY)");
       }
-      if (releaseEnabled(env) && !successorLane) {
+      if (releaseEnabled(env) && !this.#successorLane) {
         sql.exec(`CREATE TABLE IF NOT EXISTS joined_stop_release (
           epoch INTEGER PRIMARY KEY, identity TEXT NOT NULL, delete_acked INTEGER NOT NULL DEFAULT 0,
           slot_attempted INTEGER NOT NULL DEFAULT 0, slot_etag TEXT, slot_version TEXT, receipt TEXT
@@ -146,7 +147,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return {
       effects: sql.exec("SELECT * FROM marker_effects ORDER BY seq").toArray(),
       operations: sql.exec("SELECT * FROM operations WHERE action != 'publish' AND epoch = ? ORDER BY seq",
-        this.#laneContext ? 2 : 1).toArray(),
+        this.#successorLane ? 2 : 1).toArray(),
       ...(this.env.COUNT_CAPTURE_IDENTITY && { capture: this.#capture() ?? null }),
       ...(this.env.COUNT_EXECUTION_PROBE === "1" && {
         execution: executionJournal(sql),
@@ -181,7 +182,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   #writer() {
-    return this.#laneContext ? this.#successor() :
+    return this.#successorLane ? this.#successor() :
       this.ctx.storage.sql.exec("SELECT * FROM joined_writer WHERE id = 1").toArray()[0];
   }
 
@@ -358,7 +359,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   async executionCall(nonce, wire) {
-    const epoch = this.#laneContext ? 2 : 1;
+    const epoch = this.#successorLane ? 2 : 1;
     const generation = epoch;
     const env = this.env;
     const scope = markerScope(env);
@@ -843,7 +844,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   #dispatchGate(grant) {
-    const epoch = this.#laneContext ? 2 : 1;
+    const epoch = this.#successorLane ? 2 : 1;
     const generation = epoch;
     const env = this.env;
     const { scope, prefix } = markerScope(env);
@@ -894,7 +895,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   async joinedStopStatus() {
-    const epoch = this.#laneContext ? 2 : 1;
+    const epoch = this.#successorLane ? 2 : 1;
     const generation = epoch;
     const { prefix, scope } = markerScope(this.env);
     const state = this.status();
@@ -905,7 +906,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   async capturePhase(op, args, writer) {
-    const epoch = this.#laneContext ? 2 : 1;
+    const epoch = this.#successorLane ? 2 : 1;
     const generation = epoch;
     const env = this.env;
     if (!env.COUNT_CAPTURE_IDENTITY) return rejected("capture_disabled");
@@ -1026,7 +1027,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   async #releaseCapture() {
-    const epoch = this.#laneContext ? 2 : 1;
+    const epoch = this.#successorLane ? 2 : 1;
     const generation = epoch;
     const { prefix, marker, slot, owner } = markerScope(this.env);
     // Resume only settled steps. A pending DELETE or CAS could still land.
@@ -1040,7 +1041,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const observed = await bounded(this.env.CONTROL, prefix + marker, maxMarker);
     const released = await bounded(this.env.CONTROL, prefix + slot, maxMarker);
     if (observed || !released || released.etag !== this.#step(4).etag ||
-        (this.#laneContext && released.version !== this.ctx.storage.sql.exec(
+        (this.#successorLane && released.version !== this.ctx.storage.sql.exec(
           "SELECT version FROM marker_write_versions WHERE seq = 4").toArray()[0]?.version) ||
         hex(released.bytes) !== this.#step(4).body_hex ||
         await this.env.CONTROL.head(prefix + "_ops/stop.json") !== null) return false;
@@ -1088,7 +1089,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   }
 
   async #markerEffect({ op, key, body_hex, etag }, captureRelease) {
-    const epoch = this.#laneContext ? 2 : 1;
+    const epoch = this.#successorLane ? 2 : 1;
     const generation = epoch;
     const env = this.env;
     const { scope, execution, owner, root, prefix, marker, slot } = markerScope(env);
@@ -1125,7 +1126,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       const held = await bounded(env.CONTROL, prefix + slot, maxMarker);
       if (!held || held.etag !== this.#step(1).etag || hex(held.bytes) !== hex(encoder.encode(owner)) ||
           (seq === 3 ? !observed || observed.etag !== create.etag || hex(observed.bytes) !== create.observed_hex : observed !== null) ||
-          (this.#laneContext && (held.version !== this.#markerVersions()?.slot ||
+          (this.#successorLane && (held.version !== this.#markerVersions()?.slot ||
             (seq === 3 && observed.version !== this.#markerVersions()?.marker)))) {
         return rejected("marker_snapshot_changed");
       }
@@ -1161,7 +1162,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     await this.ctx.storage.sync();
 
     if (captureRelease && !this.#probeReleaseClear()) return unknown;
-    if (this.#laneContext && (await env.CONTROL.head(prefix + stopKey) !== null ||
+    if (this.#successorLane && (await env.CONTROL.head(prefix + stopKey) !== null ||
         this.status().stop.installed || this.status().generation.active !== generation)) return unknown;
     const bucket = env.CONTROL;
     const full = prefix + key;
@@ -1178,7 +1179,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         if (seq === 2) await this.recordCollision(args);
         return { status: op === "create" ? "conflict" : "stale" };
       }
-      if ((seq <= 2 || this.#laneContext && seq === 4) && releaseEnabled(env)) {
+      if ((seq <= 2 || this.#successorLane && seq === 4) && releaseEnabled(env)) {
         if (!validVersion(landed.version)) return unknown;
         this.ctx.storage.sql.exec("INSERT INTO marker_write_versions VALUES (?, ?)", seq, landed.version);
       }
