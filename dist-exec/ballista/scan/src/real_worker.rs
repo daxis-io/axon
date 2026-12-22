@@ -658,12 +658,13 @@ async fn cancellation_and_stop(rig: &Rig) {
 
     rig.reset("body").await;
     let before = rig.gets().await;
+    let mut short = slow_spec(rig);
+    short.limits.deadline_ms = SHORT_SCAN_MS;
     let (_, rows) = timeout(
         FINISH_LIMIT,
-        collect(start(rig.options(
-            slow_spec(rig),
-            "SELECT id, payload FROM fact LIMIT 1",
-        ))),
+        collect(start(
+            rig.options(short, "SELECT id, payload FROM fact LIMIT 1"),
+        )),
     )
     .await
     .expect("SQL LIMIT kept polling the Worker")
@@ -783,12 +784,17 @@ async fn slices_and_surface(rig: &Rig) {
         }
     }
 
+    let local_file = rig
+        .fixtures
+        .join("multi-rg-dv/part-00001-single-rg.snappy.parquet");
+    assert!(local_file.is_file());
+    let local_sql = format!("SELECT * FROM '{}'", local_file.display());
     for sql in [
         "SET datafusion.execution.target_partitions = 1",
         "COPY (SELECT id FROM fact) TO '/tmp/axon-stage-c-out.parquet' STORED AS PARQUET",
         "CREATE EXTERNAL TABLE external STORED AS PARQUET LOCATION '/tmp/axon-stage-c-input.parquet'",
         "INSERT INTO fact SELECT * FROM fact",
-        "SELECT * FROM '/tmp/axon-stage-c-input.parquet'",
+        local_sql.as_str(),
         "SELECT * FROM information_schema.tables",
     ] {
         rig.reset("normal").await;
@@ -804,15 +810,68 @@ async fn slices_and_surface(rig: &Rig) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the local non-local-stop workerd rig"]
-async fn sql_retry_stop_and_cancellation() {
+async fn worker_adaptive_parity() {
     let rig = Rig::open();
+    rig.command("resume").await;
+    rig.reset("normal").await;
     parity(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local non-local-stop workerd rig"]
+async fn worker_restart_and_bundled_retry() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    rig.reset("normal").await;
     transport(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local non-local-stop workerd rig"]
+async fn worker_busy_and_deadline() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    rig.reset("normal").await;
+    TRACE_BATCHES.store(true, Ordering::Relaxed);
     busy(&rig).await;
     busy_exit(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local non-local-stop workerd rig"]
+async fn worker_limits_drop_cancel_and_stop() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    rig.reset("normal").await;
+    TRACE_BATCHES.store(true, Ordering::Relaxed);
     cancellation_and_stop(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local non-local-stop workerd rig"]
+async fn worker_slice_caps_and_sql_surface() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    rig.reset("normal").await;
     slices_and_surface(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local non-local-stop workerd rig"]
+async fn worker_host_shutdown() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    rig.reset("normal").await;
     host_shutdown(&rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local non-local-stop workerd rig"]
+async fn worker_production_logging() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    rig.reset("normal").await;
+    TRACE_BATCHES.store(true, Ordering::Relaxed);
     logs(&rig).await;
 }
 

@@ -9,12 +9,17 @@ async function rendezvous(env, action) {
 function firstBatchGate(response, env) {
     const reader = response.body.getReader();
     const header = new Uint8Array(5);
-    let used = 0, left = 0, tag = 0, reached = false, released = false;
+    let used = 0, left = 0, tag = 0, reached = false, released = false, pending;
     const stream = new ReadableStream({
         async pull(controller) {
             if (reached && !released) {
                 await rendezvous(env, "body");
                 released = true;
+            }
+            if (pending) {
+                controller.enqueue(pending);
+                pending = undefined;
+                return;
             }
             const {value, done} = await reader.read();
             if (done) {
@@ -39,7 +44,9 @@ function firstBatchGate(response, env) {
                     offset += count;
                     if (left === 0 && tag === 2) {
                         reached = true;
-                        break;
+                        if (offset < value.length) pending = value.subarray(offset);
+                        controller.enqueue(value.subarray(0, offset));
+                        return;
                     }
                 }
             }

@@ -206,6 +206,12 @@ proxy.on("connection", socket => {
     socket.on("close", () => live.delete(socket));
 });
 
+function jsonResponse(res, value) {
+    const bytes = Buffer.from(JSON.stringify(value));
+    res.writeHead(200, {"Connection": "close", "Content-Length": bytes.length});
+    res.end(bytes);
+}
+
 const control = createServer(async (req, res) => {
     try {
         const [, command, argument] = req.url.split("/");
@@ -226,12 +232,10 @@ const control = createServer(async (req, res) => {
         } else if (command === "metrics") {
             const response = await fetch(new URL("/v1/metrics", target), {headers: {"x-leaf-shared-secret": secret}});
             assert.equal(response.status, 200);
-            res.setHeader("Connection", "close");
-            res.end(JSON.stringify(await response.json()));
+            jsonResponse(res, await response.json());
             return;
         } else assert.equal(command, "state");
-        res.setHeader("Connection", "close");
-        res.end(JSON.stringify({...state, openSockets: live.size}));
+        jsonResponse(res, {...state, openSockets: live.size});
     } catch (err) {
         console.error("fixture control:", err.message);
         res.writeHead(500).end("{}");
@@ -244,8 +248,9 @@ async function run(name, slots) {
     try {
         const tmp = join(process.env.AXON_STAGE_C, name);
         await mkdir(tmp);
-        const child = spawn(process.env.AXON_STAGE_C_BINARY, ["--ignored", "--exact",
-            `real_worker::${name}`, "--nocapture"], {
+        const child = spawn(process.env.AXON_STAGE_C_BINARY, ["--ignored",
+            ...(name.startsWith("slow") ? ["--exact"] : []),
+            `real_worker::${name}`, "--nocapture", "--test-threads=1"], {
             stdio: "inherit",
             env: {...process.env, TMPDIR: tmp, AXON_STAGE_C_PROXY: String(proxy.address().port),
                 AXON_STAGE_C_CONTROL: String(control.address().port)},
@@ -264,8 +269,12 @@ try {
         listener.listen(0, "127.0.0.1");
         await once(listener, "listening");
     }
-    await run("sql_retry_stop_and_cancellation", 1);
-    await run("slow_consumer_host_rss", 3);
+    const failures = [];
+    for (const [suite, slots] of [["worker_", 1], ["slow_consumer_host_rss", 3]]) {
+        try { await run(suite, slots); }
+        catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError(failures, "local Worker proof failed");
 } finally {
     for (const listener of [proxy, control]) {
         listener.closeAllConnections();
