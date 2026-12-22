@@ -2049,6 +2049,14 @@ test.describe('editor (Phase 1 smoke)', () => {
       if (message.text().includes('[axon] OPFS')) spillDiagnostics.push(message.text());
     });
 
+    const finishTiming =
+      testInfo.project.name === 'chromium' && process.env.AXON_OPFS_DELETE_TIMING === '1'
+        ? await (await import('./support/opfs-delete-timing-corpus.ts')).observeCorpusOpfsTiming(
+            targetPage,
+            testInfo,
+          )
+        : undefined;
+    let failed = true;
     try {
       await installQueryTerminalCapture(targetPage);
       await connectLocalDeltaFolder(targetPage, tableDir, `spill-conformance-${memoryProfile}`, {
@@ -2128,7 +2136,9 @@ test.describe('editor (Phase 1 smoke)', () => {
         body: Buffer.from(JSON.stringify(evidence, null, 2), 'utf8'),
         contentType: 'application/json',
       });
+      failed = false;
     } finally {
+      await finishTiming?.(failed).catch(() => console.warn('OPFS delete timing snapshot failed'));
       await persistentContext?.close();
     }
   });
