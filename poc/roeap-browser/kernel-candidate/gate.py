@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["playwright==1.57.0", "pyarrow==22.0.0"]
+# dependencies = ["playwright==1.61.0", "pyarrow==22.0.0"]
 # ///
 """Bind the existing browser gates to independently supplied build identities."""
 

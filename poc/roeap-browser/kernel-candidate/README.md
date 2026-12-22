@@ -61,7 +61,7 @@ The harnesses check the supplied package against independent WASM and JS pins be
 
 ## Reproduce
 
-Use an Axon checkout containing this PR, uv, Python 3.11+, Node, Git, Brotli 1.2.0 and Playwright 1.57.0 browsers. Run from the worktree root in Bash. Staging fetches immutable Axon revisions as needed. The commands were exercised in a separate directory with a newly downloaded DAT archive, a new Trino cache, and the two archived packages. The full comparison reproduced the results above, including the three public S3 reads.
+Use an Axon checkout containing this PR, uv, Python 3.11+, Node, Git, Brotli 1.2.0 and Playwright 1.61.0 browsers. Run from the worktree root in Bash. Staging fetches immutable Axon revisions as needed. The commands were exercised in a separate directory with a newly downloaded DAT archive, a new Trino cache, and the two archived packages. The full comparison reproduced the results above, including the three public S3 reads.
 
 ```sh
 set -eu
@@ -69,7 +69,7 @@ P=poc/roeap-browser/kernel-candidate
 mkdir -p .proof
 W=$(mktemp -d "$PWD/.proof/kernel-replay.XXXXXX")
 "$P/stage.sh" "$W"
-uvx --from playwright==1.57.0 playwright install chromium firefox webkit
+uvx --from playwright==1.61.0 playwright install chromium firefox webkit
 tar -xzf "$P/package.tar.gz" -C "$W"
 brotli -d "$W/pkg/proof_bg.wasm.br"
 NW=26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a

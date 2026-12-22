@@ -269,8 +269,12 @@ export async function runJoinedStopRelease({
     assert.equal((await object(stopKey)).text, "STOP at successor admission");
     return { cases, effects: countEffects(start), receipt, origin, afterRelease, receiptOnly, resumed, next, state };
   }
-  assert.deepEqual(next.query, [502, { error: "outcome_unknown" }]);
-  assert.equal(next.calls.at(-1).reply.reason, "successor_reservation_only");
+  if (next.full) {
+    assert.equal(next.full.status, 200);
+  } else {
+    assert.deepEqual(next.query, [502, { error: "outcome_unknown" }]);
+    assert.equal(next.calls.at(-1).reply.reason, "successor_reservation_only");
+  }
   assert.equal(next.evidence.admissionDispatches, 1);
   assert.deepEqual(next.evidence.counts, { puts: 1, deletes: 0 });
   const [admission] = next.evidence.admissions;
@@ -286,8 +290,8 @@ export async function runJoinedStopRelease({
   assert.equal(JSON.parse(next.object.text).profile_sha256, next.writer.profile_sha256);
   const final = await lc("status");
   assert.equal(final.epoch, 2);
-  assert.equal(final.generation.active, 2);
-  assert.equal(final.retained, afterRelease.retained + 1);
+  assert.equal(final.generation.active, next.full ? null : 2);
+  assert.equal(final.retained, afterRelease.retained + (next.full ? 3 : 1));
   assert.equal(final.stop.installed, false);
   await readOnly("stale release after successor", release, rejected("release_stale"));
   const tried = { status: "refused", stage: "authority", reason: "successor_identity", writes: 0, dispatches: 0 };
@@ -300,11 +304,12 @@ export async function runJoinedStopRelease({
   assert.deepEqual(predecessor, settled);
   assert.deepEqual(await lc("stopAckRows"), ackRows);
   const finalObjects = await snapshot();
-  assert.deepEqual(finalObjects.output, original.output);
-  assert.deepEqual(finalObjects.control.filter(row => ![marker, slot, next.reservationKey].includes(row.key)),
+  const oldObjects = rows => next.full ? rows.filter(row => !row.key.includes(next.execution)) : rows;
+  assert.deepEqual(oldObjects(finalObjects.output), original.output);
+  assert.deepEqual(oldObjects(finalObjects.control).filter(row => ![marker, slot, next.reservationKey].includes(row.key)),
     original.control.filter(row => ![marker, slot].includes(row.key)));
   assert.deepEqual(await object(stopKey), { observed: "absent" });
-  assert.deepEqual(dispatches(), beforeDispatch);
+  if (!next.full) assert.deepEqual(dispatches(), beforeDispatch);
 
   const effects = countEffects(start);
   assert.deepEqual(effects, [

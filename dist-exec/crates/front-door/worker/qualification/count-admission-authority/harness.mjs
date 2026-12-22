@@ -17,8 +17,9 @@ export class AdmissionLifecycle extends CountLifecycle {
   // so a replay can be proven write-free by ordering and count, not only by comparing stored objects.
   #writes = { sql: 0, sync: 0 };
 
-  constructor(ctx, env) {
+  constructor(ctx, env, sharedStorage = false) {
     super(ctx, env);
+    if (sharedStorage) return;
     const sql = ctx.storage.sql;
     const exec = sql.exec.bind(sql);
     const writes = this.#writes;
