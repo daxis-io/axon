@@ -8,6 +8,7 @@ import http.client
 import json
 from pathlib import Path
 import resource
+import socket
 import struct
 import sys
 import time
@@ -59,21 +60,22 @@ class Worker:
         self.port = port
         self.control = control
 
-    def submit(self, envelope, secret=SECRET):
+    def submit(self, envelope, secret=SECRET, **extra_headers):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         headers = {"Content-Type": "application/json", "Connection": "close"}
         if secret is not None:
             headers["x-leaf-shared-secret"] = secret
+        headers.update(extra_headers)
         connection.request("POST", STREAM, json.dumps(envelope), headers)
         return connection, connection.getresponse()
 
-    def json(self, path, body=None):
+    def json(self, path, body=None, allowed=(200,)):
         with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as connection:
             connection.request("GET" if body is None else "POST", path,
                                None if body is None else json.dumps(body),
                                {"x-leaf-shared-secret": SECRET})
             response = connection.getresponse()
-            assert response.status == 200, response.status
+            assert response.status in allowed, response.status
             return json.load(response)
 
     def metrics(self):
@@ -129,13 +131,19 @@ def decode(response, on_batch=lambda _batch: None, expected_error=None):
         rows += batch.num_rows
         on_batch(batch)
     assert not response.read(), "bytes after the final frame"
+    final = json.loads(payload)
     if expected_error is None:
         assert kind == 3, (kind, payload)
-        assert json.loads(payload) == dict(identity=IDENTITY, batches=batches, rows=rows)
+        expected = dict(identity=IDENTITY, batches=batches, rows=rows)
     else:
         assert kind == 4, (kind, payload)
-        assert json.loads(payload) == dict(identity=IDENTITY, code=expected_error)
-    return schema, rows, wire_bytes
+        expected = dict(identity=IDENTITY, code=expected_error)
+    assert all(final.get(key) == value for key, value in expected.items()), (final, expected)
+    counters = final.pop("metrics")
+    assert final == expected
+    assert counters.keys() == {"table_gets", "bytes_fetched", "scan_ms"}
+    assert all(type(value) is int and value >= 0 for value in counters.values())
+    return schema, rows, wire_bytes, counters
 
 
 def verify_rows(worker, cases):
@@ -153,7 +161,7 @@ def verify_rows(worker, cases):
                 connection, response = worker.submit(request(task))
                 actual = []
                 with closing(connection), response:
-                    wire_schema, rows, _ = decode(response, actual.append)
+                    wire_schema, rows, _, _ = decode(response, actual.append)
                 assert wire_schema.equals(schema, check_metadata=True), name
                 assert rows == sum(batch.num_rows for batch in expected), name
                 if len(schema):
@@ -220,14 +228,24 @@ def slow_stream(worker, task, small):
     with closing(connection), response:
         # The large stream cannot fit in the socket window while this reader is idle.
         worker.refuses(request(small), 503, "busy")
-        schema, rows, wire_bytes = decode(response, read_slowly)
+        # Let initial socket buffering settle, then sample while the reader is paused.
+        time.sleep(0.3)
+        paused = worker.metrics()["table_get"]
+        time.sleep(0.25)
+        assert worker.metrics()["table_get"] == paused, "table GETs continued while paused"
+        schema, rows, wire_bytes, scan = decode(response, read_slowly)
     after = worker.metrics()
     full_reads = after["table_get"] - before["table_get"]
     assert rows == SLOW_ROWS and schema.names == ["payload"] and wire_bytes > 64 << 10
-    assert after["wasm_memory_bytes"] < 48 << 20, after
+    assert before["table_get"] < paused < after["table_get"], (before, paused, after)
+    assert scan["table_gets"] == full_reads
+    assert scan["bytes_fetched"] == after["table_bytes_read"] - before["table_bytes_read"]
+    assert scan["scan_ms"] >= 250, scan
+    assert after["wasm_memory_bytes"] < 16 << 20, after
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     rss_bytes = rss if sys.platform == "darwin" else rss * 1024
     print(f"slow_reader: {rows} rows, {wire_bytes} wire bytes, {full_reads} GETs, "
+          f"GETs flat at {paused - before['table_get']} while paused, "
           f"WASM high-water {after['wasm_memory_bytes']} bytes, "
           f"Python peak RSS {rss_bytes} bytes", flush=True)
 
@@ -270,14 +288,110 @@ def slow_stream(worker, task, small):
     print("deadline_during_backpressure_has_failure_frame_and_eof", flush=True)
 
 
+def storage_errors(worker, task):
+    for phase in ("get", "body"):
+        for suffix, code in [
+            ("(10001)", "storage_unavailable"), ("(10043)", "storage_unavailable"),
+            ("(10058)", "storage_unavailable"), ("(10039)", "storage_error"),
+            ("(10054)", "storage_error"), ("(10001) followed by text", "storage_error"),
+        ]:
+            connection, response = worker.submit(request(task), **{
+                "x-test-r2-phase": phase, "x-test-r2-suffix": suffix,
+            })
+            with closing(connection), response:
+                _, _, _, metrics = decode(response, expected_error=code)
+                assert metrics["table_gets"] == 1 and metrics["bytes_fetched"] == 0
+        print(f"r2_numeric_errors_{phase}: retryable allowlist and redaction", flush=True)
+
+
+def await_condition(predicate, failure, timeout=3):
+    expires = time.monotonic() + timeout
+    while time.monotonic() < expires:
+        if predicate():
+            return
+        time.sleep(0.025)
+    raise AssertionError(failure)
+
+
+def lease_recovery(worker, tasks, large, suite):
+    small = tasks["v2"]
+
+    def scan_recovers(case):
+        def can_scan():
+            result = worker.json("/scan", tasks["v1"], allowed=(200, 503))
+            if "error" in result:
+                assert result == {"error": "busy"}, result
+                return False
+            assert "ArrowIpc" in result["outcome"]["Ok"], result
+            return True
+
+        await_condition(can_scan, f"{case}: /scan stayed busy after stream expiry")
+        print(f"{case}: /scan recovered", flush=True)
+
+    if suite in {"leases", "lease-upload"}:
+        admitted = worker.metrics()["admitted"]
+        with socket.create_connection(("127.0.0.1", worker.port), timeout=5) as conn:
+            conn.sendall((
+                f"POST {STREAM} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"x-leaf-shared-secret: {SECRET}\r\nx-test-hold: upload\r\n"
+                "Content-Length: 500\r\n\r\n{"
+            ).encode("ascii"))
+            await_condition(lambda: worker.metrics()["admitted"] == admitted + 1,
+                            "partial upload did not take a slot")
+            worker.refuses(request(small), 503, "busy")
+        scan_recovers("disconnect_during_upload")
+
+    if suite in {"leases", "lease-first-read"}:
+        before = worker.metrics()
+        conn, response = worker.submit(request(small), **{"x-test-hold": "before-read"})
+        with closing(conn), response:
+            assert response.status == 200, response.status
+            assert frame(response)[0] == 1
+            await_condition(lambda: worker.metrics()["output_get"] >= before["output_get"] + 3,
+                            "did not stall on the STOP check before the first read")
+            assert worker.metrics()["table_get"] == before["table_get"]
+            worker.refuses(request(small), 503, "busy")
+        scan_recovers("disconnect_before_first_read")
+
+    if suite == "lease-unread":
+        # The normal lease is 120 seconds, so this must use the scan deadline.
+        conn, response = worker.submit(request(large, remaining_ms=1500))
+        with closing(conn), response:
+            assert response.status == 200, response.status
+            worker.refuses(request(small), 503, "busy")
+            scan_recovers("connected_unread_stream")
+            settled = worker.metrics()["table_get"]
+            decode(response, expected_error="deadline_exceeded")
+            assert worker.metrics()["table_get"] == settled
+
+
+def hosted_stop(worker, task):
+    before = worker.metrics()["table_get"]
+    conn, response = worker.submit(request(task))
+    with closing(conn), response:
+        _, rows, _, metrics = decode(response, expected_error="stopped")
+        assert rows == 0 and metrics["table_gets"] == 0
+    assert worker.metrics()["table_get"] == before
+    print("hosted_stop_status_checked_before_get", flush=True)
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     if len(sys.argv) == 2:
         generate(root)
     else:
-        worker = Worker(*map(int, sys.argv[2:]))
+        worker = Worker(*map(int, sys.argv[2:4]))
+        suite = sys.argv[4]
         cases = json.loads((root / "cases.json").read_text())
-        verify_rows(worker, cases)
-        admission(worker, cases["generated"]["tasks"][0]["v2"], cases["dv"]["tasks"][0]["v2"])
-        slow_stream(worker, cases["slow"]["tasks"][0]["v2"],
-                    cases["generated"]["tasks"][0]["v2"])
+        small = cases["generated"]["tasks"][0]
+        large = cases["slow"]["tasks"][0]["v2"]
+        if suite == "stream":
+            verify_rows(worker, cases)
+            admission(worker, small["v2"], cases["dv"]["tasks"][0]["v2"])
+            slow_stream(worker, large, small["v2"])
+        if suite in {"stream", "storage"}:
+            storage_errors(worker, small["v2"])
+        if suite.startswith("lease"):
+            lease_recovery(worker, small, large, suite)
+        if suite == "hosted-stop":
+            hosted_stop(worker, small["v2"])

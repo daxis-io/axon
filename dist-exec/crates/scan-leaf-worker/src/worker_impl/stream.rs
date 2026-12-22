@@ -11,7 +11,7 @@ use axon_scan_leaf::export::{output_schema, scan_rows, RowConsumer, WriteFuture}
 use axon_scan_leaf::{Bytes, LeafError};
 use axon_scan_task::location::TableRoot;
 use axon_scan_task::stream::{
-    Failure, FailureCode, Request as StreamRequest, Success, BATCH, CONTENT_TYPE, FAILURE,
+    Failure, FailureCode, Metrics, Request as StreamRequest, Success, BATCH, CONTENT_TYPE, FAILURE,
     MAX_FRAME_BYTES, MAX_ROW_GROUPS, SCHEMA, SUCCESS,
 };
 use axon_scan_task::{LeafErrorKindV1, LeafMetricsV1, ScanTask, TaskLimitsV2};
@@ -19,11 +19,14 @@ use futures::stream;
 
 use super::super::pure::Permit;
 use super::{
-    error, Clock, Config, Counters, IoError, RangeFuture, RangeReader, StopAuthority, WallClock,
+    bump, error, Clock, Config, Counters, IoError, RangeFuture, RangeReader, StopAuthority,
+    WallClock,
 };
 use std::ops::Range;
 use std::rc::Rc;
 use worker::{Bucket, Env, Response, Result};
+
+const RELEASE_GRACE_MS: u64 = 250;
 
 pub(super) fn respond(
     json: &str,
@@ -47,13 +50,7 @@ pub(super) fn respond(
     }
     let mut task = match task {
         ScanTask::V1(task) => {
-            let limits = TaskLimitsV2 {
-                max_buffered_bytes: task.limits.max_buffered_bytes,
-                max_output_bytes: task.limits.max_output_bytes,
-                deadline_ms: task.limits.deadline_ms,
-                max_groups: task.limits.max_groups,
-                max_distinct_values: 1,
-            };
+            let limits = TaskLimitsV2::from_v1(&task.limits, 1);
             task.into_v2(limits)
         }
         ScanTask::V2(task) => task,
@@ -96,8 +93,14 @@ pub(super) fn respond(
     else {
         return error(422, "limit_exceeded");
     };
+    let now = WallClock.now_ms();
+    if now >= deadline || !permit.set_expiry(now, deadline.saturating_add(RELEASE_GRACE_MS)) {
+        return error(408, "deadline_exceeded");
+    }
 
     let slot = Rc::new(Cell::new(None));
+    let progress = Rc::new(Progress::default());
+    let expiry_identity = identity.clone();
     let mut consumer = Consumer {
         slot: slot.clone(),
         remaining,
@@ -108,6 +111,7 @@ pub(super) fn respond(
         stop,
         counters,
         deadline,
+        progress: progress.clone(),
         failure: Cell::new(None),
     };
     let mut work = Some(Box::pin(async move {
@@ -129,9 +133,10 @@ pub(super) fn respond(
                         identity,
                         rows,
                         batches,
+                        metrics: reader.progress.snapshot(),
                     },
                 ),
-                Err(code) => control(FAILURE, &Failure { identity, code }),
+                Err(code) => failure(identity, code, reader.progress.snapshot()),
             },
             Err(err) => {
                 let code = reader.failure.get().unwrap_or_else(|| match err.kind {
@@ -146,13 +151,13 @@ pub(super) fn respond(
                     LeafErrorKindV1::Io => FailureCode::StorageError,
                     _ => FailureCode::Internal,
                 });
-                control(FAILURE, &Failure { identity, code })
+                failure(identity, code, reader.progress.snapshot())
             }
         }
     }));
     let mut schema_frame = Some(schema_frame);
     let body = stream::poll_fn(move |cx| {
-        // The reader owns this slot until EOF or cancellation, even after its deadline.
+        // Dropping the body releases its slot before the finite lease would expire.
         let _permit = &permit;
         if let Some(frame) = schema_frame.take() {
             return Poll::Ready(Some(Ok(frame)));
@@ -160,6 +165,18 @@ pub(super) fn respond(
         let Some(scan) = work.as_mut() else {
             return Poll::Ready(None);
         };
+        let now = WallClock.now_ms();
+        if now >= deadline {
+            work = None;
+            return Poll::Ready(Some(failure(
+                expiry_identity.clone(),
+                FailureCode::DeadlineExceeded,
+                progress.snapshot(),
+            )));
+        }
+        if progress.started.get().is_none() {
+            progress.started.set(Some(now));
+        }
         if let Poll::Ready(last) = scan.as_mut().poll(cx) {
             work = None;
             return Poll::Ready(Some(last));
@@ -175,12 +192,33 @@ pub(super) fn respond(
     Ok(response)
 }
 
+#[derive(Default)]
+struct Progress {
+    started: Cell<Option<u64>>,
+    table_gets: Cell<u64>,
+    bytes_fetched: Cell<u64>,
+}
+
+impl Progress {
+    fn snapshot(&self) -> Metrics {
+        Metrics {
+            table_gets: self.table_gets.get(),
+            bytes_fetched: self.bytes_fetched.get(),
+            scan_ms: self
+                .started
+                .get()
+                .map_or(0, |started| WallClock.now_ms().saturating_sub(started)),
+        }
+    }
+}
+
 struct StreamReader {
     root: TableRoot,
     bucket: Bucket,
     stop: StopAuthority,
     counters: Rc<Counters>,
     deadline: u64,
+    progress: Rc<Progress>,
     failure: Cell<Option<FailureCode>>,
 }
 
@@ -221,6 +259,7 @@ impl StreamReader {
             .filter(|len| *len > 0)
             .ok_or(FailureCode::InvalidTask)?;
         self.check().await?;
+        bump(&self.progress.table_gets);
         let bytes = self
             .counters
             .table
@@ -245,6 +284,12 @@ impl StreamReader {
                     .map_err(storage_failure)
             })
             .await?;
+        self.progress.bytes_fetched.set(
+            self.progress
+                .bytes_fetched
+                .get()
+                .saturating_add(bytes.len() as u64),
+        );
         self.check_deadline()?;
         if bytes.len() as u64 != length {
             return Err(FailureCode::StorageError);
@@ -254,10 +299,20 @@ impl StreamReader {
 }
 
 fn storage_failure(error: worker::Error) -> FailureCode {
-    match error {
-        worker::Error::RateLimitExceeded(_) | worker::Error::InternalError(_) => {
-            FailureCode::StorageUnavailable
-        }
+    let message = match &error {
+        worker::Error::UnknownJsError { message, .. }
+        | worker::Error::JsError(message)
+        | worker::Error::RateLimitExceeded(message)
+        | worker::Error::InternalError(message) => message,
+        _ => return FailureCode::StorageError,
+    };
+    // R2's Workers binding appends its numeric code to the message, without a structured field.
+    let code = message
+        .strip_suffix(')')
+        .and_then(|text| text.rsplit_once('('))
+        .map(|(_, code)| code);
+    match code {
+        Some("10001" | "10043" | "10058") => FailureCode::StorageUnavailable,
         _ => FailureCode::StorageError,
     }
 }
@@ -361,4 +416,19 @@ fn control(kind: u8, value: &impl serde::Serialize) -> Result<Vec<u8>> {
     serde_json::to_writer(&mut frame, value)
         .map_err(|_| worker::Error::RustError("invalid scan stream control frame".into()))?;
     Ok(frame.finish())
+}
+
+fn failure(
+    identity: axon_scan_task::stream::Identity,
+    code: FailureCode,
+    metrics: Metrics,
+) -> Result<Vec<u8>> {
+    control(
+        FAILURE,
+        &Failure {
+            identity,
+            code,
+            metrics,
+        },
+    )
 }

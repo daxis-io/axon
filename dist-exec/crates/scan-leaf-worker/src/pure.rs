@@ -307,7 +307,7 @@ impl Config {
 }
 #[derive(Default)]
 pub struct Gate {
-    leases: RefCell<Vec<(u64, Option<u64>)>>,
+    leases: RefCell<Vec<(u64, u64)>>,
     next_id: Cell<u64>,
 }
 pub struct Permit {
@@ -316,27 +316,31 @@ pub struct Permit {
 }
 impl Gate {
     pub fn acquire(self: &Rc<Self>, max: usize, now: u64, ttl: u64) -> Option<Permit> {
-        self.reserve(max, now, Some(now.saturating_add(ttl)))
-    }
-
-    pub fn acquire_stream(self: &Rc<Self>, max: usize, now: u64) -> Option<Permit> {
-        // A stream holds its slot until the body settles or is dropped, including after expiry.
-        self.reserve(max, now, None)
-    }
-
-    fn reserve(self: &Rc<Self>, max: usize, now: u64, expiry: Option<u64>) -> Option<Permit> {
         let mut leases = self.leases.borrow_mut();
-        leases.retain(|(_, expires)| expires.is_none_or(|expires| expires > now));
+        leases.retain(|(_, expires)| *expires > now);
         if leases.len() >= max {
             return None;
         }
         let id = self.next_id.get();
         self.next_id.set(id.checked_add(1)?);
-        leases.push((id, expiry));
+        leases.push((id, now.saturating_add(ttl)));
         Some(Permit {
             gate: self.clone(),
             id,
         })
+    }
+}
+impl Permit {
+    pub fn set_expiry(&self, now: u64, expires_at: u64) -> bool {
+        let mut leases = self.gate.leases.borrow_mut();
+        let Some((_, expiry)) = leases
+            .iter_mut()
+            .find(|(id, expiry)| *id == self.id && *expiry > now)
+        else {
+            return false;
+        };
+        *expiry = expires_at;
+        true
     }
 }
 impl Drop for Permit {
@@ -415,13 +419,17 @@ mod review_tests {
     }
 
     #[test]
-    fn stream_slot_is_shared_but_never_reclaimed_by_lease_expiry() {
+    fn stream_expiry_allows_replacement_and_late_drop_keeps_replacement_live() {
         let gate = Rc::new(Gate::default());
-        let stream = gate.acquire_stream(1, 0).unwrap();
-        assert!(gate.acquire(1, u64::MAX, 1).is_none());
-        assert!(gate.acquire_stream(1, u64::MAX).is_none());
+        let stream = gate.acquire(1, 100, 1000).unwrap();
+        assert!(stream.set_expiry(200, 500));
+        assert!(gate.acquire(1, 499, 1000).is_none());
+        let replacement = gate.acquire(1, 500, 1000).unwrap();
+        assert!(!stream.set_expiry(500, 2000));
         drop(stream);
-        assert!(gate.acquire(1, 1, 1).is_some());
+        assert!(gate.acquire(1, 501, 1000).is_none());
+        drop(replacement);
+        assert!(gate.acquire(1, 501, 1000).is_some());
     }
     #[test]
     fn request_limits_and_config_are_checked() {

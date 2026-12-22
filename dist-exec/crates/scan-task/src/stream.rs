@@ -48,6 +48,15 @@ pub struct Success {
     pub identity: Identity,
     pub rows: u64,
     pub batches: u64,
+    pub metrics: Metrics,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metrics {
+    pub table_gets: u64,
+    pub bytes_fetched: u64,
+    pub scan_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,4 +78,5 @@ pub enum FailureCode {
 pub struct Failure {
     pub identity: Identity,
     pub code: FailureCode,
+    pub metrics: Metrics,
 }

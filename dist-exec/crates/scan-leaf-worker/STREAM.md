@@ -37,8 +37,8 @@ payload length, and exactly that many bytes. Lengths are at most
 | --- | --- |
 | 1 | One complete Arrow IPC stream with the schema and no batches |
 | 2 | One complete Arrow IPC stream with the same schema and exactly one nonempty batch |
-| 3 | UTF-8 JSON with `identity`, `rows`, and `batches` |
-| 4 | UTF-8 JSON with `identity` and `code` |
+| 3 | UTF-8 JSON with `identity`, `rows`, `batches`, and `metrics` |
+| 4 | UTF-8 JSON with `identity`, `code`, and `metrics` |
 
 The schema arrives first, followed by zero or more batches and exactly
 one final success or failure. Arrow IPC uses the default Arrow 60 stream
@@ -49,6 +49,13 @@ IPC metadata. An empty result has zero batches. The task's
 their five-byte headers. The small final control frame has a separate
 bound from its fixed fields.
 
+Both terminal frames carry per-attempt `metrics`. All three counters are
+unsigned 64-bit integers. `table_gets` counts attempted ranged table GETs,
+including failed GETs. `bytes_fetched` counts bytes returned to the Worker
+by completed R2 body reads. `scan_ms` measures wall time from the first scan
+poll through the terminal frame, including I/O and periods of backpressure.
+It is zero if the scan never starts. STOP calls do not count as table GETs.
+
 A result is complete only after the client has verified the schema,
 identity, unsigned 64-bit batch and row totals, and clean EOF after
 tag 3. Treat all rows as provisional until then. Short reads or EOF
@@ -57,17 +64,20 @@ frame ordering, or bytes after a terminal frame are protocol errors.
 HTTP keep-alive and redirects provide no success signal.
 
 The only retryable application outcomes are HTTP 503 with error `busy`
-and tag 4 with code `storage_unavailable` (a structured, temporary R2
-binding error). Transport reset and truncation can be retried at the
+and tag 4 with code `storage_unavailable` (an R2 binding error whose message
+ends in `(10001)`, `(10043)`, or `(10058)`). Transport reset and truncation can be retried at the
 task layer. Other failures are terminal. Tag 4 terminal codes are
 `storage_error`, `invalid_task`, `limit_exceeded`, `corrupt`, `stopped`,
 `stop_unknown`, `deadline_exceeded`, and `internal`. Pre-stream
 refusals use the existing static Worker JSON error shape. Error text,
 backend paths and headers are never forwarded as diagnostics.
 
-The body drives the scan. There is one in-flight encoded frame in Rust,
-with backpressure from the response stream, and no detached scan
-producer. The isolate permit stays with the body until EOF, failure
-or cancellation. Expiry cannot reclaim a live stream's slot. Reads
-already issued to R2 may settle after disconnect, but the dropped
-body issues no new reads.
+The body drives the scan and holds at most one in-flight encoded frame
+in Rust. The permit uses the normal admission lease until the response
+is ready. It is then released when the body finishes or is dropped, or
+becomes reclaimable at the scan deadline plus 250 ms. A poll at or after
+the scan deadline emits failure and starts no more reads. Reads already
+issued to R2 may settle after disconnect or expiry.
+
+Each ranged table GET also makes a STOP call. Both count toward the
+Worker subrequest limit, along with the admission and final STOP checks.

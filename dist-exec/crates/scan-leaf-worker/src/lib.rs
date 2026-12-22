@@ -351,11 +351,7 @@ mod worker_impl {
         let gate = GATE.with(Rc::clone);
         let now = WallClock.now_ms();
         let expires_at = now.saturating_add(config.lease_ms);
-        let permit = match if stream_started.is_some() {
-            gate.acquire_stream(config.concurrency, now)
-        } else {
-            gate.acquire(config.concurrency, now, config.lease_ms)
-        } {
+        let permit = match gate.acquire(config.concurrency, now, config.lease_ms) {
             Some(p) => p,
             None => {
                 bump(&counters.refused_busy);

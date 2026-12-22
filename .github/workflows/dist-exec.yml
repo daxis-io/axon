@@ -109,6 +109,9 @@ jobs:
           AXON_STREAM_FIXTURES="$scratch" cargo test --locked -p axon-scan-coordinator --test plan export_workerd_stream_tasks -- --ignored --exact
           cd crates/scan-leaf-worker
           node tests/workerd-stream.mjs "$scratch" "$python"
+          node tests/workerd-stream.mjs "$scratch" "$python" leases
+          node tests/workerd-stream.mjs "$scratch" "$python" lease-unread
+          echo "AXON_STREAM_TEST_SCRATCH=$scratch" >> "$GITHUB_ENV"
       - name: Measure base Worker WASM
         if: github.event_name == 'pull_request'
         run: |
@@ -125,6 +128,12 @@ jobs:
       - name: Build hosted Worker WASM
         working-directory: dist-exec/crates/scan-leaf-worker
         run: worker-build --profile release-worker --no-opt -- --locked
+      - name: Check hosted STOP service binding in local workerd
+        working-directory: dist-exec/crates/scan-leaf-worker
+        env:
+          CLOUDFLARE_CF_FETCH_ENABLED: "false"
+        run: |
+          node tests/workerd-stream.mjs "$AXON_STREAM_TEST_SCRATCH" "$AXON_STREAM_TEST_SCRATCH/venv/bin/python" hosted-stop
       - name: Check hosted Worker WASM time guard and size
         run: |
           wasm=crates/scan-leaf-worker/build/index_bg.wasm
