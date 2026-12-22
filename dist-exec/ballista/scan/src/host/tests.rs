@@ -1,0 +1,904 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Cursor};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Weak};
+
+use arrow::array::Int64Array;
+use arrow::datatypes::DataType;
+use arrow::ipc::reader::StreamReader;
+use arrow::ipc::writer::StreamWriter;
+use axon_scan_leaf::{ObjectStoreRangeReader, SystemClock, execute};
+use axon_scan_task::stream::{
+    BATCH, CONTENT_TYPE, FAILURE, Failure, FailureCode, Request, SCHEMA, SUCCESS, Success,
+};
+use axon_scan_task::{LeafPayloadV1, LeafPayloadV2, LeafResult, TaskLimitsV2};
+use ballista_core::serde::protobuf::{
+    CreateUpdateSessionParams, ExecuteQueryParams, KeyValuePair, execute_query_params,
+};
+use ballista_core::version::insert_version_header;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use delta_kernel::Snapshot;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel_default_engine::DefaultEngineBuilder;
+use object_store::local::LocalFileSystem;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tempfile::{TempDir, tempdir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tonic::Code;
+use url::Url;
+
+use super::*;
+
+const SECRET: &str = "axon-worker-credential-canary";
+const ZERO: &str = "_delta_log/00000000000000000000.json";
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/scan-coordinator/tests/data/multi-rg-dv")
+        .canonicalize()
+        .unwrap()
+}
+
+fn spec(name: &str, root: &Path, snapshot: u64) -> TableSpec {
+    TableSpec {
+        name: name.into(),
+        root: Url::from_directory_path(root).unwrap().to_string(),
+        snapshot_version: snapshot,
+        columns: vec!["id".into(), "value".into()],
+        limits: TaskLimitsV2 {
+            max_buffered_bytes: 16 << 20,
+            max_output_bytes: 4 << 20,
+            max_groups: 1024,
+            max_distinct_values: 1024,
+            deadline_ms: 10_000,
+        },
+        target_task_bytes: 1,
+    }
+}
+
+fn options(sql: &str, worker: &Worker) -> HostQuery {
+    HostQuery {
+        sql: sql.into(),
+        tables: vec![spec("fact", &fixture(), 1)],
+        worker: worker.address,
+        leaf_secret: SECRET.into(),
+        deadline: Instant::now() + Duration::from_secs(25),
+        max_concurrent_scans: NonZeroUsize::MIN,
+        adaptive: false,
+        one_slice_per_task: false,
+    }
+}
+
+fn fixture_copy(prefix: &str, adds: bool) -> TempDir {
+    let target = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+    fs::create_dir(target.path().join("_delta_log")).unwrap();
+    let source = fixture();
+    let log = fs::read_to_string(source.join(ZERO)).unwrap();
+    let entries = log
+        .lines()
+        .filter(|line| adds || !line.starts_with("{\"add\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(target.path().join(ZERO), entries + "\n").unwrap();
+    if adds {
+        for item in fs::read_dir(source)
+            .unwrap()
+            .map(std::result::Result::unwrap)
+        {
+            if item.path().is_file() {
+                fs::copy(item.path(), target.path().join(item.file_name())).unwrap();
+            }
+        }
+    }
+    target
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Normal,
+    Transient,
+    BusyFive,
+    PartialBundle,
+    Stall,
+}
+
+#[derive(Default)]
+struct Calls {
+    ids: Vec<Identity>,
+    row_groups: Vec<usize>,
+    partial: usize,
+}
+
+struct Worker {
+    address: SocketAddr,
+    calls: Arc<Mutex<Calls>>,
+    accepted: Arc<Notify>,
+    disconnected: Arc<Notify>,
+    serve: JoinHandle<()>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.serve.abort();
+    }
+}
+
+impl Worker {
+    async fn start(mode: Mode) -> Self {
+        let (listener, address) = bind_loopback().await.unwrap();
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let accepted = Arc::new(Notify::new());
+        let disconnected = Arc::new(Notify::new());
+        let serve = tokio::spawn(serve(
+            listener,
+            mode,
+            calls.clone(),
+            accepted.clone(),
+            disconnected.clone(),
+        ));
+        Self {
+            address,
+            calls,
+            accepted,
+            disconnected,
+            serve,
+        }
+    }
+}
+
+fn bundle(a: &Identity, b: &Identity) -> bool {
+    a.job == b.job
+        && a.stage == b.stage
+        && a.stage_attempt == b.stage_attempt
+        && a.task == b.task
+        && a.task_attempt == b.task_attempt
+        && a.scan == b.scan
+        && a.slice != b.slice
+}
+
+async fn serve(
+    listener: TcpListener,
+    mode: Mode,
+    calls: Arc<Mutex<Calls>>,
+    accepted: Arc<Notify>,
+    disconnected: Arc<Notify>,
+) {
+    while let Ok((mut socket, _)) = listener.accept().await {
+        let request = match read_request(&mut socket).await {
+            Ok(request) => request,
+            Err(error) if disconnected_early(&error) => continue,
+            Err(error) => panic!("fake Worker request read failed: {error}"),
+        };
+        let (busy, fail) = {
+            let mut calls = calls.lock().unwrap();
+            let busy = matches!(mode, Mode::BusyFive) && calls.ids.len() < 5;
+            let partial = matches!(mode, Mode::PartialBundle)
+                && request.identity.task_attempt == 0
+                && calls.partial == 0
+                && calls.ids.iter().any(|id| bundle(id, &request.identity));
+            calls.partial += usize::from(partial);
+            calls.ids.push(request.identity.clone());
+            calls.row_groups.push(
+                request
+                    .task
+                    .files()
+                    .iter()
+                    .map(|f| f.row_groups.len())
+                    .sum(),
+            );
+            (busy, partial || matches!(mode, Mode::Transient))
+        };
+        accepted.notify_one();
+        if matches!(mode, Mode::Stall) {
+            assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+            disconnected.notify_one();
+        } else if let Err(error) = write_reply(&mut socket, request, busy, fail).await {
+            assert!(
+                disconnected_early(&error),
+                "fake Worker reply failed: {error}"
+            );
+        }
+    }
+}
+
+fn disconnected_early(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+async fn write_reply(
+    socket: &mut TcpStream,
+    request: Request,
+    busy: bool,
+    fail: bool,
+) -> io::Result<()> {
+    if busy {
+        return socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}").await;
+    }
+    let body = frames(request, fail).await;
+    socket.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ).as_bytes()).await?;
+    socket.write_all(&body).await
+}
+
+async fn read_request(socket: &mut TcpStream) -> io::Result<Request> {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        headers.push(socket.read_u8().await?);
+        assert!(headers.len() < 16 << 10);
+    }
+    let headers = String::from_utf8(headers).unwrap();
+    assert!(headers.starts_with("POST /v1/scan-stream HTTP/1.1\r\n"));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line == format!("x-leaf-shared-secret: {SECRET}"))
+    );
+    let length: usize = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).await?;
+    assert!(!String::from_utf8_lossy(&body).contains(SECRET));
+    Ok(serde_json::from_slice(&body).unwrap())
+}
+
+fn append_frame(bytes: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+    bytes.push(tag);
+    bytes.extend((payload.len() as u32).to_le_bytes());
+    bytes.extend(payload);
+}
+
+fn append_control(bytes: &mut Vec<u8>, tag: u8, payload: impl Serialize) {
+    append_frame(bytes, tag, &serde_json::to_vec(&payload).unwrap());
+}
+
+async fn frames(request: Request, fail: bool) -> Vec<u8> {
+    let native = execute(
+        &request.task,
+        &ObjectStoreRangeReader::local(),
+        &SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let payload = match native {
+        LeafResult::V1(result) => match result.outcome.unwrap() {
+            LeafPayloadV1::ArrowIpc { base64 } => base64,
+            _ => panic!("row task produced no Arrow IPC"),
+        },
+        LeafResult::V2(result) => match result.outcome.unwrap() {
+            LeafPayloadV2::ArrowIpc { base64 } => base64,
+            _ => panic!("row task produced no Arrow IPC"),
+        },
+    };
+    let reader =
+        StreamReader::try_new(Cursor::new(STANDARD.decode(payload).unwrap()), None).unwrap();
+    let schema = reader.schema();
+    let mut bytes = Vec::new();
+    append_frame(
+        &mut bytes,
+        SCHEMA,
+        &StreamWriter::try_new(Vec::new(), &schema)
+            .unwrap()
+            .into_inner()
+            .unwrap(),
+    );
+    let mut rows = 0;
+    let mut batches = 0;
+    for batch in reader {
+        let batch = batch.unwrap();
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let mut writer = StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        writer.write(&batch).unwrap();
+        append_frame(&mut bytes, BATCH, &writer.into_inner().unwrap());
+        rows += batch.num_rows() as u64;
+        batches += 1;
+        if fail {
+            break;
+        }
+    }
+    let metrics = Metrics {
+        table_gets: 0,
+        bytes_fetched: 0,
+        scan_ms: 0,
+    };
+    if fail {
+        append_control(
+            &mut bytes,
+            FAILURE,
+            Failure {
+                identity: request.identity,
+                code: FailureCode::StorageUnavailable,
+                metrics,
+            },
+        );
+    } else {
+        append_control(
+            &mut bytes,
+            SUCCESS,
+            Success {
+                identity: request.identity,
+                rows,
+                batches,
+                metrics,
+            },
+        );
+    }
+    bytes
+}
+
+async fn collect(mut query: TrustedQuery) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let mut schema = None;
+    let mut batches = Vec::new();
+    while let Some(event) = query.next_event().await {
+        match event {
+            QueryEvent::Schema(value) => assert!(schema.replace(value).is_none()),
+            QueryEvent::Batch(batch) => batches.push(batch),
+        }
+    }
+    query.finish().await?;
+    Ok((schema.unwrap(), batches))
+}
+
+fn int_rows(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut rows = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .map(Option::unwrap)
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows
+}
+
+fn expected_ids() -> Vec<i64> {
+    let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
+    let root = Url::from_directory_path(fixture()).unwrap();
+    let snapshot = Snapshot::builder_for(root.as_str())
+        .at_version(1)
+        .build(engine.as_ref())
+        .unwrap();
+    let rows: Vec<_> = snapshot
+        .scan_builder()
+        .build()
+        .unwrap()
+        .execute(engine)
+        .unwrap()
+        .map(|batch| {
+            RecordBatch::from(*ArrowEngineData::try_from_engine_data(batch.unwrap()).unwrap())
+        })
+        .collect();
+    int_rows(&rows)
+}
+
+#[tokio::test]
+async fn identical_sql_jobs_send_different_identities() {
+    let worker = Worker::start(Mode::Normal).await;
+    let expected = expected_ids();
+    for _ in 0..2 {
+        let (_, rows) = collect(
+            TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {}).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(int_rows(&rows), expected);
+    }
+    let calls = worker.calls.lock().unwrap();
+    let jobs = calls.ids.iter().map(|id| &id.job).collect::<HashSet<_>>();
+    assert_eq!(jobs.len(), 2);
+    for job in jobs {
+        let ids: Vec<_> = calls.ids.iter().filter(|id| &id.job == job).collect();
+        assert!(ids.iter().all(|id| id.valid() && id.task_attempt == 0));
+        assert_eq!(
+            ids.iter().map(|id| id.slice).collect::<HashSet<_>>(),
+            (0..5).collect()
+        );
+    }
+}
+
+#[tokio::test]
+async fn transient_http_failure_has_four_ballista_attempts() {
+    let worker = Worker::start(Mode::Transient).await;
+    let failure = collect(
+        TrustedQuery::start(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {}).unwrap(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(failure.contains("failed 4 times"), "{failure}");
+    let calls = worker.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .ids
+            .iter()
+            .map(|id| id.task_attempt)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+}
+
+#[tokio::test]
+async fn busy_http_admission_keeps_the_ballista_attempt() {
+    let worker = Worker::start(Mode::BusyFive).await;
+    let (_, rows) = collect(
+        TrustedQuery::start(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {}).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(int_rows(&rows), [105]);
+    let calls = worker.calls.lock().unwrap();
+    assert_eq!(calls.ids.len(), 6);
+    assert_eq!(calls.ids[0].task_attempt, 0);
+    assert!(calls.ids.iter().all(|id| id == &calls.ids[0]));
+}
+
+#[tokio::test]
+async fn retry_after_partial_http_output_preserves_bundled_rows() {
+    let worker = Worker::start(Mode::PartialBundle).await;
+    let (_, rows) =
+        collect(TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {}).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(int_rows(&rows), expected_ids());
+    let calls = worker.calls.lock().unwrap();
+    assert_eq!(calls.partial, 1);
+    assert!(calls.ids.iter().any(|id| id.task_attempt == 1
+        && calls.ids.iter().any(|first| {
+            first.task_attempt == 0
+                && first.scan == id.scan
+                && first.slice == id.slice
+                && calls.ids.iter().any(|other| bundle(first, other))
+        })));
+}
+
+fn many_files() -> TempDir {
+    let fixture = fixture();
+    let target = fixture_copy("axon-many-files-", false);
+    let mut log = fs::read_to_string(target.path().join(ZERO)).unwrap();
+    let part = "part-00001-single-rg.snappy.parquet";
+    let source = fixture.join(part);
+    for i in 0..130 {
+        let file = format!("part-{i:03}.parquet");
+        let size = fs::copy(&source, target.path().join(&file)).unwrap();
+        log.push_str(
+            &json!({"add": {
+                "path": file, "size": size, "partitionValues": {}, "dataChange": true,
+                "modificationTime": 1, "stats": "{\"numRecords\":10}",
+            }})
+            .to_string(),
+        );
+        log.push('\n');
+    }
+    fs::write(target.path().join(ZERO), log).unwrap();
+    target
+}
+
+#[tokio::test]
+async fn count_over_130_files_uses_bounded_slices() {
+    let worker = Worker::start(Mode::Normal).await;
+    let fixture = many_files();
+    let mut query = options("SELECT COUNT(*) FROM fact", &worker);
+    query.tables = vec![spec("fact", fixture.path(), 0)];
+    let (_, rows) = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(int_rows(&rows), [1300]);
+    let calls = worker.calls.lock().unwrap();
+    assert_eq!(
+        calls.ids.iter().map(|id| id.slice).collect::<HashSet<_>>(),
+        [0, 1].into()
+    );
+    assert_eq!(calls.row_groups.iter().sum::<usize>(), 130);
+    assert_eq!(calls.row_groups.iter().copied().max(), Some(128));
+}
+
+#[tokio::test]
+async fn empty_snapshot_keeps_its_schema_without_contacting_worker() {
+    let worker = Worker::start(Mode::Normal).await;
+    let root = fixture_copy("axon-empty-delta-", false);
+    let mut query = options("SELECT id FROM fact", &worker);
+    query.tables = vec![spec("fact", root.path(), 0)];
+    let (schema, rows) = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(schema.field(0).name(), "id");
+    assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+    assert!(schema.field(0).is_nullable());
+    assert!(rows.iter().all(|batch| batch.num_rows() == 0));
+    assert!(worker.calls.lock().unwrap().ids.is_empty());
+}
+
+fn oversized_table() -> TempDir {
+    let source = fixture().with_file_name("basic_partitioned");
+    let target = tempdir().unwrap();
+    fs::create_dir(target.path().join("_delta_log")).unwrap();
+    let contents = fs::read_to_string(source.join(ZERO)).unwrap();
+    let mut lines = contents.lines();
+    let protocol = lines.next().unwrap();
+    let metadata = lines.next().unwrap();
+    let mut add: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let relative = add["add"]["path"].as_str().unwrap();
+    let copying_to = target.path().join(relative);
+    fs::create_dir_all(copying_to.parent().unwrap()).unwrap();
+    fs::copy(source.join(relative), copying_to).unwrap();
+    add["add"]["partitionValues"]["letter"] = json!("w".repeat(1 << 20));
+    fs::write(
+        target.path().join(ZERO),
+        format!("{protocol}\n{metadata}\n{add}\n"),
+    )
+    .unwrap();
+    target
+}
+
+#[tokio::test]
+async fn a_late_native_or_oversize_scan_prevents_all_worker_calls() {
+    use datafusion::catalog::TableProvider;
+
+    let worker = Worker::start(Mode::Normal).await;
+    let root = oversized_table();
+    for (mut blocked, expected) in [
+        (spec("blocked", &fixture(), 1), "Worker placement limit"),
+        (spec("blocked", root.path(), 0), "HTTP request limit"),
+    ] {
+        if expected == "Worker placement limit" {
+            blocked.limits.max_buffered_bytes = 1;
+        } else {
+            blocked.columns = vec!["number".into(), "letter".into()];
+        }
+        let column = blocked.columns[0].clone();
+        // Assert the specific underlying refusal, then try the query
+        // with an otherwise valid first scan against the actual host.
+        let registry = Arc::new(AdmissionRegistry::for_http());
+        let target = TableSpec {
+            name: blocked.name.clone(),
+            root: blocked.root.clone(),
+            snapshot_version: blocked.snapshot_version,
+            columns: blocked.columns.clone(),
+            limits: blocked.limits.clone(),
+            target_task_bytes: blocked.target_task_bytes,
+        };
+        let table: Arc<dyn TableProvider> = registry.admit(target).await.unwrap();
+        let state = SessionContext::new().state();
+        assert!(
+            table
+                .scan(&state, Some(&[0]), &[], None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected)
+        );
+
+        let mut query = options(
+            &format!("SELECT id FROM fact UNION ALL SELECT {column} FROM blocked"),
+            &worker,
+        );
+        query.tables.push(blocked);
+        let failure = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("cannot use the admitted Worker slices")
+        );
+        assert!(worker.calls.lock().unwrap().ids.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn changed_task_root_is_refused_before_http() {
+    let worker = Worker::start(Mode::Normal).await;
+    let query = TrustedQuery::launch(
+        options("SELECT id FROM fact", &worker),
+        |_, _| {},
+        |_, registry, _, _| registry.change_planned_root("file:///wrong-axon-admission/"),
+    )
+    .unwrap();
+    let message = collect(query).await.unwrap_err().to_string();
+    assert!(
+        message.contains("Delta task changed the admitted root or snapshot"),
+        "{message}"
+    );
+    assert!(worker.calls.lock().unwrap().ids.is_empty());
+}
+
+type Ready = ([SocketAddr; 3], Weak<AdmissionRegistry>, String, String);
+
+fn observe(query: HostQuery) -> (TrustedQuery, oneshot::Receiver<Ready>) {
+    let (ready, receive) = oneshot::channel();
+    let query = TrustedQuery::launch(
+        query,
+        |_, _| {},
+        move |ports, registry, session, credential| {
+            ready
+                .send((
+                    ports,
+                    Arc::downgrade(registry),
+                    session.to_owned(),
+                    credential.to_owned(),
+                ))
+                .unwrap();
+        },
+    )
+    .unwrap();
+    (query, receive)
+}
+
+#[tokio::test]
+async fn raw_grpc_refuses_settings_before_create_update_and_both_query_rpcs() {
+    let worker = Worker::start(Mode::Stall).await;
+    let (mut running, ready) = observe(options("SELECT id FROM fact", &worker));
+    let ([scheduler, _, _], _, session, credential) = ready.await.unwrap();
+    let mut client = SchedulerGrpcClient::connect(format!("http://{scheduler}"))
+        .await
+        .unwrap();
+    let authorize = |metadata: &mut tonic::metadata::MetadataMap| {
+        metadata.insert(SUBMITTER_HEADER, credential.parse().unwrap());
+        insert_version_header(metadata);
+    };
+    let bad_setting = KeyValuePair {
+        key: "datafusion.execution.target_partitions".into(),
+        value: Some("99".into()),
+    };
+    let settings_error = |status: tonic::Status| {
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(status.message(), "host session setting is not allowed");
+    };
+
+    let mut create = tonic::Request::new(CreateUpdateSessionParams {
+        session_id: "uncreated-session".into(),
+        settings: vec![bad_setting.clone()],
+    });
+    authorize(create.metadata_mut());
+    settings_error(client.create_update_session(create).await.unwrap_err());
+    let mut update = tonic::Request::new(CreateUpdateSessionParams {
+        session_id: session.clone(),
+        settings: vec![bad_setting.clone()],
+    });
+    authorize(update.metadata_mut());
+    settings_error(client.create_update_session(update).await.unwrap_err());
+
+    let make_query = |settings| {
+        let mut query = tonic::Request::new(ExecuteQueryParams {
+            session_id: session.clone(),
+            settings,
+            operation_id: "raw".into(),
+            query: Some(execute_query_params::Query::PhysicalPlan(vec![])),
+        });
+        authorize(query.metadata_mut());
+        query
+    };
+    settings_error(
+        client
+            .execute_query_push(make_query(vec![bad_setting.clone()]))
+            .await
+            .unwrap_err(),
+    );
+    settings_error(
+        client
+            .execute_query(make_query(vec![bad_setting]))
+            .await
+            .unwrap_err(),
+    );
+    let refusal = client
+        .create_update_session(CreateUpdateSessionParams {
+            session_id: session.clone(),
+            settings: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code(), Code::PermissionDenied);
+
+    timeout(Duration::from_secs(10), worker.accepted.notified())
+        .await
+        .unwrap();
+    let duplicate = client
+        .execute_query_push(make_query(Vec::new()))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::FailedPrecondition);
+    assert_eq!(duplicate.message(), "host accepts one query");
+    drop(client);
+    running.cancel();
+    let outcome = running.finish().await.unwrap_err();
+    assert!(outcome.to_string().contains("query cancelled"), "{outcome}");
+}
+
+fn assert_listeners(ports: [SocketAddr; 3]) {
+    assert!(ports.iter().all(SocketAddr::is_ipv4));
+    assert!(ports.iter().all(|addr| addr.ip().is_loopback()));
+    assert_eq!(ports.into_iter().collect::<HashSet<_>>().len(), 3);
+    #[cfg(target_os = "linux")]
+    {
+        let tcp = fs::read_to_string("/proc/self/net/tcp").unwrap();
+        let tcp6 = fs::read_to_string("/proc/self/net/tcp6").unwrap();
+        for port in ports {
+            let port = format!(":{:04X}", port.port());
+            let actual = tcp
+                .lines()
+                .chain(tcp6.lines())
+                .filter_map(|line| {
+                    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                    (fields.len() > 3 && fields[3] == "0A" && fields[1].ends_with(&port))
+                        .then(|| fields[1])
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, [format!("0100007F{port}")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn success_failure_and_cancellation_release_listeners_registry_and_http() {
+    for mode in [Mode::Normal, Mode::Transient, Mode::Stall] {
+        let worker = Worker::start(mode).await;
+        let (mut query, ready) = observe(options("SELECT COUNT(*) FROM fact", &worker));
+        let (ports, registry, _, _) = ready.await.unwrap();
+        assert_listeners(ports);
+        for address in ports {
+            assert!(TcpStream::connect(address).await.is_ok());
+        }
+        if matches!(mode, Mode::Stall) {
+            timeout(Duration::from_secs(10), worker.accepted.notified())
+                .await
+                .unwrap();
+            query.cancel();
+        }
+        let result = query.finish().await;
+        assert_eq!(result.is_ok(), matches!(mode, Mode::Normal), "{result:?}");
+        if matches!(mode, Mode::Transient) {
+            assert!(
+                result
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("failed 4 times")
+            );
+        }
+        if matches!(mode, Mode::Stall) {
+            assert!(
+                result
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("query cancelled")
+            );
+            timeout(Duration::from_secs(2), worker.disconnected.notified())
+                .await
+                .unwrap();
+        }
+        assert!(
+            registry.upgrade().is_none(),
+            "query-scoped registry survived shutdown"
+        );
+        for address in ports {
+            assert!(TcpStream::connect(address).await.is_err());
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning() {
+    let worker = Worker::start(Mode::Normal).await;
+    let logs = Logs::default();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_ansi(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .try_init()
+        .unwrap();
+    let canary = "private-axon-delta-path-canary";
+    let root = fixture_copy(canary, true);
+    let mut explain = options("EXPLAIN SELECT id FROM fact", &worker);
+    explain.tables = vec![spec("fact", root.path(), 0)];
+    let delta_root = explain.tables[0].root.clone();
+    let (_, plan) = collect(TrustedQuery::start(explain, |_, _| {}).unwrap())
+        .await
+        .unwrap();
+    let rendered = format!("{plan:?}");
+    assert!(rendered.contains("AxonDeltaScan"));
+
+    let mut scan = options("SELECT COUNT(*) FROM fact", &worker);
+    scan.tables = vec![spec("fact", root.path(), 0)];
+    let (_, rows) = collect(TrustedQuery::start(scan, |_, _| {}).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(int_rows(&rows), [110]);
+    assert!(!worker.calls.lock().unwrap().ids.is_empty());
+
+    let mut broken = options("SELECT id FROM fact", &worker);
+    broken.tables = vec![spec("fact", root.path(), 77)];
+    let failure = collect(TrustedQuery::start(broken, |_, _| {}).unwrap())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(failure.contains("Delta planning failed"));
+    let captured = logs.0.lock().unwrap().clone();
+    let captured = String::from_utf8_lossy(&captured);
+    assert!(captured.contains("Planning an admitted Ballista query"));
+    for (kind, material) in [
+        ("plan", rendered.as_str()),
+        ("error", failure.as_str()),
+        ("log", captured.as_ref()),
+    ] {
+        if let Some(line) = material.lines().find(|line| {
+            [canary, delta_root.as_str(), SECRET]
+                .iter()
+                .any(|value| line.contains(value))
+        }) {
+            let scrubbed = line
+                .replace(&delta_root, "<root>")
+                .replace(root.path().to_str().unwrap(), "<root>")
+                .replace(canary, "<root-canary>")
+                .replace(SECRET, "<credential>");
+            panic!("private value reached {kind}: {scrubbed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn second_query_waits_for_the_single_host_slot() {
+    let stalled = Worker::start(Mode::Stall).await;
+    let (mut first, first_ready) = observe(options("SELECT COUNT(*) FROM fact", &stalled));
+    first_ready.await.unwrap();
+    timeout(Duration::from_secs(10), stalled.accepted.notified())
+        .await
+        .unwrap();
+
+    let serving = Worker::start(Mode::Normal).await;
+    let (second, mut second_ready) = observe(options("SELECT COUNT(*) FROM fact", &serving));
+    assert!(
+        timeout(Duration::from_millis(200), &mut second_ready)
+            .await
+            .is_err()
+    );
+    assert!(serving.calls.lock().unwrap().ids.is_empty());
+    first.cancel();
+    let outcome = first.finish().await.unwrap_err();
+    assert!(outcome.to_string().contains("query cancelled"), "{outcome}");
+
+    second_ready.await.unwrap();
+    let (_, rows) = collect(second).await.unwrap();
+    assert_eq!(int_rows(&rows), [105]);
+}

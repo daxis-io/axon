@@ -188,6 +188,9 @@ impl ExecutionPlan for Scan {
             .get(partition)
             .ok_or_else(|| rejected("invalid local scan partition"))?;
         let mut task = self.node.plan.tasks[slice].clone();
+        if !self.node.table.matches_task(&task) {
+            return Err(rejected("Delta task changed the admitted root or snapshot"));
+        }
         let attempt = ctx
             .task_id()
             .and_then(|tid| ScanAttempt::new(&tid, self.node.id, slice))
