@@ -76,5 +76,5 @@ export async function fenceJoinedStop(ctx, env, scope, grant, stop, allowed) {
   const fenced = executionJournal(sql);
   return fenced.length === 20 && fenced.every(row => row.state === "settled") &&
     await allowed.check() && await exactSnapshot(env, scope, fenced) && allowed.current()
-    ? { status: "fenced", part, terminal: fenced.at(-1) } : executionUnknown;
+    ? { status: "fenced", part, terminal: fenced.at(-1), rows: fenced } : executionUnknown;
 }

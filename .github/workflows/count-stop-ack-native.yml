@@ -1,0 +1,140 @@
+name: COUNT joined STOP acknowledgement native proof
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/count-stop-ack-native.yml'
+      - 'dist-exec/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  joined-stop-ack-native:
+    # Opt-in qualification for PR 324 only. Additive: it does not touch the #307 lineage jobs.
+    if: github.event.pull_request.number == 324 || (github.event_name == 'workflow_dispatch' && github.ref_name == 'polly/qualify-count-stop-ack-provenance')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # Match rust-toolchain.toml exactly. Without these components, the first cargo invocation makes rustup
+          # install rustfmt lazily, which conflicts with the runner's existing cargo-fmt (job 157098812485).
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - name: Verify the pinned toolchain and components before the long build
+        run: |
+          set -euo pipefail
+          rustc --version | grep -E '^rustc 1\.95\.0 '
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+          rustup target list --installed | grep -qx wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record the exact candidate
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop-ack"
+          mkdir -p "$receipts"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git status --porcelain)"
+          jq -n --arg head "$CANDIDATE" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            '{candidate:$head, candidateTree:$tree, qualification:"joined-stop-ack-native"}' > "$receipts/provenance.json"
+      - run: npm ci
+        working-directory: dist-exec/crates/scan-leaf-worker
+      - run: python -m pip install pyarrow==18.1.0
+      - name: Build the native receiver and reducer from the candidate
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop-ack"
+          {
+            set -x
+            cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification
+            cargo build --locked -p axon-native-executor --bin axon-native-executor --features count-exchange-qualification
+          } 2>&1 | tee "$receipts/rust.log"
+          target="$(cargo metadata --no-deps --format-version 1 | jq -er '.target_directory')"
+          sha256sum "$target/debug/axon-orders-revenue" "$target/debug/axon-native-executor" > "$receipts/native-sha256.txt"
+          printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\n' "$target/debug/axon-orders-revenue" >> "$GITHUB_ENV"
+          printf 'AXON_COUNT_JOINED_REDUCER_BIN=%s\n' "$target/debug/axon-native-executor" >> "$GITHUB_ENV"
+      - name: Build the normal Workerd leaf from the candidate
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop-ack"
+          out="$RUNNER_TEMP/count-stop-ack-leaf"
+          mkdir -p "$out"
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
+          WASM_BINDGEN_BIN="$(command -v wasm-bindgen)"
+          export WASM_BINDGEN_BIN
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/count-stop-ack-leaf-target"
+          {
+            set -x
+            worker-build --out-dir "$out/build" --profile release-worker --no-opt -- --locked
+          } 2>&1 | tee "$receipts/leaf-build.log"
+          sha256sum "$out/build/index.js" "$out/build/index_bg.wasm" > "$receipts/leaf-sha256.txt"
+          printf 'AXON_COUNT_JOINED_LEAF_BUILD=%s\n' "$out" >> "$GITHUB_ENV"
+      - name: Run every joined mode, including the native settlement modes, on loopback
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain --untracked-files=no)"
+          export AXON_COUNT_EXCHANGE_RECEIPTS="$RUNNER_TEMP/count-stop-ack"
+          export AXON_COUNT_ADMISSION_RECEIPT="$AXON_COUNT_EXCHANGE_RECEIPTS/joined.json"
+          status=0
+          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_JOINED_REDUCER_BIN,AXON_COUNT_JOINED_LEAF_BUILD,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_EXCHANGE_RECEIPTS \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test --test-reporter=tap test/count-receiver-admission.test.mjs' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" 2>&1 | tee "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap" || status=$?
+          if [ "$status" -ne 0 ]; then
+            tail -80 "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap" >&2
+            exit "$status"
+          fi
+          grep -E '^# (tests|pass|fail|skipped|cancelled) ' "$AXON_COUNT_EXCHANGE_RECEIPTS/test.tap"
+      - name: Gate the native proof (no skips, every mode, exact stopAck identity)
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop-ack"
+          node qualification/count-admission-authority/verify-stop-ack-native.mjs \
+            "$receipts/test.tap" "$receipts/joined.json" \
+            "$AXON_COUNT_ADMISSION_RECEIVER_BIN" "$AXON_COUNT_JOINED_REDUCER_BIN" "$AXON_COUNT_JOINED_LEAF_BUILD" \
+            "$receipts/stop-ack-native-summary.json" | tee "$receipts/gate.log"
+      - name: Verify the joined exchange with the independent verifier
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-stop-ack"
+          python qualification/count-admission-authority/verify-exchange.py "$receipts" | tee "$receipts/independent-verification.json"
+      - name: Hash the receipts
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/count-stop-ack"
+          find . -type f ! -name receipts.sha256 -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/receipts.sha256"
+          mv "$RUNNER_TEMP/receipts.sha256" receipts.sha256
+          sha256sum -c receipts.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: count-stop-ack-native-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/count-stop-ack/
+          if-no-files-found: error

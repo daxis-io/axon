@@ -10,6 +10,11 @@ import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet,
 
 import { fenceJoinedStop, settlementEnabled } from "./joined-stop.mjs";
 
+// The registered key of the lifecycle's trusted STOP acknowledgement mint (src/count-lifecycle.js). RPC
+// cannot address a symbol, so only this worker's settlement path can record the proof.
+const mintStopAck = Symbol.for("axon.count-lifecycle.stop-ack-mint");
+const stopAckWitness = Symbol.for("axon.count-lifecycle.stop-ack-witness");
+const ROWS_IN_FENCED_JOURNAL = 20;
 const encoder = new TextEncoder();
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 const unhex = value => Uint8Array.from(value.match(/../g), b => Number.parseInt(b, 16));
@@ -18,6 +23,12 @@ const rejected = reason => ({ status: "rejected", reason });
 const epoch = 1;
 const generation = 1;
 const maxMarker = 4096;
+
+// Digest of the fence evidence fenceJoinedStop verified: the recovered partial part and the terminal record.
+const fenceEvidence = ({ part, terminal }) => sha256Hex(encoder.encode(JSON.stringify({
+  part: { key: part.key, etag: part.etag, operation_id: part.operation_id },
+  terminal: { key: terminal.key, etag: terminal.etag, operation_id: terminal.operation_id, body_hex: terminal.body_hex },
+})));
 
 export function markerScope(env) {
   const execution = env.COUNT_STORE_EXECUTION_ID;
@@ -220,12 +231,16 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (this.#settlingStop) return rejected("settlement_in_progress");
     this.#settlingStop = true;
     try {
+      // A stored proof is decided first. Its exact witness (owner, admitted task, durable journal) must still
+      // match the live state, or the STOP is refused as drift before any other reason is reported. The
+      // local-work checks below key on the admitted task, so they would otherwise mask a task drift as
+      // local_work_unsettled. Only a STOP with no stored proof reaches the first-acknowledgement path.
+      const stored = sql.exec(
+        "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
+        epoch, args.request_id, stop.seq, generation).toArray()[0];
+      if (stored) return this.#replayStop(stored, scope, stop, args.request_id);
+      if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
       const native = this.#exchange();
-      if (!native?.native_task || !sql.exec("SELECT task FROM joined_native_drain WHERE task = ?", native.native_task).toArray().length ||
-          exchangeReadJournal(sql).some(row => row.state !== "complete") ||
-          tableJournal(sql).length !== 2 || tableJournal(sql).some(row => row.state !== "complete")) {
-        return rejected("local_work_unsettled");
-      }
       const pin = JSON.parse(grant.identity);
       const configured = JSON.parse(env.COUNT_CAPTURE_IDENTITY);
       const binding = await env.STORE_COORDINATOR.binding();
@@ -251,11 +266,25 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       };
       const result = await fenceJoinedStop(this.ctx, env, scope, grant, stop, allowed);
       if (result.status !== "fenced") return result;
+      // The witness is the exact journal fenceJoinedStop verified, captured before any await. The digest is
+      // hashed across awaits, so the commit below recompares the live journal with this witness, not the hash.
+      const witness = JSON.stringify(result.rows);
+      const proof = { owner: scope.owner, scope: scope.scope, epoch, stop_request_id: args.request_id,
+        stop_seq: stop.seq, generation, task: native.native_task, fence: await fenceEvidence(result), witness };
       if (!current()) return unknown;
-      this.ctx.storage.transactionSync(() => {
-        sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
-        sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
-      });
+      // One synchronous transaction: the capture closure, the fence and the proof commit together, or none does.
+      try {
+        this.ctx.storage.transactionSync(() => {
+          if (!current() || this.#exchange()?.native_task !== proof.task) throw new Error("stop_ack_stale");
+          if (JSON.stringify(executionJournal(sql)) !== witness) throw new Error("stop_ack_witness_drift");
+          sql.exec("UPDATE capture_grant SET state = 'closed' WHERE id = 1");
+          sql.exec("UPDATE lifecycle SET fenced = 1 WHERE id = 1");
+          const recorded = this[mintStopAck](proof);
+          if (!recorded.ok) throw new Error(recorded.error);
+        });
+      } catch {
+        return unknown;
+      }
       await this.ctx.storage.sync();
       return { status: "acknowledged", stop, scope: scope.scope, generation,
         local_drained: true, publication_fenced: true,
@@ -264,6 +293,83 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     } finally {
       this.#settlingStop = false;
     }
+  }
+
+  // Live joined witness for the base lifecycle's stopAck and mint. Synchronous reads only: the admitted
+  // owner, the native task, and the exact 20-row execution journal the acknowledgement is bound to.
+  [stopAckWitness]() {
+    const native = this.#exchange();
+    const rows = executionJournal(this.ctx.storage.sql);
+    if (!native?.native_task || rows.length !== ROWS_IN_FENCED_JOURNAL) return null;
+    return { owner: markerScope(this.env).owner, task: native.native_task, witness: JSON.stringify(rows) };
+  }
+
+  // Read-only completeness of the local work that the first acknowledgement requires: the native drain for the
+  // admitted task, a complete exchange, and two complete table reads.
+  #localWorkSettled() {
+    const sql = this.ctx.storage.sql;
+    const native = this.#exchange();
+    return Boolean(native?.native_task) &&
+      sql.exec("SELECT task FROM joined_native_drain WHERE task = ?", native.native_task).toArray().length > 0 &&
+      !exchangeReadJournal(sql).some(row => row.state !== "complete") &&
+      tableJournal(sql).length === 2 && !tableJournal(sql).some(row => row.state !== "complete");
+  }
+
+  // Replay of a stored acknowledgement. Read-only: no SQLite write, no sync, no bucket call, no binding RPC.
+  // The stored identity and witness must match the live state exactly. Anything else is drift and refused.
+  #replayStop(stored, scope, stop, requestId) {
+    const ack = JSON.parse(stored.identity);
+    const live = this[stopAckWitness]();
+    const exact = live !== null && live.witness === stored.witness && live.owner === ack.owner &&
+      live.task === ack.task && ack.scope === scope.scope && ack.epoch === epoch && ack.generation === generation &&
+      ack.stop_request_id === requestId && ack.stop_seq === stop.seq;
+    if (!exact || this.status().publication.fenced !== true || this.#capture()?.state !== "closed") {
+      return rejected("stop_ack_drift");
+    }
+    // The exact witness covers the journal, not the exchange tables, so the completeness checks still hold on replay.
+    if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
+    const rows = executionJournal(this.ctx.storage.sql);
+    const part = rows[15];
+    const terminal = rows.at(-1);
+    return { status: "acknowledged", stop, scope: scope.scope, generation,
+      local_drained: true, publication_fenced: true,
+      recovered: { key: part.key, etag: part.etag, operation_id: part.operation_id },
+      terminal: { key: terminal.key, etag: terminal.etag, operation_id: terminal.operation_id } };
+  }
+
+  // Qualification-only raw proof rows. The marker journal does not cover them, so drift checks read them here.
+  stopAckRows() {
+    if (!settlementEnabled(this.env)) return rejected("drift_closed");
+    return this.ctx.storage.sql.exec("SELECT * FROM stop_ack ORDER BY epoch, stop_seq, generation").toArray();
+  }
+
+  // Qualification-only drift injection for the native test. It exists only when joined STOP settlement is
+  // enabled and is never reachable from production. Each kind returns the original value so the test can
+  // restore the exact state. kinds: stored-owner (stored identity), live-task (admitted native task),
+  // live-witness (the terminal journal body).
+  driftForTest({ kind, value } = {}) {
+    if (!settlementEnabled(this.env)) return rejected("drift_closed");
+    const sql = this.ctx.storage.sql;
+    if (kind === "live-task") {
+      const old = this.#exchange()?.native_task ?? null;
+      sql.exec("UPDATE joined_exchange SET native_task = ? WHERE id = 1", value ?? old);
+      return { ok: true, old };
+    }
+    if (kind === "live-witness") {
+      const terminal = executionJournal(sql).at(-1);
+      sql.exec("UPDATE execution_effects SET body_hex = ? WHERE seq = ?", value ?? terminal.body_hex, terminal.seq);
+      return { ok: true, old: terminal.body_hex };
+    }
+    if (kind === "stored-owner") {
+      const row = sql.exec("SELECT epoch, stop_request_id, stop_seq, generation, identity FROM stop_ack").toArray()[0];
+      const ack = JSON.parse(row.identity);
+      const old = ack.owner;
+      ack.owner = value ?? old;
+      sql.exec("UPDATE stop_ack SET identity = ? WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
+        JSON.stringify(ack), row.epoch, row.stop_request_id, row.stop_seq, row.generation);
+      return { ok: true, old };
+    }
+    return rejected("unknown_drift");
   }
 
   #dispatchGate(grant) {

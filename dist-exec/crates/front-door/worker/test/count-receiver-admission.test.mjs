@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { checkStopAckDrift } from "../qualification/count-admission-authority/fixtures/stop-ack-drift.mjs";
 import { JoinedTables } from "../qualification/count-admission-authority/joined-tables.mjs";
 import { startBoundedChild } from "../tools/bounded-child.mjs";
 import { startDispatchSpy, waitUntil } from "../tools/dispatch-spy.mjs";
@@ -1006,6 +1007,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   assert.deepEqual(await lc("status"), proof.status);
                   assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
                   assert.ok(await control.head(root + marker));
+                  // An interrupted or lost-acknowledgement settlement mints no proof.
+                  proof.stopAck = await lc("stopAck", {});
+                  assert.deepEqual(proof.stopAck, { ok: true, trusted: false });
                   proof.receiverExit = await child.stop();
                   assert.ok(proof.receiverExit.confirmed && !proof.receiverExit.escalated);
                   results[mode] = proof;
@@ -1022,6 +1026,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   for (const refusal of [proof.absent, proof.foreign, proof.changed]) {
                     assert.deepEqual(refusal, { status: "rejected", reason: "settlement_unverified" });
                   }
+                  // Absent, foreign and changed objects mint no proof.
+                  proof.stopAck = await lc("stopAck", {});
+                  assert.deepEqual(proof.stopAck, { ok: true, trusted: false });
                   assert.deepEqual(await journal(), proof.journal);
                   assert.deepEqual(await lc("status"), proof.status);
                   assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
@@ -1059,6 +1066,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(await lc("status"), proof.status);
                 proof.etagEvidence = { persistedETag: part.etag, observed: mismatch,
                   trace: viewTrace, writableCAS, controlUnchanged: true };
+                // An ETag mismatch mints no acknowledgement proof.
+                proof.etagMismatchTrust = await lc("stopAck", {});
+                assert.deepEqual(proof.etagMismatchTrust, { ok: true, trusted: false });
 
                 await restart("lose-stop-fence-ack");
                 const closeStart = stopTrace.length;
@@ -1091,6 +1101,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(proof.fenceAckLost.execution.map(row => row.state),
                   [...Array(19).fill("settled"), "dispatched"]);
                 assert.equal((await lc("status")).publication.fenced, false);
+                // A fence whose acknowledgement was lost mints no proof: nothing is trusted yet.
+                proof.stopAckFenceAckLost = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckFenceAckLost, { ok: true, trusted: false });
                 assert.equal(proof.fenceAckLost.capture.state, "pending");
                 assert.deepEqual(await releaseGeneration(), { ok: false, error: "capture_release_unsettled" });
                 await restart("");
@@ -1129,12 +1142,25 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.equal(proof.settledStatus.publication.fenced, true);
                 assert.equal(proof.settledStatus.provider.drained, false);
                 assert.equal(proof.settledStatus.generation.active, 1);
+                // The trusted settlement minted the proof for this exact STOP installation, generation and task.
+                proof.stopAck = await lc("stopAck", {});
+                assert.equal(proof.stopAck.trusted, true, JSON.stringify(proof.stopAck));
+                assert.deepEqual([proof.stopAck.ack.epoch, proof.stopAck.ack.stop_request_id,
+                  proof.stopAck.ack.stop_seq, proof.stopAck.ack.generation],
+                [stopArgs.epoch, stopArgs.request_id, proof.ack.stop.seq, 1]);
+                // Restart the lifecycle on the same persisted state: the exact proof is durable.
+                await restart("");
+                proof.stopAckAfterRestart = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckAfterRestart, proof.stopAck);
                 const ownerBeforeResume = await snapshot(control);
                 const resumeStart = stopTrace.length;
                 const resumeArgs = { epoch: stopArgs.epoch, stop_request_id: stopArgs.request_id,
                   evidence: { fence: true, drain: true } };
                 const resume = await lc("resume", resumeArgs);
                 assert.deepEqual(resume, { ok: false, error: "generation_active", generation: 1 });
+                // A refused resume while the generation is held neither mints nor changes the proof.
+                proof.stopAckAfterRefusedResume = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckAfterRefusedResume, proof.stopAck);
                 assert.deepEqual(traceSince(resumeStart), []);
                 assert.deepEqual(await snapshot(control), ownerBeforeResume);
                 assert.deepEqual(await journal(), proof.settled);
@@ -1147,10 +1173,25 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(proof.markerReleaseAfterFence, { status: "rejected", reason: "capture_release_unsettled" });
                 assert.ok(await control.head(root + marker));
                 assert.equal(await control.head(stopKey), null);
+                const replayStart = stopTrace.length;
+                const replayBefore = await lc("writeCount", {});
                 assert.deepEqual(await settleStop(), proof.ack);
+                // Replay is read-only: no SQLite mutation, no durability sync and no bucket call happen.
+                proof.replay = { before: replayBefore, after: await lc("writeCount", {}), bucketTrace: traceSince(replayStart) };
+                assert.deepEqual(proof.replay.after, proof.replay.before, "a replayed settle issues no SQLite mutation or sync");
+                assert.deepEqual(proof.replay.bucketTrace, [], "a replayed settle issues no bucket call");
+                // Replaying the acknowledgement writes no new proof and leaves the recorded one unchanged.
+                proof.stopAckAfterReplay = await lc("stopAck", {});
+                assert.deepEqual(proof.stopAckAfterReplay, proof.stopAck);
                 assert.deepEqual(await query(), [409, "execution_used"]);
                 assert.deepEqual(await journal(), proof.settled);
                 assert.deepEqual((await output.list()).objects.map(object => object.key), proof.outputKeys);
+                // Live drift after the acknowledgement fails closed. The shared contract proves the injected, refused
+                // and restored states separately; test/count-stop-ack-adapter.test.mjs runs it without native binaries.
+                assert.deepEqual(await journal(), proof.settled);
+                proof.drift = await checkStopAckDrift({ lc, journal, settleStop: () => settleStop(),
+                  bucketCalls: async () => stopTrace, stopAck: proof.stopAck, ack: proof.ack });
+                assert.deepEqual(await journal(), proof.settled);
               } else if (stopBeforeNative || stopAtNative) {
                 assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
                 assert.deepEqual(proof.journal, proof.atStop);
@@ -2131,5 +2172,6 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     joinedFixture: { manifest, tableUri: joinedBinding.table_uri, activeSnapshot: binding.active_snapshot_sha256,
       v1LogSha256: sha(v1), v1DataSha256: manifest[1].sha256 },
     manifest, role: "coordinator", root, owner, markerOwner: markerOwnerPin, execution, cap, results,
+    controlBucket, outputRoot,
   }, null, 2) + "\n");
 });

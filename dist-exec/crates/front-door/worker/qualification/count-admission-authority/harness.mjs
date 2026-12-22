@@ -9,11 +9,29 @@ import { makeCountStore } from "./fixtures/count-store-239e5833/count-store.js";
 // The pinned #247 entrypoints, reached through Service bindings exactly as the deployed Store is.
 export { CountCoordinatorStore, CountExecutorStore } from "./fixtures/count-store-239e5833/count-store-entry.js";
 
+const SQL_MUTATION = /^\s*(insert|update|delete|replace|create|drop|alter)\b/i;
+
 export class AdmissionLifecycle extends CountLifecycle {
   static verifier = verifier;
+  // Qualification instrumentation: every SQLite mutation and durability sync this object issues is counted,
+  // so a replay can be proven write-free by ordering and count, not only by comparing stored objects.
+  #writes = { sql: 0, sync: 0 };
 
   constructor(ctx, env) {
     super(ctx, env);
+    const sql = ctx.storage.sql;
+    const exec = sql.exec.bind(sql);
+    const writes = this.#writes;
+    sql.exec = (query, ...args) => {
+      if (SQL_MUTATION.test(query)) writes.sql += 1;
+      return exec(query, ...args);
+    };
+    const storage = ctx.storage;
+    const sync = storage.sync.bind(storage);
+    storage.sync = () => {
+      writes.sync += 1;
+      return sync();
+    };
     // Collision fence: one row per operation the authority has seen refused by the create-only PUT. It is
     // written before the operation is blocked, and settlement checks it first, so no later readback can
     // settle a known collision. Qualification-only: not part of the merged lifecycle schema.
@@ -23,6 +41,11 @@ export class AdmissionLifecycle extends CountLifecycle {
         object_key TEXT NOT NULL
       )`);
     });
+  }
+
+  // Instance-local counters since this object was created. Compare deltas, never absolute values.
+  writeCount() {
+    return { ok: true, sql: this.#writes.sql, sync: this.#writes.sync };
   }
 
   // The stored row for an identity, or null when the identity does not match a stored row exactly.
@@ -82,7 +105,7 @@ export class AdmissionLifecycle extends CountLifecycle {
 // Mutation attempts that reached the bucket in this isolate (reset by a restart, which is a new isolate).
 const counts = { puts: 0, deletes: 0 };
 const METHODS = new Set(["status", "installStop", "acquireGeneration", "releaseGeneration",
-  "registerOperation", "settleOperation", "resume"]);
+  "registerOperation", "settleOperation", "resume", "stopAck", "stopAckRows", "writeCount", "driftForTest"]);
 const json = (value, status = 200) => Response.json(value, { status });
 
 export default {

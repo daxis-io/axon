@@ -37,6 +37,27 @@ const resumeIdentity = (s) => ({
   stop_seq: s.stop_seq, attempt_seq: s.attempt_seq,
 });
 
+// STOP acknowledgement provenance. The proof is a row in stop_ack, separate from lifecycle.fenced: a
+// refused resume can set fenced from caller-observed evidence, so the flag alone never proves a joined
+// acknowledgement. The mint is keyed by a symbol rather than a method name, so Durable Object RPC cannot
+// reach it (RPC addresses only string names). Trusted in-worker settlement code reaches it through the
+// same registered symbol. It is deliberately not exported: a named export would become a Worker entrypoint.
+const mintStopAck = Symbol.for("axon.count-lifecycle.stop-ack-mint");
+// Live witness of the joined durable state. A subclass with a trusted joined adapter implements it
+// synchronously and returns { owner, task, witness } read from its own SQLite rows, or null. The base
+// class has no joined state, so it returns null: a generic lifecycle never trusts or mints an ack.
+const stopAckWitness = Symbol.for("axon.count-lifecycle.stop-ack-witness");
+const ownerOk = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+const WITNESS_MAX = 256 * 1024;
+
+// Exact identity of one joined STOP acknowledgement: scope and owner, the STOP installation (epoch,
+// request ID, install sequence), the active generation, the admitted task and the fence digest. The
+// witness (the exact durable rows the digest was computed from) is stored beside it and compared live.
+const stopAckIdentity = (p) => JSON.stringify({
+  scope: p.scope, owner: p.owner, epoch: p.epoch, stop_request_id: p.stop_request_id,
+  stop_seq: p.stop_seq, generation: p.generation, task: p.task, fence: p.fence,
+});
+
 // Identity of a settlement: scope, epoch, generation and the exact typed operation.
 const operationIdentity = (scope, row) => ({
   scope, epoch: row.epoch, generation: row.generation, operation_id: row.operation_id,
@@ -153,6 +174,16 @@ export class CountLifecycle extends DurableObject {
         UNIQUE (epoch, generation, action, execution_id, object_key)
       )`);
       ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS operations_unresolved ON operations (epoch, state)");
+      // Additive migration: an object created before this table has no proof rows, so it fails closed.
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS stop_ack (
+        epoch INTEGER NOT NULL CHECK (epoch > 0),
+        stop_request_id TEXT NOT NULL CHECK (length(stop_request_id) = 64),
+        stop_seq INTEGER NOT NULL CHECK (stop_seq > 0),
+        generation INTEGER NOT NULL CHECK (generation > 0),
+        identity TEXT NOT NULL,
+        witness TEXT NOT NULL,
+        PRIMARY KEY (epoch, stop_request_id, stop_seq, generation)
+      )`);
       ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO lifecycle (id, scope, epoch, stopped, stop_request_id, stop_seq, fenced, drained, generation_seq, active_generation, attempt_seq) VALUES (1, NULL, 1, 0, NULL, 0, 0, 0, 0, 0, 0)");
     });
@@ -267,6 +298,71 @@ export class CountLifecycle extends DurableObject {
         request_id, seq);
       return { ok: true, replayed: false, stop_epoch: epoch, request_id, seq };
     });
+  }
+
+  // Trusted settlement only (not RPC). Must run inside the caller's transactionSync, after the caller has
+  // set lifecycle.fenced for this same STOP, so the fence and the proof commit or roll back together.
+  // Refuses unless the proof names exactly the current scope, epoch, STOP installation, generation, and
+  // a fenced installation. A replay of the same identity writes nothing; a different identity for the
+  // same installation and generation is a conflict. A refused resume never reaches this method.
+  [mintStopAck](proof) {
+    if (!plain(proof) || !ownerOk(proof.owner) || typeof proof.scope !== "string" || !digest(proof.task) ||
+        !digest(proof.fence) || !posInt(proof.epoch) || !digest(proof.stop_request_id) ||
+        !posInt(proof.stop_seq) || !posInt(proof.generation) || typeof proof.witness !== "string" ||
+        proof.witness.length > WITNESS_MAX) {
+      return refuse("invalid_stop_ack");
+    }
+    const denied = this.#authorize();
+    if (denied) return denied;
+    const s = this.#row();
+    if (!s.stopped || !s.fenced) return refuse("stop_not_fenced");
+    if (proof.scope !== s.scope || proof.epoch !== s.epoch || proof.stop_request_id !== s.stop_request_id ||
+        proof.stop_seq !== s.stop_seq || proof.generation !== s.active_generation) {
+      return refuse("stop_ack_identity_mismatch");
+    }
+    // Without a joined witness (generic base lifecycle) nothing can be proven, so nothing is minted.
+    const live = this[stopAckWitness]();
+    if (!live) return refuse("stop_ack_unwitnessed");
+    if (live.owner !== proof.owner || live.task !== proof.task || live.witness !== proof.witness) {
+      return refuse("stop_ack_witness_mismatch");
+    }
+    const identity = stopAckIdentity(proof);
+    const existing = this.ctx.storage.sql.exec(
+      "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
+      s.epoch, s.stop_request_id, s.stop_seq, s.active_generation).toArray()[0];
+    if (existing) {
+      return existing.identity === identity && existing.witness === proof.witness
+        ? { ok: true, disposition: "replayed" } : refuse("stop_ack_conflict");
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO stop_ack (epoch, stop_request_id, stop_seq, generation, identity, witness) VALUES (?, ?, ?, ?, ?, ?)",
+      s.epoch, s.stop_request_id, s.stop_seq, s.active_generation, identity, proof.witness);
+    return { ok: true, disposition: "minted" };
+  }
+
+  // Read-only. Trusted only for the current STOP installation and active generation, while publication is
+  // fenced and the scope is pinned, and only when the stored proof still matches the live joined witness:
+  // owner, admitted task and the exact durable rows. Any drift, a generic lifecycle, a resume, a release or
+  // a new epoch is untrusted. It never writes.
+  stopAck() {
+    const pin = this.#pinned();
+    const s = this.#row();
+    const current = pin !== null && s.scope === pin && s.stopped === 1 && s.fenced === 1 && s.active_generation > 0;
+    if (!current) return { ok: true, trusted: false };
+    const row = this.ctx.storage.sql.exec(
+      "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
+      s.epoch, s.stop_request_id, s.stop_seq, s.active_generation).toArray()[0];
+    if (!row) return { ok: true, trusted: false };
+    const stored = JSON.parse(row.identity);
+    const live = this[stopAckWitness]();
+    const exact = live !== null && stored.scope === s.scope && live.owner === stored.owner &&
+      live.task === stored.task && live.witness === row.witness;
+    return exact ? { ok: true, trusted: true, ack: stored } : { ok: true, trusted: false };
+  }
+
+  // Generic witness: no joined adapter, so no live durable state to prove anything against.
+  [stopAckWitness]() {
+    return null;
   }
 
   acquireGeneration({ epoch } = {}) {

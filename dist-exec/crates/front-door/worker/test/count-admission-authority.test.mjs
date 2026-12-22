@@ -28,7 +28,9 @@ const MODULES = [
   "src/count-lifecycle.js",
 ];
 // Exact bytes the qualification was reviewed against: the Store at 239e58338ad329acca2726089ce5b34cfba4a987
-// (src/count-store.js, src/lib.js) and the merged lifecycle on main (3800fbfb22e270e158631bbb0283ad51f6e9fd28).
+// (src/count-store.js, src/lib.js) and the lifecycle (src/count-lifecycle.js). The lifecycle pin is the
+// STOP-acknowledgement amendment on top of the merged main lifecycle (3800fbfb22e270e158631bbb0283ad51f6e9fd28,
+// digest 88b2572e4ccdf1b30e7e21ee045065967e340ceaf0bb0900708c90ab11f4201b).
 const PINS = {
   "qualification/count-admission-authority/fixtures/count-store-239e5833/count-store.js":
     "eafd389f1cda5321d72859fe46ab8b481bced70e8551490bfca08d3594250e2f",
@@ -36,7 +38,7 @@ const PINS = {
     "f4ab2e819336aaf8b00e677fce6e9a0695b327b7147d3217bb0be5f5d97d8928",
   "qualification/count-admission-authority/fixtures/count-store-239e5833/count-store-entry.js":
     "85d63ac14a417db5f4639e575892756660f55956341947a8560b27302fb5b688",
-  "src/count-lifecycle.js": "88b2572e4ccdf1b30e7e21ee045065967e340ceaf0bb0900708c90ab11f4201b",
+  "src/count-lifecycle.js": "c4424cba578e703ac258b737d965787fdfcc49d372153fc50e74fede91b290f1",
 };
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
