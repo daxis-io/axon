@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["playwright==1.57.0", "pyarrow==22.0.0"]
+# dependencies = ["playwright==1.61.0", "pyarrow==22.0.0"]
 # ///
 """Run the retained #165 facade on real workers. Write one JSON receipt per trial."""
 

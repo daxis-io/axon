@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy==2.2.6", "pyarrow==22.0.0", "playwright==1.57.0", "aiohttp==3.13.2"]
+# dependencies = ["numpy==2.2.6", "pyarrow==22.0.0", "playwright==1.61.0", "aiohttp==3.13.2"]
 # ///
 """Run the installed client against the pinned #173 scan-l corpus on local HTTPS."""
 

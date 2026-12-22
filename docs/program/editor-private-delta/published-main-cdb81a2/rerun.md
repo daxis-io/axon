@@ -1,6 +1,6 @@
 # Rerun the protected opt-in candidate gate
 
-Run from this checkout. The defaults replay the retained original preview. For the guarded candidate, first set the [guarded replay pins](guarded-77d5c5f/README.md#rerun-the-guarded-preview). These commands use Node 25.4.0, Playwright 1.57.0, `uv`, Python 3.11 and PyArrow 22.0.0. Use the staging operator's existing Vercel login and `axon-dev` AWS profile. This replay reuses a retained preview without creating another deployment. Use an owner-only scratch directory outside the checkout and do not enable request logging.
+Run from this checkout. The defaults replay the retained original preview. For the guarded candidate, first set the [guarded replay pins](guarded-77d5c5f/README.md#rerun-the-guarded-preview). These commands use Node 25.4.0, Playwright 1.61.0, `uv`, Python 3.11 and PyArrow 22.0.0. Use the staging operator's existing Vercel login and `axon-dev` AWS profile. This replay reuses a retained preview without creating another deployment. Use an owner-only scratch directory outside the checkout and do not enable request logging.
 
 ```bash
 set -euo pipefail

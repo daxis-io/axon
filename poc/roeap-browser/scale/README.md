@@ -214,7 +214,7 @@ tar -xOzf poc/roeap-browser/scale/evidence/scale-receipts.tar.gz ./chromium-1/ru
   jq -c 'select(.engine == "r165" and .table == "pidx-hist" and .query == "sel" and .rep == "cold") | .trace'
 ```
 
-Run every command from the worktree root. You need uv, Python 3.11, and the Playwright 1.57 browsers from the parent README. First stage the three modules. Build the #165 modules with `poc/roeap-browser/build.sh --semantic` and `--fixed`; the #148 module is `apps/axon-web/src/wasm` from an `8d52f15` checkout after `npm run build:wasm`. `stage-pkgs.sh` copies the modules into `.proof/scale/pkgs` and refuses any module whose bytes do not match.
+Run every command from the worktree root. You need uv, Python 3.11, and the Playwright 1.61.0 browsers from the parent README. First stage the three modules. Build the #165 modules with `poc/roeap-browser/build.sh --semantic` and `--fixed`; the #148 module is `apps/axon-web/src/wasm` from an `8d52f15` checkout after `npm run build:wasm`. `stage-pkgs.sh` copies the modules into `.proof/scale/pkgs` and refuses any module whose bytes do not match.
 
 ```sh
 poc/roeap-browser/scale/stage-pkgs.sh .proof/pkg-semantic .proof/pkg-fixed "$AXON_148/apps/axon-web/src/wasm"

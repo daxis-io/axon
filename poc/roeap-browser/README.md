@@ -23,7 +23,7 @@ Roeap's delta-rs revision omits a root lockfile. Resolving that entire workspace
 
 ## Rerun
 
-Install the Rust target, wasm-bindgen CLI 0.2.126, Python 3.11 via uv, and the Playwright 1.57 browsers. Run these commands from the Axon worktree root. To use an existing matching CLI, set `WASM_BINDGEN` to its executable. The build uses a dedicated release target under `.proof/target`; `ROEAP_RELEASE_TARGET` can point at a compatible retained target.
+Install the Rust target, wasm-bindgen CLI 0.2.126, Python 3.11 via uv, and the Playwright 1.61.0 browsers. Run these commands from the Axon worktree root. To use an existing matching CLI, set `WASM_BINDGEN` to its executable. The build uses a dedicated release target under `.proof/target`; `ROEAP_RELEASE_TARGET` can point at a compatible retained target.
 
 ```sh
 rustup target add --toolchain 1.91.1 wasm32-unknown-unknown
@@ -31,7 +31,7 @@ rustup target add --toolchain 1.91.1 wasm32-unknown-unknown
 cargo +1.91.1 install --locked --root "$PWD/.proof/tools" wasm-bindgen-cli --version 0.2.126
 export WASM_BINDGEN="$PWD/.proof/tools/bin/wasm-bindgen"
 
-uv run --python 3.11 --with playwright==1.57.0 playwright install chromium firefox webkit
+uv run --python 3.11 --with playwright==1.61.0 playwright install chromium firefox webkit
 poc/roeap-browser/build.sh
 for mode in bare stock registered; do
     uv run --python 3.11 poc/roeap-browser/qualify.py --mode "$mode" --out ".proof/run-$mode"
