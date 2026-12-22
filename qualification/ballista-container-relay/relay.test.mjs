@@ -4,6 +4,7 @@ import { connect } from "node:net";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chunkSize, openClient, receive, startNode } from "./container.mjs";
+import { assertComplete, mandatory } from "./run.mjs";
 
 test(
   "reverse relay carries gRPC, multiplexes and releases a cancelled stream",
@@ -47,6 +48,9 @@ test(
         assert.equal(a.code, 0);
         assert.equal(a.peer, "b");
         assert.equal(a.size, 32 * chunkSize);
+        assert.match(a.senderSha256, /^[0-9a-f]{64}$/);
+        assert.equal(a.senderSha256, a.sha256);
+        assert.equal(a.sha256, a.expectedSha256);
         assert.equal(b.code, 1);
         assert.equal(b.peer, "b");
         assert.equal(b.size, chunkSize);
@@ -75,3 +79,19 @@ test(
     }
   },
 );
+
+test("suite rejects a missing or resource-gated 1 GiB transfer", () => {
+  for (const [test, status] of [
+    ["a-b-1024", "missing"],
+    ["b-a-1024", "resource-gated"],
+  ]) {
+    const receipts = new Map(mandatory.map((name) => [name, {}]));
+    assert.doesNotThrow(() => assertComplete(receipts));
+    if (status === "missing") receipts.delete(test);
+    else receipts.set(test, { status });
+    assert.throws(
+      () => assertComplete(receipts),
+      new RegExp(`Missing mandatory checks: ${test}`),
+    );
+  }
+});

@@ -12,12 +12,24 @@ function socketAt(endpoint, address) {
   return socket;
 }
 
-async function bridge(left, right) {
+async function bridge(left, right, bytes) {
   const abort = new AbortController();
   const options = { signal: abort.signal };
+  const pipe = (source, target, direction) =>
+    source.readable
+      .pipeThrough(
+        new TransformStream({
+          transform(chunk, controller) {
+            bytes[direction] += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+        }),
+        options,
+      )
+      .pipeTo(target.writable, options);
   const pipes = [
-    left.readable.pipeTo(right.writable, options),
-    right.readable.pipeTo(left.writable, options),
+    pipe(left, right, "towardServer"),
+    pipe(right, left, "towardClient"),
   ];
   try {
     await Promise.race(pipes);
@@ -75,6 +87,7 @@ export class Relay extends DurableObject {
     const reader = incoming.readable.getReader();
     let test;
     let peer;
+    const bytes = { towardServer: 0, towardClient: 0 };
     let stage = "do_header";
     this.active++;
     try {
@@ -105,7 +118,7 @@ export class Relay extends DurableObject {
         },
       });
       stage = "peer_pipe";
-      await bridge({ readable, writable: incoming.writable }, peer);
+      await bridge({ readable, writable: incoming.writable }, peer, bytes);
     } catch (error) {
       this.log(test ?? "unidentified", stage, error);
       throw error;
@@ -113,7 +126,7 @@ export class Relay extends DurableObject {
       reader.releaseLock();
       await Promise.allSettled([incoming.close(), peer?.close()]);
       this.active--;
-      this.log(test ?? "unidentified", "destination_closed");
+      this.log(test ?? "unidentified", "destination_closed", undefined, bytes);
     }
   }
 
@@ -121,7 +134,7 @@ export class Relay extends DurableObject {
     return socketAt(this.ctx.container.getTcpPort(port), `10.0.0.1:${port}`);
   }
 
-  log(test, stage, error) {
+  log(test, stage, error, bytes) {
     console.log(
       "relay-hop",
       JSON.stringify({
@@ -129,6 +142,7 @@ export class Relay extends DurableObject {
         test,
         stage,
         active: this.active,
+        ...(bytes && { bytes }),
         ...(error && { error: String(error).slice(0, 250) }),
       }),
     );
@@ -153,7 +167,9 @@ export class Relay extends DurableObject {
     if (action === "state") {
       return Response.json({ running: container.running, active: this.active });
     }
-    if (["stats", "run", "ready"].includes(action)) {
+    if (
+      ["stats", "run", "ready", "direct", "release-cancel"].includes(action)
+    ) {
       return this.ctx.container
         .getTcpPort(controlPort)
         .fetch(
@@ -166,6 +182,7 @@ export class Relay extends DurableObject {
 
     let reverse;
     let peer;
+    const bytes = { towardServer: 0, towardClient: 0 };
     let stage = "start";
     this.active++;
     try {
@@ -196,7 +213,7 @@ export class Relay extends DurableObject {
           stage = "origin_enable";
           await write(reverse, Uint8Array.of(2));
           stage = "origin_pipe";
-          await bridge(reverse, peer);
+          await bridge(reverse, peer, bytes);
         }
       }
       return Response.json({ ok: true });
@@ -209,7 +226,7 @@ export class Relay extends DurableObject {
     } finally {
       await Promise.allSettled([reverse?.close(), peer?.close()]);
       this.active--;
-      this.log(test ?? action, "origin_closed");
+      this.log(test ?? action, "origin_closed", undefined, bytes);
     }
   }
 }
@@ -219,7 +236,7 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/") return new Response("local relay spike");
     if (
-      !/^\/(a|b)\/(start|kill|state|ready|stats|run|stub-probe|port-probe|relay\/[a-z0-9-]{1,32})$/.test(
+      !/^\/(a|b)\/(start|kill|state|ready|stats|run|direct|release-cancel|stub-probe|port-probe|relay\/[a-z0-9-]{1,32})$/.test(
         path,
       )
     ) {

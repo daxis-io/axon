@@ -48,5 +48,5 @@ jobs:
         with:
           name: ballista-container-relay-receipts
           path: ${{ runner.temp }}/ballista-relay-receipts/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 3

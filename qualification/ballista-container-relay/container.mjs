@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer as httpServer } from "node:http";
-import { createServer as tcpServer } from "node:net";
+import { createConnection, createServer as tcpServer, isIPv4 } from "node:net";
 import { hostname } from "node:os";
 import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -57,7 +57,8 @@ export function receive(
     call.on("status", (status) => {
       try {
         const sha256 = received.digest("hex");
-        assert.equal(sha256, expected.digest("hex"));
+        const expectedSha256 = expected.digest("hex");
+        const [senderSha256] = status.metadata.get("relay-sha256");
         assert.equal(size, count * chunkSize);
         if (status.code === grpc.status.OK) assert.equal(count, request.chunks);
         if (status.code !== grpc.status.OK) assert.equal(error, status.code);
@@ -65,6 +66,8 @@ export function receive(
           peer,
           size,
           sha256,
+          expectedSha256,
+          senderSha256,
           code: status.code,
           ms: Math.round(performance.now() - started),
         });
@@ -91,6 +94,7 @@ export async function startNode(node, ports, host = "0.0.0.0") {
     paired: 0,
     pairedPort: null,
     active: 0,
+    paused: 0,
     peak: 0,
     cancelled: 0,
     started: 0,
@@ -101,6 +105,7 @@ export async function startNode(node, ports, host = "0.0.0.0") {
   let readyReverse;
   let running = false;
   let groupArrivals = 0;
+  const releaseCancel = new AbortController();
   const sockets = new Set();
   function track(socket) {
     socket.setNoDelay();
@@ -155,7 +160,7 @@ export async function startNode(node, ports, host = "0.0.0.0") {
   const grpcServer = new grpc.Server();
   grpcServer.addService(Shuffle.service, {
     async fetch(call) {
-      const { chunks, seed, hold, group } = call.request;
+      const { chunks, seed, hold, group, pause } = call.request;
       const abort = new AbortController();
       const cancelled = () => abort.abort();
       call.once("cancelled", cancelled);
@@ -173,17 +178,32 @@ export async function startNode(node, ports, host = "0.0.0.0") {
         const metadata = new grpc.Metadata();
         metadata.set("relay-node", node);
         call.sendMetadata(metadata);
+        const sent = createHash("sha256");
         for (let index = 0; index < chunks; index++) {
           if (call.cancelled) return;
-          const more = call.write({ data: chunk(seed, index) });
+          const data = chunk(seed, index);
+          sent.update(data);
+          const more = call.write({ data });
           if (index === 0) {
             stats.firstChunks++;
             if (hold) await sleep(180000, undefined, { signal: abort.signal });
           }
           if (!more) await once(call, "drain", { signal: abort.signal });
+          if (index === 0 && pause && !releaseCancel.signal.aborted) {
+            stats.paused++;
+            try {
+              await once(releaseCancel.signal, "abort", {
+                signal: abort.signal,
+              });
+            } finally {
+              stats.paused--;
+            }
+          }
         }
+        const trailers = new grpc.Metadata();
+        trailers.set("relay-sha256", sent.digest("hex"));
         stats.completed++;
-        call.end();
+        call.end(trailers);
       } catch (error) {
         if (!call.cancelled) call.destroy(error);
       } finally {
@@ -209,6 +229,43 @@ export async function startNode(node, ports, host = "0.0.0.0") {
       let value;
       if (url.pathname === "/stats" || url.pathname === "/ready") {
         value = { ...stats, maxRssKiB: process.resourceUsage().maxRSS };
+      } else if (url.pathname === "/release-cancel") {
+        releaseCancel.abort();
+        value = { released: true };
+      } else if (url.pathname === "/direct") {
+        const target = url.searchParams.get("ip");
+        assert(isIPv4(target), "Expected the Docker bridge IPv4 address");
+        const peer = createConnection({
+          host: target,
+          port: grpcPort,
+          signal: AbortSignal.timeout(2000),
+        });
+        try {
+          await once(peer, "connect");
+          value = { node, target, port: grpcPort, connected: true };
+        } catch (error) {
+          assert(
+            [
+              "ABORT_ERR",
+              "ECONNREFUSED",
+              "ETIMEDOUT",
+              "EHOSTUNREACH",
+              "ENETUNREACH",
+              "ECONNRESET",
+              "EACCES",
+            ].includes(error.code),
+            error.message,
+          );
+          value = {
+            node,
+            target,
+            port: grpcPort,
+            connected: false,
+            code: error.code,
+          };
+        } finally {
+          peer.destroy();
+        }
       } else if (url.pathname === "/run" && !running) {
         const mode = url.searchParams.get("mode");
         const modes = [
@@ -241,7 +298,13 @@ export async function startNode(node, ports, host = "0.0.0.0") {
               const cancel = mode === "cancel" && seed === 0;
               return receive(
                 client,
-                { chunks, seed, hold: cancel || mode === "kill", group: width },
+                {
+                  chunks,
+                  seed,
+                  hold: cancel || mode === "kill",
+                  group: width,
+                  pause: mode === "cancel" && !cancel,
+                },
                 {
                   cancel,
                   onChunk: () => stats.clientChunks++,

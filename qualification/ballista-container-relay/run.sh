@@ -93,7 +93,21 @@ docker buildx create --name "$BUILDX_BUILDER" --driver docker-container \
   --driver-opt image=moby/buildkit:v0.20.2 >/dev/null
 builder=1
 
-printf '{"test":"versions","node":"%s","npm":"%s","docker":"%s","wrangler":"4.177.0","miniflare":"5.20261217.1","workerd":"1.20261217.1"}\n'   "$(node --version)" "$(npm --version)" "$(docker version --format '{{.Server.Version}}')" | tee "$receipts/versions.json"
+node --input-type=commonjs <<'EOF' | tee "$receipts/versions.json"
+const { execFileSync } = require("node:child_process");
+const version = (file, ...args) => execFileSync(file, args, { encoding: "utf8" }).trim();
+const packages = ["wrangler", "miniflare", "workerd", "@grpc/grpc-js", "@grpc/proto-loader"];
+console.log(JSON.stringify({
+  test: "versions",
+  node: process.version,
+  npm: version("npm", "--version"),
+  docker: version("docker", "version", "--format", "{{.Server.Version}}"),
+  buildx: version("docker", "buildx", "version"),
+  ...Object.fromEntries(packages.map((name) => [
+    name, require(`./node_modules/${name}/package.json`).version,
+  ])),
+}));
+EOF
 
 setsid node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 18787 \
   --persist-to "$work/state" > "$work/dev.log" 2>&1 &
