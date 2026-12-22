@@ -97,7 +97,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -108,7 +108,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -490,10 +490,56 @@ dependencies = [
 name = "axon-ballista-scan"
 version = "0.1.0"
 dependencies = [
+ "arrow",
+ "async-trait",
+ "axon-dist-datagen",
  "axon-scan-coordinator",
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "ballista",
  "ballista-core",
  "ballista-executor",
  "ballista-scheduler",
+ "base64 0.23.1",
+ "bytes",
+ "datafusion",
+ "datafusion-proto",
+ "delta_kernel",
+ "delta_kernel_default_engine",
+ "futures",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "axon-dist-datagen"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "blake3",
+ "bytes",
+ "clap",
+ "delta_kernel",
+ "delta_kernel_default_engine",
+ "futures",
+ "object_store",
+ "parquet",
+ "roaring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
+ "z85",
 ]
 
 [[package]]
@@ -563,6 +609,7 @@ dependencies = [
  "delta_kernel",
  "futures",
  "getrandom 0.3.4",
+ "object_store",
  "parquet",
  "roaring",
  "serde_json",
@@ -650,6 +697,19 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "ballista"
+version = "56.0.0"
+source = "git+https://github.com/apache/datafusion-ballista.git?rev=40a6197aa10cc899f540b6160a6a8b46aff745a7#40a6197aa10cc899f540b6160a6a8b46aff745a7"
+dependencies = [
+ "async-trait",
+ "ballista-core",
+ "datafusion",
+ "log",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -3508,7 +3568,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -3529,7 +3589,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
