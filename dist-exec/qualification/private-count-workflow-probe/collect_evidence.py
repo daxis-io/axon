@@ -1,21 +1,21 @@
 """Evidence readers for the disposable unsigned COUNT Workflow probe."""
 
-from contextlib import closing
 import http.client
 import json
 import math
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
+from pathlib import Path
 
 from operator_evidence import (
-    ProbeReadScope,
     VERSION_ROLES,
+    ProbeReadScope,
     _active_version,
     _check_echoes,
     _decode_json,
@@ -27,7 +27,6 @@ from operator_evidence import (
     record_full_step_output,
     record_instance_preview,
 )
-
 
 _WORKFLOW_CLASS = "PrivateCountProbe"
 _TERMINAL = ("complete", "errored", "terminated")
@@ -135,11 +134,18 @@ def _active_read(get, role, scope, workers, directory):
         caller = workers["caller"]["name"]
         target = f"/workflows/{scope.workflow_name}"
         detail = _response_result(get(target))
-        active = _active_version(role, detail, scope.workflow_id)
-        if (detail.get("name"), detail.get("script_name"), detail.get("class_name")) != (
-            scope.workflow_name, caller, _WORKFLOW_CLASS
-        ) or not _identifier(active):
+        if (detail.get("id"), detail.get("name"), detail.get("script_name"), detail.get("class_name")) != (
+            scope.workflow_id, scope.workflow_name, caller, _WORKFLOW_CLASS
+        ):
             raise ValueError("Workflow ownership mismatch")
+        if "version_id" not in detail:
+            _save(directory / "workflow.json", _json_bytes({
+                "target": target, "caller": caller, "active_pointer": "omitted",
+            }))
+            raise ValueError("active Workflow pointer omitted")
+        active = _active_version(role, detail, scope.workflow_id)
+        if not _identifier(active):
+            raise ValueError("invalid active Workflow version")
         version_target = f"{target}/versions/{active}"
         version = _response_result(get(version_target))
         if (version.get("id"), version.get("workflow_id"), version.get("class_name")) != (
@@ -465,8 +471,11 @@ class EvidenceCollector:
                 self.receipt["collection_failure"] = {"status": exc.status}
             checks = self.receipt["active_version_rechecks"]
             for role, check in checks.items():
-                if check["status"] in ("exact", "version_mismatch"):
-                    check["source"] = json.loads((self._roles / f"{role}.json").read_bytes())
+                source = self._roles / f"{role}.json"
+                if check["status"] in ("exact", "version_mismatch") or (
+                    role == "workflow" and check["status"] == "read_failed" and source.is_file()
+                ):
+                    check["source"] = json.loads(source.read_bytes())
             if self._stopped():
                 self.receipt["collection_failure"] = {"status": "stopped"}
             self.receipt["output_and_versions_match"] = (
