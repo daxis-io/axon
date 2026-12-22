@@ -23,6 +23,7 @@ function chunk(seed, index) {
 export function openClient(port) {
   return new Shuffle(`127.0.0.1:${port}`, grpc.credentials.createInsecure(), {
     "grpc.enable_retries": 0,
+    "grpc-node.flow_control_window": 1024 * 1024,
   });
 }
 
@@ -102,6 +103,7 @@ export async function startNode(node, ports, host = "0.0.0.0") {
   let groupArrivals = 0;
   const sockets = new Set();
   function track(socket) {
+    socket.setNoDelay();
     sockets.add(socket);
     socket.on("error", () => socket.destroy());
     socket.once("close", () => sockets.delete(socket));
@@ -218,6 +220,10 @@ export async function startNode(node, ports, host = "0.0.0.0") {
           "kill",
         ];
         assert(modes.includes(mode), "Unknown test mode");
+        const deadline = Number(url.searchParams.get("deadline") ?? 120000);
+        assert(
+          Number.isInteger(deadline) && deadline > 0 && deadline <= 240000,
+        );
         running = true;
         const client = openClient(localPort);
         try {
@@ -239,7 +245,9 @@ export async function startNode(node, ports, host = "0.0.0.0") {
                 {
                   cancel,
                   onChunk: () => stats.clientChunks++,
-                  timeout: ["kill", "disabled"].includes(mode) ? 15000 : 120000,
+                  timeout: ["kill", "disabled"].includes(mode)
+                    ? 15000
+                    : deadline,
                 },
               );
             }),

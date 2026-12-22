@@ -11,10 +11,12 @@ fi
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT WRANGLER_DOCKER_HOST
 export WRANGLER_SEND_METRICS=false CI=true
+[[ ! -e .wrangler && ! -e node_modules ]]
 work=$(mktemp -d)
 receipts=${RUNNER_TEMP:?}/ballista-relay-receipts
 mkdir "$receipts"
 export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" WRANGLER_LOG_PATH="$work/wrangler-logs"
+export DOCKER_CONFIG="$work/docker" WRANGLER_CACHE_DIR="$work/wrangler-cache"
 export BUILDX_BUILDER="relay-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
 
 containers() { docker ps -aq --no-trunc | sort -u; }
@@ -29,9 +31,12 @@ baseline=$(free_kib)
 pid=
 builder=0
 cleanup() {
-  local status=$? failed=0 id
+  local status=$? failed=0 id used
   trap - EXIT
   set +e
+  used=$((baseline - $(free_kib)))
+  printf '{"test":"disk","netKiB":%d}\n' "$used" | tee "$receipts/disk.json"
+  (( used < 3 * 1000 * 1000 * 1000 / 1024 )) || failed=1
   if [[ -n $pid ]]; then
     kill -TERM -- "-$pid" 2>/dev/null
     for _ in {1..30}; do
@@ -70,8 +75,8 @@ cleanup() {
   if [[ $failed == 1 ]]; then
     tail -c 2048 "$work/cleanup.log" 2>/dev/null > "$receipts/cleanup-error.txt"
   fi
-  rm -rf -- "$work" || failed=1
-  [[ ! -e $work ]] || failed=1
+  rm -rf -- "$work" .wrangler node_modules || failed=1
+  [[ ! -e $work && ! -e .wrangler && ! -e node_modules ]] || failed=1
   printf '{"test":"cleanup","status":%d,"suiteExit":%d}\n' "$failed" "$status" | tee "$receipts/cleanup.json"
   if [[ $failed != 0 ]]; then exit 1; fi
   exit "$status"
@@ -84,14 +89,13 @@ npm ci --cache "$work/npm" --no-audit --no-fund
 npm run check
 npm test
 npm run format:check
-docker buildx create --name "$BUILDX_BUILDER" --driver docker-container   --driver-opt image=moby/buildkit:v0.20.2 >/dev/null
+docker buildx create --name "$BUILDX_BUILDER" --driver docker-container \
+  --driver-opt image=moby/buildkit:v0.20.2 >/dev/null
 builder=1
 
 printf '{"test":"versions","node":"%s","npm":"%s","docker":"%s","wrangler":"4.177.0","miniflare":"5.20261217.1","workerd":"1.20261217.1"}\n'   "$(node --version)" "$(npm --version)" "$(docker version --format '{{.Server.Version}}')" | tee "$receipts/versions.json"
 
-setsid node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 18787   --persist-to "$work/state" > "$work/dev.log" 2>&1 &
+setsid node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 18787 \
+  --persist-to "$work/state" > "$work/dev.log" 2>&1 &
 pid=$!
 timeout 19m node run.mjs "$work/dev.log" 2>&1 | tee "$receipts/suite.jsonl"
-used=$((baseline - $(free_kib)))
-printf '{"test":"disk","netKiB":%d}\n' "$used" | tee "$receipts/disk.json"
-(( used < 3 * 1000 * 1000 * 1000 / 1024 ))

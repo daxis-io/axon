@@ -41,8 +41,9 @@ or a rendezvous protocol before supporting arbitrary parallel TCP dials.
 
 The harness checks both directions, 64 MiB first, plus a disabled-relay
 control, 16 simultaneous streams, cancellation and abrupt peer destruction.
-It attempts 1 GiB each way after the smaller mandatory cases if it has at
-least 12 GiB free and is still within the first eight minutes of the suite.
+It attempts 1 GiB each way after the mandatory cases if it has at least
+12 GiB free and the measured 64 MiB rates fit the remaining time budget.
+The gRPC client uses a 1 MiB receive window and generates 64 KiB messages.
 It checks the entire byte count and SHA-256 incrementally using 64 KiB
 messages, checks the peer identity, and verifies both sides release resources.
 The missing-check assertion keeps a partial run red. Throughput figures are

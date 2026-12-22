@@ -86,15 +86,18 @@ async function checkHops(test, from, to) {
   return stages;
 }
 
-async function circuit(from, to, mode, test) {
+async function circuit(from, to, mode, test, deadline = 120000) {
   const beforeOrigin = await stats(from);
   const beforePeer = await stats(to);
-  const tunnel = pending(`/${from}/relay/${test}`, 135000);
+  const tunnel = pending(`/${from}/relay/${test}`, deadline + 15000);
   await waitFor(
     async () => (await stats(from)).ready,
     `${test} reverse socket armed`,
   );
-  const traffic = pending(`/${from}/run?mode=${mode}`, 130000);
+  const traffic = pending(
+    `/${from}/run?mode=${mode}&deadline=${deadline}`,
+    deadline + 10000,
+  );
   let stoppedAt;
   if (mode === "kill") {
     await waitFor(
@@ -110,6 +113,15 @@ async function circuit(from, to, mode, test) {
   }
   const { node, results, localPort } = await result(traffic);
   assert.equal(node, from);
+  if (results.some(({ code }) => code !== 0)) {
+    console.log(
+      JSON.stringify({
+        test,
+        event: "rpc_status",
+        results: results.filter(({ code }) => code !== 0),
+      }),
+    );
+  }
   assert.equal(localPort, 50053);
   const endedAt = performance.now();
   const tunnelOutcome = await tunnel;
@@ -178,11 +190,12 @@ async function circuit(from, to, mode, test) {
     originMaxRssKiB: origin.maxRssKiB,
     peerMaxRssKiB: destination.maxRssKiB,
     ...(width === 1 && {
-      emulatedCiMiBPerSecond: Math.round(
-        ((bytes / MiB) * 1000) / Math.max(results[0].ms, 1),
+      emulatedCiMiBPerSecond: Number(
+        (((bytes / MiB) * 1000) / Math.max(results[0].ms, 1)).toFixed(2),
       ),
     }),
   });
+  return results[0].ms;
 }
 
 await waitFor(
@@ -231,26 +244,34 @@ assert.equal((await stats("b")).started, 0);
 assert.equal((await stats("a")).paired, 0);
 receipt("disabled", { result: disabled.results[0], peerInvocations: 0 });
 
-await circuit("a", "b", "64", "a-b-64");
-await circuit("b", "a", "64", "b-a-64");
+const ab64 = await circuit("a", "b", "64", "a-b-64");
+const ba64 = await circuit("b", "a", "64", "b-a-64");
 await circuit("a", "b", "concurrent", "concurrent");
 await circuit("a", "b", "cancel", "cancel");
+await circuit("a", "b", "kill", "kill");
 
 const disk = await statfs("/");
+const freeBytes = disk.bavail * disk.bsize;
+const elapsedMs = Math.round(performance.now() - start);
+// Allow 50 percent above the measured 64 MiB rate, plus setup time.
+const deadlines = [ab64, ba64].map((ms) => Math.max(120000, ms * 24 + 15000));
 if (
-  disk.bavail * disk.bsize >= 12 * 1024 ** 3 &&
-  performance.now() - start < 8 * 60 * 1000
+  freeBytes >= 12 * 1024 ** 3 &&
+  Math.max(...deadlines) <= 240000 &&
+  elapsedMs + deadlines[0] + deadlines[1] + 60000 < 18 * 60 * 1000
 ) {
-  await circuit("a", "b", "1024", "a-b-1024");
-  await circuit("b", "a", "1024", "b-a-1024");
+  await request("/b/start");
+  await waitFor(() => request("/b/ready"), "peer restart after kill", 45000);
+  await circuit("a", "b", "1024", "a-b-1024", deadlines[0]);
+  await circuit("b", "a", "1024", "b-a-1024", deadlines[1]);
 } else {
   receipt("1024", {
     status: "resource-gated",
-    freeBytes: disk.bavail * disk.bsize,
-    elapsedMs: Math.round(performance.now() - start),
+    freeBytes,
+    elapsedMs,
+    projectedDeadlinesMs: deadlines,
   });
 }
-await circuit("a", "b", "kill", "kill");
 assert.equal(
   mandatory.size,
   0,
