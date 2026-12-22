@@ -1,4 +1,4 @@
-//! Loopback-only Store transport for the native receiver qualification.
+//! Loopback-only transports for native receiver qualification.
 use super::{
     capture_count, count_plan, count_query, json, now_ms, reservation_receipt, sha256_hex, Arc,
     Catalog, CountingObjectStore, Entry, HostedCount, InMemory, Ingress, IntoResponse, Json,
@@ -13,13 +13,74 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const EXCHANGE_CAP: u64 = 65_536;
 const OUTPUT_CAP: u64 = 4096;
+const CONTROL_PLANNING_CAP: u64 = 16_384;
+const CONTROL_LEAF_CAP: u64 = 16_932;
+const CONTROL_ROOT: &str = "r2://exchange/count-control-qualification/";
+const CONTROL_OWNER: &str = "local-count-control-owner";
+const CONTROL_MANIFEST: &str = "1cb406ecc6ad702d4e95bcdc713c4b863dd3368ff54875caed45e7c699f2d646";
 const STAGE_REFUSAL: &str = "durable_authority_required";
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "disposition", rename_all = "snake_case", deny_unknown_fields)]
+enum ControlAdmission {
+    Admitted {
+        ok: bool,
+        admitted: bool,
+        epoch: u64,
+        generation: u64,
+    },
+    Tracked {
+        ok: bool,
+        admitted: bool,
+        granted: bool,
+    },
+}
+
+fn control_grant(reply: &[u8]) -> std::result::Result<(), Rejection> {
+    match serde_json::from_slice(reply) {
+        Ok(ControlAdmission::Admitted {
+            ok: true,
+            admitted: true,
+            epoch: 1,
+            generation: 1,
+        }) => Ok(()),
+        Ok(ControlAdmission::Tracked {
+            ok: true,
+            admitted: false,
+            granted: _granted,
+        }) => Err(Rejection::ExecutionUsed),
+        _ => match serde_json::from_slice::<serde_json::Value>(reply) {
+            Ok(value) if value == json!({"ok": false, "admitted": false, "error": "stopped"}) => {
+                Err(Rejection::Stopped)
+            }
+            Ok(value)
+                if [
+                    "count_control_disabled",
+                    "admission_disabled",
+                    "invalid_request",
+                    "scope_mismatch",
+                    "execution_mismatch",
+                    "owner_mismatch",
+                    "key_mismatch",
+                    "identity_conflict",
+                    "stale_generation",
+                ]
+                .iter()
+                .any(|error| value == json!({"ok": false, "admitted": false, "error": error})) =>
+            {
+                Err(Rejection::ScopedAdmissionRefused)
+            }
+            _ => Err(Rejection::OutcomeUnknown),
+        },
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct ScopedAdmission {
     pub(super) bytes: u64,
     planning_cap: u64,
     capture_prefix: Option<String>,
+    control_prefix: Option<String>,
     manifest_sha256: String,
     endpoint: LoopbackEndpoint,
     scope: ScopeBinding,
@@ -42,6 +103,7 @@ impl ScopedAdmission {
         endpoint: &str,
         marker_owner: Option<String>,
         capture: bool,
+        control: bool,
     ) -> Result<Self> {
         let (prefix, _, bytes) = count_plan(profile, entries, hosted.planning_read_bytes)?;
         let root = OutputRootV3::parse(&hosted.output_root)?;
@@ -57,9 +119,21 @@ impl ScopedAdmission {
         if capture && marker_owner.is_none() {
             return Err("scoped COUNT capture requires the marker owner".into());
         }
+        if control
+            && (hosted.planning_read_bytes != CONTROL_PLANNING_CAP
+                || bytes != CONTROL_PLANNING_CAP + CONTROL_LEAF_CAP
+                || hosted.output_root != CONTROL_ROOT
+                || profile.binding.execution_id != "a".repeat(64)
+                || profile.binding.enforcement_owner != CONTROL_OWNER
+                || profile.binding.delta_version != 0
+                || profile.binding.manifest_sha256 != CONTROL_MANIFEST)
+        {
+            return Err("COUNT CONTROL qualification requires the pinned v0 fixture".into());
+        }
         Ok(Self {
             bytes,
-            capture_prefix: capture.then_some(prefix),
+            capture_prefix: capture.then(|| prefix.clone()),
+            control_prefix: control.then_some(prefix),
             manifest_sha256: profile.binding.manifest_sha256.clone(),
             planning_cap: hosted.planning_read_bytes,
             endpoint: LoopbackEndpoint::parse(endpoint)?,
@@ -137,6 +211,131 @@ impl ScopedAdmission {
         }
         self.writer = Some((token, boot_id));
         Ok(self)
+    }
+
+    pub(super) fn control_enabled(&self) -> bool {
+        self.control_prefix.is_some()
+    }
+
+    pub(super) async fn qualify_control(
+        &self,
+        ingress: &Ingress,
+        deadline_at_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Response, Rejection> {
+        let prefix = self
+            .control_prefix
+            .as_deref()
+            .ok_or(Rejection::ScopedAdmissionRefused)?;
+        let execution = self.scope.execution_id();
+        let key_root = self.root.object_prefix();
+        let admit = json!({
+            "scope": self.root.url(), "execution_id": execution, "owner": CONTROL_OWNER,
+            "epoch": 1, "generation": 1,
+            "slot_key": format!("{key_root}_ops/owners/{execution}"),
+            "marker_key": format!("{key_root}_ops/running/{execution}~{CONTROL_OWNER}"),
+        });
+        // The receiver has already checked the combined cap. A fresh authority binds on admit.
+        let reply = self
+            .control_call("admit", admit.to_string().into_bytes(), deadline)
+            .await?;
+        control_grant(&reply)?;
+
+        let profile = &ingress.profile;
+        let ops = Arc::new(TableOps::default());
+        let memory = Arc::new(CountingObjectStore::bounded_capture(
+            Arc::new(InMemory::new()),
+            ops.clone(),
+            self.planning_cap,
+            deadline_at_ms,
+        ));
+        let frozen = Arc::new(object_store::prefix::PrefixStore::new(
+            memory.clone(),
+            prefix,
+        ));
+        let planned = async {
+            capture_count(
+                profile,
+                &ingress.manifest,
+                deadline_at_ms,
+                &memory,
+                &ops,
+                frozen,
+                self.planning_cap,
+            )
+            .await?;
+            let store: Arc<dyn object_store::ObjectStore> = memory;
+            let binding = &profile.binding;
+            let catalog = Catalog::parse(&format!("orders={}", binding.table_uri))
+                .map_err(|_| Rejection::ScopeMismatch)?;
+            let root = axon_front_door::run::execution_root(&self.root, execution)
+                .map_err(|_| Rejection::ScopeMismatch)?;
+            let execution = execution.to_owned();
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || runtime.block_on(async move {
+                let (planned, shape) = axon_front_door::plan::plan(
+                    &count_query(0), &execution, &catalog, &store, &root.url(),
+                    &PlanDefaults::default(), deadline_at_ms.saturating_sub(now_ms()),
+                ).await.map_err(|_| Rejection::ExecutionFailed)?;
+                if shape.snapshot_versions != [0] || shape.run_tasks != 1 ||
+                    !matches!(shape.scans.as_slice(), [scan] if scan.leaf_tasks == 1 && scan.native_tasks == 0)
+                {
+                    return Err(Rejection::SnapshotMismatch);
+                }
+                let axon_front_door::plan::Planned::Aggregate { uri, request, mut spec } = planned else {
+                    return Err(Rejection::ExecutionFailed);
+                };
+                spec.partial_limits.max_bytes = EXCHANGE_CAP;
+                spec.partial_limits.max_parts = 1;
+                let engine = delta_kernel_default_engine::DefaultEngineBuilder::new(store.clone()).build();
+                let plan = axon_scan_coordinator::ScanCoordinator::new(&uri, Arc::new(engine), store)
+                    .plan_reduce(request, spec).await.map_err(|_| Rejection::ExecutionFailed)?;
+                if plan.partial.len() != 1 || plan.empty.is_some() {
+                    return Err(Rejection::SnapshotMismatch);
+                }
+                let task = plan.partial_envelope(0, 1, "f1-i1", deadline_at_ms)
+                    .map_err(|_| Rejection::ExecutionFailed)?;
+                serde_json::to_vec(&task).map_err(|_| Rejection::ExecutionFailed)
+            })).await.map_err(|_| Rejection::ExecutionFailed)?
+        };
+        let task = tokio::time::timeout_at(deadline, planned)
+            .await
+            .map_err(|_| Rejection::DeadlineExceeded)??;
+        let reply = self.control_call("leaf", task, deadline).await?;
+        match reply.as_slice() {
+            b"observed" => Err(Rejection::QualificationAdmissionSettled),
+            b"stopped" => Err(Rejection::Stopped),
+            _ => Err(Rejection::OutcomeUnknown),
+        }
+    }
+
+    async fn control_call(
+        &self,
+        route: &str,
+        body: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Rejection::DeadlineExceeded);
+        }
+        tokio::time::timeout_at(deadline, async {
+            let reply = self
+                .client
+                .post(format!(
+                    "http://{}/v1/control-qualification/{route}",
+                    self.endpoint.addr()
+                ))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .map_err(|_| Rejection::OutcomeUnknown)?;
+            read_reply(reply, 1024)
+                .await
+                .map_err(|_| Rejection::OutcomeUnknown)
+        })
+        .await
+        .map_err(|_| Rejection::OutcomeUnknown)?
     }
 
     pub(super) async fn qualify(
@@ -671,27 +870,34 @@ impl ScopedAdmission {
                 request = request.header("x-leaf-shared-secret", secret);
             }
         }
-        let mut response = request.send().await.map_err(lost)?;
-        if response.status() != StatusCode::OK
-            || response
-                .content_length()
-                .is_some_and(|size| size > limit as u64)
-        {
+        read_reply(request.send().await.map_err(lost)?, limit).await
+    }
+}
+
+async fn read_reply(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, CallError> {
+    let lost = |error: reqwest::Error| CallError::Lost(error.to_string());
+    if response.status() != StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|size| size > limit as u64)
+    {
+        return Err(CallError::Lost(
+            "scoped Store status or reply length".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(lost)? {
+        if chunk.len() > limit - bytes.len() {
             return Err(CallError::Lost(
-                "scoped Store status or reply length".into(),
+                "scoped Store reply exceeded its bound".into(),
             ));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(lost)? {
-            if chunk.len() > limit - bytes.len() {
-                return Err(CallError::Lost(
-                    "scoped Store reply exceeded its bound".into(),
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
 }
 
 struct ScopedTransport {
