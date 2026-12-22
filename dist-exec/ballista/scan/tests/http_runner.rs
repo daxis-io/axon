@@ -7,7 +7,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
 use axon_ballista_scan::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
 use axon_scan_task::stream::{
-    BATCH, CONTENT_TYPE, FAILURE, Identity, MAX_FRAME_BYTES, Request, SCHEMA, SUCCESS,
+    BATCH, CONTENT_TYPE, FAILURE, MAX_FRAME_BYTES, Request, SCHEMA, SUCCESS,
 };
 use axon_scan_task::{ScanTask, ScanTaskV1};
 use datafusion::common::DataFusionError;
@@ -15,6 +15,7 @@ use futures::TryStreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
@@ -406,21 +407,30 @@ async fn rejects_wrong_order_schema_ipc_and_bytes_after_final() {
     }
 }
 
+async fn write_incomplete_http_body(socket: &mut TcpStream, prefix: &[u8]) {
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\n\r\n",
+                prefix.len() + 20,
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.write_all(prefix).await.unwrap();
+}
+
 async fn hold_open(prefix: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
     let listener = listener().await;
     let address = listener.local_addr().unwrap();
-    let server =
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            read_request(&mut socket).await;
-            socket.write_all(format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\n\r\n",
-            prefix.len() + 20,
-        ).as_bytes()).await.unwrap();
-            socket.write_all(&prefix).await.unwrap();
-            // The peer must close without waiting for any further response bytes.
-            assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
-        });
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        write_incomplete_http_body(&mut socket, &prefix).await;
+        // The peer must close without waiting for any further response bytes.
+        assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+    });
     (address, server)
 }
 
@@ -446,8 +456,12 @@ async fn rejects_oversize_header_without_reading_a_payload() {
 
 #[tokio::test]
 async fn closes_at_absolute_deadline_with_stalled_and_unpolled_streams() {
-    for poll in [true, false] {
-        let (address, server) = hold_open([schema_frame(), batch_frame()].concat()).await;
+    for (poll, final_frame) in [(true, false), (false, false), (true, true)] {
+        let mut prefix = [schema_frame(), batch_frame()].concat();
+        if final_frame {
+            prefix.extend(control(SUCCESS, &success()));
+        }
+        let (address, server) = hold_open(prefix).await;
         let runner = HttpScanRunner::new(
             address,
             SECRET,
@@ -471,6 +485,27 @@ async fn closes_at_absolute_deadline_with_stalled_and_unpolled_streams() {
 }
 
 #[tokio::test]
+async fn socket_reset_after_a_batch_is_transient() {
+    let listener = listener().await;
+    let address = listener.local_addr().unwrap();
+    let (reset, wait) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        write_incomplete_http_body(&mut socket, &[schema_frame(), batch_frame()].concat()).await;
+        wait.await.unwrap();
+        socket.set_zero_linger().unwrap();
+    });
+    let runner =
+        HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
+    let mut stream = runner.scan(attempt(), task(), schema()).await.unwrap();
+    assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
+    reset.send(()).unwrap();
+    assert_eq!(stream.try_next().await.unwrap_err(), ScanError::Transient);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn classifies_failures_after_provisional_rows_and_redacts_remote_text() {
     for (code, error) in [
         ("storage_unavailable", ScanError::Transient),
@@ -480,8 +515,17 @@ async fn classifies_failures_after_provisional_rows_and_redacts_remote_text() {
     ] {
         let body = worker_output(code);
         let (address, server) = reply(200, stream_type(), body.clone(), body.len()).await;
-        let runner =
-            HttpScanRunner::new(address, SECRET, Instant::now() + TEST_TIME, |_, _| {}).unwrap();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let receiver = observed.clone();
+        let runner = HttpScanRunner::new(
+            address,
+            SECRET,
+            Instant::now() + TEST_TIME,
+            move |id, stats| {
+                receiver.lock().unwrap().push((id.clone(), stats));
+            },
+        )
+        .unwrap();
         let mut stream = runner.scan(attempt(), task(), schema()).await.unwrap();
         assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
         let actual = stream.try_next().await.unwrap_err();
@@ -492,6 +536,16 @@ async fn classifies_failures_after_provisional_rows_and_redacts_remote_text() {
                 .contains(REMOTE_TEXT)
         );
         server.await.unwrap();
+        let observed = observed.lock().unwrap();
+        if code == REMOTE_TEXT {
+            assert!(observed.is_empty());
+        } else {
+            let [(id, stats)] = observed.as_slice() else {
+                panic!("expected one terminal receipt");
+            };
+            assert_eq!(serde_json::to_value(id).unwrap(), identity());
+            assert_eq!(serde_json::to_value(stats).unwrap(), metrics());
+        }
     }
 }
 
