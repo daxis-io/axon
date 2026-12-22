@@ -3202,21 +3202,35 @@ impl HttpRangeReader {
             }
             return Ok(result.bytes);
         }
+        if etag.is_some_and(|etag| !is_strong_log_etag(etag)) {
+            return Err(protocol_error(
+                "Delta log object identity requires a valid strong ETag in the manifest",
+            ));
+        }
         let response = self
-            .strict_get(&url, None, None, Some(timeout), &display_url, Some(size))
+            .strict_get(
+                &url,
+                None,
+                None,
+                Some(timeout),
+                &display_url,
+                Some(BoundedLogRead { size, etag }),
+            )
             .await?;
         if let Some(error) = map_status_error(response.status, &display_url) {
             return Err(error);
         }
-        let response_etag =
+        if response.status != StatusCode::OK {
+            return Err(protocol_error(format!(
+                "Delta log full-object request expected HTTP 200 OK, got {}",
+                response.status
+            )));
+        }
+        if etag.is_none() {
             parse_optional_header_string(&response.headers, ETAG.as_str(), &display_url)?;
-        if response.status != StatusCode::OK
-            || response.bytes.len() != size
-            || etag.is_some_and(|expected| response_etag.as_deref() != Some(expected))
-        {
-            return Err(protocol_error(
-                "Delta log object identity or size changed".to_owned(),
-            ));
+        }
+        if response.bytes.len() != size {
+            return Err(protocol_error(BOUNDED_LOG_SIZE_CHANGED));
         }
         Ok(response.bytes)
     }
@@ -3310,7 +3324,7 @@ impl HttpRangeReader {
         validation: Option<&HttpRangeValidation>,
         timeout: Option<Duration>,
         display_url: &str,
-        max_body: Option<usize>,
+        bounded_log: Option<BoundedLogRead<'_>>,
     ) -> Result<StrictHttpResponse, QueryError> {
         let mut request = self.client.get(url.clone());
         if let Some(range) = range {
@@ -3339,14 +3353,13 @@ impl HttpRangeReader {
                 supported_target(),
             )
         };
-        let bytes = match max_body {
-            Some(limit) if status.is_success() => {
+        let bytes = match bounded_log {
+            Some(log) if status == StatusCode::OK => {
+                log.validate_etag(&headers)?;
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response.chunk().await.map_err(body_error)? {
-                    if chunk.len() > limit.saturating_sub(bytes.len()) {
-                        return Err(protocol_error(
-                            "Delta log response exceeded its listed size".to_owned(),
-                        ));
+                    if chunk.len() > log.size.saturating_sub(bytes.len()) {
+                        return Err(protocol_error(BOUNDED_LOG_SIZE_CHANGED));
                     }
                     bytes.extend_from_slice(&chunk);
                 }
@@ -3370,9 +3383,9 @@ impl HttpRangeReader {
         validation: Option<&HttpRangeValidation>,
         timeout: Option<Duration>,
         display_url: &str,
-        max_body: Option<usize>,
+        bounded_log: Option<BoundedLogRead<'_>>,
     ) -> Result<StrictHttpResponse, QueryError> {
-        browser_strict_get(url, range, validation, timeout, display_url, max_body).await
+        browser_strict_get(url, range, validation, timeout, display_url, bounded_log).await
     }
 
     pub async fn resolve_metadata(
@@ -3441,6 +3454,47 @@ struct StrictHttpResponse {
     bytes: Bytes,
 }
 
+const BOUNDED_LOG_SIZE_CHANGED: &str = "Delta log object size changed between manifest and read";
+const BOUNDED_LOG_ETAG_UNAVAILABLE: &str =
+    "Delta log object identity could not be verified without a valid exposed strong ETag";
+
+#[derive(Clone, Copy)]
+struct BoundedLogRead<'a> {
+    size: usize,
+    etag: Option<&'a str>,
+}
+
+impl BoundedLogRead<'_> {
+    fn validate_etag(&self, headers: &HeaderMap) -> Result<(), QueryError> {
+        let Some(expected) = self.etag else {
+            return Ok(());
+        };
+        let mut tags = headers.get_all(ETAG).iter();
+        let actual = tags.next().and_then(|tag| tag.to_str().ok());
+        let Some(actual) = actual.filter(|tag| is_strong_log_etag(tag) && tags.next().is_none())
+        else {
+            return Err(protocol_error(BOUNDED_LOG_ETAG_UNAVAILABLE));
+        };
+        if actual != expected {
+            return Err(protocol_error(
+                "Delta log object identity changed between manifest and read",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_strong_log_etag(tag: &str) -> bool {
+    tag.strip_prefix('"')
+        .and_then(|opaque| opaque.strip_suffix('"'))
+        .is_some_and(|opaque| {
+            !opaque.is_empty()
+                && opaque
+                    .bytes()
+                    .all(|byte| matches!(byte, b'!' | b'#'..=b'~'))
+        })
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn browser_strict_get(
     url: &Url,
@@ -3448,7 +3502,7 @@ async fn browser_strict_get(
     validation: Option<&HttpRangeValidation>,
     timeout: Option<Duration>,
     display_url: &str,
-    max_body: Option<usize>,
+    bounded_log: Option<BoundedLogRead<'_>>,
 ) -> Result<StrictHttpResponse, QueryError> {
     let headers = web_sys::Headers::new().map_err(|_| {
         browser_transport_error(display_url, "request headers could not be created")
@@ -3504,20 +3558,26 @@ async fn browser_strict_get(
             .get(name.as_str())
             .map_err(|_| browser_transport_error(display_url, "response headers were invalid"))?
         {
-            response_headers.insert(
-                name,
-                HeaderValue::from_str(&value).map_err(|_| {
+            let value = HeaderValue::from_str(&value).map_err(|_| {
+                if name == ETAG
+                    && status == StatusCode::OK
+                    && bounded_log.is_some_and(|log| log.etag.is_some())
+                {
+                    protocol_error(BOUNDED_LOG_ETAG_UNAVAILABLE)
+                } else {
                     browser_transport_error(display_url, "response header value was invalid")
-                })?,
-            );
+                }
+            })?;
+            response_headers.insert(name, value);
         }
     }
-    let bytes = match max_body {
-        Some(limit) if status.is_success() => {
+    let bytes = match bounded_log {
+        Some(log) if status == StatusCode::OK => {
+            log.validate_etag(&response_headers)?;
             let mut bytes = Vec::new();
             if let Some(body) = response.body() {
                 // Kernel admits the exact listed backing size, independent of Fetch chunk sizes.
-                bytes.try_reserve_exact(limit).map_err(|_| {
+                bytes.try_reserve_exact(log.size).map_err(|_| {
                     browser_transport_error(display_url, "bounded response allocation failed")
                 })?;
                 let reader = body
@@ -3545,10 +3605,8 @@ async fn browser_strict_get(
                         browser_transport_error(display_url, "response chunk was invalid")
                     })?;
                     let length = chunk.length() as usize;
-                    if length > limit.saturating_sub(bytes.len()) {
-                        return Err(protocol_error(
-                            "Delta log response exceeded its listed size".to_owned(),
-                        ));
+                    if length > log.size.saturating_sub(bytes.len()) {
+                        return Err(protocol_error(BOUNDED_LOG_SIZE_CHANGED));
                     }
                     let start = bytes.len();
                     bytes.resize(start + length, 0);

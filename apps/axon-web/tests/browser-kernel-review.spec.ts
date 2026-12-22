@@ -235,6 +235,157 @@ async function serveUnversionedR2(
   };
 }
 
+const staleR2Publication =
+  'public R2 Delta log index is stale or incomplete for the requested snapshot; republish the table index after all Delta log objects';
+const unavailableLogIdentity =
+  'Delta log object identity could not be verified without a valid exposed strong ETag';
+const r2IdentityGuidance =
+  'public R2 Delta log object identity could not be verified. Ensure the response includes a valid strong ETag and exposes it through CORS.';
+
+for (const scenario of [
+  {
+    name: 'changed strong ETag',
+    headers: { etag: '"v2"' },
+    status: 200,
+    stream: null,
+    pulls: 0,
+    raw: 'Delta log object identity changed between manifest and read',
+    editor: staleR2Publication,
+  },
+  {
+    name: 'CORS-hidden strong ETag',
+    headers: { 'access-control-expose-headers': 'content-length' },
+    status: 200,
+    stream: 'unread',
+    pulls: 0,
+    raw: unavailableLogIdentity,
+    editor: r2IdentityGuidance,
+  },
+  {
+    name: 'malformed exposed ETag',
+    headers: { etag: '"bad tag"' },
+    status: 200,
+    stream: 'unread',
+    pulls: 0,
+    raw: unavailableLogIdentity,
+    editor: r2IdentityGuidance,
+  },
+  {
+    name: 'body larger than the listed size',
+    headers: {},
+    status: 200,
+    stream: 'oversized',
+    pulls: 1,
+    raw: 'Delta log object size changed between manifest and read',
+    editor: staleR2Publication,
+  },
+  {
+    name: 'partial response with an unreadable body',
+    headers: {},
+    status: 206,
+    stream: 'unread',
+    pulls: 0,
+    raw: 'Delta log full-object request expected HTTP 200 OK, got 206 Partial Content',
+    editor: 'public R2 Delta snapshot resolution failed; verify runtime compatibility and retry',
+  },
+] as const) {
+  test(`R2 Kernel editor rejects a ${scenario.name}`, async ({ page }) => {
+    const endpoint = 'https://axon-review-r2.example';
+    const tableUri = 'r2://axon-review/table';
+    const { logs } = largeR2History(0);
+    const commit = commitPath(0);
+    const bytes = logs.get(commit)!;
+    const index = r2Index(tableUri, logs);
+    const requests: Array<{ path: string; range?: string }> = [];
+    await page.context().route(`${endpoint}/table/**`, async (route) => {
+      const path = new URL(route.request().url()).pathname.slice('/table/'.length);
+      requests.push({ path, range: route.request().headers().range });
+      if (path === indexPath) {
+        await route.fulfill({
+          headers: allowCrossOrigin,
+          json: { ...index, objects: index.objects.map((object) => ({ ...object, etag: '"v1"' })) },
+        });
+        return;
+      }
+      expect(path).toBe(commit);
+      await route.fulfill({
+        status: scenario.status,
+        headers: { ...allowCrossOrigin, etag: '"v1"', ...scenario.headers },
+        body: bytes,
+      });
+    });
+
+    await page.goto('/');
+    const proof = await page.evaluate(
+      async ({ endpoint, tableUri, commit, size, stream }) => {
+        const { default: init, resolve_delta_snapshot_from_manifest: resolve } =
+          await import('../src/wasm/axon_web_wasm.js');
+        const { resolveKernelSnapshot } = await import('../src/kernel-snapshot.ts');
+        const { resolvePublicObjectStorageDescriptor } =
+          await import('../src/services/object-storage.ts');
+        await init();
+        const originalFetch = globalThis.fetch;
+        let pulls = 0;
+        let raw: unknown;
+        globalThis.fetch = async (input, init) => {
+          const response = await originalFetch(input, init);
+          if (!stream || response.url !== `${endpoint}/table/${commit}`) return response;
+          const body = new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls++;
+                if (stream === 'oversized' && pulls === 1) {
+                  controller.enqueue(new Uint8Array(size + 1));
+                } else {
+                  controller.error(new Error('unexpected bounded log body read'));
+                }
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          const instrumented = new Response(body, {
+            status: response.status,
+            headers: response.headers,
+          });
+          Object.defineProperty(instrumented, 'url', { value: response.url });
+          return instrumented;
+        };
+        try {
+          const editor = await resolvePublicObjectStorageDescriptor({
+            provider: 'r2',
+            endpoint,
+            tableUri,
+            resolveDeltaSnapshotFromManifest: async (...args) => {
+              try {
+                return await resolveKernelSnapshot(resolve, ...args);
+              } catch (error) {
+                raw = JSON.parse(String(error));
+                throw error;
+              }
+            },
+          }).then(
+            () => null,
+            (error: { code: string; message: string }) => ({
+              code: error.code,
+              message: error.message,
+            }),
+          );
+          return { raw, editor, pulls };
+        } finally {
+          globalThis.fetch = originalFetch;
+        }
+      },
+      { endpoint, tableUri, commit, size: bytes.length, stream: scenario.stream },
+    );
+    expect(proof).toEqual({
+      raw: { code: 'object_store_protocol', target: 'browser_wasm', message: scenario.raw },
+      editor: { code: 'public_storage_access_failed', message: scenario.editor },
+      pulls: scenario.pulls,
+    });
+    expect(requests).toEqual([{ path: indexPath }, { path: commit }]);
+  });
+}
+
 test('R2 index without ETags opens and scans the latest snapshot', async ({ page }) => {
   const { endpoint, tableUri, fetched } = await serveUnversionedR2(page, 1);
   await page.goto('/');

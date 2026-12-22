@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use query_contract::QueryErrorCode;
+use query_contract::{ExecutionTarget, QueryErrorCode};
 use wasm_http_object_store::{
     BrowserObject, BrowserObjectMetadata, BrowserObjectRangeReader, ByteExtent, ExtentCacheEntry,
     ExtentCacheKey, HttpByteRange, HttpMetadataProbeRequirements, HttpObjectMetadata,
@@ -51,34 +51,172 @@ fn full_reads_fetch_entire_object_without_range_header() {
 
 #[test]
 fn bounded_log_reads_enforce_listed_size_and_identity() {
-    for (size, etag, expected) in [
-        (4, "\"v1\"", Some(b"log!".as_slice())),
-        (3, "\"v1\"", None),
-        (4, "\"replaced\"", None),
+    let etag_unavailable =
+        "Delta log object identity could not be verified without a valid exposed strong ETag";
+    let size_changed = "Delta log object size changed between manifest and read";
+    let identity_changed = "Delta log object identity changed between manifest and read";
+    for (size, listed_etag, served_etag, expected_error) in [
+        (4, Some("\"v1\""), Some("\"v1\""), None),
+        (4, None, None, None),
+        (4, Some("\"v1\""), Some("\"v2\""), Some(identity_changed)),
+        (4, Some("\"v1\""), Some("\"\""), Some(etag_unavailable)),
+        (4, Some("\"v1\""), None, Some(etag_unavailable)),
+        (4, Some("\"v1\""), Some("W/\"v1\""), Some(etag_unavailable)),
+        (
+            4,
+            Some("\"v1\""),
+            Some("\"v1\", \"v2\""),
+            Some(etag_unavailable),
+        ),
+        (
+            4,
+            Some("\"v1\""),
+            Some("\"bad tag\""),
+            Some(etag_unavailable),
+        ),
+        (3, Some("\"v1\""), None, Some(etag_unavailable)),
+        (5, Some("\"v1\""), Some("\"v1\""), Some(size_changed)),
+        (3, Some("\"v1\""), Some("\"v1\""), Some(size_changed)),
+        (3, None, None, Some(size_changed)),
     ] {
-        let (url, requests, server) = spawn_test_server(|_| TestResponse {
+        let (url, requests, server) = spawn_test_server(move |_| TestResponse {
             status_line: "200 OK",
-            headers: vec![
-                ("Content-Length".to_owned(), "4".to_owned()),
-                ("ETag".to_owned(), "\"v1\"".to_owned()),
-            ],
+            headers: [
+                Some(("Content-Length", "4")),
+                served_etag.map(|etag| ("ETag", etag)),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
             body: b"log!".to_vec(),
         });
         let result = runtime().block_on(HttpRangeReader::new().read_bounded_log_object(
             &url,
             size,
-            Some(etag),
+            listed_etag,
             Duration::from_secs(2),
         ));
-        finish_request(server, requests);
-        match expected {
-            Some(bytes) => assert_eq!(result.unwrap(), bytes),
-            None => assert_eq!(
-                result.unwrap_err().code,
-                QueryErrorCode::ObjectStoreProtocol
-            ),
+        let request = finish_request(server, requests);
+        assert_eq!(request.method, "GET");
+        assert!(!request.headers.contains_key("range"));
+        assert!(!request.headers.contains_key("if-range"));
+        match expected_error {
+            None => assert_eq!(result.unwrap().as_ref(), b"log!"),
+            Some(message) => {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, QueryErrorCode::ObjectStoreProtocol);
+                assert_eq!(error.target, ExecutionTarget::BrowserWasm);
+                assert_eq!(
+                    error.message, message,
+                    "listed size {size}, served ETag {served_etag:?}"
+                );
+                assert!(error.fallback_reason.is_none());
+            }
         }
     }
+}
+
+#[test]
+fn bounded_log_reads_keep_http_status_errors_distinct_from_log_drift() {
+    for (status, code, message) in [
+        (
+            "206 Partial Content",
+            QueryErrorCode::ObjectStoreProtocol,
+            "Delta log full-object request expected HTTP 200 OK",
+        ),
+        (
+            "404 Not Found",
+            QueryErrorCode::ObjectNotFound,
+            "failed with status 404",
+        ),
+        (
+            "403 Forbidden",
+            QueryErrorCode::AccessDenied,
+            "was denied with status 403",
+        ),
+        (
+            "500 Internal Server Error",
+            QueryErrorCode::ExecutionFailed,
+            "failed with server error status 500",
+        ),
+        (
+            "416 Range Not Satisfiable",
+            QueryErrorCode::ObjectStoreProtocol,
+            "failed with status 416",
+        ),
+    ] {
+        let (url, requests, server) = spawn_test_server(move |_| TestResponse {
+            status_line: status,
+            headers: vec![("Content-Length".to_owned(), "4".to_owned())],
+            body: b"log!".to_vec(),
+        });
+        let error = runtime()
+            .block_on(HttpRangeReader::new().read_bounded_log_object(
+                &url,
+                3,
+                Some("\"v1\""),
+                Duration::from_secs(2),
+            ))
+            .unwrap_err();
+        finish_request(server, requests);
+        assert_eq!(error.code, code, "{status}");
+        assert!(
+            error.message.contains(message),
+            "{status}: {}",
+            error.message
+        );
+        assert!(error.fallback_reason.is_none());
+    }
+}
+
+#[test]
+fn bounded_log_reads_reject_unexpected_success_without_consuming_the_body() {
+    for status in ["201 Created", "206 Partial Content"] {
+        let (url, requests, server) = spawn_test_server(move |_| TestResponse {
+            status_line: status,
+            headers: vec![("Content-Length".to_owned(), "16777216".to_owned())],
+            // A body read would fail on the truncated stream before status classification.
+            body: b"partial".to_vec(),
+        });
+        let error = runtime()
+            .block_on(HttpRangeReader::new().read_bounded_log_object(
+                &url,
+                4,
+                Some("\"v1\""),
+                Duration::from_secs(2),
+            ))
+            .unwrap_err();
+        let request = finish_request(server, requests);
+        assert_eq!(request.method, "GET");
+        assert_eq!(error.code, QueryErrorCode::ObjectStoreProtocol);
+        assert_eq!(
+            error.message,
+            format!("Delta log full-object request expected HTTP 200 OK, got {status}")
+        );
+        assert!(error.fallback_reason.is_none());
+    }
+}
+
+#[test]
+fn bounded_log_reads_refuse_malformed_listed_etags_before_fetching() {
+    let (url, requests, server) =
+        spawn_optional_test_server(|request| full_or_ranged_response(request, b"log!"));
+    let reader = HttpRangeReader::new();
+    let runtime = runtime();
+    for etag in ["\"\"", "W/\"v1\"", "\"bad tag\"", "\"v1\", \"v2\""] {
+        let error = runtime
+            .block_on(reader.read_bounded_log_object(&url, 4, Some(etag), Duration::from_secs(2)))
+            .unwrap_err();
+        if error.code != QueryErrorCode::ObjectStoreProtocol
+            || error.message
+                != "Delta log object identity requires a valid strong ETag in the manifest"
+            || error.fallback_reason.is_some()
+        {
+            panic!("unexpected error for malformed listed ETag {etag:?}: {error:?}");
+        }
+    }
+    assert!(finish_optional_request(server, requests).is_none());
 }
 
 #[test]
