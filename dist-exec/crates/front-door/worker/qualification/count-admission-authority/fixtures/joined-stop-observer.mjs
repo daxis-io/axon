@@ -51,7 +51,9 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
     if (op === "late-predecessor-cas" && this.env.COUNT_FULL_SUCCESSOR) {
       const [first] = executionJournal(this.ctx.storage.sql);
       if (body?.op !== "cas" || body.args?.key !== first?.key.slice(scope.prefix.length)) return { ok: false };
-      return this.executionCall(nonce, body);
+      const grant = this.ctx.storage.sql.exec("SELECT nonce FROM capture_grant WHERE id = 1").toArray()[0];
+      return { nonceMatches: typeof nonce === "string" && grant?.nonce === nonce,
+        result: await this.executionCall(nonce, body) };
     }
     if (op === "try-successor") {
       return this.admitSuccessor({ key: reservationKey({ ...this.env,

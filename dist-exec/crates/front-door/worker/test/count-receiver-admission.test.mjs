@@ -259,7 +259,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       "test/count-receiver-admission.test.mjs", "tools/count-stop-release-case.mjs",
       "tools/count-writer-case.mjs", "tools/count-writer-owner.mjs", "tools/dispatch-spy.mjs",
       "tools/bounded-child.mjs", "src/count-receiver-readiness.js",
-      ...(successorProof ? ["tools/count-fixture-reads.py"] : []),
+      ...(successorProof ? ["tools/count-fixture-reads.py", "tools/verify-count-stop-release-native.mjs",
+        `${qual}/verify-exchange.py`] : []),
     ].map(async file => [file, sha(await readFile(join(worker, file)))]))),
   };
   const priorModules = (commit, names) => modules.map((module, index) => {
@@ -433,6 +434,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         reason: "hold before native STOP read", at_ms: 1 });
       const nativeCalls = [];
       const nativeStoreCalls = [];
+      let predecessorStoreCreate;
       const reducerCaller = sha(`local reducer caller ${mode}`);
       const nativeAddresses = {};
       let reducer;
@@ -690,6 +692,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           const wire = JSON.parse(body);
           const entry = { op: wire.op, key: wire.args.key, task: req.headers["x-axon-count-reducer-task"], complete: false };
           nativeStoreCalls.push(entry);
+          if (fullSuccessor && !successor && wire.op === "create") {
+            assert.equal(predecessorStoreCreate, undefined);
+            predecessorStoreCreate = { body, headers: req.headers };
+          }
           if (stopAtNative && nativeStoreCalls.length === 1) {
             assert.deepEqual(wire, { op: "get", args: { key: "_ops/stop.json" } });
             held.push("/native-stop-poll");
@@ -928,6 +934,95 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                     nativeCalls: nativeCalls.length, nativeStoreCalls: nativeStoreCalls.length, events: events.length,
                     external: [spies.total(), s3.calls.length],
                   });
+                  const successorJournal = async () => {
+                    const response = await forward(new URL("/marker-journal", base), { method: "POST" });
+                    assert.equal(response.status, 200);
+                    return response.json();
+                  };
+                  const observeActive = async () => {
+                    const predecessor = await journal();
+                    const successor = await successorJournal();
+                    const physical = {};
+                    for (const [name, bucket] of [["control", control], ["output", output]]) {
+                      const { objects, truncated } = await bucket.list();
+                      assert.equal(truncated, false);
+                      physical[name] = objects.map(({ key, etag, version, size }) => ({ key, etag, version, size }));
+                    }
+                    const lane = (current, id) => ({
+                      capture: current.capture, journalSha256: sha(JSON.stringify(current)),
+                      rows: current.execution.length, nativeTask: current.exchange.native_task,
+                      publications: current.execution.filter(row => row.key === root + `x/${id}/_control/${id}/_execution.json` &&
+                        JSON.parse(Buffer.from(row.body_hex, "hex").toString()).state?.Published).length,
+                    });
+                    const observed = { ...await observe(), physical, predecessorRelayCalls: probeRelay.calls.length,
+                      predecessor: lane(predecessor, execution), successor: lane(successor, successorExecution) };
+                    assert.equal(observed.state.epoch, 2);
+                    assert.equal(observed.state.generation.active, 2);
+                    assert.equal(observed.state.stop.installed, false);
+                    assert.equal(observed.predecessor.capture.state, "closed");
+                    assert.equal(observed.successor.capture.state, "pending");
+                    assert.equal(observed.successor.rows, 15);
+                    assert.equal(observed.successor.nativeTask, null);
+                    return observed;
+                  };
+                  let latePredecessor;
+                  successorRelay.beforeNative = async body => {
+                    assert.equal(latePredecessor, undefined, "repeat successor reducer dispatch");
+                    const previous = probeRelay.calls.filter(call => call.path === "/v1/count-store");
+                    const begins = previous.filter(call => JSON.parse(call.body).op === "capture_begin" &&
+                      call.status === 200 && JSON.parse(call.reply).status === "ok");
+                    assert.equal(begins.length, 1);
+                    const accepted = JSON.parse(begins[0].reply);
+                    const request = JSON.parse(begins[0].body);
+                    const { nonce, ...grant } = accepted.identity;
+                    const matchingNonce = /^[0-9a-f]{32}$/.test(nonce) &&
+                      nonce === request.args.nonce && nonce === probeRelay.nonce;
+                    assert.ok(matchingNonce, "predecessor nonce differs from the successful capture_begin");
+                    assert.deepEqual(grant, captureIdentity);
+                    const recordKey = `x/${execution}/_control/${execution}/_execution.json`;
+                    const cas = previous.map(call => ({ ...call, wire: JSON.parse(call.body) })).findLast(call =>
+                      call.wire.op === "cas" && call.wire.args?.key === recordKey && call.status === 200 &&
+                      JSON.parse(call.reply).status === "swapped");
+                    assert.ok(cas, "missing successful predecessor execution CAS");
+                    const attempt = async run => {
+                      const before = await observeActive();
+                      const response = await run();
+                      const after = await observeActive();
+                      assert.deepEqual(after, before);
+                      return { before, after, response };
+                    };
+                    const oldCAS = await attempt(() => admin("/lc/releaseFixture", {
+                      op: "late-predecessor-cas", nonce: probeRelay.nonce, body: cas.wire,
+                    }));
+                    assert.deepEqual(oldCAS.response, { nonceMatches: true,
+                      result: { status: "rejected", reason: "execution_grant" } });
+                    const oldTask = joinedWriter.nativeCalls[0];
+                    const oldNative = await attempt(async () => {
+                      const response = await fetch(new URL("/probe-native/v3/tasks", base), {
+                        method: "POST", headers: { "x-leaf-shared-secret": taskSecret }, body: oldTask.taskWire,
+                        signal: AbortSignal.timeout(2000),
+                      });
+                      return [response.status, await response.json()];
+                    });
+                    assert.deepEqual(oldNative.response, [403, { error: "native_grant" }]);
+                    assert.ok(predecessorStoreCreate, "missing predecessor reducer Store create");
+                    const oldStore = await attempt(async () => {
+                      const response = await fetch(new URL("/reducer/v1/count-store", base), {
+                        method: "POST", headers: predecessorStoreCreate.headers, body: predecessorStoreCreate.body,
+                        signal: AbortSignal.timeout(2000),
+                      });
+                      return [response.status, await response.json()];
+                    });
+                    assert.deepEqual(oldStore.response, [200, { status: "rejected", reason: "exchange_key_or_size" }]);
+                    latePredecessor = {
+                      successorTaskSha256: sha(body),
+                      captureBegin: { successes: begins.length, matchingNonce, phase: accepted.phase, grant },
+                      cas: { ...oldCAS, request: cas.wire },
+                      native: { ...oldNative, taskSha256: sha(oldTask.taskWire) },
+                      store: { ...oldStore, request: JSON.parse(predecessorStoreCreate.body),
+                        taskSha256: predecessorStoreCreate.headers["x-axon-count-reducer-task"] },
+                    };
+                  };
                   const fixtureFiles = [...paths, log1, "new-data.parquet"];
                   const fixtureBytes = [...sourceBytes, Buffer.from(v1), sourceBytes[1]];
                   const source = successorProfile.source_directory;
@@ -959,16 +1054,23 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   const planningReads = await fileAccess();
                   watcher.child.stdin.end();
                   const diagnostic = {
-                    status, planningReads, shortReads, oldBearerReads, response: Buffer.isBuffer(result) ? { sha256: sha(result), headers } : result,
-                    calls: successorRelay.calls.map(({ path, status, reply }) => ({ path, status, reply })),
-                    journal: await (await forward(new URL("/marker-journal", base), { method: "POST" })).json(),
+                    status, planningReads, shortReads, oldBearerReads, latePredecessor,
+                    response: Buffer.isBuffer(result) ? { sha256: sha(result), headers } : result,
+                    calls: successorRelay.calls.map(({ path, status, reply }) =>
+                      ({ path, status, reply: successorRelay.nonce ? reply.replaceAll(successorRelay.nonce, "[redacted]") : reply })),
+                    journal: await successorJournal(),
                     nativeCalls: nativeCalls.slice(beforeShort.nativeCalls), events: events.slice(beforeShort.events),
                   };
+                  const diagnosticText = JSON.stringify(diagnostic, null, 2);
+                  assert.ok(![probeRelay.nonce, successorRelay.nonce].filter(Boolean).some(nonce => diagnosticText.includes(nonce)),
+                    "capture nonce leaked into diagnostics");
                   const receipts = join(exchangeReceipts, "full-successor");
                   await mkdir(join(receipts, "fixture", "_delta_log"), { recursive: true });
-                  await writeFile(join(receipts, "capture-joined-exchange.json"), JSON.stringify(diagnostic, null, 2));
+                  await writeFile(join(receipts, "capture-joined-exchange.json"), diagnosticText);
                   assert.equal(status, 200, JSON.stringify(diagnostic.response));
-                  assert.ok(planningReads.some(event => event.file === log0.split("/").at(-1) && event.op === "access"));
+                  assert.ok(latePredecessor, "expected predecessor probes before successor reducer forwarding");
+                  assert.deepEqual([...new Set(planningReads.map(event => event.file))].sort(),
+                    [log0.split("/").at(-1), parquet].sort());
                   assert.deepEqual(await watcher.exited, { code: 0, signal: null });
                   await writeFile(join(receipts, "result.arrow"), result);
                   await Promise.all(fixtureFiles.map((file, i) => writeFile(join(receipts, "fixture", file), fixtureBytes[i])));
@@ -977,22 +1079,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   assert.equal(published.text, Buffer.from(row.body_hex, "hex").toString());
                   assert.equal(published.etag, row.etag);
                   assert.equal(published.provenance, row.operation_id);
-                  const oldRow = joinedWriter.settled.execution.at(-1);
                   const beforeReplay = await observe();
                   const replay = await requestCount(caseCap, successorDeadline, successorBinding, successorBearer, address);
                   assert.deepEqual(replay, [409, { error: "execution_used" }]);
                   const replayCalls = successorRelay.calls.slice(beforeReplay.relayCalls);
                   assert.deepEqual(replayCalls.map(({ path, body, reply }) => [path, JSON.parse(body).op, JSON.parse(reply)]),
                     [["/v1/count-store", "capture_lane", { status: "used" }]]);
-                  const oldCAS = await admin("/lc/releaseFixture", { op: "late-predecessor-cas", nonce: probeRelay.nonce, body: {
-                    op: "cas", args: { key: oldRow.key.slice(root.length), etag: oldRow.condition, body_hex: oldRow.body_hex },
-                  } });
-                  assert.deepEqual(oldCAS, { status: "rejected", reason: "execution_grant" });
-                  const oldNative = await fetch(new URL("/probe-native/v3/tasks", base), {
-                    method: "POST", headers: { "x-leaf-shared-secret": taskSecret }, body: joinedWriter.nativeCalls[0].taskWire,
-                  });
-                  const oldNativeReply = [oldNative.status, await oldNative.json()];
-                  assert.deepEqual(oldNativeReply, [403, { error: "native_grant" }]);
                   const afterReplay = await observe();
                   assert.deepEqual(afterReplay, { ...beforeReplay, relayCalls: beforeReplay.relayCalls + replayCalls.length });
                   const trace = stopTrace.slice(beforeShort.bucketCalls, beforeReplay.bucketCalls);
@@ -1004,7 +1096,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   const reservationKey = root + `_ops/count-admission-v1/${owner}/${successorExecution}`;
                   return { full: { ...diagnostic, published, oldBearer, afterOldBearer, beforeShort, short, afterShort,
                     beforeReplay, afterReplay, replay,
-                    oldCAS, oldNativeReply, effects, exit, reducerExit, binding: successorBinding, markerOwner: successorMarkerOwner,
+                    effects, exit, reducerExit, binding: successorBinding, markerOwner: successorMarkerOwner,
                     slot: await read(`_ops/owners/${successorExecution}`),
                     marker: await read(`_ops/running/${successorExecution}~${successorMarkerOwner}`),
                     dispatches: successorRelay.calls.slice(0, beforeReplay.relayCalls)
@@ -1026,6 +1118,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   reservationKey: root + key, object };
               },
             });
+            if (fullSuccessor) {
+              const serialized = JSON.stringify(results[mode]);
+              assert.ok(!serialized.includes(probeRelay.nonce), "predecessor nonce leaked into receipt");
+            }
           }
           return;
         }
