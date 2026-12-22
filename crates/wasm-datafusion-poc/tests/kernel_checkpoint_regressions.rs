@@ -412,7 +412,7 @@ async fn kernel_manifest_descriptor(
         .collect();
     resolve_kernel_snapshot(TABLE_URI.to_owned(), None, objects)
         .await
-        .map(|(descriptor, _schema, _usage)| descriptor)
+        .map(|(descriptor, _schema, _partition_columns, _usage)| descriptor)
 }
 
 async fn legacy_manifest_descriptor(
