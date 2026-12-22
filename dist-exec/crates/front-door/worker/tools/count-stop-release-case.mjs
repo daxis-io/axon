@@ -165,11 +165,14 @@ export async function runJoinedStopRelease({
   await restart("after-slot");
   assert.deepEqual(await release(), unknown);
   assert.equal((await lc("status")).generation.active, 1);
-  const releasedSlot = await inspect("slot");
-  assert.equal(releasedSlot.text, `released:${joinedWriter.joined.proof.capture.owner}`);
+  const physicalSlot = await object(slot);
+  assert.equal(physicalSlot.text, `released:${joinedWriter.joined.proof.capture.owner}`);
   await restart("slot-etag-drift");
   await readOnly("stale slot ETag after CAS", release, rejected("release_cleanup_unverified"));
   await restart();
+  const releasedSlot = await inspect("slot");
+  assert.equal(releasedSlot.etag, physicalSlot.etag);
+  assert.equal(releasedSlot.metadata.operation, physicalSlot.provenance);
   const released = await release();
   const origin = { marker: originalMarker, slot: originalSlot, releasedSlot };
   assert.equal(released.status, "released");
