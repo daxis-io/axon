@@ -507,6 +507,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             ...(writerOwner && { COUNT_JOINED_WRITER: "1" }),
             ...(releaseCase && { COUNT_JOINED_STOP_RELEASE: "1",
               ...(stopObserver && !stopObserver.writable && { STOP_RELEASE_CONTROL: "authority-only" }),
+              STOP_RELEASE_CASE: mode.slice(mode.indexOf("-release-") + "-release-".length),
               COUNT_RELEASE_SUCCESSOR: { execution: successorExecution,
                 profile_sha256: successorSha, receipt_sha256: successorCapture?.receipt_sha256 ?? null },
               ...(releaseFault && { STOP_RELEASE_FAULT: releaseFault }) }),

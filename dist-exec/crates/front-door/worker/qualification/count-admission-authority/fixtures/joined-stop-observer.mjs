@@ -34,8 +34,9 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
     const unlock = this[lockReleaseControl]();
     if (!unlock) return { ok: false };
     try {
+      const scenario = this.env.STOP_RELEASE_CASE;
       if (op === "pending-read") {
-        if (!["issued", "complete"].includes(state)) return { ok: false };
+        if (scenario !== "evidence-drift" || !["issued", "complete"].includes(state)) return { ok: false };
         const sql = this.ctx.storage.sql;
         const { key } = sql.exec("SELECT key FROM joined_table_reads ORDER BY key LIMIT 1").one();
         sql.exec("UPDATE joined_table_reads SET state = ? WHERE key = ?", state, key);
@@ -52,12 +53,16 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
         return found ? { text: await new Response(found.body).text(), etag: found.etag, version: found.version,
           metadata: found.customMetadata } : null;
       }
-      if (op === "replace" && ["marker", "slot", "part", "reservation"].includes(object) &&
-          this.status().stop.installed && this.status().generation.active === 1) {
+      const allowedReplacement = scenario === `${object}-replaced` ||
+        scenario === "evidence-drift" && ["part", "reservation"].includes(object) ||
+        scenario === "slot-lost" && object === "slot";
+      if (op === "replace" && allowedReplacement && this.status().stop.installed &&
+          this.status().generation.active === 1) {
         const landed = await bucket.put(key, body);
         return { etag: landed.etag, version: landed.version };
       }
-      if (op === "stop" && object === "stop") {
+      if (op === "stop" && object === "stop" &&
+          ["resume-stopped", "successor-stopped", "slot-lost", "delete-lost"].includes(scenario)) {
         const landed = await bucket.put(key, body, { onlyIf: { etagDoesNotMatch: "*" } });
         return landed ? { etag: landed.etag, version: landed.version } : null;
       }

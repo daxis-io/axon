@@ -229,7 +229,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     const predecessor = this.#writer();
     const pin = this.env.COUNT_RELEASE_SUCCESSOR;
     if (!state.scope_bound || state.stop.installed || state.epoch !== 2 || state.generation.active !== 2 ||
-        !this.#releaseRow()?.receipt || !predecessor || !validWriter(writer) ||
+        !this.#committedRelease() || !predecessor || !validWriter(writer) ||
         writer.profile_sha256 !== pin?.profile_sha256) return false;
     const previous = JSON.parse(predecessor.writer);
     return ["boot_id", "launch_id", "writer_id"].every(key => writer[key] !== previous[key]);
@@ -535,6 +535,15 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return this.ctx.storage.sql.exec("SELECT * FROM joined_stop_release WHERE epoch = ?", epoch).toArray()[0];
   }
 
+  #committedRelease(row = this.#releaseRow()) {
+    if (!row?.receipt) return null;
+    const receipt = JSON.parse(row.receipt);
+    // A receipt from the ETag-only fixture cannot authorize resume after the profile upgrade.
+    return validVersion(receipt.marker_version) && validVersion(receipt.held_slot_version) &&
+      validVersion(receipt.released_slot_version) && receipt.released_slot_version === row.slot_version &&
+      receipt.released_slot_etag === row.slot_etag ? receipt : null;
+  }
+
   #markerVersions() {
     const rows = this.ctx.storage.sql.exec("SELECT version FROM marker_write_versions ORDER BY seq").toArray();
     return rows.length === 2 ? { slot: rows[0].version, marker: rows[1].version } : null;
@@ -589,9 +598,11 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (!status.scope_bound || !status.stop.installed || status.stop.epoch !== args.epoch ||
         status.stop.seq !== args.stop_seq || status.stop.request_id !== args.request_id) return rejected("release_stale");
     let tracked = this.#releaseRow();
-    if (tracked?.receipt && status.generation.active === null) {
-      const receipt = JSON.parse(tracked.receipt);
-      return { status: "released", receipt };
+    if (status.generation.active === null) {
+      const receipt = this.#committedRelease(tracked);
+      return receipt?.epoch === args.epoch && receipt.generation === args.generation &&
+        receipt.stop_request_id === args.request_id && receipt.stop_seq === args.stop_seq
+        ? { status: "released", receipt } : rejected("release_unverified");
     }
     const unlock = this[lockReleaseControl]?.();
     if (!unlock) return rejected("release_control_unavailable");
@@ -691,12 +702,24 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     }
   }
 
+  installStop(args) {
+    const state = this.status();
+    if (!releaseEnabled(this.env) || state.epoch !== 2 || state.stop.installed) return super.installStop(args);
+    // A new logical STOP is ordered with the successor's guarded reservation too.
+    const unlock = this[lockReleaseControl]?.();
+    if (!unlock) return { ok: false, error: "release_control_unavailable" };
+    try {
+      return super.installStop(args);
+    } finally {
+      unlock();
+    }
+  }
+
   async resume(args) {
     const env = this.env;
     if (!releaseEnabled(env)) return super.resume(args);
-    const row = this.#releaseRow();
     const state = this.status();
-    const receipt = row?.receipt && JSON.parse(row.receipt);
+    const receipt = this.#committedRelease();
     if (state.stop.installed && state.generation.active === null &&
         (!receipt || receipt.epoch !== state.stop.epoch || receipt.stop_seq !== state.stop.seq ||
           receipt.stop_request_id !== state.stop.request_id || !this[lockReleaseControl] ||
