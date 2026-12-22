@@ -2,7 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 // Local qualification entry. The read bridge is the exact reviewed #290 input.
 import preflight from "./fixtures/count-scoped-preflight-38d1bc61.js";
 import harness from "./harness.mjs";
-import { MarkerAdmissionLifecycle, markerScope, releaseEnabled } from "./marker-lifecycle.mjs";
+import { MarkerAdmissionLifecycle, markerScope, releaseEnabled, fullSuccessorEnabled } from "./marker-lifecycle.mjs";
 import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
 import { exchangeEnabled, fields, same } from "./joined-exchange.mjs";
@@ -13,15 +13,20 @@ import { observeWriter, writerEnabled } from "./joined-writer.mjs";
 export { MarkerAdmissionLifecycle };
 export { CountDispatch } from "../../src/count-dispatch.js";
 
+function lifecycle(env, method, ...args) {
+  const stub = lifecycleStub(env);
+  return fullSuccessorEnabled(env) ? stub.successorCall(method, ...args) : stub[method](...args);
+}
+
 export class JoinedLeafAuthority extends WorkerEntrypoint {
   authorize(body, allocation) {
-    return lifecycleStub(this.env).joinedLeaf("authorize", body, allocation);
+    return lifecycle(this.env, "joinedLeaf", "authorize", body, allocation);
   }
   table(allocation, event) {
-    return lifecycleStub(this.env).joinedLeaf("table", allocation, event);
+    return lifecycle(this.env, "joinedLeaf", "table", allocation, event);
   }
   put(key, body, options, allocation) {
-    return lifecycleStub(this.env).joinedLeaf("put", key, body, options, allocation);
+    return lifecycle(this.env, "joinedLeaf", "put", key, body, options, allocation);
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -29,7 +34,7 @@ export class JoinedLeafAuthority extends WorkerEntrypoint {
       return new Response(null, { status: 404 });
     }
     return new Response(null, {
-      status: await lifecycleStub(this.env).joinedStopStatus(),
+      status: await lifecycle(this.env, "joinedStopStatus"),
       headers: { "x-axon-stop-root-v1": this.env.COUNT_MARKER_OUTPUT_ROOT, "cache-control": "no-store" },
     });
   }
@@ -109,7 +114,7 @@ async function create(env, store, request, text, writer) {
   if (Date.now() >= receipt.deadline_at_ms) return reply({ status: "rejected", reason: "deadline" });
 
   storeCalls.push({ op: "create", key });
-  const successor = env.COUNT_RELEASE_RESERVATION_ONLY === "1";
+  const successor = env.COUNT_RELEASE_RESERVATION_ONLY === "1" || fullSuccessorEnabled(env);
   if (successor && env.COUNT_QUALIFICATION_FAULT === "stop-before-successor-authority") {
     await (await env.HOLD.fetch("http://hold/successor-admission")).arrayBuffer();
   }
@@ -173,7 +178,7 @@ async function markerCall(env, store, { op, args, ...extra }) {
   if (bound.status !== "bound" || bound.role !== "coordinator" || bound.root !== env.COUNT_STORE_ROOT ||
       bound.execution_id !== env.COUNT_STORE_EXECUTION_ID) return reply({ status: "rejected", reason: "scope_mismatch" });
   storeCalls.push({ op, key: args.key });
-  return reply(await lifecycleStub(env).markerEffect({ op, ...args }));
+  return reply(await lifecycle(env, "markerEffect", { op, ...args }));
 }
 
 export default {
@@ -184,12 +189,11 @@ export default {
       return new Response(null, { status: 404 });
     }
     if (exchangeEnabled(env) && request.method === "POST" && !url.search) {
-      const stub = lifecycleStub(env);
       if (url.pathname === "/probe-native/v3/tasks" && env.COUNT_NATIVE && env.LEAF_SHARED_SECRET &&
           request.headers.get("x-leaf-shared-secret") === env.LEAF_SHARED_SECRET) {
         try {
           const bytes = await boundedBytes(request, 8192);
-          if (await stub.joinedNative("authorize", bytes) !== true) return reply({ error: "native_grant" }, 403);
+          if (await lifecycle(env, "joinedNative", "authorize", bytes) !== true) return reply({ error: "native_grant" }, 403);
           const native = env.COUNT_NATIVE.fetch("http://native/v3/tasks", { method: "POST",
             headers: { "content-type": "application/json", "x-leaf-shared-secret": env.LEAF_SHARED_SECRET },
             body: bytes });
@@ -206,7 +210,7 @@ export default {
               if (fields(result, "contract_version,identity,outcome") && result.contract_version === 3 &&
                   same(result.identity, task.identity) &&
                   (fields(result.outcome, "Ok") || fields(result.outcome, "Err"))) {
-                await stub.recordNativeDrain(await sha256Hex(bytes),
+                await lifecycle(env, "recordNativeDrain", await sha256Hex(bytes),
                   writerEnabled(env) ? await sha256Hex(body) : undefined);
               }
             }
@@ -228,7 +232,7 @@ export default {
         }
         try {
           const body = await boundedBytes(request, 9216);
-          const effect = stub.joinedNative("store", JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)), task);
+          const effect = lifecycle(env, "joinedNative", "store", JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)), task);
           ctx.waitUntil(effect.then(() => {}, () => {}));
           return reply(await effect);
         } catch {
@@ -249,6 +253,10 @@ export default {
       return reply({ arrivals, storeCalls, admissions, counts, admissionDispatches });
     }
     if (url.pathname !== "/v1/count-store") {
+      if (fullSuccessorEnabled(env)) {
+        return url.pathname === "/marker-journal" && request.method === "POST" && !url.search
+          ? reply(await lifecycle(env, "markerJournal")) : new Response(null, { status: 404 });
+      }
       if (env.COUNT_MARKER_OWNER && request.method === "POST" && !url.search) {
         const stub = lifecycleStub(env);
         if (url.pathname === "/capture-evidence") return reply(captureCalls);
@@ -333,7 +341,7 @@ export default {
         return response;
       }
       if (wire?.op === "capture_lane" && exchangeEnabled(env) && fields(wire, "args,op") && fields(wire.args, "")) {
-        return reply(await lifecycleStub(env).exchangeLane(writer, successor));
+        return reply(await lifecycleStub(env).exchangeLane(writer, successor || fullSuccessorEnabled(env)));
       }
       if (successor && (wire?.op !== "create" || wire.args?.key !== reservationKey(env))) {
         return reply({ status: "rejected", reason: "successor_reservation_only" });
@@ -347,7 +355,7 @@ export default {
             request.headers.get("x-leaf-shared-secret") !== env.LEAF_SHARED_SECRET)) {
           return reply({ status: "rejected", reason: "execution_transport" });
         }
-        const effect = lifecycleStub(env).executionCall(nonce, wire);
+        const effect = lifecycle(env, "executionCall", nonce, wire);
         ctx.waitUntil(effect.then(() => {}, () => {}));
         const result = await effect;
         storeCalls.push({ op: wire.op, key: wire.args?.key ?? null, status: result.status, reason: result.reason });
@@ -365,7 +373,7 @@ export default {
             captureCalls.push({ op: wire.op, status: "lost_before_authority", at_ms: Date.now() });
             return new Response("{");
           }
-          const result = await lifecycleStub(env).capturePhase(wire.op, wire.args, writer);
+          const result = await lifecycle(env, "capturePhase", wire.op, wire.args, writer);
           captureCalls.push({ op: wire.op, status: result.status, reason: result.reason, at_ms: Date.now() });
           if (result.status === "ok" && wire.op === "capture_begin" && fault === "hold-capture-ack") {
             await (await env.HOLD.fetch("http://hold/capture-ack")).arrayBuffer();

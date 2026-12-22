@@ -19,6 +19,7 @@ assert.equal(provenance.parent, process.env.PARENT);
 git("merge-base", "--is-ancestor", provenance.parent, provenance.candidate);
 
 const qual = "qualification/count-admission-authority";
+const fullSuccessor = process.env.AXON_COUNT_FULL_SUCCESSOR_PROOF === "1";
 const sources = Object.keys(input.runtimeSources).sort();
 assert.deepEqual(sources, [
   ...["receiver.mjs", "marker-lifecycle.mjs", "execution-probe.mjs", "harness.mjs", "gate.js",
@@ -29,6 +30,8 @@ assert.deepEqual(sources, [
   "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js", "test/count-receiver-admission.test.mjs",
   "tools/count-stop-release-case.mjs", "tools/count-writer-case.mjs", "tools/count-writer-owner.mjs",
   "tools/bounded-child.mjs", "tools/dispatch-spy.mjs", "src/count-receiver-readiness.js",
+  ...(fullSuccessor ? ["tools/count-fixture-reads.py", "tools/verify-count-stop-release-native.mjs",
+    `${qual}/verify-exchange.py`] : []),
 ].sort());
 for (const path of sources) assert.equal(input.runtimeSources[path], fileHash(path), path);
 for (const [name, hashFile] of [["joined-leaf.mjs", `${qual}/joined-leaf.mjs`],
@@ -58,10 +61,11 @@ const outcomes = {
   "evidence-drift": ["pending Store read after acknowledgement", "changed exit after acknowledgement",
     "changed part after acknowledgement", "changed reservation after acknowledgement"],
 };
+if (fullSuccessor) outcomes["full-successor"] = [...outcomes.resume];
 const prefix = "capture-joined-exchange-native-settlement-";
 const modes = ["same-writer", "writer-stopped", ...Object.keys(outcomes).map(name => "release-" + name)]
   .map(mode => prefix + mode);
-const expectedTests = 15;
+const expectedTests = fullSuccessor ? 16 : 15;
 assert.deepEqual(Object.keys(input.results).sort(), [...modes].sort());
 const roots = [
   "the joined table facade exposes one exact bounded GET per pinned object",
@@ -216,8 +220,8 @@ for (const mode of modes.slice(2)) {
   assert.equal(release.newerReply.error, "resume_not_verified");
   assert.deepEqual(release.olderReply, { ok: false, error: "superseded_attempt", attempt_seq: 3 });
   assert.deepEqual(release.resumed, { ok: true, resumed: true, epoch: 2 });
-  assert.equal(release.final.generation.active, 2);
-  assert.equal(release.final.retained, afterRelease.retained + 1);
+  assert.equal(release.final.generation.active, next.full ? null : 2);
+  assert.equal(release.final.retained, afterRelease.retained + (next.full ? 3 : 1));
   assert.equal(release.predecessorSha256, sha(JSON.stringify(settled)));
   assert.ok(validWriter(next.writer));
   for (const field of ["boot_id", "launch_id", "writer_id"]) assert.notEqual(next.writer[field], proof.writer[field]);
@@ -233,5 +237,177 @@ for (const mode of modes.slice(2)) {
   assert.equal(next.object.provenance, nextOp.boundary.operation_id);
   assert.equal(next.object.etag, nextOp.receipt.etag);
   assert.equal(nextOp.boundary.record_sha256, sha(next.object.text));
+  if (outcome === "full-successor") verifySuccessor(next, result);
+}
+function verifySuccessor({ full: proof, writer, execution, reservationKey, evidence }, predecessor) {
+  const { beforeShort, beforeReplay, afterReplay, effects, journal, response, binding } = proof;
+  assert.deepEqual(proof.oldBearer, [403, { error: "access_denied" }]);
+  assert.deepEqual(proof.afterOldBearer, beforeShort);
+  assert.deepEqual(proof.short, [413, { error: "read_limit_exceeded" }]);
+  assert.deepEqual(proof.afterShort, beforeShort);
+  assert.deepEqual(proof.oldBearerReads, []);
+  assert.deepEqual(proof.shortReads, []);
+  const plannedFiles = ["00000000000000000000.json", input.manifest[1].path].sort();
+  assert.deepEqual([...new Set(proof.planningReads.map(event => event.file))].sort(), plannedFiles);
+  for (const file of plannedFiles) assert.ok(proof.planningReads.some(event => event.file === file && event.op === "access"));
+  assert.deepEqual(proof.replay, [409, { error: "execution_used" }]);
+  assert.deepEqual(afterReplay, { ...beforeReplay, relayCalls: beforeReplay.relayCalls + 1 });
+  assert.equal(proof.status, 200);
+  assert.equal(journal.capture.state, "closed");
+  const identity = JSON.parse(journal.capture.identity);
+  assert.deepEqual([identity.epoch, identity.generation, identity.execution, identity.owner, identity.writer_id],
+    [2, 2, execution, proof.markerOwner, writer.writer_id]);
+  assert.equal(identity.reservation, evidence.admissions[0].boundary.operation_id);
+  assert.equal(identity.slot_etag, journal.effects[0].etag);
+  assert.equal(identity.marker, journal.effects[1].operation_id);
+  assert.equal(identity.receipt_sha256, evidence.admissions[0].boundary.record_sha256);
+  assert.deepEqual(journal.operations.map(row => [row.epoch, row.generation, row.execution_id, row.action, row.state]),
+    [[2, 2, execution, "marker_create", "settled"], [2, 2, execution, "marker_remove", "settled"]]);
+  assert.equal(binding.execution_id, execution);
+  assert.equal(binding.table_uri, input.joinedFixture.tableUri);
+  assert.equal(binding.active_snapshot_sha256, input.joinedFixture.activeSnapshot);
+  assert.equal(binding.manifest_sha256, identity.manifest_sha256);
+  assert.equal(binding.manifest_sha256, sha(JSON.stringify(input.manifest)));
+  const fixture = join(directory, "full-successor", "fixture");
+  for (const object of input.manifest) {
+    const bytes = readFileSync(join(fixture, object.path));
+    assert.equal(bytes.length, object.byte_size);
+    assert.equal(sha(bytes), object.sha256);
+  }
+  const parquet = input.manifest[1];
+  assert.equal(binding.active_snapshot_sha256, sha(JSON.stringify([0, [[parquet.path, parquet.byte_size, parquet.sha256]]])));
+  assert.equal(fileHash(join(fixture, "_delta_log", "00000000000000000001.json")), input.joinedFixture.v1LogSha256);
+  assert.equal(fileHash(join(fixture, "new-data.parquet")), input.joinedFixture.v1DataSha256);
+  assert.equal(binding.delta_version, 0);
+  assert.equal(sha(binding.enforcement_owner), input.owner);
+  assert.equal(response.headers["content-type"], "application/vnd.apache.arrow.stream");
+  assert.equal(response.headers["cache-control"], "no-store");
+  for (const [name, expected] of Object.entries({
+    "execution-id": execution, "snapshot-manifest": identity.manifest_sha256, "snapshot-version": "0",
+    "snapshot-files": "1", "scan-bytes": "33316", "leaf-invocations": "1", "native-invocations": "1",
+  })) assert.equal(response.headers["x-axon-" + name], expected);
+  assert.deepEqual(proof.dispatches.map(({ path, status }) => [path, status]),
+    [["/probe-leaf/v3/count", 200], ["/probe-native/v3/tasks", 200]]);
+  const [leaf, native] = proof.dispatches;
+  verifyActiveFence(proof, predecessor, native);
+  assert.equal(leaf.sha256, journal.dispatch.task_sha256);
+  assert.equal(leaf.task.identity.execution_id, execution);
+  const table = leaf.task.task.ScanToObjects.scan.table;
+  assert.deepEqual([table.root_uri, table.snapshot_version, table.column_mapping_mode, table.reader_features],
+    [binding.table_uri, 0, "None", []]);
+  assert.equal(native.sha256, journal.exchange.native_task);
+  const [reply] = proof.nativeCalls;
+  assert.equal(reply.bodySha256, native.sha256);
+  assert.equal(reply.terminalSha256, sha(reply.terminalWire));
+  assert.equal(reply.status, 200);
+  assert.ok(reply.complete && reply.result.outcome.Ok);
+  assert.deepEqual(reply.result.identity, native.task.identity);
+  assert.equal(native.task.identity.execution_id, execution);
+  assert.equal(beforeReplay.nativeCalls - beforeShort.nativeCalls, proof.nativeCalls.length);
+  assert.equal(beforeReplay.nativeStoreCalls - beforeShort.nativeStoreCalls, proof.nativeStoreCalls.length);
+  assert.ok(proof.nativeStoreCalls.every(call => call.complete && call.http === 200 && call.task === native.sha256));
+  assert.deepEqual(beforeReplay.external, beforeShort.external);
+  assert.deepEqual(proof.events.filter(event => event.path === "/wasm").map(event => event.status), [200]);
+  assert.deepEqual(journal.tableReads.map(row => [row.requested, row.state]), [[16384, "complete"], [548, "complete"]]);
+  assert.equal(journal.tableReads[1].sha256, input.manifest[1].sha256);
+  assert.equal(journal.execution.length, 21);
+  assert.ok(journal.execution.every(row => row.state === "settled" && row.bucket_attempted === 1 &&
+    row.key.includes(execution) && row.identity === journal.capture.identity));
+  assert.deepEqual(journal.effects.map(row => [row.op, row.state]),
+    [["create", "settled"], ["create", "settled"], ["remove", "settled"], ["cas", "settled"]]);
+  assert.deepEqual(proof.marker, { observed: "absent" });
+  assert.equal(proof.slot.text, `released:${proof.markerOwner}`);
+  assert.equal(proof.slot.etag, journal.effects[3].etag);
+  assert.ok(validWriterExit(proof.exit, writer));
+  assert.ok(proof.reducerExit.confirmed && !proof.reducerExit.escalated);
+  const [reserve, slot, marker, ...rest] = effects;
+  assert.deepEqual([reserve.key, reserve.op, reserve.onlyIf, reserve.operation],
+    [reservationKey, "put", { etagDoesNotMatch: "*" }, identity.reservation]);
+  assert.deepEqual([slot.key, marker.key], journal.effects.slice(0, 2).map(row => row.key));
+  assert.ok([slot, marker].every(row => row.op === "put" && row.onlyIf?.etagDoesNotMatch === "*"));
+  const tail = rest.splice(-2);
+  assert.deepEqual(tail.map(row => [row.key, row.op]), [[marker.key, "delete"], [slot.key, "put"]]);
+  assert.deepEqual(tail[1].onlyIf, { etagMatches: identity.slot_etag });
+  assert.deepEqual(rest.map(row => [row.key, row.operation, row.onlyIf]),
+    journal.execution.map(row => [row.key, row.operation_id,
+      row.op === "create" ? { etagDoesNotMatch: "*" } : { etagMatches: row.condition }]));
+  const published = journal.execution.at(-1);
+  const finalKeys = new Map(journal.execution.map(row => [row.key, row.etag]));
+  finalKeys.set(reserve.key, evidence.admissions[0].receipt.etag);
+  finalKeys.set(slot.key, proof.slot.etag);
+  const objectRows = physical => [...physical.control, ...physical.output];
+  const beforeKeys = new Set(objectRows(beforeShort.physical).map(row => row.key));
+  const newObjects = objectRows(beforeReplay.physical).filter(row => !beforeKeys.has(row.key));
+  assert.deepEqual(new Map(newObjects.map(row => [row.key, row.etag])), finalKeys);
+  assert.equal(proof.published.provenance, published.operation_id);
+  assert.equal(proof.published.etag, published.etag);
+  assert.equal(Buffer.from(proof.published.text).toString("hex"), published.body_hex);
+  assert.equal(journal.execution.filter(row => row.key === published.key && JSON.parse(Buffer.from(row.body_hex, "hex").toString()).state?.Published).length, 1);
+  assert.equal(response.sha256, fileHash(join(directory, "full-successor", "result.arrow")));
+  const oracleInput = JSON.parse(read("full-successor/capture-joined-exchange.json"));
+  for (const key of ["journal", "nativeCalls", "events", "response", "latePredecessor"]) assert.deepEqual(oracleInput[key], proof[key]);
+  for (const call of proof.calls.filter(call => call.path === "/v1/count-store")) {
+    const reply = JSON.parse(call.reply);
+    if (reply.identity?.nonce !== undefined) assert.equal(reply.identity.nonce, "[redacted]");
+  }
+  console.log(JSON.stringify({ execution, epoch: identity.epoch, generation: identity.generation,
+    beforeShort, beforeReplay, afterReplay, shortFixtureEvents: proof.shortReads.length,
+    planningFixtureEvents: proof.planningReads.length, bucketPuts: effects.filter(row => row.op === "put").length,
+    bucketDeletes: effects.filter(row => row.op === "delete").length, leafDispatches: proof.dispatches.filter(row =>
+      row.path === "/probe-leaf/v3/count").length, reducerDispatches: proof.nativeCalls.length,
+    publication: proof.published.provenance,
+    latePredecessor: { epoch: proof.latePredecessor.cas.before.state.epoch,
+      activeGeneration: proof.latePredecessor.cas.before.state.generation.active,
+      cas: proof.latePredecessor.cas.response, native: proof.latePredecessor.native.response,
+      store: proof.latePredecessor.store.response } }));
+}
+
+function verifyActiveFence(proof, predecessor, successorTask) {
+  const { latePredecessor: late, beforeShort } = proof;
+  const { settled } = predecessor;
+  const { manifest_sha256, deadline_at_ms, receipt_sha256, execution } = predecessor.joined.proof.capture;
+  const { native } = predecessor.joined.proof;
+  assert.deepEqual(late.captureBegin, { successes: 1, matchingNonce: true, phase: "capture_begin",
+    grant: { manifest_sha256, deadline_at_ms, receipt_sha256 } });
+  const before = late.cas.before;
+  assert.equal(before.state.epoch, 2);
+  assert.equal(before.state.generation.active, 2);
+  assert.equal(before.state.scope_bound, true);
+  assert.equal(before.state.stop.installed, false);
+  assert.equal(before.predecessor.capture.state, "closed");
+  assert.deepEqual(before.predecessor.capture, settled.capture);
+  assert.equal(before.predecessor.journalSha256, sha(JSON.stringify(settled)));
+  assert.equal(before.predecessor.nativeTask, native.task);
+  assert.equal(before.successor.capture.state, "pending");
+  assert.equal(before.successor.capture.identity, proof.journal.capture.identity);
+  assert.match(before.successor.journalSha256, /^[0-9a-f]{64}$/);
+  assert.equal(before.successor.rows, 15);
+  assert.equal(before.successor.nativeTask, null);
+  assert.deepEqual([before.predecessor.publications, before.successor.publications], [0, 0]);
+  assert.equal(before.nativeCalls, beforeShort.nativeCalls);
+  assert.equal(before.nativeStoreCalls, beforeShort.nativeStoreCalls);
+  assert.equal(before.events - beforeShort.events, proof.events.length);
+  assert.ok(Object.values(before.physical).flat().every(row => typeof row.version === "string" && row.version.length > 0));
+  assert.equal(late.successorTaskSha256, successorTask.sha256);
+  assert.equal(proof.calls.findIndex(call => call.path === "/probe-native/v3/tasks"), before.relayCalls);
+  assert.deepEqual(proof.calls.slice(0, before.relayCalls).filter(call => call.path !== "/v1/count-store")
+    .map(({ path, status }) => [path, status]), [["/probe-leaf/v3/count", 200]]);
+  for (const probe of [late.cas, late.native, late.store]) {
+    assert.deepEqual(probe.before, before);
+    assert.deepEqual(probe.after, before);
+  }
+  const originalCAS = settled.execution[5];
+  assert.equal(originalCAS.op, "cas");
+  assert.equal(originalCAS.key, `${input.root}x/${execution}/_control/${execution}/_execution.json`);
+  assert.deepEqual(late.cas.request, { op: "cas", args: { key: originalCAS.key.slice(input.root.length),
+    etag: originalCAS.condition, body_hex: originalCAS.body_hex } });
+  assert.deepEqual(late.cas.response, { nonceMatches: true, result: { status: "rejected", reason: "execution_grant" } });
+  assert.equal(late.native.taskSha256, native.task);
+  assert.deepEqual(late.native.response, [403, { error: "native_grant" }]);
+  const originalPart = settled.execution[15];
+  assert.deepEqual(late.store.request, { op: "create",
+    args: { key: originalPart.key.slice(input.root.length), body_hex: originalPart.body_hex } });
+  assert.equal(late.store.taskSha256, native.task);
+  assert.deepEqual(late.store.response, [200, { status: "rejected", reason: "exchange_key_or_size" }]);
 }
 console.log(JSON.stringify({ ...provenance, modes, successfulTestCases: expectedTests, localOnly: true }));
