@@ -337,6 +337,12 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       terminal: { key: terminal.key, etag: terminal.etag, operation_id: terminal.operation_id } };
   }
 
+  // Qualification-only raw proof rows. The marker journal does not cover them, so drift checks read them here.
+  stopAckRows() {
+    if (!settlementEnabled(this.env)) return rejected("drift_closed");
+    return this.ctx.storage.sql.exec("SELECT * FROM stop_ack ORDER BY epoch, stop_seq, generation").toArray();
+  }
+
   // Qualification-only drift injection for the native test. It exists only when joined STOP settlement is
   // enabled and is never reachable from production. Each kind returns the original value so the test can
   // restore the exact state. kinds: stored-owner (stored identity), live-task (admitted native task),

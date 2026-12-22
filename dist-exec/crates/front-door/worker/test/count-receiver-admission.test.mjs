@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { checkStopAckDrift } from "../qualification/count-admission-authority/fixtures/stop-ack-drift.mjs";
 import { JoinedTables } from "../qualification/count-admission-authority/joined-tables.mjs";
 import { startBoundedChild } from "../tools/bounded-child.mjs";
 import { startDispatchSpy, waitUntil } from "../tools/dispatch-spy.mjs";
@@ -1185,29 +1186,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 assert.deepEqual(await query(), [409, "execution_used"]);
                 assert.deepEqual(await journal(), proof.settled);
                 assert.deepEqual((await output.list()).objects.map(object => object.key), proof.outputKeys);
-                // Live drift after the acknowledgement fails closed. Each drift is refused read-only and the
-                // exact original value restores trust. The injection is itself a counted mutation, which proves
-                // the counter observes writes in this run.
-                proof.drift = {};
-                for (const [kind, value] of [["stored-owner", sha("drifted owner")], ["live-task", sha("drifted task")],
-                  ["live-witness", "00"]]) {
-                  const before = await lc("writeCount", {});
-                  const drifted = await lc("driftForTest", { kind, value });
-                  assert.deepEqual(drifted.ok, true, kind);
-                  const afterDrift = await lc("writeCount", {});
-                  assert.ok(afterDrift.sql > before.sql, kind + ": the drift injection is a counted mutation");
-                  assert.deepEqual(await lc("stopAck", {}), { ok: true, trusted: false }, kind + ": drift untrusts the proof");
-                  const refusalStart = stopTrace.length;
-                  const refused = await settleStop();
-                  assert.deepEqual(refused, { status: "rejected", reason: "stop_ack_drift" }, kind);
-                  assert.deepEqual(await lc("writeCount", {}), afterDrift, kind + ": a refused settle issues no mutation or sync");
-                  assert.deepEqual(traceSince(refusalStart), [], kind + ": a refused settle issues no bucket call");
-                  assert.deepEqual(await journal(), proof.settled, kind + ": the durable journal is unchanged");
-                  proof.drift[kind] = { value, original: drifted.old, refused, untrusted: true };
-                  assert.deepEqual(await lc("driftForTest", { kind, value: drifted.old }), { ok: true, old: value }, kind);
-                  assert.deepEqual(await lc("stopAck", {}), proof.stopAck, kind + ": the exact original restores trust");
-                  assert.deepEqual(await settleStop(), proof.ack, kind + ": the exact original replays the acknowledgement");
-                }
+                // Live drift after the acknowledgement fails closed. The shared contract proves the injected, refused
+                // and restored states separately; test/count-stop-ack-adapter.test.mjs runs it without native binaries.
+                assert.deepEqual(await journal(), proof.settled);
+                proof.drift = await checkStopAckDrift({ lc, journal, settleStop: () => settleStop(),
+                  bucketCalls: async () => stopTrace, stopAck: proof.stopAck, ack: proof.ack });
+                assert.deepEqual(await journal(), proof.settled);
               } else if (stopBeforeNative || stopAtNative) {
                 assert.deepEqual([http, result], [502, { error: "outcome_unknown" }]);
                 assert.deepEqual(proof.journal, proof.atStop);
