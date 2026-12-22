@@ -1,4 +1,4 @@
-//! CLI controls on the same generated tiny fixture. This does not talk to a provider.
+//! CLI controls against small generated fixtures, using local storage.
 use std::path::Path;
 use std::process::Command;
 use std::{fs, str};
@@ -58,6 +58,36 @@ fn environment_endpoint_cannot_select_native_remote_mode_or_bypass_its_tier() {
         .contains("--fixture-prefix"));
 }
 
+fn native_run(
+    dir: &Path,
+    dataset: &Path,
+    fixture: &str,
+    name: &str,
+    flags: &[&str],
+) -> (std::process::Output, Value, Value) {
+    let receipt = dir.join(format!("{name}.json"));
+    let output = Command::new(BIN)
+        .args(["native-baseline", "--tables-dir"])
+        .arg(dir)
+        .arg("--dataset")
+        .arg(dataset)
+        .args(["--fixture-sha256", fixture, "--scratch"])
+        .arg(dir)
+        .arg("--receipt")
+        .arg(&receipt)
+        .args(flags)
+        .output()
+        .unwrap();
+    let bytes = fs::read(receipt).unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    let attempts: Value = serde_json::from_slice(&bytes).unwrap();
+    let stdout = str::from_utf8(&output.stdout).unwrap();
+    let summary: Value =
+        serde_json::from_str(stdout.trim().strip_prefix("AXON_NATIVE_RECEIPT ").unwrap()).unwrap();
+    assert_eq!(summary["attempts_sha256"], sha(&bytes));
+    assert_eq!(summary["source"], attempts["source"]);
+    (output, attempts, summary)
+}
+
 fn rejected(
     dir: &Path,
     dataset: &Path,
@@ -66,29 +96,8 @@ fn rejected(
     flags: &[&str],
     error: &str,
 ) -> Value {
-    let receipt = dir.join(format!("{name}.json"));
-    let output = Command::new(BIN)
-        .arg("native-baseline")
-        .arg("--tables-dir")
-        .arg(dir)
-        .arg("--dataset")
-        .arg(dataset)
-        .args(["--fixture-sha256", fixture])
-        .arg("--scratch")
-        .arg(dir)
-        .arg("--receipt")
-        .arg(&receipt)
-        .args(flags)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{:?}", output);
-    let bytes = fs::read(receipt).unwrap();
-    let result: Value = serde_json::from_slice(&bytes).unwrap();
-    let stdout = str::from_utf8(&output.stdout).unwrap();
-    let summary: Value =
-        serde_json::from_str(stdout.trim().strip_prefix("AXON_NATIVE_RECEIPT ").unwrap()).unwrap();
-    assert_eq!(summary["attempts_sha256"], sha(&bytes));
-    assert_eq!(summary["source"], result["source"]);
+    let (output, result, _) = native_run(dir, dataset, fixture, name, flags);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(result["status"], "failed");
     assert_eq!(result["fixture_sha256"], fixture);
     assert!(
@@ -120,34 +129,11 @@ fn tiny_w1_smoke_runs_one_cold_version_zero_attempt() {
         "--catalog",
         "fact=s3://axon-dist-bench-fixtures/tiny/fact/,dim=s3://axon-dist-bench-fixtures/tiny/dim/",
     ];
-    let receipt = dir.join("attempts.json");
-    let output = Command::new(BIN)
-        .args(["native-baseline", "--tables-dir"])
-        .arg(dir)
-        .arg("--dataset")
-        .arg(&dataset)
-        .args(["--fixture-sha256", &fixture, "--scratch"])
-        .arg(dir)
-        .arg("--receipt")
-        .arg(&receipt)
-        .args(flags)
-        .output()
-        .unwrap();
+    let (output, attempts, summary) = native_run(dir, &dataset, &fixture, "attempts", &flags);
     assert!(output.status.success(), "{output:?}");
-    let bytes = fs::read(receipt).unwrap();
-    let attempts: Value = serde_json::from_slice(&bytes).unwrap();
-    let summary: Value = serde_json::from_str(
-        str::from_utf8(&output.stdout)
-            .unwrap()
-            .trim()
-            .strip_prefix("AXON_NATIVE_RECEIPT ")
-            .unwrap(),
-    )
-    .unwrap();
     assert_eq!(summary["mode"], "tiny-w1-smoke");
     assert_eq!(summary["mode"], attempts["mode"]);
     assert_eq!(summary["status"], "completed");
-    assert_eq!(summary["attempts_sha256"], sha(&bytes));
     assert_eq!(summary["attempt_count"], 1);
     assert_eq!(summary["concurrency"], serde_json::json!([1]));
     assert_eq!(summary["warm_reps"], 0);
@@ -201,7 +187,20 @@ fn tiny_w1_smoke_runs_one_cold_version_zero_attempt() {
         "1–20 warm reps",
     );
 
-    let mut manifest: Value = serde_json::from_slice(&fs::read(&dataset).unwrap()).unwrap();
+    let fixture = move_fact_pin_to_one(&tiny, &dataset);
+    let failed = rejected(
+        dir,
+        &dataset,
+        &fixture,
+        "nonzero-pin",
+        &flags,
+        "requires both snapshot pins at version 0",
+    );
+    assert_eq!(failed["attempts"], serde_json::json!([]));
+}
+
+fn move_fact_pin_to_one(tables: &Path, dataset: &Path) -> String {
+    let mut manifest: Value = serde_json::from_slice(&fs::read(dataset).unwrap()).unwrap();
     let objects = manifest["objects"].as_array_mut().unwrap();
     let v0 = "fact/_delta_log/00000000000000000000.json";
     let v1 = "fact/_delta_log/00000000000000000001.json";
@@ -209,15 +208,155 @@ fn tiny_w1_smoke_runs_one_cold_version_zero_attempt() {
     let mut log = objects[index].clone();
     log["key"] = v1.into();
     objects.insert(index + 1, log);
-    fs::copy(tiny.join(v0), tiny.join(v1)).unwrap();
+    fs::copy(tables.join(v0), tables.join(v1)).unwrap();
     manifest["fact"]["snapshot_version"] = 1.into();
     let bytes = serde_json::to_vec(&manifest).unwrap();
-    fs::write(&dataset, &bytes).unwrap();
+    fs::write(dataset, &bytes).unwrap();
+    sha(&bytes)
+}
+
+#[test]
+fn join_focus_runs_only_j_at_c8_on_version_zero() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    let tables = dir.join("1g");
+    let output = Command::new(BIN)
+        .args(["fixtures", "--dir"])
+        .arg(&tables)
+        .args(["--rows", "400", "--files", "2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let dataset = tables.join("bench-dataset.json");
+    let fixture = sha(&fs::read(&dataset).unwrap());
+    let tier = [
+        "--fixture-prefix",
+        "1g/",
+        "--catalog",
+        "fact=s3://axon-dist-bench-fixtures/1g/fact/,dim=s3://axon-dist-bench-fixtures/1g/dim/",
+    ];
+    let mut flags = tier.to_vec();
+    flags.extend([
+        "--1g-j-c8-focus",
+        "--memory-bytes",
+        "2147483648",
+        "--spill-bytes",
+        "4294967296",
+    ]);
+    let (output, receipt, summary) = native_run(dir, &dataset, &fixture, "focus", &flags);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(receipt["mode"], "1g-j-c8-focus");
+    assert_eq!(summary["mode"], receipt["mode"]);
+    assert_eq!(summary["concurrency"], serde_json::json!([8]));
+    assert_eq!(summary["warm_reps"], 1);
+    assert_eq!(summary["memory_bytes"], 2_u64 << 30);
+    assert_eq!(summary["spill_bytes"], 4_u64 << 30);
+    assert_eq!(summary["pins"][0][2], 0);
+    assert_eq!(summary["pins"][1][2], 0);
+    assert_eq!(summary["attempt_count"], 16);
+    let attempts = receipt["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 16);
+    let digest = &attempts[0]["digest"];
+    assert_eq!(
+        digest["types"],
+        serde_json::json!([
+            "Int64",
+            "Int64",
+            "Decimal128(28, 4)",
+            "Int64",
+            "Int64",
+            "Utf8"
+        ])
+    );
+    assert_eq!(digest["rows"], 396);
+    let sql = "343b205bc7bafa949ad29b11ff47c4c79fe37bb250791165537aa7b3693f0bac";
+    for (slot, attempt) in attempts.iter().enumerate() {
+        assert_eq!(attempt["workload"], "J");
+        assert_eq!(attempt["sql_sha256"], sql);
+        assert_eq!(attempt["concurrency"], 8);
+        assert_eq!(attempt["index"], slot % 8);
+        assert_eq!(attempt["rep"], slot / 8);
+        assert_eq!(
+            attempt["phase"],
+            if slot < 8 {
+                "cold_requested"
+            } else {
+                "warm_requested"
+            }
+        );
+        assert_eq!(attempt["cache_state"], "unverified");
+        assert_eq!(attempt["digest"], *digest);
+        assert_eq!(attempt["repeat_digest_match"], true);
+    }
+    assert_eq!(
+        summary["workloads"],
+        serde_json::json!([{
+            "workload": "J", "sql_sha256": sql, "digest": digest, "complete": true, "attempted": 16,
+        }])
+    );
+
+    for (name, overrides) in [
+        ("c1", ["--concurrency", "1"]),
+        ("c1-and-c8", ["--concurrency", "1,8"]),
+        ("cold-only", ["--reps", "0"]),
+        ("extra-warm", ["--reps", "2"]),
+    ] {
+        let failed = rejected(
+            dir,
+            &dataset,
+            &fixture,
+            name,
+            &[flags.as_slice(), &overrides].concat(),
+            "requires concurrency 8 and one warm rep",
+        );
+        assert_eq!(failed["attempts"], serde_json::json!([]));
+    }
+    rejected(
+        dir,
+        &dataset,
+        &fixture,
+        "wrong-focus-prefix",
+        &["--1g-j-c8-focus", "--fixture-prefix", "tiny/"],
+        "requires --fixture-prefix 1g/",
+    );
+    let output = Command::new(BIN)
+        .args(["native-baseline", "--tables-dir"])
+        .arg(dir)
+        .arg("--dataset")
+        .arg(&dataset)
+        .args(["--fixture-sha256", &fixture, "--scratch"])
+        .arg(dir)
+        .arg("--receipt")
+        .arg(dir.join("conflicting-modes.json"))
+        .args(["--1g-j-c8-focus", "--tiny-w1-smoke"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+
+    let (output, receipt, summary) = native_run(
+        dir,
+        &dataset,
+        &fixture,
+        "matrix",
+        &[tier.as_slice(), &["--concurrency", "1", "--reps", "1"]].concat(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(receipt.get("mode").is_none() && summary.get("mode").is_none());
+    assert_eq!(summary["attempt_count"], 20);
+    let ids: Vec<_> = summary["workloads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["workload"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["W1", "W2", "W3", "W4", "J", "B", "S", "O", "K", "R"]);
+
+    let fixture = move_fact_pin_to_one(&tables, &dataset);
     let failed = rejected(
         dir,
         &dataset,
-        &sha(&bytes),
-        "nonzero-pin",
+        &fixture,
+        "nonzero-focus-pin",
         &flags,
         "requires both snapshot pins at version 0",
     );
@@ -248,6 +387,11 @@ fn wrong_identity_and_resource_caps_leave_failed_receipts() {
         "manifest SHA-256 mismatch",
     );
     assert_eq!(misidentified["attempts"], serde_json::json!([]));
+    assert_eq!(misidentified["concurrency"], serde_json::json!([1, 8]));
+    assert_eq!(misidentified["warm_reps"], 3);
+    assert_eq!(misidentified["memory_bytes"], 512 << 20);
+    assert_eq!(misidentified["spill_bytes"], 4_u64 << 30);
+    assert!(misidentified.get("mode").is_none());
     let wrong_tier = rejected(
         dir,
         &dataset,

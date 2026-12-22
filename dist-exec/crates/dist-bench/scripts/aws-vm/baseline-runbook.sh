@@ -118,16 +118,25 @@ pins = [config.get(f"{name}_snapshot_version") for name in ("fact", "dim")]
 if not all(type(pin) is int and 0 <= pin < 2**64 for pin in pins):
     sys.exit(1)
 mode = config.get("benchmark_mode", "matrix")
-if mode not in ("matrix", "tiny-w1-smoke"):
+if mode not in ("matrix", "tiny-w1-smoke", "1g-j-c8-focus"):
     sys.exit(1)
 if mode == "tiny-w1-smoke" and (prefix != "tiny/" or pins != [0, 0]):
     sys.exit(1)
-print(prefix, *pins, mode)
+caps = []
+if mode == "1g-j-c8-focus":
+    if prefix != "1g/" or pins != [0, 0]:
+        sys.exit(1)
+    for key, limit in (("memory_bytes", 8 << 30), ("spill_bytes", 64 << 30)):
+        value = config.get(key)
+        if type(value) is not int or not 1 <= value <= limit:
+            sys.exit(1)
+        caps.append(value)
+print(prefix, *pins, mode, *caps)
 PY
     ); then
-        read -r fixture_prefix fact_version dim_version benchmark_mode <<<"$layout"
+        read -r fixture_prefix fact_version dim_version benchmark_mode memory_bytes spill_bytes <<<"$layout"
     else
-        missing+=("a normalized fixture_prefix and pinned fact_snapshot_version and dim_snapshot_version, with benchmark_mode matrix or tiny-w1-smoke (requires tiny/ and versions 0, 0)")
+        missing+=("a normalized fixture_prefix and pinned fact_snapshot_version and dim_snapshot_version, with benchmark_mode matrix, tiny-w1-smoke (tiny/, pins 0, 0), or 1g-j-c8-focus (1g/, pins 0, 0, integer memory_bytes in 1..8 GiB and spill_bytes in 1..64 GiB)")
     fi
     region=$(cfg region)
     [[ "$region" == us-east-2 ]] || missing+=("config region us-east-2 (the approved region), not '$region'")
@@ -184,22 +193,32 @@ for tool in aws python3; do
 done
 
 # Freeze validated receipt expectations before any provider call or EXIT trap.
+mode_arg=
+summary_args=("$benchmark_mode")
+case "$benchmark_mode" in
+    tiny-w1-smoke) mode_arg=" --tiny-w1-smoke" ;;
+    1g-j-c8-focus)
+        mode_arg=" --1g-j-c8-focus --memory-bytes $memory_bytes --spill-bytes $spill_bytes"
+        summary_args+=("$memory_bytes" "$spill_bytes")
+        ;;
+esac
 fixture_root="s3://$fixtures/$fixture_prefix"
-benchmark_expected=$(python3 - "$fixture_sha" "$revision" "$binary_sha" "$fixtures" "$fixture_prefix" "$fact_version" "$dim_version" "$benchmark_mode" <<'PY'
+benchmark_expected=$(python3 - "$fixture_sha" "$revision" "$binary_sha" "$fixtures" "$fixture_prefix" "$fact_version" "$dim_version" "${summary_args[@]}" <<'PY'
 import json, sys
-fixture, revision, binary, bucket, prefix, fact, dim, mode = sys.argv[1:]
+fixture, revision, binary, bucket, prefix, fact, dim, mode = sys.argv[1:9]
 expected = {
     "fixture_sha256": fixture, "source_revision": revision, "binary_sha256": binary,
     "fixtures_bucket": bucket, "fixture_prefix": prefix,
     "snapshot_versions": {"fact": int(fact), "dim": int(dim)},
 }
-if mode == "tiny-w1-smoke":
+if mode != "matrix":
     expected["mode"] = mode
+if mode == "1g-j-c8-focus":
+    memory, spill = map(int, sys.argv[9:])
+    expected.update(concurrency=[8], warm_reps=1, memory_bytes=memory, spill_bytes=spill)
 print(json.dumps(expected))
 PY
 )
-smoke_arg=
-if [[ "$benchmark_mode" == tiny-w1-smoke ]]; then smoke_arg=" --tiny-w1-smoke"; fi
 instance_type=$(cfg instance_type)
 r2_env=$(cfg r2_env_file)
 role=$(cfg scheduler_role_arn)
@@ -538,7 +557,7 @@ print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in rang
     run_dir="/var/tmp/axon-native-baseline.$run_suffix"
     make_run_dir="run_dir='$run_dir'; mkdir -m 700 -- \"\$run_dir\""
 fi
-bench_payload="umask 077; $make_run_dir; $bench$smoke_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\""
+bench_payload="umask 077; $make_run_dir; $bench$mode_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\""
 polls=$(( (timer - 5) * 30 ))
 if (( bootstrap_seconds > 0 || retain_attempts )); then
     read -r timer_boot shutdown_at <<<"$timer_identity"
@@ -588,7 +607,7 @@ if (( bootstrap_seconds > 0 )); then
     bootstrap_status=ready
 fi
 if result=$(printf '%s\n' "$CMD_OUTPUT" | python3 "$(dirname "$0")/result-summary.py" \
-    "$fixture_sha" "$revision" "$binary_sha" "$fixture_root" "$fixture_prefix" "$fact_version" "$dim_version" "$bench_status" "$benchmark_mode"); then
+    "$fixture_sha" "$revision" "$binary_sha" "$fixture_root" "$fixture_prefix" "$fact_version" "$dim_version" "$bench_status" "${summary_args[@]}"); then
     bench_result=$result
 else
     say "benchmark: bounded result receipt missing or invalid"

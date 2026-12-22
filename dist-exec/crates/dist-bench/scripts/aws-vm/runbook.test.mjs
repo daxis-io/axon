@@ -768,6 +768,97 @@ test("tiny W1 smoke binds the guarded command and receipt to exactly one typed W
   assert.equal(failure.final_state, "stopped");
 });
 
+const JOIN_CONFIG = {
+  benchmark_mode: "1g-j-c8-focus", fixture_prefix: "1g/",
+  fact_snapshot_version: 0, dim_snapshot_version: 0,
+  memory_bytes: 2147483648, spill_bytes: 4294967296,
+};
+
+test("1g J c8 focus refuses invalid pins, tier, or caps before any AWS invocation", () => {
+  for (const override of [
+    { fixture_prefix: "tiny/" }, { fact_snapshot_version: 1 }, { dim_snapshot_version: 1 },
+    { memory_bytes: undefined }, { memory_bytes: "2147483648" }, { memory_bytes: 0 },
+    { memory_bytes: 8 * 2 ** 30 + 1 }, { spill_bytes: true }, { spill_bytes: 64 * 2 ** 30 + 1 },
+  ]) {
+    const box = sandbox({ ...JOIN_CONFIG, ...override });
+    const r = run(box, GUARDED(box));
+    assert.equal(r.code, 2, r.text);
+    assert.match(r.text, /benchmark_mode.*1g-j-c8-focus/);
+    assert.deepEqual(r.calls, []);
+  }
+});
+
+test("1g J c8 focus binds one exact typed workload and 16 attempts to the guarded run", () => {
+  const { benchmark_mode: mode, fixture_prefix: tier, memory_bytes, spill_bytes } = JOIN_CONFIG;
+  const matrix = summary("completed", [8], tier);
+  const j = {
+    ...matrix.workloads.find((w) => w.workload === "J"),
+    sql_sha256: "343b205bc7bafa949ad29b11ff47c4c79fe37bb250791165537aa7b3693f0bac",
+  };
+  j.digest.types = ["Int64", "Int64", "Decimal128(28, 4)", "Int64", "Int64", "Utf8"];
+  const pins = matrix.pins.map(([name, uri]) => [name, uri, 0]);
+  const result = { ...matrix, mode, pins, memory_bytes, spill_bytes, attempt_count: 16, workloads: [j] };
+  const line = (doc) => "AXON_NATIVE_RECEIPT " + JSON.stringify(doc);
+  const box = sandbox({
+    ...JOIN_CONFIG, r2_bootstrap_seconds: 30,
+    scheduler_role_arn: `arn:aws:iam::${ACCOUNT}:role/baseline-scheduler`,
+  });
+  const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET], { STUB_RESULT: line(result) });
+  assert.equal(r.code, 0, r.text);
+  const bench = index(r.calls, `--1g-j-c8-focus --memory-bytes ${memory_bytes} --spill-bytes ${spill_bytes}`);
+  const upload = index(r.calls, "AXON_RETAIN_ATTEMPTS_PY");
+  assert.ok(bench > index(r.calls, "describe-alarms"));
+  assert.ok(bench > index(r.calls, "create-schedule"));
+  assert.ok(r.calls[bench].includes("AXON_R2_BOOTSTRAP_PY"));
+  assert.match(r.calls[bench], /--fixture-prefix .*1g\//);
+  assert.ok(bench < upload && upload < index(r.calls, "stop-instances"));
+  const receipt = JSON.parse(readFileSync(box.receipt));
+  assert.deepEqual(receipt.benchmark_expected, {
+    fixture_sha256: FIXTURE_SHA, source_revision: REVISION, binary_sha256: BINARY_SHA,
+    fixtures_bucket: BUCKET, fixture_prefix: tier, snapshot_versions: { fact: 0, dim: 0 },
+    mode, concurrency: [8], warm_reps: 1, memory_bytes, spill_bytes,
+  });
+  assert.deepEqual(receipt.benchmark_result, { ...result, attempts_path: receipt.benchmark_result.attempts_path });
+  assert.equal(receipt.attempts_retention.status, "retained");
+  assert.equal(receipt.attempts_retention.sha256, ATTEMPTS_HASH);
+  assert.equal(receipt.final_state, "stopped");
+
+  const decode = (doc, status = "Success") => spawnSync("python3", [
+    join(here, "result-summary.py"), FIXTURE_SHA, REVISION, BINARY_SHA,
+    `s3://${BUCKET}/${tier}`, tier, "0", "0", status, mode, String(memory_bytes), String(spill_bytes),
+  ], { input: line(doc), encoding: "utf8" });
+  assert.equal(decode(result).status, 0);
+  const partial = { ...result, status: "failed", attempt_count: 8, workloads: [
+    { ...j, attempted: 8, complete: false },
+  ] };
+  assert.equal(decode(partial, "Failed").status, 0);
+  assert.equal(decode(partial).status, 1);
+  for (const override of [
+    { mode: undefined }, { fixture_prefix: "tiny/" }, { memory_bytes: 536870912 },
+    { spill_bytes: String(spill_bytes) }, { pins: null }, { pins: [pins[0], ["dim", pins[1][1], 1]] },
+    { warm_reps: 0 }, { warm_reps: 2 }, { concurrency: [1, 8] }, { attempt_count: 15 },
+    { workloads: [] }, { workloads: [j, j] }, { workloads: [{ ...j, workload: "W1" }] },
+    { workloads: [{ ...j, sql_sha256: "0".repeat(64) }] },
+    { workloads: [{ ...j, digest: { ...j.digest, types: [...j.digest.types].fill("Int64", 2, 3) } }] },
+    { attempt_count: 8, workloads: [{ ...j, attempted: 8, complete: true }] },
+    { workloads: [{ ...j, complete: false }] },
+  ]) {
+    const decoded = decode({ ...result, ...override });
+    assert.equal(decoded.status, 1, JSON.stringify(override));
+    assert.equal(decoded.stdout, "");
+  }
+  const wrong = sandbox(JOIN_CONFIG);
+  const failed = run(wrong, [...GUARDED(wrong), "--retain-attempts-bucket", RETAIN_BUCKET], {
+    STUB_RESULT: line({ ...partial, status: "completed" }),
+  });
+  assert.equal(failed.code, 7, failed.text);
+  assert.equal(index(failed.calls, "AXON_RETAIN_ATTEMPTS_PY"), -1);
+  const failure = JSON.parse(readFileSync(wrong.receipt));
+  assert.equal(failure.benchmark, "invalid-result-receipt");
+  assert.equal(failure.benchmark_result, null);
+  assert.equal(failure.final_state, "stopped");
+});
+
 test("the shipped VM command uses the sourced canonical endpoint and parses in /bin/bash", () => {
   const cfg = JSON.parse(readFileSync(join(here, "aws-vm.example.json"), "utf8"));
   const box = sandbox();
