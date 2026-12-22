@@ -1,12 +1,18 @@
 name: WebKit editor timing
 
-# Runs the two local-folder editor cases once in WebKit with the opt-in timing probe, on WASM that an
-# earlier CI run already built. It is a diagnosis aid, not a gate: CI still runs these cases without it.
+# Pull requests that change the probe check it on synthetic pages, which needs no WASM. A manual run also
+# times the two local-folder editor cases on one exact WASM build that the caller names. CI keeps those
+# builds for 7 days, so nothing here may depend on one by default.
+# See apps/axon-web/tests/webkit-editor-timing/README.md.
 on:
   workflow_dispatch:
     inputs:
-      wasm_artifact_id:
-        description: ID of a browser-qualification-wasm artifact from a CI run (kept for 7 days)
+      wasm_artifact_url:
+        description: browser-qualification-wasm artifact, as .../actions/runs/RUN/artifacts/ARTIFACT
+        type: string
+        required: true
+      wasm_sha256:
+        description: SHA-256 of axon_web_wasm_bg.wasm in that artifact
         type: string
         required: true
   pull_request:
@@ -21,7 +27,7 @@ permissions:
 
 jobs:
   timing:
-    name: Time the local-folder cases in WebKit
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Time the local-folder cases in WebKit' || 'Check the timing probe in WebKit' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -34,17 +40,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # By ID, because a re-run CI run holds several artifacts with this name and download-artifact
-      # only sees the newest. The default is the build that hit the malformed-folder timeout. It
-      # expires on 2026-12-29.
-      - name: Download the WASM and verify its digest
+      - name: Download the exact WASM build
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ inputs.wasm_artifact_id || '17597341529' }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/wasm.zip"
-          unzip -q "$RUNNER_TEMP/wasm.zip" -d src/wasm
-          (cd src/wasm && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+          WASM_ARTIFACT_URL: ${{ inputs.wasm_artifact_url }}
+          WASM_SHA256: ${{ inputs.wasm_sha256 }}
+        run: tests/webkit-editor-timing/fetch-wasm.sh "$WASM_ARTIFACT_URL" "$WASM_SHA256" src/wasm
       - name: Install WebKit
         run: |
           npm ci
@@ -52,6 +54,7 @@ jobs:
       - name: Check the probe against forced failures
         run: node tests/webkit-editor-timing/check.mjs webkit
       - name: Time the two editor cases
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           AXON_EDITOR_SMOKE_BROWSER: webkit
           PLAYWRIGHT_BASE_URL: https://127.0.0.1:5175
@@ -67,7 +70,7 @@ jobs:
             --reporter=list,./tests/support/webkit-editor-timing-reporter.ts \
             --output "$RUNNER_TEMP/webkit-editor-timing"
       - name: Upload the timing evidence
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@v4
         with:
           name: webkit-editor-timing

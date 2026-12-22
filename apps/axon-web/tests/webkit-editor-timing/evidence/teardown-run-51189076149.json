@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "commit": "891a1d56234db7b883840449591c866b4187d4d2",
+  "wasm": {
+    "expected_build_sha256": "7d12ddab7ee9cfa79ef5b761b15f78e31f74c21a0f60aee5a81fca88bf15665a",
+    "loaded_sha256": "unknown"
+  },
+  "cases": [
+    {
+      "title": "opens a local Kernel sidecar snapshot through the editor",
+      "engine": "webkit",
+      "retry": 0,
+      "status": "passed",
+      "duration_ms": 17077,
+      "wall_ms": 17200,
+      "after": {
+        "until": "next-case",
+        "duration_ms": 3
+      },
+      "steps": [
+        {
+          "step": "Before Hooks",
+          "start_ms": 19,
+          "duration_ms": 312
+        },
+        {
+          "step": "Fixture \"browser\"",
+          "start_ms": 31,
+          "duration_ms": 76
+        },
+        {
+          "step": "Launch browser",
+          "start_ms": 34,
+          "duration_ms": 73
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 109,
+          "duration_ms": 17
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 133,
+          "duration_ms": 198
+        },
+        {
+          "step": "Click",
+          "line": 3076,
+          "start_ms": 708,
+          "duration_ms": 1744
+        },
+        {
+          "step": "Click",
+          "line": 3079,
+          "start_ms": 2459,
+          "duration_ms": 3164
+        },
+        {
+          "step": "expect",
+          "line": 3086,
+          "start_ms": 6470,
+          "duration_ms": 2176
+        },
+        {
+          "step": "Click",
+          "line": 3089,
+          "start_ms": 8649,
+          "duration_ms": 1161
+        },
+        {
+          "step": "expect",
+          "line": 1785,
+          "start_ms": 11369,
+          "duration_ms": 2449
+        },
+        {
+          "step": "expect",
+          "line": 1792,
+          "start_ms": 14750,
+          "duration_ms": 3,
+          "failed": true
+        },
+        {
+          "step": "expect",
+          "line": 1792,
+          "start_ms": 14864,
+          "duration_ms": 0,
+          "failed": true
+        },
+        {
+          "step": "expect",
+          "line": 1799,
+          "start_ms": 15126,
+          "duration_ms": 2041
+        },
+        {
+          "step": "After Hooks",
+          "start_ms": 17177,
+          "duration_ms": 20
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 17180,
+          "duration_ms": 1
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 17181,
+          "duration_ms": 9
+        },
+        {
+          "step": "Close context",
+          "start_ms": 17185,
+          "duration_ms": 5
+        }
+      ],
+      "steps_dropped": 0,
+      "page": {
+        "status": "not-requested"
+      },
+      "runner": {
+        "load_1m": 2.63,
+        "cpus": 4
+      }
+    },
+    {
+      "title": "keeps a local Delta folder open after refusing another folder",
+      "engine": "webkit",
+      "retry": 0,
+      "status": "passed",
+      "duration_ms": 15618,
+      "wall_ms": 15639,
+      "after": {
+        "until": "run-end",
+        "duration_ms": 30117
+      },
+      "steps": [
+        {
+          "step": "Before Hooks",
+          "start_ms": 4,
+          "duration_ms": 231
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 10,
+          "duration_ms": 10
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 24,
+          "duration_ms": 211
+        },
+        {
+          "step": "expect",
+          "line": 3086,
+          "start_ms": 2583,
+          "duration_ms": 2944
+        },
+        {
+          "step": "expect",
+          "line": 2381,
+          "start_ms": 7951,
+          "duration_ms": 2729
+        },
+        {
+          "step": "expect",
+          "line": 2381,
+          "start_ms": 12713,
+          "duration_ms": 2836
+        },
+        {
+          "step": "After Hooks",
+          "start_ms": 15623,
+          "duration_ms": 16
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 15624,
+          "duration_ms": 0
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 15624,
+          "duration_ms": 7
+        },
+        {
+          "step": "Close context",
+          "start_ms": 15628,
+          "duration_ms": 3
+        }
+      ],
+      "steps_dropped": 0,
+      "page": {
+        "status": "not-requested"
+      },
+      "runner": {
+        "load_1m": 3.04,
+        "cpus": 4
+      }
+    }
+  ]
+}

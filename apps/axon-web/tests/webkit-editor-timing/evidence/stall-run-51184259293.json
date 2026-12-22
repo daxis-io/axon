@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "commit": "f9f131bc8bff893c585785848fb51c501e67629b",
+  "wasm": {
+    "expected_build_sha256": "7d12ddab7ee9cfa79ef5b761b15f78e31f74c21a0f60aee5a81fca88bf15665a",
+    "loaded_sha256": "unknown"
+  },
+  "cases": [
+    {
+      "title": "opens a local Kernel sidecar snapshot through the editor",
+      "engine": "webkit",
+      "retry": 0,
+      "status": "passed",
+      "duration_ms": 13107,
+      "wall_ms": 13202,
+      "after": {
+        "until": "next-case",
+        "duration_ms": 4
+      },
+      "steps": [
+        {
+          "step": "Before Hooks",
+          "start_ms": 11,
+          "duration_ms": 235
+        },
+        {
+          "step": "Fixture \"browser\"",
+          "start_ms": 17,
+          "duration_ms": 65
+        },
+        {
+          "step": "Launch browser",
+          "start_ms": 19,
+          "duration_ms": 63
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 84,
+          "duration_ms": 12
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 103,
+          "duration_ms": 143
+        },
+        {
+          "step": "pw:api",
+          "line": 3076,
+          "start_ms": 498,
+          "duration_ms": 1207
+        },
+        {
+          "step": "pw:api",
+          "line": 3079,
+          "start_ms": 1708,
+          "duration_ms": 2181
+        },
+        {
+          "step": "expect",
+          "line": 3086,
+          "start_ms": 4205,
+          "duration_ms": 1842
+        },
+        {
+          "step": "expect",
+          "line": 1785,
+          "start_ms": 8212,
+          "duration_ms": 2377
+        },
+        {
+          "step": "expect",
+          "line": 1799,
+          "start_ms": 10886,
+          "duration_ms": 2299
+        },
+        {
+          "step": "After Hooks",
+          "start_ms": 13188,
+          "duration_ms": 10
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 13189,
+          "duration_ms": 0
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 13190,
+          "duration_ms": 4
+        },
+        {
+          "step": "Close context",
+          "start_ms": 13192,
+          "duration_ms": 1
+        }
+      ],
+      "steps_dropped": 0,
+      "page": {
+        "status": "not-requested"
+      },
+      "runner": {
+        "load_1m": 2.2,
+        "cpus": 4
+      }
+    },
+    {
+      "title": "keeps a local Delta folder open after refusing another folder",
+      "engine": "webkit",
+      "retry": 0,
+      "status": "timedOut",
+      "duration_ms": 60055,
+      "wall_ms": 60384,
+      "after": {
+        "until": "run-end",
+        "duration_ms": 37
+      },
+      "steps": [
+        {
+          "step": "Before Hooks",
+          "start_ms": 4,
+          "duration_ms": 173
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 9,
+          "duration_ms": 13
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 25,
+          "duration_ms": 152
+        },
+        {
+          "step": "expect",
+          "line": 3086,
+          "start_ms": 1867,
+          "duration_ms": 2331
+        },
+        {
+          "step": "expect",
+          "line": 2381,
+          "start_ms": 6166,
+          "duration_ms": 2252
+        },
+        {
+          "step": "pw:api",
+          "line": 2410,
+          "start_ms": 9678,
+          "duration_ms": 50384
+        },
+        {
+          "step": "After Hooks",
+          "start_ms": 60036,
+          "duration_ms": 38
+        },
+        {
+          "step": "Fixture \"page\"",
+          "start_ms": 60043,
+          "duration_ms": 0
+        },
+        {
+          "step": "Fixture \"context\"",
+          "start_ms": 60043,
+          "duration_ms": 21
+        },
+        {
+          "step": "Close context",
+          "start_ms": 60062,
+          "duration_ms": 2
+        },
+        {
+          "step": "Worker Cleanup",
+          "start_ms": 60075,
+          "duration_ms": 295
+        },
+        {
+          "step": "Fixture \"browser\"",
+          "start_ms": 60078,
+          "duration_ms": 290
+        }
+      ],
+      "steps_dropped": 0,
+      "page": {
+        "status": "captured",
+        "page_read_at_ms": 60039,
+        "visibility": "visible",
+        "ticks": 117,
+        "first_tick_at_ms": 726,
+        "last_tick_at_ms": 59859,
+        "longest_gap": {
+          "start_ms": 1727,
+          "duration_ms": 990
+        },
+        "marks": [
+          {
+            "mark": "folder-selected",
+            "selection": 1,
+            "at_ms": 1860
+          },
+          {
+            "mark": "parsed-shown",
+            "selection": 1,
+            "at_ms": 3770
+          },
+          {
+            "mark": "parsed-gone",
+            "selection": 1,
+            "at_ms": 5136
+          },
+          {
+            "mark": "folder-selected",
+            "selection": 2,
+            "at_ms": 9686
+          },
+          {
+            "mark": "malformed-shown",
+            "selection": 2,
+            "at_ms": 9720
+          }
+        ],
+        "marks_dropped": 0,
+        "read_ms": 5
+      },
+      "runner": {
+        "load_1m": 1.25,
+        "cpus": 4
+      }
+    }
+  ]
+}
