@@ -19,7 +19,7 @@ use axon_scan_task::v3::{
     validate_id, OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3, SinkLimitsV3,
     SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, CONTRACT_VERSION_V3,
 };
-use axon_scan_task::{ScanTask, ScanTaskV1, ScanTaskV2, CONTRACT_VERSION_V2};
+use axon_scan_task::{ScanTask, ScanTaskV2, CONTRACT_VERSION_V2};
 use sha2::{Digest, Sha256};
 
 use crate::{Placement, PlanError, PlanStats, ScanCoordinator, ScanRequest};
@@ -170,26 +170,6 @@ impl ExportPlan {
     }
 }
 
-/// The version 2 scan of a planned version 1 row task (rows only, no partitioning).
-fn as_v2(task: ScanTaskV1, limits: &axon_scan_task::TaskLimitsV2) -> ScanTaskV2 {
-    ScanTaskV2 {
-        contract_version: CONTRACT_VERSION_V2,
-        query_id: task.query_id,
-        task_id: task.task_id,
-        attempt: 0,
-        table: task.table,
-        physical_schema: task.physical_schema,
-        logical_schema: task.logical_schema,
-        physical_predicate: task.physical_predicate,
-        files: task.files,
-        projection: task.projection,
-        residual_filter: task.residual_filter,
-        aggregate: None,
-        output_partitioning: None,
-        limits: limits.clone(),
-    }
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -285,7 +265,7 @@ impl ScanCoordinator {
         let mut tasks = Vec::with_capacity(plan.tasks.len());
         for planned in plan.tasks {
             let scan = match planned.task {
-                ScanTask::V1(task) => as_v2(task, &limits),
+                ScanTask::V1(task) => task.into_v2(limits.clone()),
                 ScanTask::V2(_) => {
                     return Err(PlanError::Internal(
                         "a row plan produced a version 2 task".into(),

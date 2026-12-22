@@ -1,0 +1,597 @@
+use std::error::Error;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::RecordBatch;
+use arrow::buffer::Buffer;
+use arrow::datatypes::SchemaRef;
+use arrow::ipc::reader::StreamDecoder;
+use arrow::ipc::{MessageHeader, MetadataVersion, root_as_message};
+use axon_scan_leaf::BATCH_ROWS;
+use axon_scan_task::ScanTask;
+use axon_scan_task::stream::{
+    BATCH, CONTENT_TYPE, FAILURE, Failure, FailureCode, Identity, MAX_FRAME_BYTES, MAX_ROW_GROUPS,
+    Metrics, PATH, Request as ScanRequest, SCHEMA, SUCCESS, Success,
+};
+use bytes::{Buf, Bytes};
+use futures::stream::{self, BoxStream};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::http1;
+use hyper::header::{
+    CONNECTION, CONTENT_ENCODING, CONTENT_TYPE as CONTENT_TYPE_HEADER, HOST, HeaderValue,
+};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+
+use crate::{ScanAttempt, ScanError, ScanRunner};
+
+const MAX_REQUEST: usize = 1 << 20;
+const MAX_CONTROL: usize = 1024;
+const MAX_HTTP_BUFFER: usize = 64 << 10;
+const BUSY_DELAY: Duration = Duration::from_secs(1);
+const TRANSIENT_DELAY: Duration = Duration::from_millis(200);
+const IPC_END: [u8; 8] = [255, 255, 255, 255, 0, 0, 0, 0];
+
+type ScanResult<T> = Result<T, ScanError>;
+type RecordMetrics = dyn Fn(&Identity, Metrics) + Send + Sync;
+
+/// A query-scoped runner for the private scan Worker. An explicit busy refusal
+/// waits for admission within the current attempt. Ballista owns task retries.
+pub struct HttpScanRunner {
+    worker: SocketAddr,
+    secret: HeaderValue,
+    deadline: Instant,
+    record_metrics: Arc<RecordMetrics>,
+}
+
+impl HttpScanRunner {
+    pub fn new(
+        worker: SocketAddr,
+        secret: &str,
+        deadline: Instant,
+        record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
+    ) -> ScanResult<Self> {
+        if !worker.ip().is_loopback() || worker.port() == 0 || secret.is_empty() {
+            return Err(ScanError::Terminal);
+        }
+        let mut secret = HeaderValue::from_str(secret).map_err(|_| ScanError::Terminal)?;
+        secret.set_sensitive(true);
+        Ok(Self {
+            worker,
+            secret,
+            deadline,
+            record_metrics: Arc::new(record_metrics),
+        })
+    }
+
+    fn remaining_ms(&self) -> ScanResult<u64> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let millis = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        if millis == 0 {
+            return Err(ScanError::Terminal);
+        }
+        Ok(millis)
+    }
+}
+
+#[async_trait::async_trait]
+impl ScanRunner for HttpScanRunner {
+    fn deadline(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
+
+    async fn scan(
+        &self,
+        attempt: ScanAttempt,
+        task: ScanTask,
+        schema: SchemaRef,
+    ) -> ScanResult<BoxStream<'static, ScanResult<RecordBatch>>> {
+        let result = timeout_at(self.deadline, self.open(attempt, task, schema))
+            .await
+            .map_err(|_| ScanError::Terminal)?;
+        delay_transient(self.deadline, result).await
+    }
+}
+
+impl HttpScanRunner {
+    async fn open(
+        &self,
+        attempt: ScanAttempt,
+        task: ScanTask,
+        schema: SchemaRef,
+    ) -> ScanResult<BoxStream<'static, ScanResult<RecordBatch>>> {
+        let identity = wire_identity(attempt)?;
+        let (files, rows_only, output_bytes) = match &task {
+            ScanTask::V1(task) => (
+                &task.files,
+                task.aggregate.is_none(),
+                task.limits.max_output_bytes,
+            ),
+            ScanTask::V2(task) => (
+                &task.files,
+                task.aggregate.is_none() && task.output_partitioning.is_none(),
+                task.limits.max_output_bytes,
+            ),
+        };
+        let group_count: usize = files.iter().map(|file| file.row_groups.len()).sum();
+        if task.attempt() != identity.task_attempt
+            || !rows_only
+            || group_count > MAX_ROW_GROUPS
+            || task.validate().is_err()
+        {
+            return Err(ScanError::Terminal);
+        }
+
+        let mut request = ScanRequest {
+            identity: identity.clone(),
+            remaining_ms: self.remaining_ms()?,
+            task,
+        };
+        // Check the body before dialing. Re-encode the remaining allowance
+        // immediately before sending so connection setup consumes its time.
+        let mut body = RequestBody(Vec::new());
+        encode_request(&request, &mut body)?;
+
+        let (parts, body) = loop {
+            let (parts, mut response) = self.request_once(&mut request, &mut body).await?;
+            if parts.headers.contains_key(CONTENT_ENCODING) {
+                return Err(ScanError::Terminal);
+            }
+            match parts.status {
+                StatusCode::SERVICE_UNAVAILABLE if response.read_busy().await? => {
+                    drop(response);
+                    sleep(BUSY_DELAY).await;
+                }
+                StatusCode::OK => break (parts, response),
+                _ => return Err(ScanError::Terminal),
+            }
+        };
+        let mut content_types = parts.headers.get_all(CONTENT_TYPE_HEADER).iter();
+        if content_types
+            .next()
+            .is_none_or(|value| value != CONTENT_TYPE)
+            || content_types.next().is_some()
+        {
+            return Err(ScanError::Terminal);
+        }
+        let mut scan = Frames {
+            body,
+            identity,
+            schema,
+            remaining: output_bytes,
+            rows: 0,
+            batches: 0,
+            record_metrics: self.record_metrics.clone(),
+        };
+        let (kind, size) = scan.body.header().await?;
+        if kind != SCHEMA {
+            return Err(ScanError::Terminal);
+        }
+        scan.read_ipc(size, false).await?;
+        Ok(Box::pin(stream::try_unfold(scan, |mut scan| async move {
+            match scan.next_batch().await {
+                Ok(batch) => Ok(batch.map(|batch| (batch, scan))),
+                Err(error) => {
+                    let deadline = scan.body.deadline;
+                    drop(scan);
+                    delay_transient(deadline, Err(error)).await
+                }
+            }
+        })))
+    }
+
+    async fn request_once(
+        &self,
+        request: &mut ScanRequest,
+        body: &mut RequestBody,
+    ) -> ScanResult<(hyper::http::response::Parts, Body)> {
+        request.remaining_ms = self.remaining_ms()?;
+        let tcp = TcpStream::connect(self.worker)
+            .await
+            .map_err(|_| ScanError::Transient)?;
+        let (mut sender, connection) = http1::Builder::new()
+            .max_buf_size(MAX_HTTP_BUFFER)
+            .handshake(TokioIo::new(tcp))
+            .await
+            .map_err(transport_error)?;
+        let deadline = self.deadline;
+        let connection = Connection(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {}
+                _ = connection => {}
+            }
+        }));
+
+        request.remaining_ms = self.remaining_ms()?;
+        encode_request(request, body)?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(PATH)
+            .header(HOST, self.worker.to_string())
+            .header(CONNECTION, "close")
+            .header(CONTENT_TYPE_HEADER, "application/json")
+            .header("accept", CONTENT_TYPE)
+            .header("x-leaf-shared-secret", self.secret.clone())
+            .body(Full::new(Bytes::from(std::mem::take(&mut body.0))))
+            .map_err(|_| ScanError::Terminal)?;
+        let response = send(&mut sender, request, self.deadline).await?;
+        let (parts, body) = response.into_parts();
+        Ok((
+            parts,
+            Body {
+                incoming: body,
+                pending: Bytes::new(),
+                deadline,
+                _connection: connection,
+            },
+        ))
+    }
+}
+
+fn wire_identity(attempt: ScanAttempt) -> ScanResult<Identity> {
+    let identity = Identity {
+        job: attempt.job,
+        stage: attempt.stage.try_into().map_err(|_| ScanError::Terminal)?,
+        stage_attempt: attempt
+            .stage_attempt
+            .try_into()
+            .map_err(|_| ScanError::Terminal)?,
+        task: attempt.task.try_into().map_err(|_| ScanError::Terminal)?,
+        task_attempt: attempt.task_attempt,
+        scan: attempt.scan,
+        slice: attempt.slice.try_into().map_err(|_| ScanError::Terminal)?,
+    };
+    if !identity.valid() {
+        return Err(ScanError::Terminal);
+    }
+    Ok(identity)
+}
+
+struct RequestBody(Vec<u8>);
+
+impl Write for RequestBody {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_REQUEST - self.0.len() {
+            return Err(io::Error::other("scan request exceeds its byte limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_request(request: &ScanRequest, body: &mut RequestBody) -> ScanResult<()> {
+    body.0.clear();
+    serde_json::to_writer(body, request).map_err(|_| ScanError::Terminal)
+}
+
+struct Connection(JoinHandle<()>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn send(
+    sender: &mut http1::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    deadline: Instant,
+) -> ScanResult<Response<Incoming>> {
+    check_deadline(deadline)?;
+    let result = sender.send_request(request).await;
+    check_deadline(deadline)?;
+    result.map_err(transport_error)
+}
+
+fn check_deadline(deadline: Instant) -> ScanResult<()> {
+    if Instant::now() >= deadline {
+        return Err(ScanError::Terminal);
+    }
+    Ok(())
+}
+
+async fn delay_transient<T>(deadline: Instant, result: ScanResult<T>) -> ScanResult<T> {
+    if matches!(result, Err(ScanError::Transient)) {
+        timeout_at(deadline, sleep(TRANSIENT_DELAY))
+            .await
+            .map_err(|_| ScanError::Terminal)?;
+        check_deadline(deadline)?;
+    }
+    result
+}
+
+fn transport_error(error: hyper::Error) -> ScanError {
+    if error.is_canceled() || error.is_incomplete_message() {
+        return ScanError::Transient;
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            return match io.kind() {
+                io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof => ScanError::Transient,
+                _ => ScanError::Terminal,
+            };
+        }
+        source = cause.source();
+    }
+    ScanError::Terminal
+}
+
+struct Body {
+    incoming: Incoming,
+    pending: Bytes,
+    deadline: Instant,
+    _connection: Connection,
+}
+
+impl Body {
+    fn check_deadline(&self) -> ScanResult<()> {
+        check_deadline(self.deadline)
+    }
+
+    async fn available(&mut self) -> ScanResult<bool> {
+        while self.pending.is_empty() {
+            self.check_deadline()?;
+            let next = timeout_at(self.deadline, self.incoming.frame())
+                .await
+                .map_err(|_| ScanError::Terminal)?;
+            self.check_deadline()?;
+            let Some(frame) = next.transpose().map_err(transport_error)? else {
+                return Ok(false);
+            };
+            self.pending = frame.into_data().map_err(|_| ScanError::Terminal)?;
+        }
+        Ok(true)
+    }
+
+    async fn read_exact(&mut self, mut bytes: &mut [u8]) -> ScanResult<()> {
+        while !bytes.is_empty() {
+            if !self.available().await? {
+                return Err(ScanError::Transient);
+            }
+            let count = bytes.len().min(self.pending.len());
+            bytes[..count].copy_from_slice(&self.pending[..count]);
+            self.pending.advance(count);
+            bytes = &mut bytes[count..];
+        }
+        Ok(())
+    }
+
+    async fn header(&mut self) -> ScanResult<(u8, usize)> {
+        let mut header = [0; 5];
+        self.read_exact(&mut header).await?;
+        let [kind, a, b, c, d] = header;
+        let size = u32::from_le_bytes([a, b, c, d]) as usize;
+        let limit = match kind {
+            SCHEMA | BATCH => MAX_FRAME_BYTES,
+            SUCCESS | FAILURE => MAX_CONTROL,
+            _ => return Err(ScanError::Terminal),
+        };
+        if size == 0 || size > limit {
+            return Err(ScanError::Terminal);
+        }
+        Ok((kind, size))
+    }
+
+    async fn payload(&mut self, size: usize) -> ScanResult<Vec<u8>> {
+        let mut bytes = vec![0; size];
+        self.read_exact(&mut bytes).await?;
+        Ok(bytes)
+    }
+
+    async fn eof(&mut self) -> ScanResult<()> {
+        if self.available().await? {
+            return Err(ScanError::Terminal);
+        }
+        Ok(())
+    }
+
+    async fn read_busy(&mut self) -> ScanResult<bool> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Refusal<'a> {
+            error: &'a str,
+        }
+
+        let mut bytes = Vec::new();
+        while self.available().await? {
+            if self.pending.len() > MAX_CONTROL - bytes.len() {
+                return Ok(false);
+            }
+            bytes.extend_from_slice(&self.pending);
+            self.pending = Bytes::new();
+        }
+        Ok(serde_json::from_slice::<Refusal>(&bytes).is_ok_and(|reply| reply.error == "busy"))
+    }
+}
+
+struct Frames {
+    body: Body,
+    identity: Identity,
+    schema: SchemaRef,
+    remaining: u64,
+    rows: u64,
+    batches: u64,
+    record_metrics: Arc<RecordMetrics>,
+}
+
+impl Frames {
+    async fn next_batch(&mut self) -> ScanResult<Option<RecordBatch>> {
+        let (kind, size) = self.body.header().await?;
+        match kind {
+            BATCH => {
+                let batch = self
+                    .read_ipc(size, true)
+                    .await?
+                    .ok_or(ScanError::Terminal)?;
+                self.rows = self
+                    .rows
+                    .checked_add(batch.num_rows() as u64)
+                    .ok_or(ScanError::Terminal)?;
+                self.batches = self.batches.checked_add(1).ok_or(ScanError::Terminal)?;
+                Ok(Some(batch))
+            }
+            SUCCESS => {
+                let frame: Success = serde_json::from_slice(&self.body.payload(size).await?)
+                    .map_err(|_| ScanError::Terminal)?;
+                if frame.identity != self.identity
+                    || frame.rows != self.rows
+                    || frame.batches != self.batches
+                {
+                    return Err(ScanError::Terminal);
+                }
+                self.body.eof().await?;
+                (self.record_metrics)(&self.identity, frame.metrics);
+                Ok(None)
+            }
+            FAILURE => {
+                let frame: Failure = serde_json::from_slice(&self.body.payload(size).await?)
+                    .map_err(|_| ScanError::Terminal)?;
+                if frame.identity != self.identity {
+                    return Err(ScanError::Terminal);
+                }
+                if !self.body.pending.is_empty() {
+                    return Err(ScanError::Terminal);
+                }
+                (self.record_metrics)(&self.identity, frame.metrics);
+                Err(match frame.code {
+                    FailureCode::StorageUnavailable => ScanError::Transient,
+                    _ => ScanError::Terminal,
+                })
+            }
+            _ => Err(ScanError::Terminal),
+        }
+    }
+
+    async fn read_ipc(&mut self, size: usize, batch: bool) -> ScanResult<Option<RecordBatch>> {
+        self.remaining = self
+            .remaining
+            .checked_sub(size as u64 + 5)
+            .ok_or(ScanError::Terminal)?;
+        let payload = self.body.payload(size).await?;
+        check_ipc_layout(&payload, batch)?;
+        let mut buffer = Buffer::from_vec(payload);
+        let mut decoder = StreamDecoder::new();
+        let batch = decoder
+            .decode(&mut buffer)
+            .map_err(|_| ScanError::Terminal)?;
+        if decoder.schema().as_ref() != Some(&self.schema)
+            || batch.as_ref().is_some_and(|batch| batch.num_rows() == 0)
+            || decoder
+                .decode(&mut buffer)
+                .map_err(|_| ScanError::Terminal)?
+                .is_some()
+            || !buffer.is_empty()
+        {
+            return Err(ScanError::Terminal);
+        }
+        decoder.finish().map_err(|_| ScanError::Terminal)?;
+        self.body.check_deadline()?;
+        Ok(batch)
+    }
+}
+
+/// Check the inner message lengths and prohibit compression before handing
+/// the payload to Arrow. The outer frame cap alone cannot bound allocations
+/// from declared IPC message sizes or compressed buffers.
+fn check_ipc_layout(mut bytes: &[u8], expect_batch: bool) -> ScanResult<()> {
+    let mut schema = false;
+    let mut batch = false;
+    while bytes != IPC_END {
+        let (header, rest) = bytes.split_at_checked(8).ok_or(ScanError::Terminal)?;
+        let [255, 255, 255, 255, a, b, c, d] = header else {
+            return Err(ScanError::Terminal);
+        };
+        let len = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+        let (metadata, rest) = rest.split_at_checked(len).ok_or(ScanError::Terminal)?;
+        let message = root_as_message(metadata).map_err(|_| ScanError::Terminal)?;
+        if message.version() != MetadataVersion::V5 {
+            return Err(ScanError::Terminal);
+        }
+        let len = usize::try_from(message.bodyLength()).map_err(|_| ScanError::Terminal)?;
+        let (_, rest) = rest.split_at_checked(len).ok_or(ScanError::Terminal)?;
+        bytes = rest;
+        match message.header_type() {
+            MessageHeader::Schema if !schema && len == 0 => schema = true,
+            MessageHeader::DictionaryBatch if schema && !batch && expect_batch => {
+                if message
+                    .header_as_dictionary_batch()
+                    .and_then(|dict| dict.data())
+                    .is_none_or(|data| data.compression().is_some())
+                {
+                    return Err(ScanError::Terminal);
+                }
+            }
+            MessageHeader::RecordBatch if schema && !batch && expect_batch => {
+                if message.header_as_record_batch().is_none_or(|data| {
+                    data.compression().is_some()
+                        || !(1..=BATCH_ROWS as i64).contains(&data.length())
+                }) {
+                    return Err(ScanError::Terminal);
+                }
+                batch = true;
+            }
+            _ => return Err(ScanError::Terminal),
+        }
+    }
+    if !schema || batch != expect_batch {
+        return Err(ScanError::Terminal);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_connection_before_send_is_transient_unless_expired() {
+        for (deadline, expected) in [
+            (
+                Instant::now() + Duration::from_secs(5),
+                ScanError::Transient,
+            ),
+            (Instant::now() - Duration::from_secs(1), ScanError::Terminal),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            drop(listener.accept().await.unwrap());
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            let _ = tokio::spawn(connection).await.unwrap();
+            let request = || Request::post(PATH).body(Full::new(Bytes::new())).unwrap();
+            assert!(
+                sender
+                    .send_request(request())
+                    .await
+                    .unwrap_err()
+                    .is_canceled()
+            );
+            assert_eq!(
+                send(&mut sender, request(), deadline).await.unwrap_err(),
+                expected
+            );
+        }
+    }
+}

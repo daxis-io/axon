@@ -2,6 +2,7 @@ use std::{fmt, io, sync::Arc};
 
 use axon_scan_task::ScanTask;
 use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result, tree_node::TreeNodeRecursion};
 use datafusion::execution::TaskContext;
@@ -15,6 +16,7 @@ use datafusion::physical_plan::{
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
 
 use crate::admission::ScanNode;
 use crate::rejected;
@@ -75,10 +77,15 @@ impl From<ScanError> for DataFusionError {
 
 #[async_trait::async_trait]
 pub trait ScanRunner: Send + Sync {
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+
     async fn scan(
         &self,
         attempt: ScanAttempt,
         task: ScanTask,
+        schema: SchemaRef,
     ) -> std::result::Result<
         BoxStream<'static, std::result::Result<RecordBatch, ScanError>>,
         ScanError,
@@ -193,13 +200,15 @@ impl ExecutionPlan for Scan {
         let schema = self.schema();
         let expected = schema.clone();
         let output = stream::once(async move {
-            let permit = runner
-                .slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| ScanError::Terminal)?;
-            let batches = runner.inner.scan(attempt, task).await?;
+            let acquire = runner.slots.clone().acquire_owned();
+            let permit = match runner.inner.deadline() {
+                Some(deadline) => timeout_at(deadline, acquire)
+                    .await
+                    .map_err(|_| ScanError::Terminal)?,
+                None => acquire.await,
+            }
+            .map_err(|_| ScanError::Terminal)?;
+            let batches = runner.inner.scan(attempt, task, expected.clone()).await?;
             Ok::<_, ScanError>(stream::try_unfold(
                 (batches, permit, expected),
                 |(mut batches, permit, expected)| async move {

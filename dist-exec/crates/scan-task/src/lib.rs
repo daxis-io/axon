@@ -6,6 +6,7 @@ pub mod delta;
 pub mod kernel_json;
 pub mod key_hash;
 pub mod location;
+pub mod stream;
 mod v2;
 pub mod v3;
 pub use key_hash::{partition_of, KEY_HASH_V1};
@@ -207,7 +208,7 @@ pub enum LeafErrorKindV1 {
     Internal,
     ArithmeticOverflow,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeafMetricsV1 {
     pub rows_read: u64,

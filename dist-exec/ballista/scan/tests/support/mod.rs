@@ -240,6 +240,7 @@ impl ScanRunner for LocalRunner {
         &self,
         attempt: ScanAttempt,
         task: ScanTask,
+        _: arrow::datatypes::SchemaRef,
     ) -> Result<BoxStream<'static, Result<RecordBatch, ScanError>>, ScanError> {
         let error = self.record(&attempt);
         if matches!(self.fault, Some(Fault::AlwaysTransient)) {
