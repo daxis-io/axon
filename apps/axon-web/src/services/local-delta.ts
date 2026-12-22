@@ -354,12 +354,7 @@ async function buildLocalDeltaRuntime(
     );
   } catch (error) {
     throwIfLocalDeltaAborted(options.signal);
-    throw await localDeltaResolutionError(
-      error,
-      table.logEntries,
-      options.snapshotVersion,
-      options.signal,
-    );
+    throw localDeltaResolutionError(error);
   }
   throwIfLocalDeltaAborted(options.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
@@ -807,39 +802,20 @@ function validateLocalDeltaTableAgainstRecord(
   }
 }
 
-function localCommitEntries(
-  logEntries: LocalDeltaFileEntry[],
-  snapshotVersion: number | undefined,
-): LocalDeltaFileEntry[] {
-  return logEntries.filter((entry) => {
-    const version = deltaCommitVersion(entry.relativePath);
-    return version !== undefined && (snapshotVersion === undefined || version <= snapshotVersion);
-  });
-}
-
-// A log file can become unreadable after Kernel has used it, for example when it is moved. Kernel
-// has already decided by then, so only a cancelled open may fail here.
-async function readLogText(
-  { file }: LocalDeltaFileEntry,
-  signal: AbortSignal | undefined,
-): Promise<string | undefined> {
-  throwIfLocalDeltaAborted(signal);
-  const text = await file.text().catch(() => undefined);
-  throwIfLocalDeltaAborted(signal);
-  return text;
-}
-
 // Display only. Kernel has already selected the snapshot, so nothing here can admit or refuse it.
-// A commit that cannot be read or summarized is listed as UNKNOWN.
+// A commit that cannot be read or summarized is listed as UNKNOWN; only cancellation may fail.
 async function readLocalCommitHistory(
   logEntries: LocalDeltaFileEntry[],
   snapshotVersion: number,
   signal?: AbortSignal,
 ): Promise<CommitEntry[]> {
   const commits: CommitEntry[] = [];
-  for (const entry of localCommitEntries(logEntries, snapshotVersion)) {
-    const { relativePath } = entry;
-    const text = (await readLogText(entry, signal)) ?? '';
+  for (const { relativePath, file } of logEntries) {
+    const version = deltaCommitVersion(relativePath);
+    if (version === undefined || version > snapshotVersion) continue;
+    throwIfLocalDeltaAborted(signal);
+    const text = await file.text().catch(() => '');
+    throwIfLocalDeltaAborted(signal);
     try {
       commits.push(...buildDeltaCommitHistory([{ relativePath, text }], snapshotVersion));
     } catch {
@@ -849,14 +825,9 @@ async function readLocalCommitHistory(
   return commits.sort((left, right) => right.v - left.v);
 }
 
-// Turns a Kernel failure into the local error. The JSON log is read only to word a refusal that
-// Kernel has already made, because Kernel does not report which feature or commit caused it.
-async function localDeltaResolutionError(
-  error: unknown,
-  logEntries: LocalDeltaFileEntry[],
-  snapshotVersion: number | undefined,
-  signal?: AbortSignal,
-): Promise<unknown> {
+// Keeps Kernel's own message. The editor never reads the log to explain a refusal, because Kernel
+// does not report which file or feature caused it.
+function localDeltaResolutionError(error: unknown): unknown {
   if (typeof error !== 'string') return error;
   let refusal: ResolverRefusal | null;
   try {
@@ -865,143 +836,17 @@ async function localDeltaResolutionError(
     // WASM argument errors can still arrive as plain strings.
     return error;
   }
-  if (refusal?.code === 'execution_failed' && refusal.message === 'malformed task response') {
-    return (await unreadableCommitError(logEntries, snapshotVersion, signal)) ?? error;
-  }
   if (refusal?.code !== 'unsupported_feature') return error;
 
   const capability = refusal.fallback_reason?.capability_gate?.capability;
   const message =
     capability === 'deletion_vectors'
       ? 'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.'
-      : (capability === undefined &&
-          (await describeKernelRefusal(refusal.message, logEntries, snapshotVersion, signal))) ||
-        refusal.message?.replace('Selected Delta table', 'Selected local Delta table');
+      : refusal.message?.replace('Selected Delta table', 'Selected local Delta table');
   return new LocalDeltaError(
     'unsupported_delta_feature',
     message ?? 'Unsupported local Delta feature.',
   );
-}
-
-// Kernel always replays the commits after the newest checkpoint or compacted log file. An older
-// commit may not have been read at all, so it is never blamed for the failure.
-async function unreadableCommitError(
-  logEntries: LocalDeltaFileEntry[],
-  snapshotVersion: number | undefined,
-  signal?: AbortSignal,
-): Promise<LocalDeltaError | undefined> {
-  const replacedThrough = logEntries.reduce((latest, { relativePath }) => {
-    const match =
-      /^_delta_log\/(\d{20})\.checkpoint\./.exec(relativePath) ??
-      /^_delta_log\/\d{20}\.(\d{20})\.compacted\.json$/.exec(relativePath);
-    const version = Number(match?.[1] ?? -1);
-    return snapshotVersion !== undefined && version > snapshotVersion
-      ? latest
-      : Math.max(latest, version);
-  }, -1);
-  for (const entry of localCommitEntries(logEntries, snapshotVersion)) {
-    if ((deltaCommitVersion(entry.relativePath) ?? -1) <= replacedThrough) continue;
-    const text = await readLogText(entry, signal);
-    if (text === undefined) return undefined;
-    for (const [index, line] of text.split(/\r?\n/).entries()) {
-      if (!line.trim()) continue;
-      try {
-        JSON.parse(line);
-      } catch (error) {
-        return new LocalDeltaError(
-          'invalid_delta_log',
-          `Could not parse ${entry.relativePath} line ${index + 1}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
-  }
-  return undefined;
-}
-
-async function describeKernelRefusal(
-  message: string | undefined,
-  logEntries: LocalDeltaFileEntry[],
-  snapshotVersion: number | undefined,
-  signal?: AbortSignal,
-): Promise<string | undefined> {
-  if (
-    message !== 'table protocol/features are outside JSON operation tasks' &&
-    message !== 'column mapping is outside JSON operation tasks' &&
-    message !== 'change data feed is outside JSON operation tasks'
-  ) {
-    return undefined;
-  }
-  const { protocol, metaData } = await selectedLogActions(logEntries, snapshotVersion, signal);
-  const features = [
-    ...stringArray(protocol?.readerFeatures),
-    ...stringArray(protocol?.writerFeatures),
-  ].filter((feature) => feature !== 'v2Checkpoint');
-  if (features.length > 0) {
-    return `Selected local Delta table requires unsupported features: ${features.join(', ')}.`;
-  }
-  const configuration = isRecord(metaData?.configuration) ? metaData.configuration : {};
-  const columnMappingMode = stringField(configuration, 'delta.columnMapping.mode');
-  if (columnMappingMode && columnMappingMode !== 'none') {
-    return `Selected local Delta table uses unsupported column mapping mode '${columnMappingMode}'.`;
-  }
-  const minWriterVersion = numberField(protocol ?? {}, 'minWriterVersion');
-  if (
-    String(configuration['delta.enableChangeDataFeed']).toLowerCase() === 'true' &&
-    minWriterVersion !== undefined &&
-    minWriterVersion >= 4 &&
-    minWriterVersion < 7
-  ) {
-    return 'Selected local Delta table requires unsupported features: change_data_feed.';
-  }
-  return undefined;
-}
-
-// Walks back from the selected version and stops at the first commit that is missing or cannot be
-// read in full, so the actions it returns are the ones in force there and never older ones.
-async function selectedLogActions(
-  logEntries: LocalDeltaFileEntry[],
-  snapshotVersion: number | undefined,
-  signal?: AbortSignal,
-): Promise<{ protocol?: Record<string, unknown>; metaData?: Record<string, unknown> }> {
-  const commits = new Map(
-    localCommitEntries(logEntries, snapshotVersion).map((entry) => [
-      deltaCommitVersion(entry.relativePath),
-      entry,
-    ]),
-  );
-  let version =
-    snapshotVersion ??
-    logEntries.reduce(
-      (latest, { relativePath }) =>
-        Math.max(latest, Number(/^_delta_log\/(\d{20})\./.exec(relativePath)?.[1] ?? -1)),
-      -1,
-    );
-  let protocol: Record<string, unknown> | undefined;
-  let metaData: Record<string, unknown> | undefined;
-  for (; !protocol || !metaData; version -= 1) {
-    const entry = commits.get(version);
-    const text = entry && (await readLogText(entry, signal));
-    if (text === undefined) break;
-    let commitProtocol: Record<string, unknown> | undefined;
-    let commitMetaData: Record<string, unknown> | undefined;
-    for (const line of text.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      let action: unknown;
-      try {
-        action = JSON.parse(line);
-      } catch {
-        return { protocol, metaData };
-      }
-      if (!isRecord(action)) continue;
-      if (isRecord(action.protocol)) commitProtocol = action.protocol;
-      if (isRecord(action.metaData)) commitMetaData = action.metaData;
-    }
-    protocol ??= commitProtocol;
-    metaData ??= commitMetaData;
-  }
-  return { protocol, metaData };
 }
 
 // Local folders have no native engine to fall back to, so any capability the resolver says the
@@ -1392,13 +1237,4 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function stringField(value: Record<string, unknown>, key: string): string | undefined {
   return typeof value[key] === 'string' ? value[key] : undefined;
-}
-
-function numberField(value: Record<string, unknown>, key: string): number | undefined {
-  return typeof value[key] === 'number' && Number.isFinite(value[key]) ? value[key] : undefined;
-}
-
-function stringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string');
 }

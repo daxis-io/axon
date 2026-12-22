@@ -2338,7 +2338,7 @@ test.describe('editor (Phase 1 smoke)', () => {
 
     const localDialog = page.getByRole('dialog', { name: 'Connect a local Delta folder' });
     await localDialog.getByLabel('One-session local Delta folder import').setInputFiles(tableDir);
-    await expect(localDialog).toContainText(/unsupported features: deletionVectors/i);
+    await expect(localDialog).toContainText('table protocol/features are outside JSON operation tasks');
 
     const activeId = await page.evaluate(
       (key) => localStorage.getItem(key),
@@ -2401,7 +2401,7 @@ test.describe('editor (Phase 1 smoke)', () => {
       fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
       testInfo.project.name,
     );
-    await expect(localDialog).toContainText(/unsupported features: deletionVectors/i);
+    await expect(localDialog).toContainText('table protocol/features are outside JSON operation tasks');
     await page.keyboard.press('Escape');
     await expect(localDialog).toHaveCount(0);
 

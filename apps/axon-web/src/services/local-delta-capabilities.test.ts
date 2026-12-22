@@ -47,6 +47,9 @@ const DV_UNSUPPORTED = {
     'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.',
 };
 
+// Kernel does not say which feature it refused, so the editor passes its text through.
+const PROTOCOL_REFUSAL = 'table protocol/features are outside JSON operation tasks';
+
 class MemoryStorage implements Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
   private readonly records = new Map<string, string>();
 
@@ -362,7 +365,7 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
     ).rejects.toMatchObject({
       name: 'LocalDeltaError',
       code: 'unsupported_delta_feature',
-      message: 'Selected local Delta table requires unsupported features: change_data_feed.',
+      message: 'change data feed is outside JSON operation tasks',
     });
   });
 });
@@ -468,7 +471,7 @@ describe('local Delta folders admitted by Kernel alone', () => {
     [
       'protocol features',
       { [commit(0)]: [protocol(3, 7, ['deletionVectors']), named('events'), plainAdd] },
-      'Selected local Delta table requires unsupported features: deletionVectors, deletionVectors.',
+      PROTOCOL_REFUSAL,
     ],
     [
       'protocol features after a checkpoint',
@@ -476,7 +479,7 @@ describe('local Delta folders admitted by Kernel alone', () => {
         ...checkpoint(3, plain, named('events'), plainAdd),
         [commit(4)]: [protocol(3, 7, ['rowTracking'])],
       },
-      'Selected local Delta table requires unsupported features: rowTracking, rowTracking.',
+      PROTOCOL_REFUSAL,
     ],
     [
       'column mapping on reader 2',
@@ -487,7 +490,7 @@ describe('local Delta folders admitted by Kernel alone', () => {
           plainAdd,
         ],
       },
-      "Selected local Delta table uses unsupported column mapping mode 'name'.",
+      PROTOCOL_REFUSAL,
     ],
     [
       'column mapping on reader 1',
@@ -498,7 +501,7 @@ describe('local Delta folders admitted by Kernel alone', () => {
           plainAdd,
         ],
       },
-      "Selected local Delta table uses unsupported column mapping mode 'id'.",
+      'column mapping is outside JSON operation tasks',
     ],
     [
       'change data feed',
@@ -509,7 +512,7 @@ describe('local Delta folders admitted by Kernel alone', () => {
           plainAdd,
         ],
       },
-      'Selected local Delta table requires unsupported features: change_data_feed.',
+      'change data feed is outside JSON operation tasks',
     ],
     [
       'a live deletion vector',
@@ -517,54 +520,58 @@ describe('local Delta folders admitted by Kernel alone', () => {
       DV_UNSUPPORTED.message,
     ],
     [
-      'features the log no longer proves',
+      'features that differ from the stale commits',
       {
-        [commit(0)]: [protocol(3, 7, ['rowTracking'])],
-        ...checkpoint(3, protocol(2, 5), named('events'), plainAdd),
+        [commit(1)]: [protocol(3, 7, ['deletionVectors'])],
+        [commit(2)]: ['{stale'],
+        [commit(3)]: [commitInfo('WRITE')],
+        ...checkpoint(3, protocol(3, 7, ['rowTracking']), named('events'), plainAdd),
       },
-      'table protocol/features are outside JSON operation tasks',
+      PROTOCOL_REFUSAL,
     ],
-  ])('keeps the typed refusal for %s', async (_case, log, message) => {
-    await expect(open(log)).rejects.toMatchObject({
-      name: 'LocalDeltaError',
-      code: 'unsupported_delta_feature',
-      message,
-    });
+  ])('keeps the Kernel refusal for %s', async (_case, log, message) => {
+    const readText = vi.spyOn(File.prototype, 'text');
+    try {
+      await expect(open(log)).rejects.toMatchObject({
+        name: 'LocalDeltaError',
+        code: 'unsupported_delta_feature',
+        message,
+      });
+      expect(readText).not.toHaveBeenCalled();
+    } finally {
+      readText.mockRestore();
+    }
     expect(hasLocalDeltaRuntime('kernel-admission')).toBe(false);
-  });
-
-  it('names the unreadable commit when Kernel cannot replay the selected log', async () => {
-    await expect(
-      open({ [commit(0)]: [plain, named('events'), plainAdd, '{bad'] }),
-    ).rejects.toMatchObject({
-      name: 'LocalDeltaError',
-      code: 'invalid_delta_log',
-      message: expect.stringMatching(/^Could not parse _delta_log\/0{20}\.json line 4: /),
-    });
-  });
-
-  it('keeps an unreadable tail commit named when older history is also unreadable', async () => {
-    await expect(
-      open({
-        [commit(0)]: ['{stale'],
-        ...checkpoint(3, plain, named('events'), plainAdd),
-        [commit(4)]: [commitInfo('WRITE'), '{bad'],
-      }),
-    ).rejects.toMatchObject({
-      code: 'invalid_delta_log',
-      message: expect.stringMatching(/^Could not parse _delta_log\/0{19}4\.json line 2: /),
-    });
   });
 
   it.each<[string, LogActions, number | undefined, string]>([
     [
-      'a checkpoint is malformed',
-      { [commit(0)]: ['{stale'], ...checkpoint(3, plain, named('events'), plainAdd, '{bad') },
+      'a commit is malformed',
+      { [commit(0)]: [plain, named('events'), plainAdd, '{bad'] },
       undefined,
       'malformed task response',
     ],
     [
-      'a checkpoint has no metadata',
+      'a commit after the checkpoint is malformed',
+      {
+        [commit(0)]: ['{stale'],
+        ...checkpoint(3, plain, named('events'), plainAdd),
+        [commit(4)]: [commitInfo('WRITE'), '{bad'],
+      },
+      undefined,
+      'malformed task response',
+    ],
+    [
+      'the checkpoint and a later commit are malformed',
+      {
+        ...checkpoint(3, plain, named('events'), plainAdd, '{bad'),
+        [commit(4)]: ['{bad'],
+      },
+      undefined,
+      'malformed task response',
+    ],
+    [
+      'the checkpoint has no metadata',
       { [commit(0)]: ['{stale'], ...checkpoint(3, plain, plainAdd) },
       undefined,
       'No table metadata found in delta log.',
@@ -575,10 +582,17 @@ describe('local Delta folders admitted by Kernel alone', () => {
       5,
       'No table version found.',
     ],
-  ])('does not blame a malformed commit when %s', async (_case, log, version, message) => {
-    const error: unknown = await open(log, version).catch((reason: unknown) => reason);
-    expect(typeof error).toBe('string');
-    expect(JSON.parse(error as string)).toMatchObject({ code: 'execution_failed', message });
+  ])('keeps the Kernel failure when %s', async (_case, log, version, message) => {
+    const readText = vi.spyOn(File.prototype, 'text');
+    try {
+      const error: unknown = await open(log, version).catch((reason: unknown) => reason);
+      expect(typeof error).toBe('string');
+      expect(JSON.parse(error as string)).toMatchObject({ code: 'execution_failed', message });
+      expect(readText).not.toHaveBeenCalled();
+    } finally {
+      readText.mockRestore();
+    }
+    expect(hasLocalDeltaRuntime('kernel-admission')).toBe(false);
   });
 
   it.each([undefined, 4])(
@@ -606,63 +620,38 @@ describe('local Delta folders admitted by Kernel alone', () => {
     },
   );
 
-  it('keeps the Kernel refusal when its diagnostic file cannot be read', async () => {
-    await expect(
-      open({ [commit(0)]: [protocol(3, 7, ['rowTracking']), named('events'), plainAdd] }, 0, {
-        [commit(0)]: unreadable,
-      }),
-    ).rejects.toMatchObject({
-      name: 'LocalDeltaError',
-      code: 'unsupported_delta_feature',
-      message: 'table protocol/features are outside JSON operation tasks',
-    });
-  });
-
-  it('keeps the Kernel failure when a replayed commit cannot be read again', async () => {
-    const error: unknown = await open(
-      { [commit(0)]: [plain, named('events'), plainAdd, '{bad'] },
-      undefined,
-      { [commit(0)]: unreadable },
-    ).catch((reason: unknown) => reason);
-    expect(JSON.parse(error as string)).toMatchObject({
-      code: 'execution_failed',
-      message: 'malformed task response',
-    });
-  });
-
-  it('does not name features from before a malformed commit', async () => {
-    await expect(
-      open({
-        [commit(1)]: [protocol(3, 7, ['deletionVectors'])],
-        [commit(2)]: ['{bad'],
-        [commit(3)]: [commitInfo('WRITE')],
-        ...checkpoint(3, protocol(3, 7, ['rowTracking']), named('events'), plainAdd),
-      }),
-    ).rejects.toMatchObject({
-      code: 'unsupported_delta_feature',
-      message: 'table protocol/features are outside JSON operation tasks',
-    });
-  });
-
-  it.each<[string, LogActions]>([
-    ['history', { [commit(0)]: [plain, named('events'), plainAdd] }],
-    ['a refusal', { [commit(0)]: [protocol(3, 7, ['rowTracking']), named('events'), plainAdd] }],
-    ['a failure', { [commit(0)]: [plain, named('events'), plainAdd, '{bad'] }],
-  ])('stays cancelled when the read for %s fails after an abort', async (_case, log) => {
+  it('stays cancelled when a history read fails after an abort', async () => {
     const controller = new AbortController();
+    const read = () => {
+      controller.abort();
+      return unreadable();
+    };
     await expect(
       open(
-        log,
+        { [commit(0)]: [plain, named('events'), plainAdd] },
         undefined,
-        {
-          [commit(0)]: () => {
-            controller.abort();
-            return unreadable();
-          },
-        },
+        { [commit(0)]: read },
         controller.signal,
       ),
     ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(hasLocalDeltaRuntime('kernel-admission')).toBe(false);
+  });
+
+  it.each<[string, LogActions]>([
+    ['refuses', { [commit(0)]: [protocol(3, 7, ['rowTracking']), named('events'), plainAdd] }],
+    ['fails', { [commit(0)]: [plain, named('events'), plainAdd, '{bad'] }],
+  ])('stays cancelled when Kernel %s after an abort', async (_case, log) => {
+    const controller = new AbortController();
+    const resolver = vi.mocked(resolve_delta_snapshot_from_manifest);
+    const resolve = resolver.getMockImplementation()!;
+    resolver.mockImplementationOnce((manifest, tableUri, version) => {
+      // Abort without telling Kernel, so its own error is what arrives.
+      controller.abort();
+      return resolve(manifest, tableUri, version);
+    });
+    await expect(open(log, undefined, {}, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
     expect(hasLocalDeltaRuntime('kernel-admission')).toBe(false);
   });
 

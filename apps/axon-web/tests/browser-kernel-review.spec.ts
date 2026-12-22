@@ -243,8 +243,7 @@ test('ordinary local folders open, pin and refuse through Kernel alone', async (
     { ...selected, version: 1, history: [1, 0] },
     {
       code: 'unsupported_delta_feature',
-      message:
-        'Selected local Delta table requires unsupported features: rowTracking, rowTracking.',
+      message: 'table protocol/features are outside JSON operation tasks',
     },
   ]);
 });
