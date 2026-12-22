@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { create, toJson } from '@bufbuild/protobuf';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -37,9 +36,17 @@ vi.mock('../wasm/axon_web_wasm.js', () => ({
   resolve_delta_snapshot_from_manifest: vi.fn(
     async (_manifestJson: string, tableUri: string, snapshotVersion?: number) =>
       JSON.stringify({
+        snapshot_reader: 'delta_kernel',
+        kernel_schema: JSON.stringify({
+          type: 'struct',
+          fields: [{ name: 'value', type: 'long', nullable: true, metadata: {} }],
+        }),
+        partition_columns: [],
+        table_name: 'table_from_kernel',
+        min_reader_version: 1,
+        min_writer_version: 2,
         table_uri: tableUri,
         snapshot_version: snapshotVersion ?? 0,
-        partition_column_types: {},
         active_files: [
           {
             path: 'part-00001.parquet',
@@ -52,6 +59,14 @@ vi.mock('../wasm/axon_web_wasm.js', () => ({
   ),
 }));
 
+const EMPTY_SCHEMA = '{"type":"struct","fields":[]}';
+const KERNEL_FACTS = {
+  snapshot_reader: 'delta_kernel',
+  kernel_schema: EMPTY_SCHEMA,
+  partition_columns: [],
+  min_reader_version: 1,
+  min_writer_version: 2,
+};
 const ACTIVE_LOCAL_DELTA_ID_KEY = 'axon-local-delta-active-id';
 const LOCAL_DELTA_DB_NAME = 'axon-local-delta-registry';
 const LOCAL_DELTA_STORE = 'tables';
@@ -130,6 +145,7 @@ describe('local Delta registry persistence', () => {
     controller.abort();
     resolveSnapshot(
       JSON.stringify({
+        ...KERNEL_FACTS,
         table_uri: 'browser-local://delta-table/table-root',
         snapshot_version: 0,
         partition_column_types: {},
@@ -177,6 +193,7 @@ describe('local Delta registry persistence', () => {
     controller.abort();
     resolveSnapshot(
       JSON.stringify({
+        ...KERNEL_FACTS,
         table_uri: 'browser-local://delta-table/table-root',
         snapshot_version: 0,
         partition_column_types: {},
@@ -276,6 +293,7 @@ describe('local Delta registry persistence', () => {
     controller.abort();
     resolveSnapshot(
       JSON.stringify({
+        ...KERNEL_FACTS,
         table_uri: 'browser-local://delta-table/table-root',
         snapshot_version: 12,
         partition_column_types: {},
@@ -317,6 +335,7 @@ describe('local Delta registry persistence', () => {
     controller.abort();
     resolveSnapshot(
       JSON.stringify({
+        ...KERNEL_FACTS,
         table_uri: 'browser-local://delta-table/table-root',
         snapshot_version: 12,
         partition_column_types: {},
@@ -335,11 +354,12 @@ describe('local Delta registry persistence', () => {
     await expect(second).rejects.toMatchObject({ name: 'AbortError' });
   });
 
-  it('materializes generated capability-free catalog metadata from normalized log facts', async () => {
+  it('materializes capability-free catalog metadata from the Kernel snapshot', async () => {
     const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(), {
       registryId: 'metadata-only',
     });
 
+    expect(runtime.tableName).toBe('table_from_kernel');
     expect(runtime.catalogMetadata.table).toBeUndefined();
     expect(runtime.catalogMetadata).toMatchObject({
       columns: [{ name: 'value', type: 'long', nullable: true }],
@@ -396,23 +416,28 @@ describe('local Delta registry persistence', () => {
     ).rejects.toMatchObject({ name: 'LocalDeltaError', code: 'invalid_delta_log' });
   });
 
-  it('rejects protocol-declared deletion vectors before resolving the snapshot', async () => {
-    const path = '_delta_log/00000000000000000000.json';
-    const fixture = new URL(
-      `../../tests/fixtures/unsupported-feature-table/${path}`,
-      import.meta.url,
-    );
-    const file = fileWithBrowserPath(path, readFileSync(fixture, 'utf8'), 'application/json');
-
+  it.each([
+    ['reader marker', { snapshot_reader: undefined }],
+    ['reader version', { min_reader_version: undefined }],
+    ['writer version', { min_writer_version: 1.5 }],
+  ])('rejects a snapshot without a valid Kernel %s', async (_case, fields) => {
+    mockKernelSnapshot(fields);
     await expect(
-      openLocalDeltaTableFromFileList([file], { registryId: 'session-only' }),
+      openLocalDeltaTableFromFileList(deltaTableFiles(), { registryId: 'session-only' }),
     ).rejects.toMatchObject({
-      code: 'unsupported_delta_feature',
-      message:
-        'Selected local Delta table requires unsupported features: deletionVectors, deletionVectors.',
+      name: 'LocalDeltaError',
+      code: 'invalid_delta_log',
+      message: 'Local Delta snapshot was not resolved by Kernel.',
     });
-    expect(resolve_delta_snapshot_from_manifest).not.toHaveBeenCalled();
-    expect(createObjectUrl).not.toHaveBeenCalled();
+    expect(revokeObjectUrl).toHaveBeenCalledTimes(createObjectUrl.mock.calls.length);
+  });
+
+  it('names an unnamed Kernel table after the selected folder', async () => {
+    mockKernelSnapshot({ table_name: undefined });
+    const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(), {
+      registryId: 'session-only',
+    });
+    expect(runtime.tableName).toBe('table_root');
   });
 
   it.each([
@@ -420,8 +445,9 @@ describe('local Delta registry persistence', () => {
     ['wrong root type', '{"type":"array","fields":[]}'],
     ['invalid field', '{"type":"struct","fields":[{"name":"id","nullable":true}]}'],
     ['null schema', null],
+    ['no value', undefined],
   ])('rejects a present Kernel schema with %s', async (_case, kernelSchema) => {
-    mockKernelCatalogSchema(kernelSchema);
+    mockKernelCatalogSchema(kernelSchema, []);
     await expect(
       openLocalDeltaTableFromFileList(deltaTableFiles(), { registryId: 'session-only' }),
     ).rejects.toMatchObject({
@@ -431,39 +457,28 @@ describe('local Delta registry persistence', () => {
   });
 
   it.each([
-    ['unavailable', undefined, [{ name: 'value', type: 'long', nullable: true }]],
-    ['empty', '{"type":"struct","fields":[]}', []],
-  ])('materializes the catalog when Kernel schema is %s', async (_case, schema, columns) => {
-    mockKernelCatalogSchema(schema);
-    const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(), {
-      registryId: 'session-only',
-    });
-    expect(runtime.catalogMetadata.columns).toMatchObject(columns);
-  });
-
-  it.each([
-    ['unavailable', undefined, undefined, ['value']],
-    ['empty', [], undefined, []],
-    ['empty with stale types', [], { value: 'int64' }, []],
+    ['empty', [], undefined],
+    ['empty with stale types', [], { value: 'int64' }],
   ])(
-    'materializes the catalog when Kernel partitions are %s',
-    async (_case, ordered, partitionTypes, expected) => {
+    'ignores JSON schema and partitions when the Kernel ones are %s',
+    async (_case, ordered, partitionTypes) => {
       mockKernelCatalogSchema('{"type":"struct","fields":[]}', ordered, partitionTypes);
       const runtime = await openLocalDeltaTableFromFileList(deltaTableFiles(['value']), {
         registryId: 'session-only',
       });
       expect(runtime.catalogMetadata.columns).toEqual([]);
-      expect(runtime.catalogMetadata.partitionColumns).toEqual(expected);
-      expect(Object.keys(runtime.descriptor.partitionColumnTypes)).toEqual(expected);
+      expect(runtime.catalogMetadata.partitionColumns).toEqual([]);
+      expect(runtime.descriptor.partitionColumnTypes).toEqual({});
     },
   );
 
   it.each([
+    ['no value', undefined],
     ['null', null],
     ['object', { value: 'string' }],
     ['invalid entry', ['value', 1]],
   ])('rejects present Kernel partitions with %s', async (_case, ordered) => {
-    mockKernelCatalogSchema(undefined, ordered);
+    mockKernelCatalogSchema(EMPTY_SCHEMA, ordered);
     await expect(
       openLocalDeltaTableFromFileList(deltaTableFiles(['value']), { registryId: 'session-only' }),
     ).rejects.toMatchObject({
@@ -480,7 +495,7 @@ describe('local Delta registry persistence', () => {
     ['extra name', { region: 'string', value: 'int64' }],
     ['unknown type', { region: 'integer' }],
   ])('rejects authoritative Kernel partition names with %s', async (_case, partitionTypes) => {
-    mockKernelCatalogSchema(undefined, ['region'], partitionTypes);
+    mockKernelCatalogSchema(EMPTY_SCHEMA, ['region'], partitionTypes);
     await expect(
       openLocalDeltaTableFromFileList(deltaTableFiles(['value']), { registryId: 'session-only' }),
     ).rejects.toMatchObject({
@@ -491,7 +506,7 @@ describe('local Delta registry persistence', () => {
 
   it('uses the complete Kernel map with all serialized partition types', async () => {
     const ordered = ['region', 'count', 'flag', 'date'];
-    mockKernelCatalogSchema(undefined, ordered, {
+    mockKernelCatalogSchema(EMPTY_SCHEMA, ordered, {
       count: 'int64',
       date: 'unsupported',
       flag: 'boolean',
@@ -522,6 +537,7 @@ describe('local Delta registry persistence', () => {
           },
         ],
       }),
+      [],
     );
     const runtime = await openLocalDeltaTableFromFileList(deltaHistoryTableFiles(), {
       registryId: 'session-only',
@@ -716,9 +732,9 @@ function mockResolvedCapabilities(capabilities: Record<string, string>): void {
   vi.mocked(resolve_delta_snapshot_from_manifest).mockImplementationOnce(
     async (_manifestJson: string, tableUri: string) =>
       JSON.stringify({
+        ...KERNEL_FACTS,
         table_uri: tableUri,
         snapshot_version: 0,
-        partition_column_types: {},
         browser_compatibility: { capabilities },
         required_capabilities: { capabilities },
         active_files: [
@@ -738,16 +754,22 @@ function mockKernelCatalogSchema(
   partitionColumns?: unknown,
   partitionTypes?: unknown,
 ): void {
+  mockKernelSnapshot({
+    kernel_schema: kernelSchema,
+    partition_columns: partitionColumns,
+    partition_column_types: partitionTypes,
+  });
+}
+
+function mockKernelSnapshot(fields: Record<string, unknown>): void {
   vi.mocked(resolve_delta_snapshot_from_manifest).mockImplementationOnce(
     async (_manifestJson, tableUri, version) =>
       JSON.stringify({
         table_uri: tableUri,
         snapshot_version: version ?? 0,
-        snapshot_reader: 'delta_kernel',
-        kernel_schema: kernelSchema,
-        partition_columns: partitionColumns,
-        partition_column_types: partitionTypes,
+        ...KERNEL_FACTS,
         active_files: [],
+        ...fields,
       }),
   );
 }

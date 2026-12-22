@@ -19,6 +19,7 @@ vi.mock('../wasm/axon_web_wasm.js', async (importOriginal) => {
 });
 
 import {
+  hasLocalDeltaRuntime,
   openLocalDeltaTableFromFileList,
   releaseLocalDeltaObjectUrls,
   unregisterLocalDeltaRuntime,
@@ -232,7 +233,11 @@ describe('local Delta folders with checkpoint-only capability evidence', () => {
           { name: 'a_zone', type: 'string', nullable: true },
           { name: 'z_region', type: 'string', nullable: true },
         ]);
-        expect(runtime.catalogMetadata.partitionColumns).toEqual(partitionColumns);
+        expect(runtime.catalogMetadata).toMatchObject({
+          partitionColumns,
+          minReaderVersion: 1,
+          minWriterVersion: 2,
+        });
         expect(Object.keys(runtime.descriptor.partitionColumnTypes)).toEqual(
           [...partitionColumns].sort(),
         );
@@ -319,10 +324,10 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
     }
   });
 
-  it('rejects a legacy-protocol change-data-feed table that the commit scan lets through', async () => {
+  it('rejects a legacy-protocol change-data-feed table', async () => {
     // Writer version 4 enables change data feed through table configuration alone, with no
-    // protocol feature list for the JSON-commit scan to reject. The resolver reports it as
-    // native_only, and local folders have no native engine to fall back to.
+    // protocol feature list. Kernel refuses it, and local folders have no native engine to
+    // fall back to.
     const add = {
       add: {
         path: 'part-00000.parquet',
@@ -358,6 +363,243 @@ describe('local Delta folders with JSON-commit capability evidence', () => {
   });
 });
 
+// The JSON-commit pre-scan used to decide these opens. Kernel decides them now, so each case pins
+// what the ordinary folder open does with the selected snapshot.
+describe('local Delta folders admitted by Kernel alone', () => {
+  const dvFeatures = ['deletionVectors', 'v2Checkpoint'];
+  const plain = protocol(1, 2);
+  const plainAdd = addFile();
+  const dvAdd = addFile({
+    storageType: 'u',
+    pathOrInlineDv: 'Q6Kt3y1b)0MgZSWwPunr',
+    offset: 1,
+    sizeInBytes: 36,
+    cardinality: 1,
+  });
+
+  it.each([1, 2, 4, 5, 6])('opens a legacy writer version %i folder', async (writer) => {
+    const runtime = await open({ [commit(0)]: [protocol(1, writer), named('events'), plainAdd] });
+    expect(runtime.tableName).toBe('events');
+    expect(runtime.catalogMetadata).toMatchObject({
+      latestSnapshotVersion: 0n,
+      minReaderVersion: 1,
+      minWriterVersion: writer,
+      fileCount: 1n,
+    });
+    expect(runtime.commits.map(({ v, current }) => [v, current])).toEqual([[0, true]]);
+  });
+
+  it('opens a pinned version without reading later unsupported metadata', async () => {
+    const files = {
+      [commit(0)]: [commitInfo('CREATE TABLE'), plain, named('events'), plainAdd],
+      [commit(1)]: [
+        commitInfo('SET TBLPROPERTIES'),
+        protocol(3, 7, dvFeatures),
+        named('renamed', { 'delta.enableDeletionVectors': 'true' }),
+      ],
+    };
+    const pinned = await open(files, 0);
+    expect(pinned.tableName).toBe('events');
+    expect(pinned.descriptor.snapshotVersion).toBe(0n);
+    expect(pinned.catalogMetadata).toMatchObject({ minReaderVersion: 1, minWriterVersion: 2 });
+    expect(pinned.commits.map(({ v, current }) => [v, current])).toEqual([[0, true]]);
+    await expect(open(files)).rejects.toMatchObject({ code: 'unsupported_delta_feature' });
+  });
+
+  it('takes the table name and protocol from a checkpoint without JSON commits', async () => {
+    const runtime = await open(
+      checkpoint(3, protocol(3, 7, ['v2Checkpoint']), named('events'), plainAdd),
+    );
+    expect(runtime.tableName).toBe('events');
+    expect(runtime.catalogMetadata).toMatchObject({ minReaderVersion: 3, minWriterVersion: 7 });
+    expect(runtime.commits).toEqual([]);
+  });
+
+  // The pre-scan refused these because of superseded history, or a property that the protocol
+  // does not enable. The same tables already opened once their JSON commits were cleaned up.
+  it.each<[string, LogActions, number[]]>([
+    [
+      'declares deletion vectors that no selected file uses',
+      {
+        [commit(0)]: [protocol(3, 7, dvFeatures), named('events'), plainAdd],
+        ...checkpoint(3, protocol(3, 7, dvFeatures), named('events'), plainAdd),
+      },
+      [0],
+    ],
+    [
+      'replaced a deletion-vector file',
+      {
+        [commit(1)]: [dvAdd],
+        ...checkpoint(3, protocol(3, 7, dvFeatures), named('events'), plainAdd),
+      },
+      [1],
+    ],
+    [
+      'dropped column mapping before the checkpoint',
+      {
+        [commit(1)]: [protocol(2, 5), named('events', { 'delta.columnMapping.mode': 'name' })],
+        ...checkpoint(3, plain, named('events'), plainAdd),
+      },
+      [1],
+    ],
+    [
+      'sets the deletion-vector property without the protocol feature',
+      {
+        [commit(0)]: [plain, named('events', { 'delta.enableDeletionVectors': 'true' }), plainAdd],
+      },
+      [0],
+    ],
+    [
+      'has an unreadable commit older than the checkpoint',
+      { [commit(0)]: [plain, '{bad'], ...checkpoint(3, plain, named('events'), plainAdd) },
+      [0],
+    ],
+  ])('opens a folder whose log %s', async (_case, log, history) => {
+    const runtime = await open(log);
+    expect(runtime.descriptor.activeFiles.map(({ path }) => path)).toEqual(['part-00000.parquet']);
+    expect(runtime.commits.map(({ v }) => v)).toEqual(history);
+  });
+
+  it.each<[string, LogActions, string]>([
+    [
+      'protocol features',
+      { [commit(0)]: [protocol(3, 7, ['deletionVectors']), named('events'), plainAdd] },
+      'Selected local Delta table requires unsupported features: deletionVectors, deletionVectors.',
+    ],
+    [
+      'protocol features after a checkpoint',
+      {
+        ...checkpoint(3, plain, named('events'), plainAdd),
+        [commit(4)]: [protocol(3, 7, ['rowTracking'])],
+      },
+      'Selected local Delta table requires unsupported features: rowTracking, rowTracking.',
+    ],
+    [
+      'column mapping on reader 2',
+      {
+        [commit(0)]: [
+          protocol(2, 5),
+          named('events', { 'delta.columnMapping.mode': 'name' }),
+          plainAdd,
+        ],
+      },
+      "Selected local Delta table uses unsupported column mapping mode 'name'.",
+    ],
+    [
+      'column mapping on reader 1',
+      {
+        [commit(0)]: [
+          protocol(1, 5),
+          named('events', { 'delta.columnMapping.mode': 'id' }),
+          plainAdd,
+        ],
+      },
+      "Selected local Delta table uses unsupported column mapping mode 'id'.",
+    ],
+    [
+      'change data feed',
+      {
+        [commit(0)]: [
+          protocol(1, 4),
+          named('events', { 'delta.enableChangeDataFeed': 'true' }),
+          plainAdd,
+        ],
+      },
+      'Selected local Delta table requires unsupported features: change_data_feed.',
+    ],
+    [
+      'a live deletion vector',
+      { [commit(0)]: [plain, named('events'), dvAdd] },
+      DV_UNSUPPORTED.message,
+    ],
+    [
+      'features the log no longer proves',
+      {
+        [commit(0)]: [protocol(3, 7, ['rowTracking'])],
+        ...checkpoint(3, protocol(2, 5), named('events'), plainAdd),
+      },
+      'table protocol/features are outside JSON operation tasks',
+    ],
+  ])('keeps the typed refusal for %s', async (_case, log, message) => {
+    await expect(open(log)).rejects.toMatchObject({
+      name: 'LocalDeltaError',
+      code: 'unsupported_delta_feature',
+      message,
+    });
+    expect(hasLocalDeltaRuntime('kernel-admission')).toBe(false);
+  });
+
+  it('names the unreadable commit when Kernel cannot replay the selected log', async () => {
+    await expect(
+      open({ [commit(0)]: [plain, named('events'), plainAdd, '{bad'] }),
+    ).rejects.toMatchObject({
+      name: 'LocalDeltaError',
+      code: 'invalid_delta_log',
+      message: expect.stringMatching(/^Could not parse _delta_log\/0{20}\.json line 4: /),
+    });
+  });
+
+  async function open(log: LogActions, snapshotVersion?: number) {
+    const registryId = 'kernel-admission';
+    try {
+      return await openLocalDeltaTableFromFileList(
+        [
+          ...Object.entries(log).map(([path, actions]) => tableFile(path, jsonLines(...actions))),
+          tableFile('part-00000.parquet', new Uint8Array(7)),
+        ],
+        { registryId, snapshotVersion },
+      );
+    } finally {
+      if (hasLocalDeltaRuntime(registryId)) await unregisterLocalDeltaRuntime(registryId);
+    }
+  }
+});
+
+type LogActions = Record<string, unknown[]>;
+
+function commit(version: number): string {
+  return `_delta_log/${String(version).padStart(20, '0')}.json`;
+}
+
+function checkpoint(version: number, ...actions: unknown[]): LogActions {
+  const prefix = `_delta_log/${String(version).padStart(20, '0')}`;
+  return {
+    [`${prefix}.checkpoint.${V2_CHECKPOINT_UUID}.json`]: [
+      { checkpointMetadata: { version } },
+      ...actions,
+    ],
+    '_delta_log/_last_checkpoint': [{ version, size: actions.length + 1 }],
+  };
+}
+
+function protocol(minReaderVersion: number, minWriterVersion: number, features?: string[]) {
+  return {
+    protocol: {
+      minReaderVersion,
+      minWriterVersion,
+      ...(features && { readerFeatures: features, writerFeatures: features }),
+    },
+  };
+}
+
+function named(name: string, configuration: Record<string, string> = {}) {
+  return { metaData: { ...tableMetadata(configuration).metaData, name } };
+}
+
+function addFile(deletionVector?: Record<string, unknown>) {
+  return {
+    add: {
+      path: 'part-00000.parquet',
+      partitionValues: {},
+      size: 7,
+      modificationTime: 1_690_885_056_000,
+      dataChange: true,
+      stats: JSON.stringify({ numRecords: 1 }),
+      ...(deletionVector && { deletionVector }),
+    },
+  };
+}
+
 function tableMetadata(configuration: Record<string, string>, partitionColumns: string[] = []) {
   return {
     metaData: {
@@ -379,7 +621,9 @@ function commitInfo(operation: string) {
 }
 
 function jsonLines(...actions: unknown[]): string {
-  return actions.map((action) => JSON.stringify(action)).join('\n');
+  return actions
+    .map((action) => (typeof action === 'string' ? action : JSON.stringify(action)))
+    .join('\n');
 }
 
 function tableFile(relativePath: string, body: string | Uint8Array<ArrayBuffer>): File {
