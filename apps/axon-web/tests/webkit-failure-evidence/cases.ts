@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 
 import type {
   BrowserContext,
+  Locator,
   Page,
   PlaywrightWorkerArgs,
   PlaywrightWorkerOptions,
@@ -10,6 +11,7 @@ import type {
 } from '@playwright/test';
 
 import { createEvidenceTest, expect } from '../support/webkit-failure-evidence.ts';
+import type { FolderSteps } from '../support/webkit-folder-timing.ts';
 import { closeOwnedBrowser } from './force.ts';
 
 const test = createEvidenceTest(
@@ -118,4 +120,64 @@ test('unwritable evidence file', async ({ browserName }, testInfo) => {
 
 test('https://user:SENTINEL_SECRET@example.test/', async ({ browserName }) => {
   throw new Error(`Authorization: Bearer SENTINEL_SECRET ${browserName}`);
+});
+
+// A stand-in for the local folder dialog. It has a folder input and makes the marks the editor
+// makes, in the editor's order, but no Kernel runs. The editor suite covers the real path.
+const FOLDER_DIALOG = `<div role="dialog"><input type="file" multiple webkitdirectory><p></p></div>
+<script>
+  const input = document.querySelector('input');
+  const text = document.querySelector('p');
+  const mark = (state) => performance.mark('axon.delta_kernel.snapshot' + state);
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const outcomes = [
+    ['', '<span class="cc-detected">Delta log parsed</span>'],
+    ['.refused', 'malformed task response SENTINEL_SECRET'],
+    ['.never'],
+  ];
+  mark('.started');
+  input.addEventListener('change', async () => {
+    const [state, html] = outcomes.shift();
+    input.disabled = true;
+    await pause();
+    mark('.started');
+    await pause();
+    if (!html) return;
+    mark(state);
+    await pause();
+    text.innerHTML = html;
+    input.disabled = false;
+    await pause();
+    mark('.refused');
+  });
+</script>`;
+
+// Not `setInputFiles`: on WebKit it can miss the event it waits for when given a folder, and then it
+// hangs until the case times out. These cases must not depend on that.
+const chooseFolder = (input: Locator) =>
+  input.evaluate((element: HTMLInputElement) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['SENTINEL_SECRET'], 'SENTINEL_SECRET.json'));
+    element.files = transfer.files;
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+async function selectFolders(page: Page, folders: FolderSteps, last: string[]) {
+  await page.route('https://axon.test/', (route) =>
+    route.fulfill({ contentType: 'text/html', body: FOLDER_DIALOG }),
+  );
+  await page.goto('https://axon.test/');
+  for (const text of ['Delta log parsed', 'malformed task response', ...last]) {
+    await folders.select(() => chooseFolder(page.locator('input')));
+    await folders.assert(() => expect(page.locator('p')).toContainText(text, { timeout: 2_000 }));
+    await page.waitForTimeout(100);
+  }
+}
+
+test('folder outcomes', async ({ page, folders }) => {
+  await selectFolders(page, folders, []);
+});
+
+test('folder without an outcome', async ({ page, folders }) => {
+  await selectFolders(page, folders, ['never shown']);
 });

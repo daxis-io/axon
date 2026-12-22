@@ -10,12 +10,22 @@ import { fileURLToPath } from 'node:url';
 
 import { test as base, type TestInfo } from '@playwright/test';
 
+import {
+  createFolderTiming,
+  untimedFolders,
+  type FolderSteps,
+  type ObservablePage,
+} from './webkit-folder-timing.ts';
+
 export { expect } from '@playwright/test';
 
 // When a WebKit case fails, Playwright reports a crashed page, a closed page and a dead browser with
 // the same "has been closed" error. With AXON_WEBKIT_FAILURE_EVIDENCE=1 this records which one it was
 // in webkit-failure.json, inside the case's output directory. Every field is a fixed label, a number
 // or a strictly matched identifier; raw messages, URLs, browser output and environment never reach it.
+//
+// A case that uses the `folders` fixture also gets the timing of its folder selections. A failure keeps
+// it in webkit-failure.json; a passing case writes webkit-folder-timing.json, for comparison.
 //
 // Recording is best effort: no failure or hang in here may change whether a case runs or how it ends.
 
@@ -142,7 +152,9 @@ export function createRecorder({
   executablePath,
   probeTimeoutMs = 1_500,
 }: { io?: EvidenceIo; executablePath?: string; probeTimeoutMs?: number } = {}) {
-  let startedAt = Date.now();
+  let startedAt = performance.now();
+  const elapsed = () => Math.round(performance.now() - startedAt);
+  let folders: ReturnType<typeof createFolderTiming> | undefined;
   let events: EvidenceEvent[] = [];
   let dropped = 0;
   let browserVersion: string | null = null;
@@ -175,7 +187,7 @@ export function createRecorder({
 
   function record(event: Omit<EvidenceEvent, 'at_ms'>) {
     if (events.length >= MAX_ENTRIES) dropped++;
-    else events.push({ ...event, at_ms: Date.now() - startedAt });
+    else events.push({ ...event, at_ms: elapsed() });
   }
 
   function observe(observed: object) {
@@ -219,7 +231,7 @@ export function createRecorder({
     ]);
     const file = basename(testCase.file);
     const evidence = {
-      schema_version: 2,
+      schema_version: 3,
       case: {
         file: KNOWN_FILES.includes(file) ? file : 'unlisted',
         line: testCase.line,
@@ -228,8 +240,12 @@ export function createRecorder({
         retry: testCase.retry,
       },
       status: testCase.status,
-      duration_ms: Date.now() - startedAt,
+      duration_ms: elapsed(),
       commit: matched(/^[0-9a-f]{40}$/, process.env.GITHUB_SHA),
+      run: {
+        id: matched(/^\d{1,20}$/, process.env.GITHUB_RUN_ID),
+        attempt: matched(/^\d{1,5}$/, process.env.GITHUB_RUN_ATTEMPT),
+      },
       wasm: {
         // The local build output the dev server is configured to serve. It is not proof of what the
         // browser loaded, or that it loaded anything; nothing here observes the loaded bytes.
@@ -237,20 +253,23 @@ export function createRecorder({
         loaded_sha256: 'unknown',
       },
       browser_version: browserVersion,
+      // Playwright's build of the browser, taken from its install directory.
+      browser_revision: matched(/(?<=[\\/])webkit-\d{1,8}(?=[\\/])/, executablePath),
       failures: testCase.errors
         .slice(0, MAX_ENTRIES)
         .map((error) => classifyFailure(error.message ?? '')),
       events,
       events_dropped: dropped,
       runner_memory: { start: memoryStart, failure: memoryFailure },
+      ...(folders ? { folder_timing: folders.report() } : {}),
     };
-    attempt(() => io.log(`webkit failure evidence ${JSON.stringify(evidence)}`));
+    const [label, name] =
+      testCase.status === testCase.expectedStatus
+        ? ['webkit folder timing', 'webkit-folder-timing.json']
+        : ['webkit failure evidence', 'webkit-failure.json'];
+    attempt(() => io.log(`${label} ${JSON.stringify(evidence)}`));
     await probe(
-      () =>
-        io.write(
-          testCase.outputPath('webkit-failure.json'),
-          `${JSON.stringify(evidence, null, 2)}\n`,
-        ),
+      () => io.write(testCase.outputPath(name), `${JSON.stringify(evidence, null, 2)}\n`),
       undefined,
     );
   }
@@ -258,7 +277,8 @@ export function createRecorder({
   return {
     events: () => events,
     begin() {
-      startedAt = Date.now();
+      startedAt = performance.now();
+      folders = undefined;
       events = [];
       dropped = 0;
       browserVersion = null;
@@ -298,8 +318,14 @@ export function createRecorder({
         }) ?? (() => {})
       );
     },
+    async traceFolders(page: ObservablePage) {
+      const timing = createFolderTiming(elapsed);
+      folders = timing;
+      await probe<unknown>(() => timing.observe(page), undefined);
+      return timing;
+    },
     async capture(testCase: FailedCase) {
-      if (testCase.status === testCase.expectedStatus) return;
+      if (testCase.status === testCase.expectedStatus && !folders) return;
       await collect(testCase).catch(() => {});
     },
   };
@@ -309,7 +335,10 @@ type Recorder = ReturnType<typeof createRecorder>;
 
 // The engine is a parameter only so that the self-check can drive this on a machine without WebKit.
 export function createEvidenceTest(engine: 'webkit' | 'chromium') {
-  return base.extend<{ webkitFailureEvidence: void }, { webkitRecorder: Recorder | undefined }>({
+  return base.extend<
+    { webkitFailureEvidence: void; folders: FolderSteps },
+    { webkitRecorder: Recorder | undefined }
+  >({
     // Worker scoped so that it is listening before Playwright starts any browser.
     webkitRecorder: [
       async ({ playwright, browserName }, use) => {
@@ -338,6 +367,10 @@ export function createEvidenceTest(engine: 'webkit' | 'chromium') {
       },
       { auto: true },
     ],
+
+    folders: async ({ page, webkitRecorder }, use) => {
+      await use(webkitRecorder ? await webkitRecorder.traceFolders(page) : untimedFolders);
+    },
 
     context: async ({ context, webkitRecorder }, use) => {
       webkitRecorder?.observe(context);

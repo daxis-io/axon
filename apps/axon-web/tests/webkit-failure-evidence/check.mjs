@@ -14,7 +14,7 @@ import {
   symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, sep } from 'node:path';
+import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as playwright from '@playwright/test';
@@ -54,7 +54,7 @@ async function run(name, grep, env = {}) {
         const [result] = spec.tests[0].results;
         const lines = result.stdout
           .map((entry) => entry.text ?? '')
-          .filter((text) => text.startsWith('webkit failure evidence '));
+          .filter((text) => /^webkit (?:failure evidence|folder timing) /.test(text));
         return [
           spec.title,
           { id: spec.id, status: result.status, errors: result.errors, lines, files: [] },
@@ -63,7 +63,7 @@ async function run(name, grep, env = {}) {
   );
   const files = existsSync(output)
     ? readdirSync(output, { recursive: true, withFileTypes: true })
-        .filter((entry) => entry.isFile() && basename(entry.name) === 'webkit-failure.json')
+        .filter((entry) => entry.isFile() && /^webkit-.*\.json$/.test(entry.name))
         .map((entry) => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
     : [];
   for (const text of files) {
@@ -184,15 +184,69 @@ try {
     assert.equal(recorded(forced, title, /Authorization/).case.title, 'unlisted');
   });
 
+  const orderOf = ({ marks }, selection) =>
+    marks
+      .filter((mark) => mark.selection === selection && mark.page_ms !== undefined)
+      .sort((a, b) => a.page_ms - b.page_ms)
+      .map(({ mark }) => mark);
+  const ACCEPTED = [
+    'input-change',
+    'dialog-pending',
+    'kernel-started',
+    'kernel-completed',
+    'dialog-accepted',
+  ];
+  const REFUSED = [
+    'input-change',
+    'dialog-pending',
+    'kernel-started',
+    'kernel-refused',
+    'dialog-refused-malformed',
+  ];
+  check('folder outcomes', () => {
+    const { status, files, lines, errors } = forced.cases.get('folder outcomes');
+    assert.equal(status, 'passed', JSON.stringify(errors));
+    assert.deepEqual([files.length, lines.length], [1, 1]);
+    assert.ok(lines[0].startsWith('webkit folder timing '));
+    assert.ok(!/SENTINEL_SECRET|http/.test(lines[0] + files[0]));
+    const { folder_timing: timing, failures, browser_revision: revision } = JSON.parse(files[0]);
+    console.log(`folder outcomes: ${JSON.stringify(timing)}`);
+    assert.deepEqual(failures, []);
+    if (engine === 'webkit') assert.match(revision, /^webkit-\d+$/);
+    assert.equal(timing.page_observer, 'ready');
+    assert.deepEqual(orderOf(timing, 1), ACCEPTED);
+    assert.deepEqual(orderOf(timing, 2), REFUSED);
+    assert.deepEqual(
+      timing.selections.map(({ kernel, dialog, assertion }) => [kernel, dialog, assertion]),
+      [
+        ['completed', 'accepted', 'passed'],
+        ['refused', 'refused-malformed', 'passed'],
+        ['not-observed', 'not-observed', 'not-observed'],
+      ],
+    );
+  });
+  check('folder without an outcome', () => {
+    const { folder_timing: timing } = recorded(forced, 'folder without an outcome', /never shown/);
+    assert.deepEqual(timing.selections[2], {
+      selection: 3,
+      input: 'returned',
+      change: 'observed',
+      kernel: 'started',
+      dialog: 'pending',
+      assertion: 'failed',
+    });
+  });
+
   const missing = join(root, 'missing-install');
   mkdirSync(missing);
-  const [otherEngine, notRequested, custom, absent] = await Promise.all([
+  const [otherEngine, notRequested, untimed, custom, absent] = await Promise.all([
     // A project named "webkit" that really runs Chromium.
     run('other-engine', 'trap without loading WASM', {
       AXON_EVIDENCE_CHECK_BROWSER: 'chromium',
       AXON_EVIDENCE_CHECK_ENGINE: 'webkit',
     }),
     run('not-requested', 'trap without loading WASM', { AXON_WEBKIT_FAILURE_EVIDENCE: '' }),
+    run('untimed', 'folder outcomes', { AXON_WEBKIT_FAILURE_EVIDENCE: '' }),
     run('custom', 'persistent browser exit', { PLAYWRIGHT_BROWSERS_PATH: linkedInstall() }),
     run('absent', 'persistent browser exit', { PLAYWRIGHT_BROWSERS_PATH: missing }),
   ]);
@@ -207,6 +261,10 @@ try {
       assert.deepEqual([silent.files, trap.lines], [[], []]);
     });
   }
+  check('folder timing not requested', () => {
+    const { status, files, lines } = untimed.cases.get('folder outcomes');
+    assert.deepEqual([status, files, lines], ['passed', [], []]);
+  });
   check('custom browser install', () => {
     const { types } = recorded(custom, 'persistent browser exit', /closed/);
     assert.ok(types.includes('browser-exit'));
