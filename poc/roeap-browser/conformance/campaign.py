@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["playwright==1.57.0", "pyarrow==22.0.0"]
+# dependencies = ["playwright==1.61.0", "pyarrow==22.0.0"]
 # ///
 """Check the #165 registered facade against pinned DAT and Trino read oracles."""
 

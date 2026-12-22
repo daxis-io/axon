@@ -33,7 +33,7 @@ The current reference is #171 commit `f3c45829c5226b747fdc35c9144d3eb69a40a275`,
 
 ## Repeat the current browser and size checks
 
-Run from this checkout's root with Bash, Git (including the worker and fixture commits above), tar, shasum, jq, Python 3.11+, uv and Brotli CLI 1.2.0. The runner uses Playwright 1.57.0, PyArrow 22.0.0 and all three browser binaries. The S3 lookup needs public network access. If the browsers are missing, install them once with `uv run --python 3.11 --with playwright==1.57.0 playwright install chromium firefox webkit`.
+Run from this checkout's root with Bash, Git (including the worker and fixture commits above), tar, shasum, jq, Python 3.11+, uv and Brotli CLI 1.2.0. The runner uses Playwright 1.61.0, PyArrow 22.0.0 and all three browser binaries. The S3 lookup needs public network access. If the browsers are missing, install them once with `uv run --python 3.11 --with playwright==1.61.0 playwright install chromium firefox webkit`.
 
 Each command takes a new output directory. The first extracts the published candidate. The second copies the retained #165 reference package from the sibling worktree. Substitute its location if needed. Both commands run the compressed 162-case corpus and the uncompressed 69-observation worker/S3 suite, then verify the bytes and results against their pins.
 

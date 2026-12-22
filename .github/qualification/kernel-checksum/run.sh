@@ -166,7 +166,7 @@ fi
 df -h "$work"
 python3 -m venv "$work/venv"
 python=$work/venv/bin/python
-"$python" -m pip install --disable-pip-version-check --no-cache-dir playwright==1.57.0 pyarrow==22.0.0
+"$python" -m pip install --disable-pip-version-check --no-cache-dir playwright==1.61.0 pyarrow==22.0.0
 "$python" --version
 "$python" -m pip freeze
 node --version
