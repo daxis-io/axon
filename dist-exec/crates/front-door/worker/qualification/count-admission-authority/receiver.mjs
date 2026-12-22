@@ -2,7 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 // Local qualification entry. The read bridge is the exact reviewed #290 input.
 import preflight from "./fixtures/count-scoped-preflight-38d1bc61.js";
 import harness from "./harness.mjs";
-import { MarkerAdmissionLifecycle, markerScope } from "./marker-lifecycle.mjs";
+import { MarkerAdmissionLifecycle, markerScope, releaseEnabled } from "./marker-lifecycle.mjs";
 import { admit, lifecycleStub, reservationKey, sha256Hex } from "./gate.js";
 
 import { exchangeEnabled, fields, same } from "./joined-exchange.mjs";
@@ -110,7 +110,8 @@ async function create(env, store, request, text, writer) {
 
   storeCalls.push({ op: "create", key });
   const outcome = await admit(env, counts, {
-    key, body, epoch: 1, generation: 1, writer,
+    key, body, epoch: env.COUNT_RELEASE_RESERVATION_ONLY === "1" ? 2 : 1,
+    generation: env.COUNT_RELEASE_RESERVATION_ONLY === "1" ? 2 : 1, writer,
     fault: env.COUNT_QUALIFICATION_FAULT || null,
     beforePut: async () => {
       admissionDispatches++;
@@ -171,6 +172,10 @@ async function markerCall(env, store, { op, args, ...extra }) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    const successor = env.COUNT_RELEASE_RESERVATION_ONLY === "1";
+    if (successor && (!releaseEnabled(env) || url.pathname !== "/v1/count-store" && url.pathname !== "/receiver-evidence")) {
+      return new Response(null, { status: 404 });
+    }
     if (exchangeEnabled(env) && request.method === "POST" && !url.search) {
       const stub = lifecycleStub(env);
       if (url.pathname === "/probe-native/v3/tasks" && env.COUNT_NATIVE && env.LEAF_SHARED_SECRET &&
@@ -249,6 +254,14 @@ export default {
             return reply({ status: "unknown", attempted: true });
           }
         }
+        if (url.pathname === "/lc/releaseJoinedStop" && releaseEnabled(env)) {
+          try {
+            const body = await boundedBytes(request, 256);
+            return reply(await stub.releaseJoinedStop(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body))));
+          } catch {
+            return reply({ status: "unknown", attempted: true });
+          }
+        }
         if (url.pathname === "/lc/joinedWriterProof" && writerEnabled(env)) return reply(await stub.joinedWriterProof());
         if (url.pathname === "/lc/releaseGeneration") return reply(await stub.releaseGeneration(await request.json()));
       }
@@ -312,7 +325,10 @@ export default {
         return response;
       }
       if (wire?.op === "capture_lane" && exchangeEnabled(env) && fields(wire, "args,op") && fields(wire.args, "")) {
-        return reply(await lifecycleStub(env).exchangeLane(writer));
+        return reply(await lifecycleStub(env).exchangeLane(writer, successor));
+      }
+      if (successor && (wire?.op !== "create" || wire.args?.key !== reservationKey(env))) {
+        return reply({ status: "rejected", reason: "successor_reservation_only" });
       }
       const nonce = request.headers.get("x-axon-count-execution-nonce");
       if (nonce !== null) {

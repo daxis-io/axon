@@ -1,4 +1,6 @@
 // Only the loopback test may boot this entrypoint. All bucket side effects still use real R2.
+import { env as bindings } from "cloudflare:workers";
+import { verifier } from "../gate.js";
 import receiver, { CountCoordinatorStore, MarkerAdmissionLifecycle } from "../receiver.mjs";
 import harness from "../harness.mjs";
 import { executionJournal } from "../execution-probe.mjs";
@@ -12,6 +14,18 @@ async function trace(env, event) {
 }
 
 export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
+  static verifier = {
+    ...verifier,
+    async resume(identity, evidence) {
+      if (bindings.COUNT_JOINED_STOP_RELEASE !== "1") return verifier.resume(identity, evidence);
+      const response = await bindings.COUNT_RESUME_OBSERVER.fetch("http://observer/resume", {
+        method: "POST", body: JSON.stringify({ identity, authorization: evidence.authorization }),
+      });
+      if (!response.ok || await bindings.CONTROL.head(bindings.COUNT_STORE_ROOT + "_ops/stop.json")) return null;
+      return response.json();
+    },
+  };
+
   constructor(ctx, env) {
     const wrap = name => {
       const bucket = env[name];
@@ -20,10 +34,29 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
         return bucket[op](...args);
       };
       return {
-        head: passthrough("head"), list: passthrough("list"), delete: passthrough("delete"),
+        head: passthrough("head"), list: passthrough("list"),
+        async delete(key) {
+          await passthrough("delete")(key);
+          if (name === "CONTROL" && env.STOP_RELEASE_FAULT === "delete-ack-lost") {
+            throw new Error("fixture lost the marker DELETE acknowledgement");
+          }
+        },
         async get(key, ...args) {
           await trace(env, { target: name, op: "get", key });
           const object = await bucket.get(key, ...args);
+          if (name === "CONTROL" && env.STOP_RELEASE_FAULT && key.includes("/_ops/owners/")) {
+            const row = ctx.storage.sql.exec("SELECT * FROM joined_stop_release WHERE epoch = 1").toArray()[0];
+            if (row?.delete_acked && !row.slot_attempted && env.STOP_RELEASE_FAULT === "after-delete") {
+              throw new Error("fixture interrupted release after the durable DELETE acknowledgement");
+            }
+            if (row?.slot_etag && env.STOP_RELEASE_FAULT === "after-slot") {
+              throw new Error("fixture interrupted release after the durable CAS acknowledgement");
+            }
+            if (row?.slot_etag && object && env.STOP_RELEASE_FAULT === "slot-etag-drift") {
+              return { size: object.size, etag: "f".repeat(32), customMetadata: object.customMetadata,
+                arrayBuffer: () => object.arrayBuffer() };
+            }
+          }
           if (!object || name !== "OUTPUT" || key !== env.STOP_ETAG_VIEW?.key) return object;
           const body = await object.arrayBuffer();
           const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", body)),

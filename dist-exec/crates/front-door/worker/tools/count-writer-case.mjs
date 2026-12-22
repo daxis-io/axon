@@ -7,9 +7,17 @@ const sha = body => createHash("sha256").update(body).digest("hex");
 export async function runJoinedWriter({
   mode, writer, writerOwner, spawnReceiver, announceReceiver, address, bearer, requestAt,
   lc, admin, journal, wire, evidence, release, restart, releaseGeneration, snapshot,
-  reservationKey, receipt, marker, slot, stopKey, stopTrace, held, nativeCalls, nativeStoreCalls, dispatches, driftExit, laneReplies,
+  reservationKey, receipt, marker, slot, stopKey, stopTrace, held, nativeCalls, nativeStoreCalls, dispatches, driftExit, laneReplies, releaseCase,
 }) {
   const stop = { epoch: 1, request_id: sha(mode) };
+  const testReleaseRefusal = async reason => {
+    if (!releaseCase) return;
+    const before = { writes: await lc("writeCount"), dispatch: dispatches(), trace: stopTrace.length };
+    const reply = await admin("/lc/releaseJoinedStop", { ...stop, generation: 1, stop_seq: 1 });
+    assert.deepEqual(reply, { status: "rejected", reason });
+    assert.deepEqual({ writes: await lc("writeCount"), dispatch: dispatches(), trace: stopTrace.length }, before);
+    return reply;
+  };
   const settle = (args = stop) => admin("/lc/settleJoinedStop", args);
   const read = () => admin("/lc/joinedWriterProof", {});
   const untrusted = { ok: true, trusted: false };
@@ -88,6 +96,7 @@ export async function runJoinedWriter({
   assert.equal(nativeCalls[0].complete, false);
   assert.equal(nativeStoreCalls.at(-1).complete, false);
   const installed = await install();
+  const releasePendingTask = await testReleaseRefusal("release_unverified");
   const beforeTerminal = await settle();
   assert.deepEqual(beforeTerminal, { status: "rejected", reason: "local_work_unsettled" });
   release();
@@ -102,6 +111,7 @@ export async function runJoinedWriter({
   const heldState = await lc("status");
   const heldFiles = await snapshot();
   const heldWrites = await lc("writeCount");
+  const releaseLiveWriter = await testReleaseRefusal("release_unverified");
   const beforeExit = await settle();
   assert.deepEqual(beforeExit, { status: "rejected", reason: "writer_exit_unverified" });
   assert.deepEqual(await settle({ ...stop, exit: { listener_closed: true } }), { status: "rejected", reason: "stop_identity" });
@@ -114,6 +124,7 @@ export async function runJoinedWriter({
   assert.ok(exit);
   assert.deepEqual(exit.writer, writer);
   driftExit(replacementBoot.boot_id);
+  const releaseReplacementExit = await testReleaseRefusal("release_unverified");
   const driftedExit = await settle();
   assert.deepEqual(driftedExit, beforeExit);
   driftExit(undefined);
@@ -182,5 +193,5 @@ export async function runJoinedWriter({
   assert.deepEqual(await read(), joined);
   return { writer, copied, replacementBoot, replacementQuery, deniedEffects, deniedDispatches, writes, deniedWrites,
     wrongBearer: readiness.status, laneReplies: laneReplies(), stop, installed, atStop, beforeTerminal, query, nativeCalls, beforeExit, driftedExit, wrongStop, admission,
-    exit, fenced, fenceTrace, joined, joinedAfterRestart, settled, physical, status, releaseDenied, replay, beforeReplay, afterReplay, driftedReplay };
+    releasePendingTask, releaseLiveWriter, releaseReplacementExit, exit, fenced, fenceTrace, joined, joinedAfterRestart, settled, physical, status, releaseDenied, replay, beforeReplay, afterReplay, driftedReplay };
 }
