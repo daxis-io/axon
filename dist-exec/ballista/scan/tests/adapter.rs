@@ -9,6 +9,7 @@ use arrow::array::Int64Array;
 use arrow::datatypes::Schema;
 use axon_ballista_scan::{
     AdmissionRegistry, ScanLogicalCodec, ScanPhysicalCodec, ScanSliceResolver,
+    read_only_sql_options,
 };
 use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::serde::protobuf::{
@@ -21,8 +22,11 @@ use datafusion::common::stats::Precision;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning, displayable};
-use datafusion::prelude::SessionContext;
-use datafusion_proto::bytes::physical_plan_to_bytes;
+use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion_proto::bytes::{
+    logical_plan_from_bytes_with_extension_codec, logical_plan_to_bytes_with_extension_codec,
+    physical_plan_to_bytes,
+};
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 use datafusion_proto::physical_plan::{DefaultPhysicalProtoConverter, PhysicalExtensionCodec};
 use serde_json::{Value, json};
@@ -63,7 +67,7 @@ async fn staged_sql_matches_kernel_with_both_assignment_widths() {
     let table = admit(&registry, "fact", &root, 1, 16 << 20).await;
     let runner = Arc::new(LocalRunner::default());
     let services = Loopback::start(registry.clone(), runner.clone()).await;
-    for (adaptive, cap) in [(false, 1), (true, 0)] {
+    for (adaptive, cap) in [(false, 1), (false, 0), (true, 1), (true, 0)] {
         let ctx = services.context(registry.clone(), adaptive, cap).await;
         ctx.register_table("fact", table.clone()).unwrap();
 
@@ -98,10 +102,15 @@ async fn staged_sql_matches_kernel_with_both_assignment_widths() {
 
         let (_, result) = query(&ctx, "SELECT COUNT(*) FROM fact").await.unwrap();
         assert_eq!(i64_cell(&result[0], 0), 105);
-        assert!(
-            !runner.take_calls().is_empty(),
-            "COUNT(*) must execute the scan"
+        // No columns means zero projected compressed bytes. Packing keeps all
+        // five row groups in one slice even with target_task_bytes = 1.
+        let calls = runner.take_calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "COUNT(*) must execute exactly one slice: {calls:?}"
         );
+        assert_eq!(calls[0].slice, 0);
         let (_, result) = query(&ctx, "SELECT COUNT(*), SUM(id) FROM fact")
             .await
             .unwrap();
@@ -122,19 +131,23 @@ async fn staged_sql_matches_kernel_with_both_assignment_widths() {
     }
 }
 
+fn stage_version_zero(source: &Path, target: &Path) {
+    for entry in fs::read_dir(source).unwrap().map(Result::unwrap) {
+        if entry.path().is_file() {
+            fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+        }
+    }
+    fs::create_dir(target.join("_delta_log")).unwrap();
+    let log = "_delta_log/00000000000000000000.json";
+    fs::copy(source.join(log), target.join(log)).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admission_pins_before_new_commit_and_caches_projection() {
     let fixture = fixture("multi-rg-dv");
     let staged = tempdir().unwrap();
-    fs::create_dir(staged.path().join("_delta_log")).unwrap();
-    for entry in fs::read_dir(&fixture).unwrap().filter_map(Result::ok) {
-        if entry.path().is_file() {
-            fs::copy(entry.path(), staged.path().join(entry.file_name())).unwrap();
-        }
-    }
-    let version0 = "_delta_log/00000000000000000000.json";
+    stage_version_zero(&fixture, staged.path());
     let version1 = "_delta_log/00000000000000000001.json";
-    fs::copy(fixture.join(version0), staged.path().join(version0)).unwrap();
     let root = file_url(staged.path());
     let registry = Arc::new(AdmissionRegistry::default());
     let table = admit(&registry, "fact", &root, 0, 16 << 20).await;
@@ -164,20 +177,21 @@ async fn staged_failures_retry_only_transient_io_and_discard_partial_rows() {
     let local = native(root.clone(), 1).await;
     let registry = Arc::new(AdmissionRegistry::default());
     let table = admit(&registry, "fact", &root, 1, 16 << 20).await;
-    for fault in [Fault::Once, Fault::Terminal] {
+    for (fault, retry) in [(Fault::Once, true), (Fault::Terminal, false)] {
         let runner = Arc::new(LocalRunner::with_fault(fault));
         let services = Loopback::start(registry.clone(), runner.clone()).await;
         let ctx = services.context(registry.clone(), false, 1).await;
         ctx.register_table("fact", table.clone()).unwrap();
-        match fault {
-            Fault::Once => parity(&ctx, &local, "SELECT id FROM fact").await,
-            Fault::Terminal => assert!(
+        if retry {
+            parity(&ctx, &local, "SELECT id FROM fact").await;
+        } else {
+            assert!(
                 query(&ctx, "SELECT id FROM fact")
                     .await
                     .unwrap_err()
                     .to_string()
                     .contains("terminal scan runner failure")
-            ),
+            );
         }
         assert_eq!(runner.partial_batches(), 1);
         let attempts: Vec<_> = runner
@@ -186,11 +200,174 @@ async fn staged_failures_retry_only_transient_io_and_discard_partial_rows() {
             .filter(|call| call.slice == 0)
             .map(|call| call.task_attempt)
             .collect();
-        match fault {
-            Fault::Once => assert_eq!(attempts, [0, 1]),
-            Fault::Terminal => assert_eq!(attempts, [0]),
+        assert_eq!(attempts, if retry { &[0, 1][..] } else { &[0][..] });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projection_planning_recovers_after_missing_footer() {
+    let staged = tempdir().unwrap();
+    stage_version_zero(&fixture("multi-rg-dv"), staged.path());
+    let root = file_url(staged.path());
+    let registry = Arc::new(AdmissionRegistry::default());
+    let table = admit(&registry, "fact", &root, 0, 16 << 20).await;
+    let state = SessionContext::new().state();
+
+    let file = staged.path().join("part-00000-multi-rg.snappy.parquet");
+    let held = staged.path().join("held.parquet");
+    fs::rename(&file, &held).unwrap();
+    let error = table.scan(&state, Some(&[0]), &[], None).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Delta planning failed"),
+        "{error}"
+    );
+    assert_eq!(registry.plans_built(), 2);
+
+    fs::rename(held, file).unwrap();
+    for _ in 0..2 {
+        let plan = table.scan(&state, Some(&[0]), &[], None).await.unwrap();
+        assert!(matches!(
+            plan.output_partitioning(),
+            Partitioning::UnknownPartitioning(5)
+        ));
+        assert_eq!(registry.plans_built(), 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_transient_failures_exhaust_the_ballista_attempt_limit() {
+    let root = file_url(&fixture("multi-rg-dv"));
+    let registry = Arc::new(AdmissionRegistry::default());
+    let table = admit(&registry, "fact", &root, 1, 16 << 20).await;
+    let runner = Arc::new(LocalRunner::with_fault(Fault::AlwaysTransient));
+    let services = Loopback::start(registry.clone(), runner.clone()).await;
+    let ctx = services.context(registry, false, 1).await;
+    ctx.register_table("fact", table).unwrap();
+
+    let error = query(&ctx, "SELECT COUNT(*) FROM fact")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("failed 4 times"), "{error}");
+    let calls = runner.take_calls();
+    assert!(calls.iter().all(|call| call.slice == 0));
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.task_attempt)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retrying_a_multi_slice_task_preserves_the_exact_rows() {
+    let root = file_url(&fixture("multi-rg-dv"));
+    let local = native(root.clone(), 1).await;
+    let registry = Arc::new(AdmissionRegistry::default());
+    let table = admit(&registry, "fact", &root, 1, 16 << 20).await;
+    let runner = Arc::new(LocalRunner::with_fault(Fault::BundledOnce));
+    let services = Loopback::start(registry.clone(), runner.clone()).await;
+    let ctx = services.context(registry, false, 0).await;
+    ctx.register_table("fact", table).unwrap();
+
+    parity(&ctx, &local, "SELECT id FROM fact").await;
+    assert_eq!(runner.partial_batches(), 1);
+    let calls = runner.take_calls();
+    assert!(
+        calls.iter().any(|retry| {
+            retry.task_attempt == 1
+                && calls.iter().any(|first| {
+                    first.task_attempt == 0
+                        && first.job == retry.job
+                        && first.stage == retry.stage
+                        && first.stage_attempt == retry.stage_attempt
+                        && first.scan == retry.scan
+                        && first.slice == retry.slice
+                        && calls.iter().any(|sibling| {
+                            sibling.task_attempt == 0
+                                && sibling.job == first.job
+                                && sibling.stage == first.stage
+                                && sibling.stage_attempt == first.stage_attempt
+                                && sibling.scan == first.scan
+                                && sibling.task == first.task
+                                && sibling.slice != first.slice
+                        })
+                })
+        }),
+        "no retry for an observed bundled task: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_scan_stream_releases_the_runner_permit() {
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axon_ballista_scan::{ScanAttempt, ScanError, ScanRunner};
+    use axon_scan_task::ScanTask;
+    use datafusion::execution::TaskContext;
+    use futures::{
+        FutureExt, StreamExt,
+        stream::{self, BoxStream},
+    };
+
+    #[derive(Default)]
+    struct WaitingRunner(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl ScanRunner for WaitingRunner {
+        async fn scan(
+            &self,
+            _: ScanAttempt,
+            _: ScanTask,
+        ) -> Result<BoxStream<'static, Result<arrow::array::RecordBatch, ScanError>>, ScanError>
+        {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(Box::pin(stream::pending()))
+            } else {
+                Ok(Box::pin(stream::empty()))
+            }
         }
     }
+
+    let registry = Arc::new(AdmissionRegistry::default());
+    let table = admit(
+        &registry,
+        "fact",
+        &file_url(&fixture("multi-rg-dv")),
+        1,
+        16 << 20,
+    )
+    .await;
+    let state = SessionContext::new().state();
+    let plan = table.scan(&state, Some(&[0]), &[], None).await.unwrap();
+    let runner = Arc::new(WaitingRunner::default());
+    let codec = ScanPhysicalCodec::new(registry).with_runner(runner.clone(), NonZeroUsize::MIN);
+    let converter = DefaultPhysicalProtoConverter {};
+    let mut bytes = Vec::new();
+    codec.try_encode(plan, &mut bytes, &converter).unwrap();
+    let task = Arc::new(TaskContext::default().with_task_id("TID Job/1.0/1.0".into()));
+    let scan = codec.try_decode(&bytes, &[], &task, &converter).unwrap();
+
+    let mut first = scan.execute(0, task.clone()).unwrap();
+    let mut waiting = scan.execute(1, task).unwrap();
+    assert!(first.next().now_or_never().is_none());
+    assert!(waiting.next().now_or_never().is_none());
+    assert_eq!(
+        runner.0.load(Ordering::Relaxed),
+        1,
+        "second scan entered before cancellation"
+    );
+    drop(first);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), waiting.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(runner.0.load(Ordering::Relaxed), 2);
 }
 
 fn with_changed_field(payload: &[u8], path: &[&str], value: Value) -> Vec<u8> {
@@ -342,82 +519,149 @@ async fn codecs_check_pin_schema_and_slice_identity() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scheduler_refuses_client_physical_plans_and_sql_writes() {
-    let registry = Arc::new(AdmissionRegistry::default());
-    let table = admit(
-        &registry,
-        "fact",
-        &file_url(&fixture("multi-rg-dv")),
-        1,
-        16 << 20,
-    )
-    .await;
-    let services = Loopback::start(registry.clone(), Arc::new(LocalRunner::default())).await;
-    let ctx = services.context(registry, false, 1).await;
-    ctx.register_table("fact", table).unwrap();
-    for sql in [
-        "CREATE VIEW x AS SELECT 1",
-        "CREATE EXTERNAL TABLE x STORED AS PARQUET LOCATION '/tmp/no-such-table'",
-        "INSERT INTO fact VALUES (1, 'row')",
-        "COPY (SELECT 1) TO '/tmp/axon-ballista-refused-copy' STORED AS CSV",
-    ] {
-        assert!(query(&ctx, sql).await.is_err(), "{sql}");
-    }
-
-    let local = SessionContext::new();
-    let plan = local
-        .sql("SELECT 1")
-        .await
-        .unwrap()
-        .create_physical_plan()
-        .await
-        .unwrap();
+async fn assert_push_refused(
+    client: &mut SchedulerGrpcClient<tonic::transport::Channel>,
+    query: Query,
+    settings: Vec<KeyValuePair>,
+    expected: &str,
+) {
     let mut request = tonic::Request::new(ExecuteQueryParams {
-        session_id: "physical-refusal".into(),
-        query: Some(Query::PhysicalPlan(
-            physical_plan_to_bytes(plan).unwrap().to_vec(),
-        )),
+        session_id: "guard-refusal".into(),
+        query: Some(query),
+        settings,
         ..ExecuteQueryParams::default()
     });
     insert_version_header(request.metadata_mut());
+    let error = client.execute_query_push(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(
+        error.message().contains(expected),
+        "expected {expected}: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_refuses_raw_writes_and_unadmitted_scans() {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::LogicalPlan;
+
+    let fixture = fixture("multi-rg-dv");
+    let registry = Arc::new(AdmissionRegistry::default());
+    let table = admit(&registry, "fact", &file_url(&fixture), 1, 16 << 20).await;
+    let runner = Arc::new(LocalRunner::default());
+    let services = Loopback::start(registry.clone(), runner.clone()).await;
+    let local = SessionContext::new();
+    local.register_table("fact", table).unwrap();
+    let parquet = fixture.join("part-00000-multi-rg.snappy.parquet");
+    local
+        .register_parquet(
+            "listed",
+            parquet.to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    let scratch = tempdir().unwrap();
+    let root = file_url(scratch.path());
+    let codec = ScanLogicalCodec::new(registry);
     let mut client = SchedulerGrpcClient::connect(format!("http://{}", services.address))
         .await
         .unwrap();
-    let error = client.execute_query_push(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(
-        error
-            .message()
-            .contains("client-supplied physical plans are disabled"),
-        "{error}"
-    );
 
-    let logical = local
-        .sql("SELECT 1")
+    for (sql, writes, hidden_listing) in [
+        (
+            format!("COPY (SELECT id FROM fact) TO '{root}copy.csv' STORED AS CSV"),
+            true,
+            false,
+        ),
+        ("INSERT INTO fact VALUES (1, 'row')".into(), true, false),
+        ("CREATE VIEW v AS SELECT id FROM fact".into(), true, false),
+        (
+            format!("CREATE EXTERNAL TABLE ext (id BIGINT) STORED AS PARQUET LOCATION '{root}'"),
+            true,
+            false,
+        ),
+        ("SELECT id FROM listed".into(), false, false),
+        (
+            "SELECT id FROM fact WHERE id IN (SELECT id FROM listed)".into(),
+            false,
+            true,
+        ),
+    ] {
+        // Construct and decode the protobuf with the stock path before sending
+        // it. This exercises the same decoder with the ingress checks absent.
+        let plan = local.state().create_logical_plan(&sql).await.unwrap();
+        let bytes = logical_plan_to_bytes_with_extension_codec(&plan, &codec).unwrap();
+        let stock = logical_plan_from_bytes_with_extension_codec(&bytes, &local.task_ctx(), &codec)
+            .unwrap_or_else(|error| panic!("{sql} did not survive stock decoding: {error}"));
+        assert_eq!(
+            read_only_sql_options().verify_plan(&stock).is_err(),
+            writes,
+            "{sql}"
+        );
+        let listing = |plan: &LogicalPlan| matches!(plan, LogicalPlan::TableScan(scan) if scan.table_name.table() == "listed");
+        let mut top_level_listing = false;
+        stock
+            .apply(|plan| {
+                top_level_listing |= listing(plan);
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(top_level_listing, !writes && !hidden_listing, "{sql}");
+        let mut any_listing = false;
+        stock
+            .apply_with_subqueries(|plan| {
+                any_listing |= listing(plan);
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(any_listing, !writes, "{sql}");
+        let expected = if writes {
+            "client logical plan must be read-only"
+        } else {
+            "client logical plan reads an unadmitted table"
+        };
+        assert_push_refused(
+            &mut client,
+            Query::LogicalPlan(bytes.to_vec()),
+            vec![],
+            expected,
+        )
+        .await;
+        assert!(runner.take_calls().is_empty(), "{sql} reached the runner");
+    }
+    assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_refuses_client_physical_plans_and_pipelining() {
+    let registry = Arc::new(AdmissionRegistry::default());
+    let services = Loopback::start(registry, Arc::new(LocalRunner::default())).await;
+    let mut client = SchedulerGrpcClient::connect(format!("http://{}", services.address))
         .await
-        .unwrap()
-        .into_optimized_plan()
         .unwrap();
+    let local = SessionContext::new();
+    let query = local.sql("SELECT 1").await.unwrap();
+    let physical = query.create_physical_plan().await.unwrap();
+    assert_push_refused(
+        &mut client,
+        Query::PhysicalPlan(physical_plan_to_bytes(physical).unwrap().to_vec()),
+        vec![],
+        "client-supplied physical plans are disabled",
+    )
+    .await;
+    let logical = query.into_optimized_plan().unwrap();
     let bytes = datafusion_proto::bytes::logical_plan_to_bytes(&logical).unwrap();
-    let mut request = tonic::Request::new(ExecuteQueryParams {
-        session_id: "pipelined-refusal".into(),
-        query: Some(Query::LogicalPlan(bytes.to_vec())),
-        settings: vec![KeyValuePair {
+    assert_push_refused(
+        &mut client,
+        Query::LogicalPlan(bytes.to_vec()),
+        vec![KeyValuePair {
             key: ballista_core::config::BALLISTA_EXECUTION_MODE.into(),
             value: Some("pipelined".into()),
         }],
-        ..ExecuteQueryParams::default()
-    });
-    insert_version_header(request.metadata_mut());
-    let error = client.execute_query_push(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(
-        error
-            .message()
-            .contains("Delta scans require staged Ballista execution"),
-        "{error}"
-    );
+        "Delta scans require staged Ballista execution",
+    )
+    .await;
 }
 
 fn empty_fixture(from: &Path, to: &Path) {
@@ -534,15 +778,7 @@ async fn admitted_root_and_runner_credential_stay_private() {
         .prefix("axon-root-canary-")
         .tempdir()
         .unwrap();
-    let fixture = fixture("multi-rg-dv");
-    for entry in fs::read_dir(&fixture).unwrap().map(Result::unwrap) {
-        if entry.path().is_file() {
-            fs::copy(entry.path(), temp.path().join(entry.file_name())).unwrap();
-        }
-    }
-    fs::create_dir(temp.path().join("_delta_log")).unwrap();
-    let log = "_delta_log/00000000000000000000.json";
-    fs::copy(fixture.join(log), temp.path().join(log)).unwrap();
+    stage_version_zero(&fixture("multi-rg-dv"), temp.path());
     let root = file_url(temp.path());
     let secret = "runner-credential-canary";
     let registry = Arc::new(AdmissionRegistry::default());

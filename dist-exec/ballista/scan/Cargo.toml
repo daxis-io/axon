@@ -37,4 +37,4 @@ tonic = "=0.14.9"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 ballista-executor = { git = "https://github.com/apache/datafusion-ballista.git", rev = "40a6197aa10cc899f540b6160a6a8b46aff745a7" }
-ballista-scheduler = { git = "https://github.com/apache/datafusion-ballista.git", rev = "40a6197aa10cc899f540b6160a6a8b46aff745a7" }
+ballista-scheduler = { git = "https://github.com/apache/datafusion-ballista.git", rev = "40a6197aa10cc899f540b6160a6a8b46aff745a7", default-features = false }

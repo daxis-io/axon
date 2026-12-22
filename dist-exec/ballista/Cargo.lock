@@ -713,15 +713,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ballista-api-types"
-version = "56.0.0"
-source = "git+https://github.com/apache/datafusion-ballista.git?rev=40a6197aa10cc899f540b6160a6a8b46aff745a7#40a6197aa10cc899f540b6160a6a8b46aff745a7"
-dependencies = [
- "serde",
- "utoipa",
-]
-
-[[package]]
 name = "ballista-core"
 version = "56.0.0"
 source = "git+https://github.com/apache/datafusion-ballista.git?rev=40a6197aa10cc899f540b6160a6a8b46aff745a7#40a6197aa10cc899f540b6160a6a8b46aff745a7"
@@ -751,7 +742,6 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "url",
- "utoipa",
  "uuid",
 ]
 
@@ -790,18 +780,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ballista-history"
-version = "56.0.0"
-source = "git+https://github.com/apache/datafusion-ballista.git?rev=40a6197aa10cc899f540b6160a6a8b46aff745a7#40a6197aa10cc899f540b6160a6a8b46aff745a7"
-dependencies = [
- "ballista-api-types",
- "log",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "ballista-scheduler"
 version = "56.0.0"
 source = "git+https://github.com/apache/datafusion-ballista.git?rev=40a6197aa10cc899f540b6160a6a8b46aff745a7#40a6197aa10cc899f540b6160a6a8b46aff745a7"
@@ -809,11 +787,8 @@ dependencies = [
  "arrow-flight",
  "async-trait",
  "axum",
- "ballista-api-types",
  "ballista-core",
- "ballista-history",
  "blake3",
- "clap",
  "dashmap",
  "datafusion",
  "datafusion-proto",
@@ -827,17 +802,12 @@ dependencies = [
  "prost",
  "rand 0.10.4",
  "serde",
- "serde_json",
  "socket2",
  "tokio",
  "tokio-stream",
  "tonic",
  "tower-http 0.7.1",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
  "url-escape",
- "utoipa",
  "uuid",
 ]
 
@@ -2798,8 +2768,6 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -4865,29 +4833,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "utoipa"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
-dependencies = [
- "indexmap",
- "serde",
- "serde_json",
- "utoipa-gen",
-]
-
-[[package]]
-name = "utoipa-gen"
-version = "6.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d935f1c83fdf8b88f09bbe050d0cea78ea4afee6d7b0317403228c1200b2c8ab"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
 
 [[package]]
 name = "uuid"

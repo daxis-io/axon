@@ -57,8 +57,7 @@ pub(crate) struct Planned {
     requires_native: bool,
 }
 
-type PlanResult = std::result::Result<Arc<Planned>, &'static str>;
-type ProjectionCache = HashMap<Vec<usize>, Arc<OnceCell<PlanResult>>>;
+type ProjectionCache = HashMap<Vec<usize>, Arc<OnceCell<Arc<Planned>>>>;
 
 pub(crate) struct AdmittedTable {
     pub pin: TablePin,
@@ -76,8 +75,9 @@ pub(crate) struct ScanNode {
     pub schema_digest: [u8; 32],
 }
 
-/// In-process authority for one admitted query. The scheduler and its loopback
-/// executor share it, and the query owner drops it after execution.
+/// In-process table and scan registry shared by the scheduler and loopback
+/// executor. Their codecs hold it for their lifetime. Entries are not tied to
+/// a Ballista job and are not removed when a job finishes.
 #[derive(Default)]
 pub struct AdmissionRegistry {
     sequence: AtomicU64,
@@ -124,7 +124,7 @@ impl AdmissionRegistry {
             schema_digest: schema_digest(&schema),
         };
         let indices = (0..spec.columns.len()).collect();
-        let plans = HashMap::from([(indices, Arc::new(OnceCell::new_with(Some(Ok(full)))))]);
+        let plans = HashMap::from([(indices, Arc::new(OnceCell::new_with(Some(full))))]);
         let table = Arc::new(AdmittedTable {
             pin,
             schema,
@@ -266,7 +266,7 @@ impl TableProvider for Provider {
             .or_default()
             .clone();
         let plan = cell
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 let mut request = self.table.request.clone();
                 request.projection = indices
                     .iter()
@@ -279,8 +279,7 @@ impl TableProvider for Provider {
                 Ok(plan)
             })
             .await
-            .as_ref()
-            .map_err(|message| rejected(message))?;
+            .map_err(rejected)?;
         if plan.schema.as_ref() != &expected {
             return Err(rejected("Delta projection schema changed"));
         }

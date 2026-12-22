@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, TcpListener as StdListener};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -168,12 +168,15 @@ pub async fn query(
 pub enum Fault {
     Once,
     Terminal,
+    AlwaysTransient,
+    BundledOnce,
 }
 
 #[derive(Default)]
 pub struct LocalRunner {
     calls: Mutex<Vec<ScanAttempt>>,
     fault: Option<Fault>,
+    injected_bundle_failure: AtomicBool,
     emitted_before_error: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
 }
@@ -201,6 +204,34 @@ impl LocalRunner {
     pub fn partial_batches(&self) -> usize {
         self.emitted_before_error.load(Ordering::Relaxed)
     }
+
+    fn record(&self, attempt: &ScanAttempt) -> Option<ScanError> {
+        let mut calls = self.calls.lock().unwrap();
+        let error = match self.fault {
+            Some(Fault::Once) if attempt.slice == 0 && attempt.task_attempt == 0 => {
+                Some(ScanError::Transient)
+            }
+            Some(Fault::Terminal) if attempt.slice == 0 => Some(ScanError::Terminal),
+            Some(Fault::BundledOnce)
+                if attempt.task_attempt == 0
+                    && calls.iter().any(|previous| {
+                        previous.slice != attempt.slice
+                            && previous.job == attempt.job
+                            && previous.stage == attempt.stage
+                            && previous.stage_attempt == attempt.stage_attempt
+                            && previous.task == attempt.task
+                            && previous.task_attempt == attempt.task_attempt
+                            && previous.scan == attempt.scan
+                    })
+                    && !self.injected_bundle_failure.swap(true, Ordering::Relaxed) =>
+            {
+                Some(ScanError::Transient)
+            }
+            _ => None,
+        };
+        calls.push(attempt.clone());
+        error
+    }
 }
 
 #[async_trait::async_trait]
@@ -210,7 +241,10 @@ impl ScanRunner for LocalRunner {
         attempt: ScanAttempt,
         task: ScanTask,
     ) -> Result<BoxStream<'static, Result<RecordBatch, ScanError>>, ScanError> {
-        self.calls.lock().unwrap().push(attempt.clone());
+        let error = self.record(&attempt);
+        if matches!(self.fault, Some(Fault::AlwaysTransient)) {
+            return Err(ScanError::Transient);
+        }
         let active = ActiveRead(self.active.clone());
         assert_eq!(
             active.0.fetch_add(1, Ordering::Relaxed),
@@ -243,14 +277,7 @@ impl ScanRunner for LocalRunner {
                 let _active = &active;
                 batch.map_err(|_| ScanError::Terminal)
             });
-        if attempt.slice == 0
-            && let Some(fault) = self.fault
-        {
-            let error = match fault {
-                Fault::Once if attempt.task_attempt == 0 => ScanError::Transient,
-                Fault::Once => return Ok(Box::pin(stream::iter(batches))),
-                Fault::Terminal => ScanError::Terminal,
-            };
+        if let Some(error) = error {
             let emitted = self.emitted_before_error.clone();
             return Ok(Box::pin(stream::iter(
                 batches
