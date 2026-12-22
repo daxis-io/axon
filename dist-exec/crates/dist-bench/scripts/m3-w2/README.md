@@ -64,6 +64,19 @@ The config uses the following fields.
 | `guest` | Optional SSH route with absolute `ssh`, `config`, `python`, `launcher` and an SSH config host alias `host`. Guest-local inputs are optional and set together: `inputs` maps `benchmark`, `front_door`, `dataset`, and `pricing` to absolute guest paths; `run_dir` is an absolute guest path that must not exist yet; `min_free_bytes` is the free space required on its parent, at least 5 GiB (the 4 GiB engine spill cap plus 1 GiB of non-engine writes). Without these, the guest uses the shared host paths unchanged. |
 
 Guest-local launches are Linux-only and use descriptor-relative access throughout.
+The run parent's mount is identified from the open descriptor, not by path. The
+kernel `mnt_id` from `/proc/self/fdinfo/<fd>` must match exactly one row of
+`/proc/self/mountinfo`, and the device from `fstat` must match that row. A path
+lookup could validate a hidden mount under a stacked overmount, so it is not
+used for admission. Missing, duplicate, or malformed identities fail closed.
+The run directory must stay on the same mount, and its anchor records that mount
+ID. Admission reads the mount table once and resolves the parent,
+root, and alias from that snapshot. The table is read again immediately before
+the anchored directory is returned, and admission fails closed if the admitted
+mount or the path's mount chain changed in between. The mount table must match
+mandatory kernel row shape, including superblock options. Optional `tag:value`
+fields are accepted. A new run directory is checked for identity and mount
+before any mutation.
 The guest helper refuses unless `run_dir` sits in an owned, private (no group or
 world write), ext4 directory whose parent is a dedicated mount, with no symlink
 anywhere on the path. Preflight verifies every staged input against its pinned
