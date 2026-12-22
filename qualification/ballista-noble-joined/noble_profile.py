@@ -1,10 +1,26 @@
 """Exact-root native launch. The reviewed fixture observer and Workerd stay outside the root."""
 from pathlib import Path
+import hashlib
 import re
 
 
 ELF = "/opt/axon/bin/axon-ballista-spike"
+CA_SHA256 = "7f29fe9f39084d6fccaac7c2cf26d336d1414fa66e714c0c59a4ace1d5c3af96"
 IDENTITY = re.compile(r"noble_native ([0-9]+:[0-9]+) (self-check|scheduler|executor|client)")
+NATIVE_ERRORS = {
+    b"No CA certificates were loaded from the system": "NO_SYSTEM_CA_ROOTS",
+    b"task pin mismatch": "TASK_PIN_MISMATCH",
+    b"error while loading shared libraries": "SHARED_LIBRARY_LOAD",
+    b"Address already in use": "ADDRESS_IN_USE",
+    b"Permission denied": "PERMISSION_DENIED",
+}
+
+
+def verify_ca(path):
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != CA_SHA256:
+        raise ValueError("CA_PIN_MISMATCH")
+    return digest
 
 
 def native_args(root, args):
@@ -22,17 +38,35 @@ def native_args(root, args):
             grep -Eq '^CapEff:[[:space:]]+0+$' "/proc/$$/status"
             grep -Eq '^CapBnd:[[:space:]]+0+$' "/proc/$$/status"
             grep -Eq '^NoNewPrivs:[[:space:]]+1$' "/proc/$$/status"
-            test ! -w / && test ! -w /mnt/bindings.json && test -w /tmp
+            if test -w / || test -w /mnt/bindings.json || test -w /mnt/ca.pem; then exit 1; fi
+            test -w /tmp
             test "$2" != executor || mkdir /tmp/executor
             printf 'noble_native %s %s\n' "$(stat -Lc '%d:%i' /)" "$2" >&2
+            export SSL_CERT_FILE=/mnt/ca.pem
             exec "$@"
         """, "noble", ELF, *args,
     ]
 
 
-def identities(root, work):
-    s = root.stat()
-    expected = f"{s.st_dev}:{s.st_ino}"
+def verify_self_check(log):
+    pinned = Path(__file__).resolve().parents[1] / "ballista-noble-loader/self-check.json"
+    lines = [line for line in log.read_text().splitlines() if not IDENTITY.fullmatch(line)]
+    assert lines == pinned.read_text().splitlines(), "SELF_CHECK_MISMATCH"
+
+
+def native_error_codes(work):
+    errors = {}
+    for name in ("self_check", "scheduler", "executor", "query"):
+        log = work / f"{name}.log"
+        if log.is_file():
+            raw = log.read_bytes()  # The join caps each process log at 16 MiB.
+            codes = [code for message, code in NATIVE_ERRORS.items() if message in raw]
+            if codes:
+                errors[name] = codes
+    return errors
+
+
+def identities(expected, work):
     found = {}
     for name, role in (("self_check", "self-check"), ("scheduler", "scheduler"),
                        ("executor", "executor"), ("query", "client")):

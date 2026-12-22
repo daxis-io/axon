@@ -1069,21 +1069,24 @@ impl KernelTaskUsage {
     }
 }
 
+/// The snapshot Kernel selected, with the table facts a catalog shows for that version.
+pub struct ResolvedKernelSnapshot {
+    pub descriptor: ResolvedSnapshotDescriptor,
+    pub schema_json: String,
+    pub partition_columns: Vec<String>,
+    pub table_name: Option<String>,
+    pub min_reader_version: i32,
+    pub min_writer_version: i32,
+    pub usage: KernelReplayUsage,
+}
+
 /// Resolves active files and their selected version through Kernel. The caller retains
 /// the authority to attach data URLs and uses the existing bounded scan path.
 pub async fn resolve_kernel_snapshot(
     table_uri: String,
     version: Option<u64>,
     objects: Vec<ManifestLogObject>,
-) -> Result<
-    (
-        ResolvedSnapshotDescriptor,
-        String,
-        Vec<String>,
-        KernelReplayUsage,
-    ),
-    QueryError,
-> {
+) -> Result<ResolvedKernelSnapshot, QueryError> {
     let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
     let session = datafusion::prelude::SessionContext::new_with_config(config);
     let registration = StagedAuthority::install_manifest(&session, objects)
@@ -1265,8 +1268,9 @@ pub async fn resolve_kernel_snapshot(
         });
     }
     active_files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok((
-        ResolvedSnapshotDescriptor {
+    let table = snapshot.table_configuration();
+    Ok(ResolvedKernelSnapshot {
+        descriptor: ResolvedSnapshotDescriptor {
             table_uri,
             snapshot_version,
             partition_column_types,
@@ -1275,9 +1279,12 @@ pub async fn resolve_kernel_snapshot(
             active_files,
         },
         schema_json,
-        snapshot.partition_columns().to_vec(),
-        KernelReplayUsage { load, scan },
-    ))
+        partition_columns: snapshot.partition_columns().to_vec(),
+        table_name: table.metadata().name().map(str::to_owned),
+        min_reader_version: table.protocol().min_reader_version(),
+        min_writer_version: table.protocol().min_writer_version(),
+        usage: KernelReplayUsage { load, scan },
+    })
 }
 
 async fn drive_task<T: OperationTask>(

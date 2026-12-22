@@ -751,7 +751,7 @@ pub async fn resolve_delta_snapshot_from_manifest(
         snapshot_version.map(|version| version as u64),
         manifest.objects,
     );
-    let (snapshot, kernel_schema, partition_columns, kernel_replay_usage) = match cancel {
+    let resolved = match cancel {
         Some(cancel) => {
             use futures_util::future::{select, Either};
             let abort = wasm_bindgen_futures::JsFuture::from(cancel);
@@ -771,16 +771,23 @@ pub async fn resolve_delta_snapshot_from_manifest(
         snapshot_reader: &'static str,
         kernel_schema: String,
         partition_columns: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        table_name: Option<String>,
+        min_reader_version: i32,
+        min_writer_version: i32,
         kernel_replay_usage: KernelReplayUsage,
         #[serde(flatten)]
         snapshot: query_contract::ResolvedSnapshotDescriptor,
     }
     serde_json::to_string(&KernelSnapshot {
         snapshot_reader: "delta_kernel",
-        kernel_schema,
-        partition_columns,
-        kernel_replay_usage,
-        snapshot,
+        kernel_schema: resolved.schema_json,
+        partition_columns: resolved.partition_columns,
+        table_name: resolved.table_name,
+        min_reader_version: resolved.min_reader_version,
+        min_writer_version: resolved.min_writer_version,
+        kernel_replay_usage: resolved.usage,
+        snapshot: resolved.descriptor,
     })
     .map_err(|error| JsValue::from_str(&format!("snapshot serialization failed: {error}")))
 }

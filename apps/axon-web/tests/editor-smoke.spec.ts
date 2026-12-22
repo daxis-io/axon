@@ -1768,33 +1768,9 @@ test.describe('editor (Phase 1 smoke)', () => {
         return JSON.stringify(action);
       });
     writeFileSync(path, actions.join('\n') + '\n');
-    const files = readdirSync(tableDir, { recursive: true, withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => {
-        const file = join(entry.parentPath, entry.name);
-        return {
-          name: entry.name,
-          path: `table/${relative(tableDir, file)}`,
-          contents: readFileSync(file).toString('base64'),
-        };
-      });
     await connectLocalDeltaFolder(page, tableDir, 'kernel-sidecar', {
       expectedTable: 'table',
-      setFolderFiles: testInfo.project.name === 'firefox' ? async (input) => {
-        // Exercise Firefox's ordinary folder input without Playwright's recursive upload,
-        // which stalled on Linux for this fixture.
-        await input.evaluate((element: HTMLInputElement, entries) => {
-          const transfer = new DataTransfer();
-          for (const { name, path, contents } of entries) {
-            const bytes = Uint8Array.from(atob(contents), (char) => char.charCodeAt(0));
-            const file = new File([bytes], name);
-            Object.defineProperty(file, 'webkitRelativePath', { value: path });
-            transfer.items.add(file);
-          }
-          element.files = transfer.files;
-          element.dispatchEvent(new Event('change', { bubbles: true }));
-        }, files);
-      } : undefined,
+      setFolderFiles: (input) => setFolderFiles(input, tableDir, testInfo.project.name),
     });
     expect(
       await page.evaluate(
@@ -2362,13 +2338,102 @@ test.describe('editor (Phase 1 smoke)', () => {
 
     const localDialog = page.getByRole('dialog', { name: 'Connect a local Delta folder' });
     await localDialog.getByLabel('One-session local Delta folder import').setInputFiles(tableDir);
-    await expect(localDialog).toContainText(/unsupported features: deletionVectors/i);
+    await expect(localDialog).toContainText('table protocol/features are outside JSON operation tasks');
 
     const activeId = await page.evaluate(
       (key) => localStorage.getItem(key),
       LOCAL_DELTA_ACTIVE_ID_KEY,
     );
     expect(activeId).toBeNull();
+  });
+
+  test('keeps a local Delta folder open after refusing another folder', async ({
+    page,
+  }, testInfo) => {
+    const tableDir = testInfo.outputPath('table');
+    cpSync(fileURLToPath(new URL('../public/fixtures/prod-like/table', import.meta.url)), tableDir, {
+      recursive: true,
+    });
+    // The checkpoint at version 2 supersedes this commit, so only the history view reads it.
+    writeFileSync(join(tableDir, '_delta_log', '00000000000000000000.json'), '{unreadable\n');
+    // So does commit 1. Fail the page's own read of it, as if the file had been moved on disk.
+    await page.addInitScript(() => {
+      const read = File.prototype.text;
+      File.prototype.text = function (this: File) {
+        return this.name === '00000000000000000001.json'
+          ? Promise.reject(new DOMException('The file could not be read.', 'NotReadableError'))
+          : read.call(this);
+      };
+    });
+    const registryId = await connectLocalDeltaFolder(page, tableDir, 'kernel-history', {
+      setFolderFiles: (input) => setFolderFiles(input, tableDir, testInfo.project.name),
+    });
+    // A distinct column name proves the grid shows this run and not an earlier one.
+    const run = async (column: string) => {
+      await page
+        .locator('.code-input')
+        .fill(`SELECT COUNT(*) AS ${column} FROM axon_prod_like_fixture`);
+      await page.locator('.res-tab', { hasText: 'Results' }).click();
+      await page.locator('.btn.primary', { hasText: 'Run' }).click();
+      await expect(page.locator('table.grid')).toContainText(column, { timeout: 30_000 });
+      await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i);
+      await expect(page.locator('table.grid tbody tr')).toHaveCount(1);
+      await expect(page.locator('table.grid tbody tr')).toContainText('4');
+    };
+    const expectSnapshot = async () => {
+      await page.locator('.res-tab', { hasText: 'Snapshot' }).click();
+      const snapshot = page.locator('.plan-body');
+      await expect(snapshot.locator('.commit .v')).toHaveText(['v3', 'v2', 'v1', 'v0']);
+      await expect(snapshot.locator('.commit.current .v')).toHaveText('v3');
+      await expect(snapshot.locator('.commit').nth(1)).not.toContainText('UNKNOWN');
+      await expect(snapshot.locator('.commit').nth(2)).toContainText('UNKNOWN');
+      await expect(snapshot.locator('.commit').nth(3)).toContainText('UNKNOWN');
+    };
+    await run('before_refusal');
+    await expectSnapshot();
+    await page.locator('.snap-pill').click();
+    await expect(page.locator('.snap-pill')).toContainText('v3');
+
+    const connections = await page.evaluate(() => localStorage.getItem('axon.connect.catalogs.v1'));
+    const localDialog = await openLocalDeltaConnectDialog(page);
+    // Kernel rejects this folder with a serialized error. The dialog shows only its message, and
+    // the console keeps the whole error.
+    const malformedDir = testInfo.outputPath('malformed');
+    cpSync(tableDir, malformedDir, { recursive: true });
+    writeFileSync(join(malformedDir, '_delta_log', '00000000000000000003.json'), '{unreadable\n');
+    const kernelError = page.waitForEvent('console', {
+      predicate: (message) => message.text().includes('"code":"execution_failed"'),
+    });
+    await setFolderFiles(
+      localDialog.getByLabel('One-session local Delta folder import'),
+      malformedDir,
+      testInfo.project.name,
+    );
+    await expect(localDialog.locator('.cc-help').filter({ hasText: 'malformed' })).toHaveText(
+      'malformed task response',
+    );
+    expect((await kernelError).text()).toContain('"message":"malformed task response"');
+    await expect(localDialog).not.toContainText('Delta log parsed');
+    await setFolderFiles(
+      localDialog.getByLabel('One-session local Delta folder import'),
+      fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
+      testInfo.project.name,
+    );
+    await expect(localDialog).toContainText('table protocol/features are outside JSON operation tasks');
+    await expect(localDialog).not.toContainText('malformed task response');
+    await page.keyboard.press('Escape');
+    await expect(localDialog).toHaveCount(0);
+
+    await expect(page.locator('.conn-pill')).toContainText('kernel-history');
+    await expect(page.locator('.snap-pill')).toContainText('v3');
+    expect(await page.evaluate(() => localStorage.getItem('axon.connect.catalogs.v1'))).toBe(
+      connections,
+    );
+    expect(await page.evaluate((key) => localStorage.getItem(key), LOCAL_DELTA_ACTIVE_ID_KEY)).toBe(
+      registryId,
+    );
+    await run('after_refusal');
+    await expectSnapshot();
   });
 
   test('disconnecting a local Delta catalog removes its local registry entry', async ({ page }) => {
@@ -2952,6 +3017,33 @@ async function activateConnectedTable(
       exact: true,
     })
     .click();
+}
+
+async function setFolderFiles(input: Locator, folder: string, browser: string): Promise<void> {
+  if (browser !== 'firefox') return input.setInputFiles(folder);
+  // Exercise Firefox's ordinary folder input without Playwright's recursive upload,
+  // which stalled on Linux for the sidecar fixture.
+  const files = readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => {
+      const file = join(entry.parentPath, entry.name);
+      return {
+        name: entry.name,
+        path: `table/${relative(folder, file)}`,
+        contents: readFileSync(file).toString('base64'),
+      };
+    });
+  await input.evaluate((element: HTMLInputElement, entries) => {
+    const transfer = new DataTransfer();
+    for (const { name, path, contents } of entries) {
+      const bytes = Uint8Array.from(atob(contents), (char) => char.charCodeAt(0));
+      const file = new File([bytes], name);
+      Object.defineProperty(file, 'webkitRelativePath', { value: path });
+      transfer.items.add(file);
+    }
+    element.files = transfer.files;
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  }, files);
 }
 
 async function openLocalDeltaConnectDialog(page: Page) {

@@ -3,7 +3,9 @@
 #[cfg(target_arch = "wasm32")]
 mod browser_spill;
 mod canonical_checkpoint;
-pub use canonical_checkpoint::{resolve_kernel_snapshot, KernelReplayUsage, ManifestLogObject};
+pub use canonical_checkpoint::{
+    resolve_kernel_snapshot, KernelReplayUsage, ManifestLogObject, ResolvedKernelSnapshot,
+};
 mod exact_decimal_casts;
 mod ipc_cursor;
 mod snapshot_admission;
