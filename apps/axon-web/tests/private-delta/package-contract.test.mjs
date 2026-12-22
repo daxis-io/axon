@@ -97,7 +97,7 @@ const runtimeManifest = (head) =>
 
 test('candidate packaging rejects unpinned, dirty, wrong-source and missing default builds', (t) => {
   const { cwd, head } = candidateCheckout(t);
-  function refuses(commit, why, origin = '') {
+  function refuses(commit, why, origin = '', benchmark = '') {
     const result = spawnSync(
       process.execPath,
       ['--experimental-strip-types', buildScript, 'build-candidate', join(cwd, 'opt-in')],
@@ -110,6 +110,7 @@ test('candidate packaging rejects unpinned, dirty, wrong-source and missing defa
           AXON_RUNTIME_BUILD_RESOLVED_COMMIT: head,
           AXON_RUNTIME_BUILD_RESOLVED_DIRTY: 'false',
           VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: origin,
+          AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS: benchmark,
         },
       },
     );
@@ -120,6 +121,7 @@ test('candidate packaging rejects unpinned, dirty, wrong-source and missing defa
   refuses('0'.repeat(40), /resolved Axon source commit did not match/);
   refuses(head, /manifest could not be read from 'dist'/);
   refuses(head, /manifest could not be read from 'dist'/, previewOrigin);
+  refuses(head, /requires a Turntable Preview origin/, '', '1');
   for (const origin of [
     'http://turntable.example.test',
     'https://*.example.test',
@@ -180,6 +182,12 @@ test('staged facade changes and broken app wiring prevent a candidate receipt', 
     [entry, '/* origin exists in an unreferenced chunk */', entryCode, /app entry did not embed/],
     [
       'index.html',
+      `${index}<link rel="stylesheet" href='https://fonts.googleapis.com/css2'>`,
+      index,
+      /external Google Fonts reference in index\.html/,
+    ],
+    [
+      'index.html',
       `<!-- ${index} -->${index.replace(entry, 'assets/editor-missing.js')}`,
       index,
       /index.html must reference one built Vite module entry/,
@@ -204,6 +212,7 @@ test('staged facade changes and broken app wiring prevent a candidate receipt', 
           PATH: `${join(cwd, 'bin')}:${process.env.PATH}`,
           AXON_RUNTIME_BUILD_SOURCE_COMMIT: head,
           VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: previewOrigin,
+          AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS: '1',
         },
       },
     );
@@ -239,6 +248,7 @@ test(
     }
 
     const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    const benchmark = process.env.AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS === '1';
     const inventory = readFileSync(join(directory, 'bundle-manifest.json'));
     const attestation = join(directory, 'engine-wasm-stack-attestation.json');
     assert.deepEqual(receipt, {
@@ -246,6 +256,7 @@ test(
       axon_commit: commit,
       app_version: JSON.parse(readFileSync('package.json', 'utf8')).version,
       turntable_origin: origin,
+      ...(benchmark ? { editor_font_policy: 'system-fallback' } : {}),
       app_entry_path: receipt.app_entry_path,
       worker_path: receipt.worker_path,
       engine_wasm_path: receipt.engine_wasm_path,
@@ -265,6 +276,14 @@ test(
         .map((file) => [file, sha256(readFileSync(join(dist, file)))]),
     );
     assert.deepEqual(JSON.parse(inventory), files);
+    for (const file of Object.keys(files).filter((file) => file.endsWith('.html'))) {
+      const fonts = /fonts\.(?:googleapis|gstatic)\.com/gi;
+      const ordinary = readFileSync(join('dist', file), 'utf8');
+      const packaged = readFileSync(join(dist, file), 'utf8');
+      const ordinaryFonts = ordinary.match(fonts);
+      if (file === 'index.html') assert.equal(ordinaryFonts?.length, 3);
+      assert.deepEqual(packaged.match(fonts), benchmark ? null : ordinaryFonts, file);
+    }
     const index = readFileSync(join(dist, 'index.html'), 'utf8');
     assert(
       index.includes(
@@ -352,6 +371,7 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   const defaultBuild = 'Build and verify the spill-capable browser artifact';
   const deps = 'Install verifier dependencies';
   const install = 'Install browsers for the production bundle and external-memory qualification';
+  const testEditor = 'Test the Turntable Preview editor against a loopback candidate';
   const testReader = 'Test the opt-in private reader';
   const upload = 'Upload the opt-in private-reader staging candidate';
   const focused = step(testReader);
@@ -361,6 +381,10 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   }
   assert.match(ci, /turntable_preview_origin:\n[^\n]+\n\s+type: string\n\s+required: false/);
   assert.match(ci, /private_reader_candidate:\n[^\n]+\n\s+type: boolean\n\s+default: false/);
+  assert.match(
+    ci,
+    /turntable_benchmark_system_fonts:\n[^\n]+\n\s+type: boolean\n\s+default: false/,
+  );
   assert.match(step(deps), /apt-get install[^\n]*\bbrotli\b/);
   assert.match(step(defaultBuild), /run: npm run build/);
   assert.doesNotMatch(step(defaultBuild), /VITE_AXON_|inputs\./);
@@ -375,7 +399,29 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
     /browser-runtime-build\.ts build-candidate \\\n\s+"\$RUNNER_TEMP\/axon-web-private-reader-candidate"/,
   );
   assert.doesNotMatch(build.split('run:')[1], /inputs\.turntable_preview_origin/);
+  for (const gatedStep of [build, focused]) {
+    assert.match(
+      gatedStep,
+      /AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS: \$\{\{ inputs\.turntable_benchmark_system_fonts && '1' \|\| '0' \}\}/,
+    );
+  }
   assert.match(step(install), /playwright install --with-deps chromium/);
+  const editor = step(testEditor);
+  assert.match(editor, /github\.event_name == 'pull_request' \|\|/);
+  assert.match(
+    editor,
+    /github\.event_name == 'workflow_dispatch' && inputs\.private_reader_candidate &&\s+inputs\.turntable_benchmark_system_fonts && inputs\.turntable_preview_origin == 'https:\/\/127\.0\.0\.1:18443'/,
+  );
+  assert.doesNotMatch(editor, /AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS:/);
+  assert.match(
+    editor,
+    /AXON_TURNTABLE_EDITOR_CANDIDATE_DIR: .*'axon-web-turntable-editor-loopback' \|\| 'axon-web-private-reader-candidate'/,
+  );
+  assert.match(
+    editor,
+    /if \[\[ "\$GITHUB_EVENT_NAME" == pull_request \]\]; then\s+[^]*build-candidate[^]*\bfi\n/,
+  );
+  assert.match(editor, /--test tests\/private-delta\/turntable-editor\.test\.mjs/);
   assert.match(
     focused,
     /AXON_EXPECTED_TURNTABLE_PREVIEW_ORIGIN: \$\{\{ inputs\.turntable_preview_origin \}\}/,
@@ -402,7 +448,7 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
     uploadStep,
     /^\s*path: \$\{\{ runner\.temp \}\}\/axon-web-private-reader-candidate$/m,
   );
-  const steps = [deps, defaultBuild, buildCandidate, install, testReader, upload];
+  const steps = [deps, defaultBuild, buildCandidate, install, testEditor, testReader, upload];
   const positions = steps.map((name) => browser.indexOf('- name: ' + name + '\n'));
   assert(
     positions.every(

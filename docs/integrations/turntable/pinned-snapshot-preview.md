@@ -91,8 +91,8 @@ worker. It uses the checked-in facade assets and a synthetic session.
 The GitHub CI **Browser external-memory artifact** job runs this fixture and
 `tests/private-delta/package-contract.test.mjs` on the existing
 `private_reader_candidate` opt-in dispatch, after installing Chromium and before
-uploading the candidate. Ordinary pull requests cover the origin checks in the
-web unit suite. The loopback test sets its own preview origin in its Vite server.
+uploading the candidate. Ordinary pull requests also exercise the packaged
+editor with its normal font links at `https://127.0.0.1:4189`.
 
 ## CI candidate for protected staging
 
@@ -107,6 +107,17 @@ independently confirm the approved protected origin and compare it to
 `turntable_origin` in `candidate.json` before
 deploying the artifact or using a signed-in session. No real trial hostname has
 been approved yet.
+
+For a benchmark candidate, also set `turntable_benchmark_system_fonts=true`.
+For local packaging, set `AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS=1` on the
+`build-candidate` invocation. Packaging requires a Turntable origin and strips
+the Google Fonts stylesheet and its two preconnect links from staged HTML before
+hashing the files. The CSS uses its existing font stacks and falls back to the
+browser's installed fonts. The receipt records `editor_font_policy: system-fallback`.
+Default builds and ordinary staging candidates keep their Google Fonts links.
+For a benchmark dispatch targeting `https://127.0.0.1:18443`, CI runs the editor
+fixture against the actual candidate before upload and requires zero off-origin
+attempts from the first navigation.
 
 Use the successful run's commit and artifact archive digest to identify the
 download. Inside the archive, `candidate.json` names the origin, app version,
