@@ -28,6 +28,7 @@ import {
   type SourceId,
 } from './data.ts';
 import { IconCheck, IconFolder, IconWarn } from './icons.tsx';
+import { localDeltaErrorMessage } from './local-delta-error.ts';
 import { DEFAULT_AXON_CATALOG_ALIAS, discoveryPayloadFromCatalogDiscovery } from './store.ts';
 import type { ConnectForm, ConnectResult, SchemaSelection, TestState } from './types.ts';
 import { PageRequestSchema } from '../../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
@@ -928,10 +929,6 @@ function localDeltaPersistenceLabel(persistence: LocalDeltaRuntime['persistence'
   if (persistence === 'persisted_directory_handle') return 'refresh-ready directory handle stored';
   if (persistence === 'metadata_only_reselect') return 'one-session import; reselect after refresh';
   return 'current tab only; reconnect after reload';
-}
-
-function localDeltaErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function isAbortError(error: unknown): boolean {

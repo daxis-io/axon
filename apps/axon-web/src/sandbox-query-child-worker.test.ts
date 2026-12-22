@@ -72,6 +72,9 @@ vi.mock('./wasm/axon_web_wasm', () => {
         kernel_schema: '{"type":"struct","fields":[]}',
         kernel_replay_usage: {},
         partition_columns: [],
+        table_name: 'orders',
+        min_reader_version: 1,
+        min_writer_version: 2,
         active_files: [],
       }),
   };
@@ -253,7 +256,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('keeps ordered Kernel partitions out of the strict query descriptor', async () => {
+it('keeps Kernel catalog facts out of the strict query descriptor', async () => {
   const child = await bootChild();
   const tableUri = 'browser-local://delta-table/events';
   child.send({

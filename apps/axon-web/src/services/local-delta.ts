@@ -25,7 +25,7 @@ import {
   markLocalDeltaRuntimeActive,
   markLocalDeltaRuntimeInactive,
 } from './local-delta-session.ts';
-import { buildDeltaCommitHistory, type DeltaCommitLogText } from './delta-commit-history.ts';
+import { buildDeltaCommitHistory, deltaCommitVersion } from './delta-commit-history.ts';
 import {
   generatedCapabilityReport,
   type ResolvedCapabilityReport,
@@ -94,8 +94,6 @@ export type OpenLocalDeltaOptions = {
   signal?: AbortSignal;
 };
 
-type ObjectKind = 'commit_json' | 'checkpoint_parquet' | 'last_checkpoint' | 'delta_log_object';
-
 type LocalDeltaFileEntry = {
   file: File;
   browserPath: string;
@@ -120,6 +118,9 @@ type ResolvedSnapshot = {
   snapshot_reader?: string;
   kernel_schema?: string;
   partition_columns?: string[];
+  table_name?: string;
+  min_reader_version?: number;
+  min_writer_version?: number;
   table_uri: string;
   snapshot_version: number;
   partition_column_types?: Partial<Record<string, ResolvedPartitionColumnType>>;
@@ -135,14 +136,10 @@ type ResolvedSnapshot = {
 
 type ResolvedPartitionColumnType = 'string' | 'int64' | 'boolean' | 'unsupported';
 
-type LocalLogFacts = {
-  tableName?: string;
-  minReaderVersion?: number;
-  minWriterVersion?: number;
-  changeDataFeedEnabled?: boolean;
-  schemaString?: string;
-  partitionColumns: string[];
-  commitLogs: DeltaCommitLogText[];
+type ResolverRefusal = {
+  code?: string;
+  message?: string;
+  fallback_reason?: { capability_gate?: { capability?: string } };
 };
 
 const LOCAL_DELTA_DB_NAME = 'axon-local-delta-registry';
@@ -325,11 +322,6 @@ async function buildLocalDeltaRuntime(
   throwIfLocalDeltaAborted(options.signal);
   await ensureWasm();
   throwIfLocalDeltaAborted(options.signal);
-  const facts = await readLocalLogFacts(table.logEntries, options.snapshotVersion, options.signal);
-  throwIfLocalDeltaAborted(options.signal);
-  const tableName = sanitizeSqlIdentifier(
-    options.tableName ?? facts.tableName ?? table.tableRootName,
-  );
   const schemaName = options.schemaName ?? 'default';
   const registryId =
     table.registryId ?? options.registryId ?? localDeltaRegistryId(table.tableRootName);
@@ -344,17 +336,11 @@ async function buildLocalDeltaRuntime(
     );
   }
 
-  const logObjects = table.logEntries.map((entry) => ({
-    relative_path: entry.relativePath,
-    url: trackLocalObjectUrl(registryId, URL.createObjectURL(entry.file), ownedObjectUrls),
-    size_bytes: entry.file.size,
-    kind: classifyObject(entry.relativePath),
-  }));
   const wasmManifest = {
-    objects: logObjects.map((object) => ({
-      relative_path: object.relative_path,
-      url: object.url,
-      size_bytes: object.size_bytes,
+    objects: table.logEntries.map((entry) => ({
+      relative_path: entry.relativePath,
+      url: trackLocalObjectUrl(registryId, URL.createObjectURL(entry.file), ownedObjectUrls),
+      size_bytes: entry.file.size,
     })),
   };
   let snapshotJson: string;
@@ -368,50 +354,20 @@ async function buildLocalDeltaRuntime(
     );
   } catch (error) {
     throwIfLocalDeltaAborted(options.signal);
-    if (typeof error === 'string') {
-      let refusal:
-        | {
-            code?: string;
-            message?: string;
-            fallback_reason?: {
-              capability_gate?: { capability?: string };
-            };
-          }
-        | undefined;
-      try {
-        refusal = JSON.parse(error);
-      } catch {
-        // WASM argument errors can still arrive as plain strings.
-      }
-      if (refusal?.code === 'unsupported_feature') {
-        const capability = refusal.fallback_reason?.capability_gate?.capability;
-        let message = refusal.message?.replace('Selected Delta table', 'Selected local Delta table');
-        if (capability === 'deletion_vectors') {
-          message = 'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.';
-        } else if (
-          capability === undefined &&
-          (refusal.message === 'table protocol/features are outside JSON operation tasks' ||
-            refusal.message === 'change data feed is outside JSON operation tasks') &&
-          facts.changeDataFeedEnabled &&
-          facts.minWriterVersion !== undefined &&
-          facts.minWriterVersion >= 4 && facts.minWriterVersion < 7 &&
-          !table.logEntries.some(({ relativePath }) => relativePath.includes('.checkpoint.'))
-        ) {
-          // Kernel refuses legacy change data feed before returning snapshot metadata.
-          // The JSON-only log already supplies the capability detail for the local error.
-          message = 'Selected local Delta table requires unsupported features: change_data_feed.';
-        }
-        throw new LocalDeltaError(
-          'unsupported_delta_feature',
-          message ?? 'Unsupported local Delta feature.',
-        );
-      }
-    }
-    throw error;
+    throw localDeltaResolutionError(error);
   }
   throwIfLocalDeltaAborted(options.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
-  const kernelSnapshot = snapshot.snapshot_reader === 'delta_kernel' ? snapshot : undefined;
+  if (
+    snapshot.snapshot_reader !== 'delta_kernel' ||
+    !Number.isInteger(snapshot.min_reader_version) ||
+    !Number.isInteger(snapshot.min_writer_version)
+  ) {
+    throw new LocalDeltaError(
+      'invalid_delta_log',
+      'Local Delta snapshot was not resolved by Kernel.',
+    );
+  }
   const browserCompatibility = generatedCapabilityReport(
     snapshot.browser_compatibility,
     invalidResolvedCapabilities,
@@ -421,7 +377,6 @@ async function buildLocalDeltaRuntime(
     invalidResolvedCapabilities,
   );
   rejectNativeOnlyLocalCapabilities(snapshot);
-  const kernelPartitionColumns = kernelSnapshot?.partition_columns;
   const descriptor = create(BrowserHttpSnapshotDescriptorSchema, {
     tableUri: snapshot.table_uri,
     snapshotVersion: BigInt(snapshot.snapshot_version),
@@ -460,24 +415,30 @@ async function buildLocalDeltaRuntime(
       });
     }),
     partitionColumnTypes: generatedPartitionColumnTypes(
-      kernelPartitionColumns === undefined
-        ? (snapshot.partition_column_types ??
-            partitionTypesFromSchema(facts.schemaString, facts.partitionColumns))
-        : kernelPartitionTypes(kernelPartitionColumns, snapshot.partition_column_types),
+      kernelPartitionTypes(snapshot.partition_columns, snapshot.partition_column_types),
     ),
   });
+
+  const catalogMetadata = catalogMetadataFromKernelSnapshot(descriptor, snapshot);
+  const commits = await readLocalCommitHistory(
+    table.logEntries,
+    snapshot.snapshot_version,
+    options.signal,
+  );
 
   return {
     kind: 'local_delta',
     registryId,
     persistence,
     tableRootName: table.tableRootName,
-    tableName,
+    tableName: sanitizeSqlIdentifier(
+      options.tableName ?? snapshot.table_name ?? table.tableRootName,
+    ),
     schemaName,
     storageLabel: `Local folder: ${table.tableRootName}`,
     descriptor,
-    catalogMetadata: catalogMetadataFromRuntimeFacts(descriptor, facts, kernelSnapshot),
-    commits: buildDeltaCommitHistory(facts.commitLogs, snapshot.snapshot_version),
+    catalogMetadata,
+    commits,
   };
 }
 
@@ -841,102 +802,55 @@ function validateLocalDeltaTableAgainstRecord(
   }
 }
 
-async function readLocalLogFacts(
+// Display only. Kernel has already selected the snapshot, so nothing here can admit or refuse it.
+// A commit that cannot be read or summarized is listed as UNKNOWN; only cancellation may fail.
+async function readLocalCommitHistory(
   logEntries: LocalDeltaFileEntry[],
-  snapshotVersion: number | undefined,
+  snapshotVersion: number,
   signal?: AbortSignal,
-): Promise<LocalLogFacts> {
-  const facts: LocalLogFacts = { partitionColumns: [], commitLogs: [] };
-  const commitEntries = logEntries.filter(
-    (entry) =>
-      /^_delta_log\/\d{20}\.json$/.test(entry.relativePath) &&
-      (snapshotVersion === undefined ||
-        Number(entry.relativePath.slice(11, 31)) <= snapshotVersion),
-  );
-
-  for (const entry of commitEntries) {
+): Promise<CommitEntry[]> {
+  const commits: CommitEntry[] = [];
+  for (const { relativePath, file } of logEntries) {
+    const version = deltaCommitVersion(relativePath);
+    if (version === undefined || version > snapshotVersion) continue;
     throwIfLocalDeltaAborted(signal);
-    const text = await entry.file.text();
+    const text = await file.text().catch(() => '');
     throwIfLocalDeltaAborted(signal);
-    facts.commitLogs.push({ relativePath: entry.relativePath, text });
-    for (const [index, line] of text.split(/\r?\n/).entries()) {
-      if (!line.trim()) continue;
-      let action: unknown;
-      try {
-        action = JSON.parse(line) as unknown;
-      } catch (error) {
-        throw new LocalDeltaError(
-          'invalid_delta_log',
-          `Could not parse ${entry.relativePath} line ${index + 1}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-      applyLocalLogAction(facts, action);
+    try {
+      commits.push(...buildDeltaCommitHistory([{ relativePath, text }], snapshotVersion));
+    } catch {
+      commits.push(...buildDeltaCommitHistory([{ relativePath, text: '' }], snapshotVersion));
     }
   }
-
-  return facts;
+  return commits.sort((left, right) => right.v - left.v);
 }
 
-function applyLocalLogAction(facts: LocalLogFacts, action: unknown): void {
-  if (!isRecord(action)) return;
-
-  if (isRecord(action.protocol)) {
-    const features = [
-      ...stringArray(action.protocol.readerFeatures),
-      ...stringArray(action.protocol.writerFeatures),
-    ].filter((feature) => feature !== 'v2Checkpoint');
-    if (features.length > 0) {
-      throw new LocalDeltaError(
-        'unsupported_delta_feature',
-        `Selected local Delta table requires unsupported features: ${features.join(', ')}.`,
-      );
-    }
-    facts.minReaderVersion = numberField(action.protocol, 'minReaderVersion');
-    facts.minWriterVersion = numberField(action.protocol, 'minWriterVersion');
+// Keeps Kernel's own message. The editor never reads the log to explain a refusal, because Kernel
+// does not report which file or feature caused it.
+function localDeltaResolutionError(error: unknown): unknown {
+  if (typeof error !== 'string') return error;
+  let refusal: ResolverRefusal | null;
+  try {
+    refusal = JSON.parse(error) as ResolverRefusal | null;
+  } catch {
+    // WASM argument errors can still arrive as plain strings.
+    return error;
   }
+  if (refusal?.code !== 'unsupported_feature') return error;
 
-  if (isRecord(action.metaData)) {
-    const configuration = action.metaData.configuration;
-    facts.changeDataFeedEnabled = isRecord(configuration) &&
-      String(configuration['delta.enableChangeDataFeed']).toLowerCase() === 'true';
-    if (isRecord(configuration)) {
-      const columnMappingMode = stringField(configuration, 'delta.columnMapping.mode');
-      if (columnMappingMode && columnMappingMode !== 'none') {
-        throw new LocalDeltaError(
-          'unsupported_delta_feature',
-          `Selected local Delta table uses unsupported column mapping mode '${columnMappingMode}'.`,
-        );
-      }
-      const deletionVectorsEnabled = configuration['delta.enableDeletionVectors'];
-      if (deletionVectorsEnabled === true || deletionVectorsEnabled === 'true') {
-        throw new LocalDeltaError(
-          'unsupported_delta_feature',
-          'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.',
-        );
-      }
-    }
-    facts.tableName = stringField(action.metaData, 'name') ?? facts.tableName;
-    facts.schemaString = stringField(action.metaData, 'schemaString') ?? facts.schemaString;
-    if (Array.isArray(action.metaData.partitionColumns)) {
-      facts.partitionColumns = action.metaData.partitionColumns.filter(
-        (value): value is string => typeof value === 'string',
-      );
-    }
-  }
-
-  if (isRecord(action.add) && isRecord(action.add.deletionVector)) {
-    throw new LocalDeltaError(
-      'unsupported_delta_feature',
-      'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.',
-    );
-  }
+  const capability = refusal.fallback_reason?.capability_gate?.capability;
+  const message =
+    capability === 'deletion_vectors'
+      ? 'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.'
+      : refusal.message?.replace('Selected Delta table', 'Selected local Delta table');
+  return new LocalDeltaError(
+    'unsupported_delta_feature',
+    message ?? 'Unsupported local Delta feature.',
+  );
 }
 
 // Local folders have no native engine to fall back to, so any capability the resolver says the
-// browser cannot honour (for example deletion vectors that survive only in a checkpoint, which the
-// JSON-commit scan in readLocalLogFacts never sees) fails the open instead of returning wrong rows.
+// browser cannot honour fails the open instead of returning wrong rows.
 function rejectNativeOnlyLocalCapabilities(snapshot: ResolvedSnapshot): void {
   const features = [
     ...new Set(
@@ -967,10 +881,9 @@ function invalidResolvedCapabilities(): LocalDeltaError {
   );
 }
 
-function catalogMetadataFromRuntimeFacts(
+function catalogMetadataFromKernelSnapshot(
   descriptor: BrowserHttpSnapshotDescriptor,
-  facts: LocalLogFacts,
-  kernelSnapshot?: Pick<ResolvedSnapshot, 'kernel_schema' | 'partition_columns'>,
+  snapshot: ResolvedSnapshot,
 ): TableMetadata {
   const rows = descriptor.activeFiles.reduce((total, file) => {
     const statsRows = rowsFromStats(file.stats);
@@ -984,48 +897,42 @@ function catalogMetadataFromRuntimeFacts(
     throw new LocalDeltaError('invalid_delta_log', 'Resolved Delta row count was invalid.');
   }
 
-  const { kernel_schema: kernelSchema, partition_columns: kernelPartitionColumns } =
-    kernelSnapshot ?? {};
-  const fromKernel = kernelSchema !== undefined;
-  const columns = catalogColumnsFromSchema(
-    fromKernel ? kernelSchema : facts.schemaString,
-    fromKernel,
-  );
-  if (fromKernel && columns === undefined) {
+  const columns = catalogColumnsFromSchema(snapshot.kernel_schema);
+  if (columns === undefined) {
     throw new LocalDeltaError(
       'invalid_delta_log',
       'Resolved Delta snapshot reported an invalid Kernel schema.',
     );
   }
   return create(TableMetadataSchema, {
-    columns: columns ?? [],
-    partitionColumns: [...(kernelPartitionColumns ?? facts.partitionColumns)],
+    columns,
+    partitionColumns: snapshot.partition_columns,
     rowCount: BigInt(rows),
     sizeBytes,
     fileCount: BigInt(descriptor.activeFiles.length),
     latestSnapshotVersion: descriptor.snapshotVersion,
-    minReaderVersion: facts.minReaderVersion,
-    minWriterVersion: facts.minWriterVersion,
+    minReaderVersion: snapshot.min_reader_version,
+    minWriterVersion: snapshot.min_writer_version,
     storageLocation: descriptor.tableUri,
   });
 }
 
-function catalogColumnsFromSchema(schemaString: string | undefined, fromKernel: boolean) {
+function catalogColumnsFromSchema(schemaString: string | undefined) {
   if (typeof schemaString !== 'string') return undefined;
   try {
     const schema = JSON.parse(schemaString) as unknown;
-    if (!isRecord(schema) || !Array.isArray(schema.fields)) return undefined;
     if (
-      fromKernel &&
-      (schema.type !== 'struct' ||
-        !schema.fields.every(
-          (field: unknown) =>
-            isRecord(field) &&
-            typeof field.name === 'string' &&
-            typeof field.nullable === 'boolean' &&
-            (typeof field.type === 'string' ||
-              (isRecord(field.type) && typeof field.type.type === 'string')),
-        ))
+      !isRecord(schema) ||
+      schema.type !== 'struct' ||
+      !Array.isArray(schema.fields) ||
+      !schema.fields.every(
+        (field: unknown) =>
+          isRecord(field) &&
+          typeof field.name === 'string' &&
+          typeof field.nullable === 'boolean' &&
+          (typeof field.type === 'string' ||
+            (isRecord(field.type) && typeof field.type.type === 'string')),
+      )
     ) {
       return undefined;
     }
@@ -1054,7 +961,7 @@ function rowsFromStats(stats: string | undefined): number | undefined {
 }
 
 function kernelPartitionTypes(
-  partitionColumns: string[],
+  partitionColumns: string[] | undefined,
   partitionTypes: ResolvedSnapshot['partition_column_types'],
 ): Partial<Record<string, ResolvedPartitionColumnType>> {
   if (
@@ -1085,41 +992,6 @@ function kernelPartitionTypes(
     );
   }
   return partitionTypes;
-}
-
-function partitionTypesFromSchema(
-  schemaString: string | undefined,
-  partitionColumns: readonly string[],
-): Partial<Record<string, ResolvedPartitionColumnType>> {
-  if (!schemaString) {
-    return Object.fromEntries(partitionColumns.map((name) => [name, 'string']));
-  }
-
-  try {
-    const schema = JSON.parse(schemaString) as unknown;
-    if (!isRecord(schema) || !Array.isArray(schema.fields)) return {};
-    const fieldTypes = new Map<string, ResolvedPartitionColumnType>();
-    for (const field of schema.fields) {
-      if (!isRecord(field)) continue;
-      const name = stringField(field, 'name');
-      if (!name) continue;
-      fieldTypes.set(name, partitionType(field.type));
-    }
-    return Object.fromEntries(
-      partitionColumns.map((name) => [name, fieldTypes.get(name) ?? 'string']),
-    );
-  } catch {
-    return Object.fromEntries(partitionColumns.map((name) => [name, 'string']));
-  }
-}
-
-function partitionType(value: unknown): ResolvedPartitionColumnType {
-  if (value === 'long' || value === 'integer' || value === 'short' || value === 'byte') {
-    return 'int64';
-  }
-  if (value === 'boolean') return 'boolean';
-  if (value === 'string' || value === undefined) return 'string';
-  return 'unsupported';
 }
 
 function generatedPartitionColumnTypes(
@@ -1311,13 +1183,6 @@ function compareLocalDeltaEntries(left: LocalDeltaFileEntry, right: LocalDeltaFi
   return left.relativePath.localeCompare(right.relativePath);
 }
 
-function classifyObject(path: string): ObjectKind {
-  if (path === '_delta_log/_last_checkpoint') return 'last_checkpoint';
-  if (path.endsWith('.checkpoint.parquet')) return 'checkpoint_parquet';
-  if (path.endsWith('.json')) return 'commit_json';
-  return 'delta_log_object';
-}
-
 function trackLocalObjectUrl(
   registryId: string,
   url: string,
@@ -1372,13 +1237,4 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function stringField(value: Record<string, unknown>, key: string): string | undefined {
   return typeof value[key] === 'string' ? value[key] : undefined;
-}
-
-function numberField(value: Record<string, unknown>, key: string): number | undefined {
-  return typeof value[key] === 'number' && Number.isFinite(value[key]) ? value[key] : undefined;
-}
-
-function stringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string');
 }

@@ -330,3 +330,38 @@ whose ETag was persisted before the caller acknowledgement was lost can be recon
 A terminal record may already contain `Cancelled.fenced=true` while the settlement API still
 returns `unknown`. Readback completes the local STOP acknowledgement. The real lifecycle
 resume method refuses that acknowledged STOP while the original generation is active.
+
+The acknowledgement has its own provenance, separate from `lifecycle.fenced`. In the same
+transaction that sets the fence, the settlement mints one `stop_ack` row. Its identity is the scope
+and owner, the STOP installation (epoch, request ID, install sequence), the active generation, the
+exact admitted native task, and a SHA-256 of the verified part and terminal fence rows. `stopAck()`
+reports trust only for that identity, while the STOP is installed, publication is fenced and the
+generation is held. A refused resume can set the fence flag from caller-observed evidence, but it
+never mints a proof. An object created before the table has no row and fails closed. Replaying the
+same identity writes nothing. A different identity for the same installation and generation is
+refused.
+
+Each proof also stores a witness: the exact 20-row execution journal the fence was verified and hashed
+from. The acknowledgement is trusted only while the live owner, the admitted native task and that journal
+still equal the stored values. `stopAck()` recomputes them and never writes. A drift in any of them,
+a generic lifecycle with no joined witness, or a row that changed after the ack is untrusted. The
+settlement's final transaction recompares the live journal with the witness, not only the digest.
+
+Replay is decided before any binding RPC, verification or write. An exact stored proof answers
+read-only, with no SQLite mutation, no sync and no bucket call. Drift is refused as `stop_ack_drift`
+with no write. For each drift the qualification proves three separate states: the injected snapshot differs
+only in the drifted field, the refused settle leaves that snapshot unchanged, and the restore returns the
+exact original, which then replays. It counts mutations and syncs and checks the bucket trace around each
+settle. `test/count-stop-ack-adapter.test.mjs` runs the same checks on the real adapter with a seeded STOP;
+only the native run shows that a joined STOP settles. Release and resume are unchanged and remain blocked while the generation is held.
+
+
+### Local STOP release and resume
+
+The joined native gate in `.github/workflows/count-stop-release-resume.yml` uses the admitted receiver's own boot, matching reducer terminal and Store journal. The marker and held owner slot carry the R2 versions returned by their original create acknowledgements. A same-byte replacement has a different version even when its ETag is unchanged. The STOP release checks the exact versions, bytes and ETags. It clears the held generation only after atomically committing the receipt with STOP still installed.
+
+The local Workerd graph has one authority-controlled writer for the owner slot, marker and physical STOP keys. The read-only coordinator Store cannot write those keys. The fault harness writes replacements and physical STOP through the same Durable Object lock as cleanup. It installs physical STOP under that lock, and resume takes the lock after verification but before observing physical STOP and committing. The successor's create-only reservation runs inside the same boundary. Fixture replacement is available only in deliberately isolated negative runs. The authority refuses release without the local writer capability.
+
+R2 DELETE has no conditional version argument here, and the slot CAS conditions on ETag. An independent CONTROL writer could still replace an object between the last version read and the mutation. Qualification relies on the isolated local graph for exclusion. A same-guest or provider gate must establish the corresponding real writer exclusion or stronger storage primitive before enabling release.
+
+A DELETE or CAS lacking a durable acknowledgement leaves the generation held indefinitely. Absence alone cannot identify a DELETE, and a landed CAS without its acknowledged version cannot be attributed safely. Exact committed receipt replay requires no bucket calls or writes. There is no redispatch or recovery path for those unproven writes. Resume requires separate verified authorization and preserves any physical STOP.
