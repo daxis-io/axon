@@ -1,8 +1,8 @@
 // Loaded only by the qualification's Workerd. The named DO owns the real SQLite fence.
-import { DurableObject } from "cloudflare:workers";
+import { CLAIM_KEY, LaunchDrainLifecycle } from "./drain.mjs";
 import { createDurableCountReceiverSupervisorLauncher } from "./count-receiver-startup.js";
 
-export class Owner extends DurableObject {
+export class Owner extends LaunchDrainLifecycle {
   instance = crypto.randomUUID();
   traffic = { intercept: 0, dispatch: 0, coordinatorStore: 0, tcpPort: 0, destroy: 0, stop: 0 };
   deny = source => () => {
@@ -11,11 +11,19 @@ export class Owner extends DurableObject {
   };
   egress = { fetch: this.deny("intercept") };
   claimEvents = [];
+  launching = false;
 
   async control(path, body) {
+    if (path !== "shutdown" && path !== "contain-start" && this.status().stop.installed) {
+      throw new Error("COUNT receiver launch is unavailable");
+    }
     const response = await this.env.DOCKER.fetch("http://adapter.invalid/" + path, { method: "POST", body });
     if (!response.ok) throw new Error("Docker control operation failed");
     return response;
+  }
+
+  async observe(operation, payload) {
+    return (await this.control(operation, JSON.stringify(payload))).json();
   }
 
   container = {
@@ -26,8 +34,11 @@ export class Owner extends DurableObject {
       await this.control("register", host);
     },
     start: async options => {
-      await this.control("start", JSON.stringify(options));
+      const pin = await this.observe("start", options);
       this.container.running = true;
+      await this.recordStarted(pin);
+      if (this.snapshot().containment?.state === "contained") this.container.running = false;
+      if (this.status().stop.installed) throw new Error("COUNT receiver launch is unavailable");
     },
     inspect: async () => (await this.control("inspect")).json(),
     exec: async (argv, options) => {
@@ -107,38 +118,60 @@ export class Owner extends DurableObject {
   }, { liveHandle: () => this.container });
 
   async fetch(request) {
+    const { pathname } = new URL(request.url);
     if (request.method === "GET") {
       return Response.json({
         instance: this.instance,
         ownerId: this.ctx.id.toString(),
         traffic: this.traffic,
         handle: { image: this.container.images.base, running: this.container.running },
-        rows: Object.fromEntries(await this.ctx.storage.list()),
+        rows: Object.fromEntries(await this.ctx.storage.list({ prefix: CLAIM_KEY })),
+        ...this.snapshot(),
       });
     }
-    const { launch, raw } = await request.json();
+    const body = await request.json();
+    if (pathname === "/prepare") return Response.json(await this.prepare());
+    if (pathname === "/stop") {
+      const installed = this.installStop(body);
+      if (installed.ok && !installed.replayed) await this.containStarted();
+      if (this.snapshot().containment?.state === "contained") this.container.running = false;
+      return Response.json(installed);
+    }
+    if (pathname === "/drain") return Response.json(await this.drain(body));
+    if (pathname === "/resume") return Response.json(await this.resume(body));
+
+    const { launch, raw } = body;
+    const { lifecycle, heldMarker } = this.snapshot();
+    if (this.launching || lifecycle.stop.installed || !lifecycle.scope_bound || !lifecycle.generation.active || !heldMarker) {
+      return Response.json({ refused: true, claim: [] });
+    }
     const offset = this.claimEvents.length;
+    this.launching = true;
     try {
       const bootId = await this.launcher.start({
         COUNT_RECEIVER_STARTUP_ENABLED: "1",
         COUNT_STAGING_ENABLED: "1",
         COUNT_RECEIVER_IMAGE: this.env.IMAGE,
         COUNT_RECEIVER_PROFILE_SHA256: launch.profileSha256,
-        COUNT_COORDINATOR_CONTAINER_AUTHORITY: "coordinator",
+        COUNT_COORDINATOR_CONTAINER_AUTHORITY: this.ctx.id.name,
         COUNT_EXECUTOR_CONTAINER_AUTHORITY: "executor",
         COUNT_DISPATCH: { fetch: this.deny("dispatch") },
         COUNT_COORDINATOR_STORE: { binding: this.deny("coordinatorStore") },
       }, launch, new Blob([raw]));
-      return Response.json({ bootId, claim: this.claimEvents.slice(offset) });
+      const pin = await this.pinReady(launch, bootId, lifecycle, heldMarker);
+      if (pin.ok) return Response.json({ bootId, claim: this.claimEvents.slice(offset), pin });
+      return Response.json({ refused: true, claim: this.claimEvents.slice(offset) });
     } catch (error) {
       if (error.message !== "COUNT receiver launch is unavailable") throw error;
       return Response.json({ refused: true, claim: this.claimEvents.slice(offset) });
+    } finally {
+      this.launching = false;
     }
   }
 }
 
 export default {
   fetch(request, env) {
-    return env.OWNER.getByName("coordinator").fetch(request);
+    return env.OWNER.getByName(env.COUNT_LIFECYCLE_SCOPE).fetch(request);
   },
 };
