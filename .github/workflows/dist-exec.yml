@@ -94,6 +94,9 @@ jobs:
       - run: crates/scan-leaf-worker/scripts/smoke.sh
         env:
           CLOUDFLARE_CF_FETCH_ENABLED: "false"
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
       - name: Test the private scan stream in local workerd
         env:
           CLOUDFLARE_CF_FETCH_ENABLED: "false"
@@ -101,7 +104,7 @@ jobs:
           scratch=$(mktemp -d "$RUNNER_TEMP/scan-stream.XXXXXX")
           python3 -m venv "$scratch/venv"
           python="$scratch/venv/bin/python"
-          "$python" -m pip install --disable-pip-version-check 'pyarrow==21.0.0'
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: 'pyarrow==21.0.0'
           "$python" -B crates/scan-leaf-worker/tests/workerd_stream.py "$scratch"
           AXON_STREAM_FIXTURES="$scratch" cargo test --locked -p axon-scan-coordinator --test plan export_workerd_stream_tasks -- --ignored --exact
           cd crates/scan-leaf-worker
@@ -113,7 +116,7 @@ jobs:
           git worktree add --detach "$base" "${{ github.event.pull_request.base.sha }}"
           (
             cd "$base/dist-exec/crates/scan-leaf-worker"
-            worker-build --profile release-worker --no-opt -- --locked
+            CARGO_TARGET_DIR="$RUNNER_TEMP/scan-leaf-base-target" worker-build --profile release-worker --no-opt -- --locked
             wasm=build/index_bg.wasm
             test -s "$wasm"
             echo "Base Worker WASM raw: $(wc -c < "$wasm") bytes"
