@@ -41,6 +41,7 @@ APPROVALS = {
 WRANGLER = "4.177.0"
 NODE = "22.19.0"
 CUTOFF = 600
+MIN_TOKEN_LIFETIME = CUTOFF + 2 * 60 * 60
 LOCKDOWN_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 
 
@@ -87,7 +88,7 @@ def sha(value, length=64):
     return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None
 
 
-def checkout_matches(commit):
+def checkout_matches(commit, *, merged=True):
     def git(*args):
         return subprocess.run(
             ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
@@ -99,8 +100,9 @@ def checkout_matches(commit):
         )
 
     require(git("rev-parse", "HEAD").stdout.strip().decode() == commit, "checkout commit mismatch")
-    require(git("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main").returncode == 0,
-            "commit is not in local origin/main; refresh main independently")
+    if merged:
+        require(git("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main").returncode == 0,
+                "commit is not in local origin/main; refresh main independently")
     require(git("diff", "HEAD", "--quiet", "--exit-code").returncode == 0, "tracked checkout is dirty")
 
 
@@ -274,7 +276,8 @@ def approval(path, plan, now, cleanup=False):
             and data.get("diagnostic") is plan.data["diagnostic"], "approval limits or diagnostic mismatch")
     if not cleanup:
         require(timestamp(data["expires_at"]) > now, "owner approval expired")
-        require(timestamp(data["token_expires_at"]) > now + CUTOFF + 60, "token expires too soon")
+        require(timestamp(data["token_expires_at"]) >= now + MIN_TOKEN_LIFETIME,
+                "token must remain valid for two hours after cutoff")
         readings = data["allowances"]
         require(0 <= now - timestamp(readings["checked_at"]) <= 600
                 and all(type(readings[k]) is int and readings[k] >= minimum for k, minimum in {

@@ -99,13 +99,16 @@ def cutoff(args, plan):
     power = prevent_sleep()
     try:
         print("armed", flush=True)
+        dialog = None
+
         def cancelled():
             try:
-                return journal.read().get("cutoff_cancelled") is True
+                return attempt.cutoff_complete()
             except (OSError, ValueError, KeyError, TypeError, Refused):
                 return False
 
         def alert(reason):
+            nonlocal dialog
             try:
                 app = journal.entry("app", plan.names["app"]) or {}
                 door = journal.entry("worker", plan.names["door"]) or {}
@@ -115,9 +118,10 @@ def cutoff(args, plan):
                        f"Under Workers & Pages > Containers, inspect {plan.names['app']} "
                        f"(ID {app.get('identity', 'see run.json')}). Delete only that exact app and check instances. "
                        f"Then inspect and delete {plan.names['door']} "
-                       f"(ID {door.get('identity', 'see run.json')}) under Workers & Pages.")
+                       f"(ID {door.get('identity', 'see run.json')}) under Workers & Pages. "
+                       "If the token was refused or expired, use a replacement token for teardown.")
             try:
-                mac_alert(message)
+                dialog = mac_alert(message, dialog)
             except (OSError, subprocess.SubprocessError):
                 try:
                     attempt.evidence("cutoff-alert", {"message": message, "shown": False})

@@ -1,68 +1,104 @@
 # Owner runbook for one hosted Ballista query
 
-**Keep STOP present until the kit shows its proof.** Use the merged checkout on
-one Mac, a private state directory, a logged-in desktop, and a terminal you
-control. Pause other deployments and resource changes on the account until
-teardown is verified. The one-use record is per Mac. Use this approval on one
-Mac only and preserve its state and one-use record.
+This checklist starts after the PRs have passed review. **Keep STOP present
+until the kit shows its proof.** Follow the steps in order. **Owner** marks
+decisions and actions the owner must do personally.
 
-1. **Prepare the inputs.** Refresh local `origin/main`. Supply the two pinned
-   scan files, Wrangler 4.177.0 with Node 22.19.0, daemonless Skopeo, and esbuild.
-   Run `stage.py` to prepare the fixture and Worker bundles from the merged
-   commit. Use its emitted pins in the manifest. The kit rebuilds and compares
-   the Worker bundles before preflight or run. Use `kit.py dry-run` to review the
-   exact names and manifest digest without credentials.
+1. **Owner approves the merges.** Merge #349 first, then #352 and #357, then
+   #356. Confirm the final kit is on `main`.
+2. **Check the image on main.** Confirm the approved main commit's image
+   qualification passed and reported config
+   `sha256:879bee7faa6e0c8e6277f8788dfffcc5e251975e9a4c620b2f273462b4039816`.
+   Stop if the config differs.
+3. **Owner approves one permanent public release.** Fill in the full reviewed
+   main commit in this approval.
 
-2. **Approve the plan.** Give the kit a private approval file for that digest.
-   Approve three private Workers, one standard-1 app, one image copy, three
-   temporary buckets, the authenticated bridge, the token policy, the diagnostic
-   setting, and exact teardown. Approve one query and a ten-minute cutoff with
-   $1 expected new usage. Ten minutes of full standard-1 compute costs about
-   $0.013 at overage rates. A forgotten app can cost about **$1.78 per day at
-   full CPU**, before Workers, Durable Objects, logs, R2 and image charges.
-   Record dashboard allowances and spending restrictions. The readings expire
-   after ten minutes. The estimate cannot cap the invoice.
-   [Container pricing](https://github.com/cloudflare/cloudflare-docs/blob/production/src/content/docs/containers/platform/pricing.mdx)
+   > I approve one public release of the Axon Ballista image to
+   > `ghcr.io/daxis-io/axon-ballista` from main commit `<full-40-character-SHA>`
+   > with config digest
+   > `sha256:879bee7faa6e0c8e6277f8788dfffcc5e251975e9a4c620b2f273462b4039816`.
+   > Anyone will be able to download the image. The package cannot be made
+   > private again, and later deletion cannot recall copies. This covers one
+   > run of the Publish reviewed Ballista image workflow from main, using
+   > `PUBLISH AXON BALLISTA PUBLICLY`. Stop and ask me again if the run fails
+   > or the commit or digest differs. This approval covers no Cloudflare
+   > activity.
 
-3. **Approve image publication separately.** [PR #357](https://github.com/daxis-io/axon/pull/357)
-   is a prerequisite. Approve the public GHCR package and image publication
-   before using its workflow. Treat first public publication as permanent.
-   Use the publishing run, commit and **published manifest digest from #357's
-   receipt**. Put the workflow's `ballista-publish-receipt.json` in the staged
-   inputs. Compression can change the manifest digest. The kit checks that
-   digest and the pinned #349 config digest before any mutation. The copy
-   approval covers that published manifest and its blobs at the Cloudflare
-   tag in dry run.
+4. **Publish and save the receipt.** After that approval, run the
+   [#357 publishing workflow](https://github.com/daxis-io/axon/pull/357) once.
+   Download `ballista-publish-receipt.json` and check and record the GHCR
+   package visibility. Use the **published manifest digest** from the
+   receipt. Compression can change that digest.
+5. **Stage the inputs.** Update the operator checkout to the approved main
+   commit and refresh local `origin/main`. Gather the two pinned scan files,
+   Wrangler 4.177.0, Node 22.19.0, Skopeo, and pinned esbuild. Run `stage.py`
+   and put the publish receipt in the staged inputs.
+6. **Write the manifest and run dry-run.** Use a new run ID, the pins from
+   staging, and the publish receipt's run, commit, and published manifest
+   digest. Keep the reviewed config digest in the manifest. Dry-run prints
+   the digest of the manifest and the plan without credentials or network.
+7. **Owner reviews the plan.** Check the account, resource names, digests,
+   deletion list, and whether to enable the port diagnostic.
+8. **Owner pauses account changes.** Pause other deployments and resource
+   changes on the account through final verification.
+9. **Owner creates the account token.** Scope it to this account and the
+   Workers scripts, Durable Object reads, Containers, R2, account and token
+   reads, and Workers observability reads. Give it several hours. At preflight, run, and
+   typed confirmation, the kit requires enough time for the ten-minute
+   cutoff plus at least two hours of retries. Record the token ID,
+   permission group IDs, and UTC expiry. Keep its value out of chat and files.
+10. **Owner gets a registry password.** In the separately authorized session,
+    use the following command to obtain a pull-only password. Keep its output
+    private. It expires after **15 minutes**. Use a fresh one for each command
+    that needs it. Public GHCR reads use no password.
 
-4. **Preflight, then run.** Supply the manifest, approval, private state,
-   inputs and tool paths. Use a short-lived Cloudflare account token scoped
-   to Workers scripts and Durable Object reads, Containers, R2, account and
-   token reads, and Workers observability reads. In a separately authorized
-   session, obtain a pull-only Cloudflare registry password using
-   `wrangler containers registries credentials registry.cloudflare.com --pull
---expiration-minutes 15`. Keep its output private and use a fresh password
-   for preflight and run. The public GHCR source uses anonymous reads.
-   For an authenticated source, optionally supply a GitHub username and
-   `read:packages` token via the credential pipe. Use the hidden prompts or an
-   inherited pipe for the Cloudflare credentials. Prefer the pipe for long passwords on macOS. The kit generates the
-   Worker secrets. Proceed only after read-only preflight passes.
+    ```sh
+    wrangler containers registries credentials registry.cloudflare.com --pull --expiration-minutes 15
+    ```
 
-5. **Release STOP once.** Type the exact confirmation after STOP proof.
-   The watchdog uses `caffeinate` and survives terminal close and main-process
-   death. Keep the Mac on AC power. The cutoff begins on wake if the Mac slept
-   through the deadline. When it cannot verify shutdown, it alerts on the Mac
-   and retries with a capped delay. When its token expires or is rejected, it
-   keeps alerting and waits for manual cleanup or a replacement-token teardown.
-
-6. **Stop and verify.** STOP can take about 47 seconds during a query or 68
-   seconds during startup to reach forced teardown. A hung `destroy()` can add
-   10 seconds per call plus retries. For immediate shutdown, in the Cloudflare
-   dashboard open Workers & Pages > Containers, delete the app by exact
-   recorded ID, and confirm no instance is running. At cutoff the kit also
-   restores STOP and deletes the exact door. Run `teardown` and `verify` with
-   the same manifest, approval and journal. If needed, use an active same-account
-   token with the same permissions for cleanup only. Inspect any reported
-   identity mismatch. Check the separate verdicts and later usage, then revoke
-   credentials.
+11. **Owner reads the allowances.** Record the dashboard's Workers, R2 and
+    Containers allowances and confirm spending restrictions. These readings
+    expire **ten minutes after observation**. Take them after all staging and
+    immediately before approving the run.
+12. **Owner approves the hosted run.** Approve the exact manifest digest,
+    three private Workers, one standard-1 Container app, one image copy, three
+    temporary buckets, the private bridge, token policy, diagnostic setting,
+    one query, the ten-minute cutoff, $1 expected new usage, and exact cleanup.
+    Save the private approval file with a UTC expiry. At overage rates ten
+    minutes of full standard-1 compute is about $0.013. A forgotten app can
+    cost about **$1.78 per day at full CPU**, before other usage. The estimate
+    cannot cap the invoice.
+    [Container pricing](https://github.com/cloudflare/cloudflare-docs/blob/production/src/content/docs/containers/platform/pricing.mdx)
+13. **Run preflight. Owner enters credentials.** Use the hidden prompts or
+    inherited credential pipe, which is preferable for long passwords.
+    Stop on any refusal.
+14. **Owner starts the run.** Use one Mac, AC power, a logged-in desktop, and
+    an open terminal. Refresh stale allowance readings and update the
+    approval file **before** starting. The kit also checks freshness at
+    confirmation. If the snapshot has expired by then, the kit refuses the
+    query and tears down. Another run requires a new approval and run ID.
+15. **Owner personally types the exact confirmation.** Wait for the STOP
+    proof to pass. Typing the phrase releases STOP and authorizes the query.
+16. **Owner watches the result and alerts.** Stay at the Mac. STOP can take
+    about 47 seconds during a query or 68 seconds during startup to reach
+    forced teardown. A hung `destroy()` can add 10 seconds per call plus
+    retries. For immediate shutdown, go to Workers & Pages > Containers in
+    the Cloudflare dashboard, delete only the recorded app by exact ID, and
+    confirm no instance is running. Then delete the exact door. The watchdog
+    preserves the door's own alarm while the app or its instances are
+    unresolved. It still attempts STOP restoration separately. After an
+    authorization refusal it retries about once per
+    minute while the token is valid. After expiry it only alerts. A dialog
+    stays open until dismissed.
+17. **Run teardown, then verify. Owner enters credentials.** If anything
+    remains, use the same manifest, approval, and state. If needed, supply an
+    active replacement token with the same account and permissions. It works
+    for cleanup only.
+18. **Confirm teardown.** Check that the kit reports `verified` and no pending
+    resources. **Owner checks the dashboard** for the app and instances.
+19. **Owner revokes credentials and resumes deployments.** Revoke the account
+    token and any replacement after checking teardown.
+20. **Owner checks billing the next day.** Check usage again after it posts.
+    Keep the run folder and per-Mac one-use record.
 
 [Manifest, commands, and provider checks](README.md)

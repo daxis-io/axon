@@ -83,7 +83,8 @@ Required scopes are `manifest`, `temporary_resources`, `credential_policy`,
 `exact_cloudflare_image_copy`, `authenticated_bridge_preview_session`, and
 `delete_owned_resources`. Enter UTC timestamps with a timezone. Dashboard allowance readings expire after ten minutes. Pause other account
 deployments through final verification. At run time separately type the full
-confirmation printed after STOP proof. No approval carries to another digest
+confirmation printed after STOP proof. The token must remain valid for at
+least two hours after the cutoff. No approval carries to another digest
 or run ID. Each Mac keeps its own private one-use marker under
 `~/axon/.polly-targets/ballista-operator-kit/consumed`. Preserve that directory
 after teardown. Changing `--state` does not permit a second run. Use a new run ID
@@ -111,16 +112,22 @@ groups. Run and preflight still require the approved token identity.
 The cutoff is armed before removing STOP or posting the query. Its credentials
 live in the detached process's memory. If the main process dies during setup
 before this point, STOP remains present and teardown reopens the durable run
-record. At cutoff it independently deletes the exact app ID, restores STOP,
-and deletes the exact door ID. It polls for absence and checks the app's
-instances. Stopped and inactive states are terminal. Unknown states keep
-the cutoff unresolved. It alerts on the first failure and repeats alerts while
-retrying with a two-second delay capped at one minute. After token expiry or
-rejection it stops API calls and keeps alerting. A logged-in desktop can show
-the dialog, and the kit saves an alert receipt if the dialog command fails.
-Other resources remain recoverable with `teardown`. A 404 from an absent
-app's instance endpoint establishes control-plane absence. The hosted run
-still needs placement evidence.
+record. At cutoff the watchdog attempts exact app deletion and STOP
+restoration independently. It polls for app absence and retains the door's
+alarm until it confirms the app and its instances are gone. Stopped and
+inactive states are terminal. Unknown states keep the cutoff unresolved.
+A confirmed app and door deletion ends cleanup alerts even if unrelated
+inventory differences prevent full verification.
+
+The watchdog alerts on the first failure and retries with a two-second delay
+capped at one minute. After HTTP 401 or 403 it recommends a replacement token
+and retries about once per minute until the recorded expiry. After expiry it
+only alerts. A logged-in Mac can show one dialog that stays open until
+dismissed. The watchdog continues independently of the dialog. Keep the Mac
+on AC power. The watchdog survives terminal closure and runs on wake if the
+deadline passed while asleep. Other resources remain recoverable with
+`teardown`. A 404 from an absent app's instance endpoint establishes
+control-plane absence. The hosted run still needs placement evidence.
 
 ## Provider contract and checks
 

@@ -19,7 +19,7 @@ def git(*args):
 
 
 def stage(scan, esbuild, out, commit):
-    checkout_matches(commit)
+    checkout_matches(commit, merged=False)
     for name, expected in SCAN.items():
         require(digest((scan / name).read_bytes()) == expected, f"scan digest mismatch: {name}")
     out.mkdir(mode=0o700)

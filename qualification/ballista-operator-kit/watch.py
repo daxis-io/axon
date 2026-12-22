@@ -48,40 +48,52 @@ def wait_until(deadline, action, *, wall=time.time, monotonic=time.monotonic, sl
 def retry_cutoff(action, alert, *, expires, cancelled, wall=time.time, sleep=time.sleep):
     delay = 2
     next_alert = 0
-    blocked = None
+    rejected = False
+    expired = False
     while not cancelled():
-        now = wall()
-        if now >= expires and blocked is None:
-            blocked = "The account token expired. Use a replacement token for teardown."
-            next_alert = 0
-        if blocked is None:
+        if expired or wall() >= expires:
+            if not expired:
+                next_alert = 0
+            expired = True
+        else:
             try:
                 result = action()
             except Exception:
                 result = {}
-            if result.get("token_rejected"):
-                blocked = "Cloudflare rejected the account token. Use a replacement token for teardown."
+            if result.get("token_rejected") and not rejected:
+                rejected = True
                 next_alert = 0
             if result.get("cost_verified"):
                 if not result.get("cutoff_verified"):
                     alert("The app and door are gone, but STOP restoration could not be verified.")
                 return
-        now = wall()
-        if now >= next_alert:
-            alert(blocked or "The cutoff could not confirm shutdown. The watchdog will retry.")
+        if wall() >= next_alert:
+            if expired:
+                message = "The account token expired. Use a replacement token for teardown."
+            elif rejected:
+                message = ("Cloudflare refused a cutoff request. The watchdog will retry about once a minute "
+                           "while the token is valid. You can use a replacement token for teardown.")
+            else:
+                message = "The cutoff could not confirm shutdown. The watchdog will retry while the token is valid."
+            alert(message)
             next_alert = wall() + 60
-        sleep(min(delay, 60) if blocked is None else 60)
-        delay = min(delay * 2, 60)
+        if expired:
+            sleep(60)
+        else:
+            sleep(max(0, min(60 if rejected else delay, expires - wall())))
+            delay = min(delay * 2, 60)
 
 
-def mac_alert(message):
+def mac_alert(message, previous=None):
+    if previous is not None and previous.poll() is None:
+        return previous
     script = ('on run argv\n'
               'display dialog (item 1 of argv) with title "Ballista cutoff" '
-              'buttons {"OK"} default button "OK" with icon caution giving up after 10\n'
+              'buttons {"OK"} default button "OK" with icon caution\n'
               'end run')
-    subprocess.run(["/usr/bin/osascript", "-e", script, message], env=LOCKDOWN_ENV,
-                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   timeout=15, check=True)
+    return subprocess.Popen(["/usr/bin/osascript", "-e", script, message], env=LOCKDOWN_ENV,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
 
 
 def prevent_sleep():

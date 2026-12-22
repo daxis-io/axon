@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 
 import offline_test
 from kit import main, protect_cleanup
-from live import Cloud, HTTPFailure, configs, part_form, worker_metadata
+from live import Cloud, HTTPFailure, configs, http, part_form, worker_metadata
 from model import (
     APPROVALS, EXPECTED, FIXTURE, HERE, IMAGE_CONFIG, IMAGE_SOURCE, LOCKDOWN_ENV, SCAN, CredentialRejected,
     Journal, Plan, Refused, approval, canonical,
@@ -26,7 +26,7 @@ from model import (
 )
 from run import Attempt, classify, execute
 from stage import stage, verify_workers
-from watch import read_pipe, retry_cutoff, wait_until
+from watch import mac_alert, read_pipe, retry_cutoff, wait_until
 
 
 class SimulatedCrash(BaseException):
@@ -62,7 +62,7 @@ def exp(seconds):
 def approved(plan, clock):
     return {"manifest_sha256": plan.digest, "owner": "test-owner", "approvals": sorted(APPROVALS),
             "diagnostic": False, "limits": {"attempts": 1, "cutoff_seconds": 600, "expected_usd": 1},
-            "expires_at": exp(clock.now() + 5000), "token_expires_at": exp(clock.now() + 5000),
+            "expires_at": exp(clock.now() + 5000), "token_expires_at": exp(clock.now() + 10800),
             "token_id": "a" * 32, "token_permissions": ["b" * 32],
             "allowances": {"container_seconds": 1000, "worker_requests": 1000, "r2_class_a": 100,
                            "r2_class_b": 100, "r2_storage_bytes": 2_000_000,
@@ -591,7 +591,7 @@ class KitTests(unittest.TestCase):
     def test_replacement_token_only_for_cleanup_on_approved_account(self):
         cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
         token = {"status": "active", "id": "c" * 32}
-        now = self.clock.now() + 6000
+        now = self.clock.now() + 12000
         resources = {"com.cloudflare.api.account." + self.plan.account: "*"}
         policy = {"expires_on": exp(now + 2000), "policies": [{"effect": "allow", "resources": resources,
                    "permission_groups": [{"id": self.owner["token_permissions"][0]}]}]}
@@ -694,7 +694,7 @@ class KitTests(unittest.TestCase):
                 self.assertLessEqual(stub.posts, 1)
 
     def test_expired_token_failed_delete_identity_mismatch_and_repeated_teardown(self):
-        self.clock.value += 10_000
+        self.clock.value += 12_000
         with self.assertRaises(Refused):
             approval(self.approval, self.plan, self.clock.now())
         stub, attempt = self.fixture()
@@ -791,7 +791,7 @@ class KitTests(unittest.TestCase):
                         receipt = attempt.cleanup(cutoff=cutoff)
                     self.assertTrue(receipt["errors"])
                     self.assertEqual(("app", app) in stub.live, malformed == "app")
-                    self.assertEqual(("worker", door) in stub.live, malformed == "door")
+                    self.assertEqual(("worker", door) in stub.live, malformed in ("app", "door"))
                     self.assertNotIn("malformed_reply", repr(receipt))
 
     def test_own_polls_for_created_object_and_fails_on_changed_bytes(self):
@@ -841,15 +841,109 @@ class KitTests(unittest.TestCase):
              patch.object(stub, "instances", return_value=[{"status": {"state": "unknown"}}]):
             self.assertFalse(attempt.cleanup(cutoff=True)["cost_verified"])
         self.assertEqual(sum(kind == "app" for kind, _, _ in lookups), 5)
-        self.assertNotIn(("worker", self.plan.names["door"]), stub.live)
+        self.assertIn(("worker", self.plan.names["door"]), stub.live)
         for state in ("stopped", "inactive"):
             with patch.object(stub, "instances", return_value=[{"status": {"state": state}}]):
                 self.assertTrue(attempt.cleanup(cutoff=True)["cost_verified"])
 
-    def test_cutoff_alerts_without_api_retries_after_expiry_or_rejection(self):
+    def test_cloudflare_http_classifies_401_and_403_for_cutoff(self):
+        for host, status, error in (
+            ("api.cloudflare.com", 401, CredentialRejected),
+            ("api.cloudflare.com", 403, CredentialRejected),
+            ("api.cloudflare.com", 429, HTTPFailure),
+            ("api.cloudflare.com", 503, HTTPFailure),
+            ("registry.cloudflare.com", 401, HTTPFailure),
+            ("registry.cloudflare.com", 403, HTTPFailure),
+        ):
+            with self.subTest(host=host, status=status), \
+                 patch("live.ssl.create_default_context"), patch("http.client.HTTPSConnection") as connection:
+                reply = connection.return_value.getresponse.return_value
+                reply.status = status
+                reply.read.return_value = b""
+                with self.assertRaises(error):
+                    http(host, "DELETE", "/example")
+                connection.return_value.close.assert_called_once()
+
+    def test_cutoff_recovers_after_single_401_or_403(self):
+        for status, lane in ((401, "app"), (403, "app"), (403, "STOP")):
+            with self.subTest(status=status, lane=lane):
+                stub, attempt = self.fixture()
+                attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+                app = self.plan.names["app"]
+                app_key = ("app", app)
+                door_key = ("worker", self.plan.names["door"])
+                stub.live.pop(("object", attempt.stop_name))
+                stub.stopped = False
+                attempt.journal.mark("object", attempt.stop_name, "temporarily_removed")
+                original_delete, original_lookup = stub.delete, stub.identity
+                app_failures, stop_failures, times, alerts = [], [], [], []
+
+                def delete(kind, name, identity):
+                    if (kind, name) == app_key and not app_failures:
+                        app_failures.append(status)
+                        if lane == "app":
+                            raise CredentialRejected(f"HTTP {status}")
+                        raise Refused("Temporary app deletion failure (HTTP 503)")
+                    original_delete(kind, name, identity)
+
+                def lookup(kind, name):
+                    if lane == "STOP" and (kind, name) == ("object", attempt.stop_name) and not stop_failures:
+                        stop_failures.append(status)
+                        raise CredentialRejected(f"HTTP {status}")
+                    return original_lookup(kind, name)
+
+                def cycle():
+                    times.append(self.clock.now())
+                    return attempt.cleanup(cutoff=True)
+
+                expires = self.clock.now() + 125
+                with patch.object(stub, "delete", side_effect=delete), patch.object(stub, "identity", side_effect=lookup):
+                    retry_cutoff(cycle, alerts.append, expires=expires, cancelled=lambda: self.clock.now() > expires,
+                                 wall=self.clock.now, sleep=self.clock.sleep)
+                self.assertNotIn(app_key, stub.live)
+                self.assertNotIn(door_key, stub.live)
+                self.assertTrue(stub.stopped)
+                self.assertEqual(len(times), 2)
+                self.assertEqual(times[1] - times[0], 60)
+                self.assertTrue(any("replacement token" in a for a in alerts))
+
+    def test_app_delete_failure_keeps_door_alarm_and_still_restores_stop(self):
+        for cutoff in (True, False):
+            with self.subTest(cutoff=cutoff):
+                stub, attempt = self.fixture()
+                attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+                stub.live.pop(("object", attempt.stop_name))
+                stub.stopped = False
+                attempt.journal.mark("object", attempt.stop_name, "temporarily_removed")
+                app = self.plan.names["app"]
+                door = self.plan.names["door"]
+                stub.fail = "delete:app:" + app
+                result = attempt.cleanup(cutoff=cutoff)
+                self.assertTrue(stub.stopped)
+                self.assertIn(("app", app), stub.live)
+                self.assertIn(("worker", door), stub.live)
+                self.assertTrue(any(door in step for step in result["manual"]))
+                self.assertTrue(any("retained" in error and door in error for error in result["errors"]))
+                attempt.cleanup(cutoff=cutoff)
+                self.assertNotIn(("app", app), stub.live)
+                self.assertNotIn(("worker", door), stub.live)
+
+    def test_run_requires_two_hours_of_token_after_cutoff(self):
+        now = self.clock.now()
+        for expiry, allowed in ((now + 600 + 7199, False), (now + 600 + 7200, True)):
+            with self.subTest(expiry=expiry):
+                write_private(self.approval, {**self.owner, "token_expires_at": exp(expiry)})
+                if allowed:
+                    approval(self.approval, self.plan, now)
+                else:
+                    with self.assertRaisesRegex(Refused, "two hours after cutoff"):
+                        approval(self.approval, self.plan, now)
+                    approval(self.approval, self.plan, now, cleanup=True)
+
+    def test_cutoff_alerts_without_api_retries_after_expiry(self):
         for rejected in (False, True):
             with self.subTest(rejected=rejected):
-                expiry = self.clock.now() + 5
+                expiry = self.clock.now() + (125 if rejected else 5)
                 alerts, calls = [], []
                 stub, attempt = self.fixture()
                 attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
@@ -870,9 +964,40 @@ class KitTests(unittest.TestCase):
                     retry_cutoff(cycle, alerts.append, expires=expiry,
                                  cancelled=lambda: self.clock.now() >= expiry + 125,
                                  wall=self.clock.now, sleep=self.clock.sleep)
-                self.assertEqual(len(calls), 1 if rejected else 2)
+                self.assertEqual(len(calls), 3 if rejected else 2)
                 self.assertTrue(all(t < expiry for t in calls))
                 self.assertGreaterEqual(len([a for a in alerts if "replacement token" in a]), 2)
+
+    def test_cutoff_stops_alerting_after_owned_cleanup_with_unrelated_inventory_change(self):
+        stub, attempt = self.fixture()
+        attempt.journal.event("saved_baseline", baseline=stub.inventory())
+        attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+        self.assertFalse(attempt.cutoff_complete())
+        self.assertFalse(attempt.cleanup()["pending"])
+        stub.live["worker", "unrelated"] = "unrelated-id"
+        self.assertFalse(attempt.verify()["verified"])
+
+        action, alert = Mock(), Mock()
+        retry_cutoff(action, alert, expires=self.clock.now(), cancelled=attempt.cutoff_complete,
+                     wall=self.clock.now, sleep=self.clock.sleep)
+        action.assert_not_called()
+        alert.assert_not_called()
+
+    def test_mac_alert_survives_without_blocking_or_stacking_dialogs(self):
+        first, second = Mock(), Mock()
+        first.poll.return_value = None
+        with patch("watch.subprocess.Popen", side_effect=[first, second]) as launch:
+            shown = mac_alert("Use the dashboard")
+            self.assertIs(shown, first)
+            args = launch.call_args.args[0]
+            self.assertIn("display dialog", args[2])
+            self.assertNotIn("giving up", args[2])
+            self.assertEqual(args[3], "Use the dashboard")
+            self.assertTrue(launch.call_args.kwargs["start_new_session"])
+            self.assertIs(mac_alert("Still unresolved", shown), first)
+            launch.assert_called_once()
+            first.poll.return_value = 0
+            self.assertIs(mac_alert("Still unresolved", shown), second)
 
     def test_second_interrupt_does_not_abort_cleanup(self):
         stub, attempt = self.fixture()

@@ -2,7 +2,7 @@
 
 import base64
 from contextlib import contextmanager
-import http.client
+from http import client as http_client
 import json
 import os
 import re
@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from model import (
-    HERE, WORKERS, LOCKDOWN_ENV, NODE, WRANGLER, CredentialRejected, IdentityMismatch, Refused, canonical, digest,
+    HERE, WORKERS, LOCKDOWN_ENV, MIN_TOKEN_LIFETIME, NODE, WRANGLER, CredentialRejected, IdentityMismatch, Refused, canonical, digest,
     require, timestamp, write_private,
 )
 
@@ -34,11 +34,11 @@ class HTTPFailure(Refused):
 def http(host, method, path, body=None, headers=None, *, port=None, absent=False, return_status=False, timeout=None):
     # No redirects, implicit proxy discovery, credential discovery or retries.
     if port:
-        connection = http.client.HTTPConnection(host, port, timeout=timeout or 8)
+        connection = http_client.HTTPConnection(host, port, timeout=timeout or 8)
     else:
         # The python.org Mac installation can lack its own CA bundle.
         ca = "/etc/ssl/cert.pem" if sys.platform == "darwin" else None
-        connection = http.client.HTTPSConnection(host, timeout=timeout or 12,
+        connection = http_client.HTTPSConnection(host, timeout=timeout or 12,
                                                  context=ssl.create_default_context(cafile=ca))
     try:
         connection.request(method, path, body=body, headers=headers or {})
@@ -54,7 +54,7 @@ def http(host, method, path, body=None, headers=None, *, port=None, absent=False
         if not 200 <= reply.status < 300:
             raise HTTPFailure(method, path, reply.status)
         return raw, {key.lower(): value for key, value in reply.getheaders()}
-    except (OSError, http.client.HTTPException):
+    except (OSError, http_client.HTTPException):
         raise Refused(f"{method} {path} connection failed") from None
     finally:
         connection.close()
@@ -296,8 +296,10 @@ class Cloud:
                 "token identity or state mismatch")
         policy = self.api("GET", "/tokens/" + quote(token["id"], safe=""))
         expiry = timestamp(policy["expires_on"])
-        require(expiry > now + (0 if cleanup else 660)
-                and (cleanup or expiry >= timestamp(owner["token_expires_at"])), "token policy expires too soon")
+        require(expiry > now, "token policy has expired")
+        if not cleanup:
+            require(expiry >= max(now + MIN_TOKEN_LIFETIME, timestamp(owner["token_expires_at"])),
+                    "token policy must remain valid for two hours after cutoff")
         grants = set()
         for entry in policy["policies"]:
             require(entry["effect"] == "allow"

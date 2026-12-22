@@ -64,7 +64,7 @@ def main():
     args.state = journal.dir
     with patch("kit.Cloud", return_value=PersistentProvider()), \
          patch("kit.prevent_sleep", return_value=Mock(poll=lambda: 0)), \
-         patch("kit.mac_alert", side_effect=lambda message: write_private(args.scratch / "alert.json", {"text": message})):
+         patch("kit.mac_alert", side_effect=lambda message, _dialog: write_private(args.scratch / "alert.json", {"text": message})):
         raise SystemExit(cutoff(args, plan))
 
 

@@ -201,6 +201,16 @@ class Attempt:
                     "instances still reported after app deletion")
         self.journal.mark(kind, name, "deleted")
 
+    def cutoff_complete(self):
+        record = self.journal.read()
+        if record.get("cutoff_cancelled") is True:
+            return True
+        resources = record["resources"]
+        app = resources.get("app:" + self.plan.names["app"], {})
+        door = resources.get("worker:" + self.plan.names["door"], {})
+        # remove() records the app as deleted only after its instances are clear.
+        return all(row.get("identity") and row["state"] == "deleted" for row in (app, door))
+
     def cleanup(self, cutoff=False):
         errors = []
         rejected = False
@@ -226,7 +236,11 @@ class Attempt:
         app_deleted = step("Delete Container app", lambda: self.remove("app", app_name))
         if cutoff:
             step("Restore STOP", self.restore_stop)
-        door_deleted = step("Delete door Worker", lambda: self.remove("worker", door_name))
+        door_deleted = False
+        if app_deleted:
+            door_deleted = step("Delete door Worker", lambda: self.remove("worker", door_name))
+        else:
+            errors.append(f"Door {door_name} retained to preserve its alarm until app and instances are gone")
 
         if not cutoff:
             # Keep dependent resources available if any of the shutdown steps failed.
