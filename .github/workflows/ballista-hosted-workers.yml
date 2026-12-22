@@ -121,6 +121,7 @@ jobs:
           jq -nc --arg seed "$CONST_RANDOM_SEED" --arg first "$first" --arg second "$second" \
             '{test:"seeded_scan_wasm_twice",seed:$seed,first:$first,second:$second,match:($first==$second)}' \
             | tee "$receipts/wasm-build.json"
+          test "$first" = "$second"
           "$ESBUILD_BIN" "$leaf/index.js" --format=esm --log-level=error \
             --outfile="$RUNNER_TEMP/ballista-leaf-syntax.mjs"
 

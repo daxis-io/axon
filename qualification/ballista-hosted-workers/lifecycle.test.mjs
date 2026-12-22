@@ -25,6 +25,7 @@ async function fixture({
   failReads = false,
   recovering = false,
   running = true,
+  destroyFault,
 } = {}) {
   let state = run;
   let alarmAt = Date.now() + 300_000;
@@ -40,6 +41,11 @@ async function fixture({
     },
     async destroy() {
       calls.push(["destroy", state?.shutdown?.exitedBeforeDestroy]);
+      if (calls.filter(([kind]) => kind === "destroy").length === 1) {
+        if (destroyFault === "failure")
+          throw new Error("injected destroy failure");
+        if (destroyFault === "hang") return new Promise(() => {});
+      }
       this.running = false;
       // Hosted monitor() resolves cleanly when destroy() stops the container.
       monitored.resolve();
@@ -217,3 +223,27 @@ test("recovery still stops a surviving container when storage reads fail", async
     ["destroy", undefined],
   ]);
 });
+
+for (const fault of ["failure", "hang"]) {
+  test(`destroy ${fault} rearms the alarm and the next destroy succeeds`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const f = await fixture({ run: { id: "one" }, destroyFault: fault });
+    const first = f.door.alarm();
+    await grace(t);
+    if (fault === "hang") {
+      await setImmediate();
+      t.mock.timers.tick(10_000);
+    }
+    await first;
+    assert.equal(f.container.running, true);
+    assert.ok(f.alarm() > Date.now());
+    const retry = f.door.alarm();
+    await grace(t);
+    await retry;
+    assert.equal(f.container.running, false);
+    assert.equal(f.alarm(), null);
+    assert.equal(f.calls.filter(([kind]) => kind === "destroy").length, 2);
+    assert.equal(f.state().exit.forced, true);
+    assert.equal(f.state().exit.code, null);
+  });
+}
