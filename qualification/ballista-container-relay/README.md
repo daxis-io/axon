@@ -1,9 +1,37 @@
 # Ballista container relay feasibility spike
 
-**Result pending runner evidence.** This is a plaintext gRPC shuffle-shaped
-probe under local Wrangler emulation on GitHub's `ubuntu-24.04` runner. It
-does not establish hosted behavior, hosted speed, public-beta stability, or
-compatibility with Ballista itself.
+**WORKS IN LOCAL EMULATION.** Two Containers exchanged plaintext HTTP/2
+gRPC through both Durable Objects under `wrangler dev` on a GitHub-hosted
+`ubuntu-24.04` runner. The disabled relay returned gRPC `UNAVAILABLE` with
+zero bytes and zero destination RPCs.
+
+[Run 51118532999](https://github.com/daxis-io/axon/actions/runs/51118532999)
+at `be587951ab6a2f874d7a83719915b6405d49f9fb` completed these checks:
+
+| Check                 | Result                                                                                                                                                                      |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 64 MiB each way       | Both SHA-256 checks passed at 119.63 MiB/s A to B and 117.22 MiB/s B to A.                                                                                                  |
+| 1 GiB each way        | Both SHA-256 checks passed at 133.37 MiB/s A to B and 134.83 MiB/s B to A.                                                                                                  |
+| 16 concurrent streams | All 16 delivered 8 MiB and matched their checksums. The server saw 16 active RPCs.                                                                                          |
+| Cancel one stream     | One RPC returned `CANCELLED`, the server released it, and the other 15 finished with matching checksums.                                                                    |
+| Kill the peer         | After one 64 KiB chunk, the client returned `UNAVAILABLE` 69 ms after initiating peer destruction. Both DOs released the circuit.                                           |
+| Cleanup               | No new Docker containers or images, live Wrangler process group, or control listener remained. The spike removed its caches. Net disk use before cleanup was 1,028,660 KiB. |
+
+All rates are emulated CI runner throughput. During the 1 GiB transfers both
+Container processes reported peak RSS under 122 MiB. The DOs use backpressured
+streams and retain only the bounded relay header and any remainder of its
+first read. The trial did not profile workerd RSS separately.
+
+One trial exposed an emulator metadata difference. The destination DO
+handler ran but received no logical `localAddress`. A fixed header carried the
+test ID and both independent TCP probes subsequently passed. A later trial's
+first 1 GiB request exceeded the initial 120-second deadline. The final
+configuration used a 1 MiB gRPC receive window and disabled Nagle on the
+relay sockets. All mandatory cases ran before the large transfer, and the
+64 MiB measurements determined whether the 1 GiB trial fit the budget.
+
+The trial does not establish hosted behavior, hosted speed, public-beta
+stability, or compatibility with Ballista itself.
 
 ## Run
 
