@@ -391,9 +391,14 @@ async fn parity(rig: &Rig) {
             let mut query = rig.options(rig.spec_with_columns(table, version, columns), sql);
             query.adaptive = adaptive;
             query.one_slice_per_task = !wide;
+            rig.reset("normal").await;
             let (actual_schema, actual) = collect(start(query))
                 .await
                 .unwrap_or_else(|err| panic!("{table}: {err}"));
+            if table == "empty" {
+                assert!(actual.iter().all(|batch| batch.num_rows() == 0));
+                assert!(rig.state().await.requests.is_empty());
+            }
             assert_eq!(actual_schema, schema, "{table}");
             assert_eq!(
                 canonical(&actual, &schema),
@@ -676,6 +681,7 @@ async fn cancellation_and_stop(rig: &Rig) {
         limited > 0 && limited < full_gets,
         "LIMIT made {limited}/{full_gets} GETs"
     );
+    rig.wait_state(|s| s.open_sockets == 0).await;
     timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
     rig.command("release/body").await;
 
@@ -696,6 +702,9 @@ async fn cancellation_and_stop(rig: &Rig) {
                 .unwrap_err();
             assert!(err.to_string().contains("query cancelled"));
         }
+        timeout(FINISH_LIMIT, rig.wait_state(|s| s.open_sockets == 0))
+            .await
+            .expect("cancelled Worker connection stayed open");
         let used = rig.gets().await - before;
         assert!(used > 0 && used < full_gets);
         timeout(NEXT_SCAN_LIMIT, follow(rig))
@@ -1044,6 +1053,22 @@ fn scratch_empty() {
 }
 
 async fn host_shutdown(rig: &Rig) {
+    TRACE_BATCHES.store(true, Ordering::Relaxed);
+    rig.reset("body").await;
+    let mut scan = rig.options(slow_spec(rig), "SELECT id, payload FROM fact");
+    scan.deadline = Instant::now() + Duration::from_secs(3);
+    let query = start(scan);
+    wait_batch(|_| true).await;
+    let error = timeout(FINISH_LIMIT, query.finish())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("deadline"), "{error}");
+    rig.wait_state(|s| s.open_sockets == 0).await;
+    scratch_empty();
+    timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
+    rig.command("release/body").await;
+
     for cancel in [true, false] {
         let mut spec = rig.spec("empty", 0);
         spec.root = "s3://tables/fixtures/stalled/".into();
