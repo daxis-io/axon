@@ -543,6 +543,129 @@ describe('local Delta folders admitted by Kernel alone', () => {
     });
   });
 
+  it('keeps an unreadable tail commit named when older history is also unreadable', async () => {
+    await expect(
+      open({
+        [commit(0)]: ['{stale'],
+        ...checkpoint(3, plain, named('events'), plainAdd),
+        [commit(4)]: [commitInfo('WRITE'), '{bad'],
+      }),
+    ).rejects.toMatchObject({
+      code: 'invalid_delta_log',
+      message: expect.stringMatching(/^Could not parse _delta_log\/0{19}4\.json line 2: /),
+    });
+  });
+
+  it.each<[string, LogActions, number | undefined, string]>([
+    [
+      'a checkpoint is malformed',
+      { [commit(0)]: ['{stale'], ...checkpoint(3, plain, named('events'), plainAdd, '{bad') },
+      undefined,
+      'malformed task response',
+    ],
+    [
+      'a checkpoint has no metadata',
+      { [commit(0)]: ['{stale'], ...checkpoint(3, plain, plainAdd) },
+      undefined,
+      'No table metadata found in delta log.',
+    ],
+    [
+      'the requested version does not exist',
+      { [commit(0)]: [plain, named('events'), plainAdd, '{bad'] },
+      5,
+      'No table version found.',
+    ],
+  ])('does not blame a malformed commit when %s', async (_case, log, version, message) => {
+    const error: unknown = await open(log, version).catch((reason: unknown) => reason);
+    expect(typeof error).toBe('string');
+    expect(JSON.parse(error as string)).toMatchObject({ code: 'execution_failed', message });
+  });
+
+  it.each([undefined, 4])(
+    'opens past history files that cannot be read (version %s)',
+    async (snapshotVersion) => {
+      const runtime = await open(
+        {
+          [commit(0)]: [plain, named('old'), commitInfo('WRITE')],
+          [commit(1)]: ['null'],
+          [commit(2)]: [{ commitInfo: { operation: 'WRITE', timestamp: 1e20 } }],
+          ...checkpoint(3, plain, named('events'), plainAdd),
+          [commit(4)]: [commitInfo('WRITE')],
+        },
+        snapshotVersion,
+        { [commit(0)]: unreadable },
+      );
+      expect(runtime.descriptor.snapshotVersion).toBe(4n);
+      expect(runtime.tableName).toBe('events');
+      expect(runtime.commits.map(({ v, op, current }) => [v, op, current])).toEqual([
+        [4, 'WRITE', true],
+        [2, 'UNKNOWN', false],
+        [1, 'UNKNOWN', false],
+        [0, 'UNKNOWN', false],
+      ]);
+    },
+  );
+
+  it('keeps the Kernel refusal when its diagnostic file cannot be read', async () => {
+    await expect(
+      open({ [commit(0)]: [protocol(3, 7, ['rowTracking']), named('events'), plainAdd] }, 0, {
+        [commit(0)]: unreadable,
+      }),
+    ).rejects.toMatchObject({
+      name: 'LocalDeltaError',
+      code: 'unsupported_delta_feature',
+      message: 'table protocol/features are outside JSON operation tasks',
+    });
+  });
+
+  it('keeps the Kernel failure when a replayed commit cannot be read again', async () => {
+    const error: unknown = await open(
+      { [commit(0)]: [plain, named('events'), plainAdd, '{bad'] },
+      undefined,
+      { [commit(0)]: unreadable },
+    ).catch((reason: unknown) => reason);
+    expect(JSON.parse(error as string)).toMatchObject({
+      code: 'execution_failed',
+      message: 'malformed task response',
+    });
+  });
+
+  it('does not name features from before a malformed commit', async () => {
+    await expect(
+      open({
+        [commit(1)]: [protocol(3, 7, ['deletionVectors'])],
+        [commit(2)]: ['{bad'],
+        [commit(3)]: [commitInfo('WRITE')],
+        ...checkpoint(3, protocol(3, 7, ['rowTracking']), named('events'), plainAdd),
+      }),
+    ).rejects.toMatchObject({
+      code: 'unsupported_delta_feature',
+      message: 'table protocol/features are outside JSON operation tasks',
+    });
+  });
+
+  it.each<[string, LogActions]>([
+    ['history', { [commit(0)]: [plain, named('events'), plainAdd] }],
+    ['a refusal', { [commit(0)]: [protocol(3, 7, ['rowTracking']), named('events'), plainAdd] }],
+    ['a failure', { [commit(0)]: [plain, named('events'), plainAdd, '{bad'] }],
+  ])('stays cancelled when the read for %s fails after an abort', async (_case, log) => {
+    const controller = new AbortController();
+    await expect(
+      open(
+        log,
+        undefined,
+        {
+          [commit(0)]: () => {
+            controller.abort();
+            return unreadable();
+          },
+        },
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(hasLocalDeltaRuntime('kernel-admission')).toBe(false);
+  });
+
   // Before the cutover a checkpoint-only import took its folder name, here `dv_table`.
   it('keeps the saved name of a checkpoint-only table that a new import would name differently', async () => {
     const registryId = 'kernel-saved-name';
@@ -607,10 +730,25 @@ describe('local Delta folders admitted by Kernel alone', () => {
     ];
   }
 
-  async function open(log: LogActions, snapshotVersion?: number) {
+  // The browser reports this when a selected file is moved or changed on disk. Kernel reads
+  // through object URLs, so only the editor's own reads fail.
+  function unreadable(): Promise<string> {
+    return Promise.reject(new DOMException('The file could not be read.', 'NotReadableError'));
+  }
+
+  async function open(
+    log: LogActions,
+    snapshotVersion?: number,
+    reads: Record<string, () => Promise<string>> = {},
+    signal?: AbortSignal,
+  ) {
     const registryId = 'kernel-admission';
+    const files = folder(log);
+    Object.keys(log).forEach((path, index) => {
+      if (reads[path]) Object.defineProperty(files[index], 'text', { value: reads[path] });
+    });
     try {
-      return await openLocalDeltaTableFromFileList(folder(log), { registryId, snapshotVersion });
+      return await openLocalDeltaTableFromFileList(files, { registryId, snapshotVersion, signal });
     } finally {
       if (hasLocalDeltaRuntime(registryId)) await unregisterLocalDeltaRuntime(registryId);
     }

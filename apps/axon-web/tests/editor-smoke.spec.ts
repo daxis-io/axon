@@ -2356,6 +2356,15 @@ test.describe('editor (Phase 1 smoke)', () => {
     });
     // The checkpoint at version 2 supersedes this commit, so only the history view reads it.
     writeFileSync(join(tableDir, '_delta_log', '00000000000000000000.json'), '{unreadable\n');
+    // So does commit 1. Fail the page's own read of it, as if the file had been moved on disk.
+    await page.addInitScript(() => {
+      const read = File.prototype.text;
+      File.prototype.text = function (this: File) {
+        return this.name === '00000000000000000001.json'
+          ? Promise.reject(new DOMException('The file could not be read.', 'NotReadableError'))
+          : read.call(this);
+      };
+    });
     const registryId = await connectLocalDeltaFolder(page, tableDir, 'kernel-history', {
       setFolderFiles: (input) => setFolderFiles(input, tableDir, testInfo.project.name),
     });
@@ -2376,6 +2385,9 @@ test.describe('editor (Phase 1 smoke)', () => {
       const snapshot = page.locator('.plan-body');
       await expect(snapshot.locator('.commit .v')).toHaveText(['v3', 'v2', 'v1', 'v0']);
       await expect(snapshot.locator('.commit.current .v')).toHaveText('v3');
+      await expect(snapshot.locator('.commit').nth(1)).not.toContainText('UNKNOWN');
+      await expect(snapshot.locator('.commit').nth(2)).toContainText('UNKNOWN');
+      await expect(snapshot.locator('.commit').nth(3)).toContainText('UNKNOWN');
     };
     await run('before_refusal');
     await expectSnapshot();

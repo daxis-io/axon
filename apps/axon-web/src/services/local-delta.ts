@@ -25,11 +25,7 @@ import {
   markLocalDeltaRuntimeActive,
   markLocalDeltaRuntimeInactive,
 } from './local-delta-session.ts';
-import {
-  buildDeltaCommitHistory,
-  deltaCommitVersion,
-  type DeltaCommitLogText,
-} from './delta-commit-history.ts';
+import { buildDeltaCommitHistory, deltaCommitVersion } from './delta-commit-history.ts';
 import {
   generatedCapabilityReport,
   type ResolvedCapabilityReport,
@@ -821,19 +817,36 @@ function localCommitEntries(
   });
 }
 
+// A log file can become unreadable after Kernel has used it, for example when it is moved. Kernel
+// has already decided by then, so only a cancelled open may fail here.
+async function readLogText(
+  { file }: LocalDeltaFileEntry,
+  signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+  throwIfLocalDeltaAborted(signal);
+  const text = await file.text().catch(() => undefined);
+  throwIfLocalDeltaAborted(signal);
+  return text;
+}
+
 // Display only. Kernel has already selected the snapshot, so nothing here can admit or refuse it.
+// A commit that cannot be read or summarized is listed as UNKNOWN.
 async function readLocalCommitHistory(
   logEntries: LocalDeltaFileEntry[],
   snapshotVersion: number,
   signal?: AbortSignal,
 ): Promise<CommitEntry[]> {
-  const logs: DeltaCommitLogText[] = [];
-  for (const { relativePath, file } of localCommitEntries(logEntries, snapshotVersion)) {
-    throwIfLocalDeltaAborted(signal);
-    logs.push({ relativePath, text: await file.text() });
+  const commits: CommitEntry[] = [];
+  for (const entry of localCommitEntries(logEntries, snapshotVersion)) {
+    const { relativePath } = entry;
+    const text = (await readLogText(entry, signal)) ?? '';
+    try {
+      commits.push(...buildDeltaCommitHistory([{ relativePath, text }], snapshotVersion));
+    } catch {
+      commits.push(...buildDeltaCommitHistory([{ relativePath, text: '' }], snapshotVersion));
+    }
   }
-  throwIfLocalDeltaAborted(signal);
-  return buildDeltaCommitHistory(logs, snapshotVersion);
+  return commits.sort((left, right) => right.v - left.v);
 }
 
 // Turns a Kernel failure into the local error. The JSON log is read only to word a refusal that
@@ -852,7 +865,7 @@ async function localDeltaResolutionError(
     // WASM argument errors can still arrive as plain strings.
     return error;
   }
-  if (refusal?.code === 'execution_failed') {
+  if (refusal?.code === 'execution_failed' && refusal.message === 'malformed task response') {
     return (await unreadableCommitError(logEntries, snapshotVersion, signal)) ?? error;
   }
   if (refusal?.code !== 'unsupported_feature') return error;
@@ -870,14 +883,26 @@ async function localDeltaResolutionError(
   );
 }
 
+// Kernel always replays the commits after the newest checkpoint or compacted log file. An older
+// commit may not have been read at all, so it is never blamed for the failure.
 async function unreadableCommitError(
   logEntries: LocalDeltaFileEntry[],
   snapshotVersion: number | undefined,
   signal?: AbortSignal,
 ): Promise<LocalDeltaError | undefined> {
+  const replacedThrough = logEntries.reduce((latest, { relativePath }) => {
+    const match =
+      /^_delta_log\/(\d{20})\.checkpoint\./.exec(relativePath) ??
+      /^_delta_log\/\d{20}\.(\d{20})\.compacted\.json$/.exec(relativePath);
+    const version = Number(match?.[1] ?? -1);
+    return snapshotVersion !== undefined && version > snapshotVersion
+      ? latest
+      : Math.max(latest, version);
+  }, -1);
   for (const entry of localCommitEntries(logEntries, snapshotVersion)) {
-    throwIfLocalDeltaAborted(signal);
-    const text = await entry.file.text();
+    if ((deltaCommitVersion(entry.relativePath) ?? -1) <= replacedThrough) continue;
+    const text = await readLogText(entry, signal);
+    if (text === undefined) return undefined;
     for (const [index, line] of text.split(/\r?\n/).entries()) {
       if (!line.trim()) continue;
       try {
@@ -933,8 +958,8 @@ async function describeKernelRefusal(
   return undefined;
 }
 
-// Walks back from the selected version and stops at the first missing commit, so the actions it
-// returns are the ones in force there and never ones a checkpoint may have replaced.
+// Walks back from the selected version and stops at the first commit that is missing or cannot be
+// read in full, so the actions it returns are the ones in force there and never older ones.
 async function selectedLogActions(
   logEntries: LocalDeltaFileEntry[],
   snapshotVersion: number | undefined,
@@ -957,17 +982,17 @@ async function selectedLogActions(
   let metaData: Record<string, unknown> | undefined;
   for (; !protocol || !metaData; version -= 1) {
     const entry = commits.get(version);
-    if (!entry) break;
-    throwIfLocalDeltaAborted(signal);
+    const text = entry && (await readLogText(entry, signal));
+    if (text === undefined) break;
     let commitProtocol: Record<string, unknown> | undefined;
     let commitMetaData: Record<string, unknown> | undefined;
-    for (const line of (await entry.file.text()).split(/\r?\n/)) {
+    for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
       let action: unknown;
       try {
         action = JSON.parse(line);
       } catch {
-        continue;
+        return { protocol, metaData };
       }
       if (!isRecord(action)) continue;
       if (isRecord(action.protocol)) commitProtocol = action.protocol;
