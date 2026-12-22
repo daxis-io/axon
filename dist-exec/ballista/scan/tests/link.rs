@@ -7,8 +7,8 @@ use ballista_scheduler::scheduler_process::start_server;
 
 #[test]
 fn links_ballista_processes_and_axon_scan_coordinator() {
-    let coordinator = ScanCoordinator::try_new("file:///tmp/")
-        .expect("construct the native Kernel planner");
+    let coordinator =
+        ScanCoordinator::try_new("file:///tmp/").expect("construct the native Kernel planner");
     black_box(coordinator);
     black_box(BallistaLogicalExtensionCodec::default());
     black_box(BallistaPhysicalExtensionCodec::default());
