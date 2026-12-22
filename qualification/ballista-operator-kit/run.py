@@ -6,9 +6,9 @@ import time
 from model import CUTOFF, EXPECTED, FIXTURE, CredentialRejected, IdentityMismatch, Refused, canonical, contains_secret, digest, require, write_private
 
 
-def no_running_instances(rows, *, absent=False):
+def no_running_instances(rows):
     if rows is None:
-        return absent
+        return True
     return isinstance(rows, list) and all(isinstance(row, dict)
         and isinstance(row.get("status"), dict)
         and row["status"].get("state") in ("stopped", "inactive") for row in rows)
@@ -101,7 +101,7 @@ class Attempt:
         app = self.cloud.application_body()
         app_id = self.own("app", names["app"], app)
         app_ready = self.cloud.ready(app_id, app)
-        require(no_running_instances(self.cloud.instances(app_id)), "new app has unexpected running instances")
+        require(self.cloud.instances(app_id) == [], "new app has unexpected instance history")
         self.evidence("app-ready", app_ready)
         self.journal.event("deployments_and_secrets_finished")
 
@@ -124,7 +124,7 @@ class Attempt:
         require(self.cloud.bridge("GET", execution_id, door_secret) == missing, "STOP proof made a claim")
         app = self.journal.entry("app", self.plan.names["app"])
         instances = self.cloud.instances(app["identity"])
-        require(no_running_instances(instances), "STOP proof found a running instance")
+        require(instances == [], "STOP proof found instance history")
         self.evidence("stop-proof", {"post": [503, {"error": "stopped"}], "claim": None, "instances": instances,
                                      "scan_path": "no claim or Container from which to originate a scan"})
         self.journal.event("stop_proof_passed")
@@ -197,7 +197,7 @@ class Attempt:
             self.cloud.delete(kind, name, identity)
             self.wait_identity(kind, name, observe, before=identity, after=None)
         if kind == "app" and identity:
-            require(no_running_instances(self.cloud.instances(identity), absent=True),
+            require(no_running_instances(self.cloud.instances(identity)),
                     "instances still reported after app deletion")
         self.journal.mark(kind, name, "deleted")
 
@@ -239,7 +239,7 @@ class Attempt:
         def verify_instances():
             app = self.journal.entry("app", app_name)
             if app and app.get("identity"):
-                require(no_running_instances(self.cloud.instances(app["identity"]), absent=True),
+                require(no_running_instances(self.cloud.instances(app["identity"])),
                         "instances still reported after cutoff deletions")
 
         instances_clear = step("Verify Container instances", verify_instances)

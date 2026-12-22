@@ -397,7 +397,7 @@ class Cloud:
                 self.command([self.skopeo, "copy", "--preserve-digests", *auth,
                               "--dest-authfile", dest_path, "docker://" + self.plan.data["image"]["source"],
                               "docker://" + self.plan.registry + name], pass_fds=(*fds, dest_fd))
-            self.refresh_registry()
+            self.pull_refresh_at = 0
             return self.plan.data["image"]["digest"]
         if kind == "worker":
             identity = self.api("POST", "/workers/workers", {"name": name, "subdomain": {

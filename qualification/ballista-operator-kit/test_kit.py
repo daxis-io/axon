@@ -425,9 +425,11 @@ class KitTests(unittest.TestCase):
             auth = json.loads(os.read(fd, 4096))["auths"]["registry.cloudflare.com"]["auth"]
             self.assertEqual(base64.b64decode(auth), b"v1:synthetic-push-token")
 
-        with patch.object(cloud, "mint_registry", side_effect=["synthetic-push-token", "synthetic-pull-token"]), \
+        with patch.object(cloud, "mint_registry", return_value="synthetic-push-token") as mint, \
              patch.object(cloud, "command", side_effect=copy_image):
             self.assertEqual(cloud.create("image", self.plan.image_tag), self.plan.data["image"]["digest"])
+            mint.assert_called_once_with()
+            self.assertEqual(cloud.pull_refresh_at, 0)
 
     def test_publish_receipt_must_match_manifest_config_package_and_build(self):
         image = self.plan.data["image"]
@@ -640,6 +642,15 @@ class KitTests(unittest.TestCase):
             self.assertFalse(result["pass"])
             self.assertEqual(stub.posts, 0)
             self.assertEqual(result["teardown"], "verified")
+
+    def test_stop_proof_refuses_even_a_terminal_instance_in_a_new_app(self):
+        stub, attempt = self.fixture()
+        attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+        with patch.object(stub, "instances", return_value=[{"status": {"state": "stopped"}}]):
+            with self.assertRaisesRegex(Refused, "STOP proof found instance history"):
+                attempt.stop_proof("test-attempt-id", "secret-runtime-value")
+        self.assertNotIn("stop_proof_passed", attempt.journal.read()["events"])
+        self.assertEqual(stub.posts, 0)
 
     def test_lost_post_reply_only_reads_back_same_id(self):
         stub, attempt, verdict = self.run_case("post")
