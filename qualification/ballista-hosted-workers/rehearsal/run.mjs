@@ -417,7 +417,7 @@ test("door_fixed_envelope", async () => {
   for (const [suffix, headers] of [
     ["/v1/query?port=15000", {}],
     ["/healthz", {}],
-    ["/v1/query", { host: "other.internal:15000" }],
+    ["/v1/query?observe=1", {}],
     ["/v1/query", { "x-forwarded-port": "15000" }],
     ["/v1/query", { forwarded: "host=other" }],
   ]) {
@@ -427,6 +427,11 @@ test("door_fixed_envelope", async () => {
       body: { error: "request_refused" },
     });
   }
+  // fetch() can replace Host with the transport authority. A raw request preserves the supplied header.
+  const suppliedHost = await rawRequest(
+    `POST /${scenario}/v1/query HTTP/1.1\r\nHost: other.internal:15000\r\nConnection: close\r\nContent-Length: 0\r\n${DOOR_HEADER}: ${bindings.DOOR_SECRET}\r\n${ID_HEADER}: ${scenario}\r\n\r\n`,
+  );
+  assert.equal(suppliedHost, 400);
   for (const request of [
     "CONNECT 127.0.0.1:15000 HTTP/1.1\r\nHost: 127.0.0.1:15000\r\n\r\n",
     `GET /${scenario}/v1/query HTTP/1.1\r\nHost: 127.0.0.1:18787\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
@@ -530,6 +535,16 @@ test("slow_real_scan_credential_absent_and_blocked_internet", async () => {
           async () => (await door("slow", "GET")).body.queryAt,
           10_000,
         );
+        const refused = await door(
+          "slow",
+          "POST",
+          "slow",
+          "/v1/query?port=15000",
+        );
+        assert.deepEqual(refused, {
+          status: 400,
+          body: { error: "request_refused" },
+        });
         return networkChecks(app);
       },
     );
