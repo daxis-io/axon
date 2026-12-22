@@ -371,10 +371,16 @@ async function resolveBrowserOwnedSnapshot(
     kernel_replay_usage?: unknown;
     kernel_schema?: string;
     partition_columns?: string[];
+    table_name?: string;
+    min_reader_version?: number;
+    min_writer_version?: number;
   };
   // The query descriptor rejects resolver-only metadata.
   delete selected.kernel_replay_usage;
   delete selected.partition_columns;
+  delete selected.table_name;
+  delete selected.min_reader_version;
+  delete selected.min_writer_version;
   if (snapshot_reader !== 'delta_kernel') {
     throw queryError('execution_failed', 'browser snapshot was not resolved by Kernel');
   }
