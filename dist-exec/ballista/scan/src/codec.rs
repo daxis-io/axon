@@ -4,6 +4,7 @@ use arrow::datatypes::SchemaRef;
 use ballista_core::serde::{BallistaLogicalExtensionCodec, BallistaPhysicalExtensionCodec};
 use datafusion::catalog::TableProvider;
 use datafusion::common::{Result, TableReference};
+use datafusion::datasource::file_format::FileFormatFactory;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion::physical_plan::ExecutionPlan;
@@ -64,6 +65,22 @@ impl LogicalExtensionCodec for ScanLogicalCodec {
 
     fn try_encode(&self, node: &Extension, buf: &mut Vec<u8>) -> Result<()> {
         self.stock.try_encode(node, buf)
+    }
+
+    fn try_decode_file_format(
+        &self,
+        bytes: &[u8],
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn FileFormatFactory>> {
+        self.stock.try_decode_file_format(bytes, ctx)
+    }
+
+    fn try_encode_file_format(
+        &self,
+        bytes: &mut Vec<u8>,
+        format: Arc<dyn FileFormatFactory>,
+    ) -> Result<()> {
+        self.stock.try_encode_file_format(bytes, format)
     }
 
     fn try_decode_table_provider(
