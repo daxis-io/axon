@@ -949,7 +949,7 @@ async fn slow_consumer_host_rss() {
     let frame = MAX_BATCH.load(Ordering::Relaxed);
     let state = rig.state().await;
     assert_eq!(state.peak_concurrent, SLOTS);
-    assert!(frame >= 7 * MIB / 2 && frame <= 4 * MIB, "frame {frame}");
+    assert!((7 * MIB / 2..=4 * MIB).contains(&frame), "frame {frame}");
     assert_eq!(rows, 192 * 1024);
     assert!(payload >= 4 * RSS_LIMIT, "{payload} vs {RSS_LIMIT}");
     println!(

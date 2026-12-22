@@ -72,7 +72,7 @@ async function startWorker(slots) {
         host: "127.0.0.1", port: 0, cf: false, telemetry: {enabled: false},
         workers: [
             {...common, name: "leaf", modules: leafModules,
-                r2Buckets: {TABLES: "tables"},
+                r2Buckets: {TABLES: "tables", OUTPUT: "output"},
                 serviceBindings: {STOP_STATUS: "stop", TEST_CONTROL: rendezvous},
                 bindings: {
                     TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
@@ -175,14 +175,16 @@ const proxy = createServer(async (req, res) => {
         const reqToWorker = upstream(new URL(req.url, target), {method: req.method, headers}, reply => {
             const headers = {...reply.headers};
             delete headers["transfer-encoding"];
-            if (reply.statusCode === 503) {
+            if (reply.statusCode !== 200) {
                 const parts = [];
                 reply.on("data", bytes => parts.push(bytes));
                 reply.on("end", () => {
                     const refusal = Buffer.concat(parts);
                     try {
-                        if (JSON.parse(refusal).error === "busy") state.busy++;
-                    } catch { /* The real response is still forwarded. */ }
+                        const code = JSON.parse(refusal).error;
+                        if (code === "busy") state.busy++;
+                        else console.log(`leaf ingress refused ${reply.statusCode}: ${/^[a-z_]{1,48}$/.test(code) ? code : "unknown"}`);
+                    } catch { console.log(`leaf ingress refused ${reply.statusCode}`); }
                     if (!res.destroyed) res.writeHead(reply.statusCode, headers).end(refusal);
                 });
             } else {
