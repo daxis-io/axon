@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       confirmation:
-        description: Type PUBLISH AXON BALLISTA after owner approval
+        description: Type PUBLISH AXON BALLISTA PUBLICLY after owner approval for a permanent public release
         type: string
         required: true
 

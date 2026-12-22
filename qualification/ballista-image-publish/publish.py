@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 REPO = "daxis-io/axon"
 PACKAGE = "daxis-io/axon-ballista"
 IMAGE = "ghcr.io/" + PACKAGE
-CONFIRMATION = "PUBLISH AXON BALLISTA"
+CONFIRMATION = "PUBLISH AXON BALLISTA PUBLICLY"
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 MANIFEST_TYPES = (
@@ -33,6 +33,7 @@ def require(condition, message):
 def gate(env):
     require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "Dispatch from daxis-io/axon main")
+    require(env.get("GITHUB_RUN_ATTEMPT") == "1", "Publishing requires a fresh dispatch (run attempt 1)")
     reviewed = env.get("REVIEWED_SHA", "")
     require(SHA.fullmatch(reviewed) and reviewed == env.get("GITHUB_SHA"), "Reviewed SHA must equal github.sha")
     require(DIGEST.fullmatch(env.get("EXPECTED_CONFIG", "")), "Expected config must be a lowercase sha256 digest")
@@ -75,9 +76,13 @@ class NoRedirect(HTTPRedirectHandler):
 
 def require_absent(tag, basic_auth, open_request):
     params = urlencode({"service": "ghcr.io", "scope": f"repository:{PACKAGE}:pull,push"})
-    with open_request(Request("https://ghcr.io/token?" + params,
-                              headers={"Authorization": "Basic " + basic_auth}), timeout=20) as response:
-        bearer = json.loads(response.read(65536))["token"]
+    token_request = Request("https://ghcr.io/token?" + params, headers={"Authorization": "Basic " + basic_auth})
+    try:
+        with open_request(token_request, timeout=20) as response:
+            bearer = json.loads(response.read(65536))["token"]
+    except HTTPError as error:
+        with error:
+            raise ValueError(f"GHCR token request failed (HTTP {error.code})") from error
     request = Request(f"https://ghcr.io/v2/{PACKAGE}/manifests/{tag}", headers={
         "Authorization": "Bearer " + bearer,
         "Accept": ", ".join((*MANIFEST_TYPES, "application/vnd.oci.image.index.v1+json",
@@ -107,10 +112,13 @@ def publish(directory, receipt, env):
         command = ["skopeo", "copy", "--preserve-digests", "--dest-authfile", str(authfile)]
         subprocess.run([*command, "dir:" + str(directory), "docker://" + ref], check=True, timeout=240)
         inspect = ["skopeo", "inspect", "--authfile", str(authfile), "--raw"]
-        remote_manifest = subprocess.check_output([*inspect, "docker://" + ref], timeout=30)
-        remote_config = subprocess.check_output([*inspect, "--config", "docker://" + IMAGE + "@" + manifest_digest],
-                                                timeout=30)
-        verify(remote_manifest, remote_config, expected_config, manifest_digest)
+        try:
+            remote_manifest = subprocess.check_output([*inspect, "docker://" + ref], timeout=30)
+            remote_config = subprocess.check_output([*inspect, "--config", "docker://" + IMAGE + "@" + manifest_digest],
+                                                    timeout=30)
+            verify(remote_manifest, remote_config, expected_config, manifest_digest)
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Readback failed for {ref} (expected manifest {manifest_digest}): {error}") from error
     result = {"image": IMAGE, "tag": tag, "manifest_digest": manifest_digest,
               "config_digest": expected_config, "platform": "linux/amd64",
               "commit": env["REVIEWED_SHA"], "run_id": env["GITHUB_RUN_ID"]}

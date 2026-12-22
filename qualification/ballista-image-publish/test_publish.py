@@ -2,16 +2,21 @@
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import publish
 
 
 def encode(data):
     return json.dumps(data).encode()
+
+
+def registry_error(status, code):
+    return HTTPError("https://ghcr.io", status, "stub", {}, io.BytesIO(encode({"errors": [{"code": code}]})))
 
 
 class PublishChecks(unittest.TestCase):
@@ -27,7 +32,7 @@ class PublishChecks(unittest.TestCase):
             "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "daxis-io/axon",
             "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": "a" * 40,
             "REVIEWED_SHA": "a" * 40, "EXPECTED_CONFIG": self.config_digest,
-            "CONFIRMATION": "PUBLISH AXON BALLISTA", "GITHUB_RUN_ID": "123",
+            "CONFIRMATION": "PUBLISH AXON BALLISTA PUBLICLY", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
         }
 
     def test_dispatch_inputs_and_ref(self):
@@ -37,7 +42,7 @@ class PublishChecks(unittest.TestCase):
             ("GITHUB_REF", "refs/heads/topic"), ("REVIEWED_SHA", "b" * 40),
             ("REVIEWED_SHA", "abc123"), ("REVIEWED_SHA", "A" * 40),
             ("EXPECTED_CONFIG", "sha256:abc123"), ("EXPECTED_CONFIG", "${x}"),
-            ("CONFIRMATION", "publish"), ("GITHUB_RUN_ID", "123/../latest"),
+            ("CONFIRMATION", "PUBLISH AXON BALLISTA"), ("GITHUB_RUN_ID", "123/../latest"),
         ):
             with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
                 publish.gate({**self.env, key: invalid})
@@ -85,8 +90,7 @@ class PublishChecks(unittest.TestCase):
                  (401, "UNAUTHORIZED", False), (503, "UNKNOWN", False))
         for status, code, allowed in cases:
             with self.subTest(status=status, code=code):
-                response = io.BytesIO(b"") if status == 200 else HTTPError(
-                    "https://ghcr.io", status, "stub", {}, io.BytesIO(encode({"errors": [{"code": code}]})))
+                response = io.BytesIO(b"") if status == 200 else registry_error(status, code)
                 opener = Mock(side_effect=[io.BytesIO(b'{"token":"offline-fixture"}'), response])
                 if allowed:
                     publish.require_absent("example", "offline", opener)
@@ -94,6 +98,97 @@ class PublishChecks(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         publish.require_absent("example", "offline", opener)
                 self.assertEqual(opener.call_count, 2)
+
+    def stub_publication(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.manifest_bytes = encode(self.manifest)
+        self.manifest_digest = publish.digest(self.manifest_bytes)
+        self.image = self.path / "image"
+        self.image.mkdir()
+        (self.image / "manifest.json").write_bytes(self.manifest_bytes)
+        (self.image / self.config_digest[7:]).write_bytes(self.config)
+        self.receipt = self.path / "receipt.json"
+        self.summary = self.path / "summary"
+        self.env.update(GITHUB_ACTOR="fixture-owner", GHCR_TOKEN="offline-fixture",
+                        QUALIFIED_MANIFEST=self.manifest_digest, GITHUB_STEP_SUMMARY=str(self.summary))
+        self.tag = "a" * 40 + "-run-123"
+        self.ref = f"{publish.IMAGE}:{self.tag}"
+        self.calls = Mock()
+        self.enterContext(patch.object(publish, "build_opener", return_value=self.calls.registry))
+        self.enterContext(patch.object(publish.subprocess, "run", self.calls.push))
+        self.enterContext(patch.object(publish.subprocess, "check_output", self.calls.inspect))
+
+    def allow_tag(self):
+        self.calls.registry.open.side_effect = [io.BytesIO(b'{"token":"offline-fixture"}'),
+                                                registry_error(404, "MANIFEST_UNKNOWN")]
+
+    def assert_no_receipt(self):
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.summary.exists())
+
+    def test_publish_after_absent_tag_and_verified_readback(self):
+        self.stub_publication()
+        self.allow_tag()
+        self.calls.inspect.side_effect = [self.manifest_bytes, self.config]
+        publish.publish(self.image, self.receipt, self.env)
+        self.assertEqual([call[0] for call in self.calls.mock_calls],
+                         ["registry.open", "registry.open", "push", "inspect", "inspect"])
+        request = self.calls.registry.open.call_args.args[0]
+        self.assertEqual(request.full_url, f"https://ghcr.io/v2/{publish.PACKAGE}/manifests/{self.tag}")
+        command = self.calls.push.call_args.args[0]
+        self.assertEqual(command[:4], ["skopeo", "copy", "--preserve-digests", "--dest-authfile"])
+        self.assertEqual(command[5:], [f"dir:{self.image}", f"docker://{self.ref}"])
+        manifest_call, config_call = self.calls.inspect.call_args_list
+        self.assertEqual(manifest_call.args[0][-1], f"docker://{self.ref}")
+        self.assertEqual(config_call.args[0][-2:], ["--config", f"docker://{publish.IMAGE}@{self.manifest_digest}"])
+        result = json.loads(self.receipt.read_text())
+        self.assertEqual(result, {"image": publish.IMAGE, "tag": self.tag, "manifest_digest": self.manifest_digest,
+                                  "config_digest": self.config_digest, "platform": "linux/amd64",
+                                  "commit": self.env["REVIEWED_SHA"], "run_id": "123"})
+        for value in (self.ref, self.manifest_digest, self.config_digest):
+            self.assertIn(value, self.summary.read_text())
+
+    def test_failed_readback_reports_tag_and_digest_without_receipt(self):
+        self.stub_publication()
+        for readback in ([self.manifest_bytes + b" ", self.config], [self.manifest_bytes, self.config + b" "],
+                         [subprocess.TimeoutExpired("skopeo inspect", 30)]):
+            with self.subTest(readback=readback):
+                self.calls.reset_mock()
+                self.allow_tag()
+                self.calls.inspect.side_effect = readback
+                with self.assertRaisesRegex(ValueError, "Readback failed") as refusal:
+                    publish.publish(self.image, self.receipt, self.env)
+                self.assertIn(self.ref, str(refusal.exception))
+                self.assertIn(self.manifest_digest, str(refusal.exception))
+                self.calls.push.assert_called_once()
+                self.assert_no_receipt()
+
+    def test_network_and_token_failures_never_push(self):
+        self.stub_publication()
+        for replies, error in (
+            ([URLError("offline")], URLError),
+            ([registry_error(401, "UNAUTHORIZED")], ValueError),
+            ([registry_error(403, "DENIED")], ValueError),
+            ([io.BytesIO(b"{}")], KeyError),
+            ([io.BytesIO(b'{"token":"offline-fixture"}'), URLError("offline")], URLError),
+        ):
+            with self.subTest(error=error):
+                self.calls.reset_mock()
+                self.calls.registry.open.side_effect = replies
+                with self.assertRaises(error):
+                    publish.publish(self.image, self.receipt, self.env)
+                self.assertEqual(self.calls.registry.open.call_count, len(replies))
+                self.calls.push.assert_not_called()
+                self.calls.inspect.assert_not_called()
+                self.assert_no_receipt()
+
+    def test_rerun_never_reaches_registry(self):
+        self.stub_publication()
+        for attempt in ("2", "01", ""):
+            with self.subTest(attempt=attempt), self.assertRaisesRegex(ValueError, "fresh dispatch"):
+                publish.publish(self.image, self.receipt, {**self.env, "GITHUB_RUN_ATTEMPT": attempt})
+        self.assertEqual(self.calls.mock_calls, [])
+        self.assert_no_receipt()
 
 
 if __name__ == "__main__":
