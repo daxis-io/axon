@@ -32,7 +32,7 @@
     "test:research:worker-pool-analysis": "vitest run --config vite.config.ts tests/worker-pool-benchmark-analysis.spec.ts",
     "test:sdk": "playwright test --config=playwright.sdk.config.ts",
     "test:browser": "npm run test:e2e",
-    "test:browser:editor-smoke": "playwright test --config=playwright.editor-smoke.config.ts",
+    "test:browser:editor-smoke": "node scripts/backport-playwright-webkit-folder-input.mjs && playwright test --config=playwright.editor-smoke.config.ts",
     "test:browser:private-delta": "node tests/private-delta/editor.mjs",
     "test:browser:private-delta:hosted": "node tests/private-delta/hosted.mjs",
     "test:browser:production-bundle": "playwright test --config=playwright.production-bundle.config.ts",
@@ -47,7 +47,7 @@
     "test:browser:worker-pool-compatibility": "playwright test --config=playwright.worker-pool-compatibility.config.ts",
     "test:s3-perf-fixture": "bash scripts/verify-s3-perf-fixture.test.sh",
     "verify:s3-perf-fixture": "bash scripts/verify-s3-perf-fixture.sh --metadata-only",
-    "test:browser:local-delta": "playwright test --config=playwright.editor-smoke.config.ts --grep \"local Delta\"",
+    "test:browser:local-delta": "npm run test:browser:editor-smoke -- --grep \"local Delta\"",
     "test:e2e": "npm run build:fixture && npm run build:wasm && playwright test"
   },
   "devDependencies": {
