@@ -1,0 +1,68 @@
+name: Ballista one-container image
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ballista-one-container-image.yml
+      - qualification/ballista-one-container-image/**
+      - qualification/ballista-noble-loader/prepare.py
+      - qualification/ballista-noble-loader/pins.py
+      - qualification/ballista-noble-joined/ca.pem
+      - qualification/ballista-width-one-bridge/setup/bindings.json
+      - qualification/ballista-width-one-bridge/setup/Expected.json
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check runner platform and scratch
+        run: |
+          test "$(uname -sm)" = "Linux x86_64"
+          df -Pk "$RUNNER_TEMP"
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 6291456
+
+      - name: Stage the pinned executable and generate typed stub inputs
+        run: |
+          q=qualification/ballista-one-container-image
+          scratch="$RUNNER_TEMP/ballista-one-container-image"
+          mkdir -p "$scratch/download"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-filesize 83085198 --max-time 120 -H 'Accept: application/octet-stream' \
+            -o "$scratch/download/elf.zip" \
+            "https://api.github.com/repos/daxis-io/axon/releases/assets/923139925?download=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          /usr/bin/python3 -B "$q/stage.py" "$scratch/context" "$scratch/download"
+          python3 -m pip --disable-pip-version-check install --only-binary=:all: --no-deps \
+            --require-hashes --target "$scratch/stub-tools" -r "$q/scan-reply-requirements.txt"
+          PYTHONPATH="$scratch/stub-tools" /usr/bin/python3 -B "$q/stub.py" generate \
+            qualification/ballista-width-one-bridge/setup/Expected.json "$scratch/ipc.json"
+
+      - name: Lint, test and build the local image
+        run: |
+          DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --network none --provenance=false \
+            --build-arg SOURCE_DATE_EPOCH=0 --progress plain --tag ballista-one-container:ci \
+            "$RUNNER_TEMP/ballista-one-container-image/context"
+
+      - name: Qualify the default image command in an isolated bridge
+        run: |
+          q=qualification/ballista-one-container-image
+          scratch="$RUNNER_TEMP/ballista-one-container-image"
+          /usr/bin/python3 -Bu "$q/qualify.py" "$scratch" | tee "$scratch/results.jsonl"
+          {
+            echo '### Ballista one-container qualification'
+            echo
+            echo '```json'
+            cat "$scratch/results.jsonl"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
