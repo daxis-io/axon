@@ -1,0 +1,13 @@
+{
+  "name": "ballista-container-relay",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-08",
+  "dev": { "ip": "127.0.0.1", "port": 18787, "enable_containers": true },
+  "containers": [
+    { "class_name": "Relay", "image": "./Dockerfile", "max_instances": 2 }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "Relay" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }]
+}

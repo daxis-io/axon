@@ -1,0 +1,77 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { connect } from "node:net";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { chunkSize, openClient, receive, startNode } from "./container.mjs";
+
+test(
+  "reverse relay carries gRPC, multiplexes and releases a cancelled stream",
+  { timeout: 10000 },
+  async () => {
+    const ports = { grpc: 0, reverse: 0, local: 0, control: 0 };
+    const origin = await startNode("a", ports, "127.0.0.1");
+    const peer = await startNode("b", ports, "127.0.0.1");
+    const client = openClient(origin.ports.local);
+    let reverse;
+    let server;
+    try {
+      const disabled = await receive(
+        client,
+        { chunks: 1, seed: 1 },
+        { timeout: 2000 },
+      );
+      assert.equal(disabled.code, 14);
+      assert.equal(disabled.size, 0);
+      client.close();
+
+      reverse = connect(origin.ports.reverse, "127.0.0.1");
+      assert.deepEqual((await once(reverse, "data"))[0], Buffer.from([1]));
+      server = connect(peer.ports.grpc, "127.0.0.1");
+      await once(server, "connect");
+      reverse.write(Buffer.from([2]));
+      reverse.pipe(server).pipe(reverse);
+      for (let attempt = 0; !origin.stats.ready && attempt < 100; attempt++)
+        await sleep(5);
+      assert(origin.stats.ready);
+
+      const relayed = openClient(origin.ports.local);
+      try {
+        const success = receive(relayed, { chunks: 32, seed: 1, group: 2 });
+        const cancelled = receive(
+          relayed,
+          { chunks: 32, seed: 2, hold: true, group: 2 },
+          { cancel: true },
+        );
+        const [a, b] = await Promise.all([success, cancelled]);
+        assert.equal(a.code, 0);
+        assert.equal(a.peer, "b");
+        assert.equal(a.size, 32 * chunkSize);
+        assert.equal(b.code, 1);
+        assert.equal(b.peer, "b");
+        assert.equal(b.size, chunkSize);
+        assert.equal(origin.stats.paired, 1);
+        assert.equal(peer.stats.peak, 2);
+      } finally {
+        relayed.close();
+      }
+      for (
+        let attempt = 0;
+        (origin.stats.reverse || origin.stats.local || peer.stats.active) &&
+        attempt < 100;
+        attempt++
+      ) {
+        await sleep(5);
+      }
+      assert.equal(
+        origin.stats.reverse + origin.stats.local + peer.stats.active,
+        0,
+      );
+      assert.equal(peer.stats.cancelled, 1);
+    } finally {
+      reverse?.destroy();
+      server?.destroy();
+      await Promise.all([origin.close(), peer.close()]);
+    }
+  },
+);

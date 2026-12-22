@@ -1,0 +1,18 @@
+{
+  "name": "ballista-container-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node --check container.mjs && node --check worker.mjs && node --check run.mjs && node --check relay.test.mjs && bash -n run.sh",
+    "test": "node --test relay.test.mjs",
+    "format:check": "prettier --check '*.mjs' '*.json' '*.md' ../../.github/workflows/ballista-container-relay.yml"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "1.14.7",
+    "@grpc/proto-loader": "0.8.1"
+  },
+  "devDependencies": {
+    "prettier": "3.8.1",
+    "wrangler": "4.177.0"
+  }
+}
