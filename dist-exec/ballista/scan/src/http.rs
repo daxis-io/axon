@@ -20,7 +20,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::header::{CONNECTION, CONTENT_TYPE as CONTENT_TYPE_HEADER, HOST, HeaderValue};
-use hyper::{Method, Request, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::TcpStream;
@@ -163,10 +163,7 @@ impl HttpScanRunner {
             .header("x-leaf-shared-secret", self.secret.clone())
             .body(Full::new(Bytes::from(body.0)))
             .map_err(|_| ScanError::Terminal)?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(transport_error)?;
+        let response = send(&mut sender, request, self.deadline).await?;
         let (parts, body) = response.into_parts();
         let mut body = Body {
             incoming: body,
@@ -263,6 +260,14 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+async fn send(
+    sender: &mut http1::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    _deadline: Instant,
+) -> ScanResult<Response<Incoming>> {
+    sender.send_request(request).await.map_err(transport_error)
 }
 
 fn transport_error(error: hyper::Error) -> ScanError {
@@ -511,4 +516,36 @@ fn check_ipc_layout(mut bytes: &[u8], expect_batch: bool) -> ScanResult<()> {
         return Err(ScanError::Terminal);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_connection_before_send_is_transient_unless_expired() {
+        for (deadline, expected) in [
+            (
+                Instant::now() + Duration::from_secs(5),
+                ScanError::Transient,
+            ),
+            (Instant::now() - Duration::from_secs(1), ScanError::Terminal),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            drop(listener.accept().await.unwrap());
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            tokio::spawn(connection).await.unwrap().unwrap();
+            let request = Request::post(PATH).body(Full::new(Bytes::new())).unwrap();
+            assert!(
+                matches!(send(&mut sender, request, deadline).await, Err(err) if err == expected)
+            );
+        }
+    }
 }
