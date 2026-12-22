@@ -23,7 +23,7 @@ jobs:
   timing:
     name: Time the local-folder cases in WebKit
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: apps/axon-web
@@ -45,7 +45,7 @@ jobs:
         run: |
           (cd src/wasm && sha256sum -c SHA256SUMS)
           npm ci
-          timeout 480 npx playwright install --with-deps webkit
+          npx playwright install --with-deps webkit
       - name: Check the probe against forced failures
         run: node tests/webkit-editor-timing/check.mjs webkit
       - name: Time the two editor cases

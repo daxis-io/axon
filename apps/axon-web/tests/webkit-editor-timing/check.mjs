@@ -58,7 +58,11 @@ try {
       ['passing case', 'passed'],
     ],
   );
-  for (const error of ['Test timeout of 15000ms', 'failure: blocked page', 'failure: closed page']) {
+  for (const error of [
+    'Test timeout of 15000ms',
+    'failure: blocked page',
+    'failure: closed page',
+  ]) {
     assert.ok(plain.includes(error), `${error} was replaced: ${plain}`);
   }
 
