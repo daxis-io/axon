@@ -53,7 +53,7 @@ jobs:
           mkdir -p "$receipts"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           test -z "$(git status --porcelain)"
-          git merge-base --is-ancestor 13e4c40d20ec765deb6ef77ebad96084d98dc27e "$CANDIDATE"
+          git merge-base --is-ancestor 7a2377986f39bcdac61b5a8da87dd813ff67bae9 "$CANDIDATE"
           if [ -n "$PARENT" ]; then git merge-base --is-ancestor "$PARENT" "$CANDIDATE"; fi
           jq -n --arg head "$CANDIDATE" --arg parent "$PARENT" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             '{candidate:$head, parent:$parent, candidateTree:$tree, qualification:"joined-writer-boot-native"}' > "$receipts/provenance.json"

@@ -131,6 +131,20 @@ export function verifyNative({ tap, joined, hashes }) {
       assert.deepEqual(drift.refused, { status: "rejected", reason: "stop_ack_drift" });
       assert.equal(drift.untrusted, true);
       assert.notEqual(drift.original, drift.value, `${kind} drift changed the value`);
+      // Three separate states, from recorded digests: injected, refused without change, restored exactly.
+      const { baseline, injected, afterRefusal, restored, afterReplay } = drift.states;
+      for (const digest of [baseline, injected].flatMap(Object.values)) assert.match(digest, HEX64);
+      assert.equal(baseline.journal, sha256(JSON.stringify(normal.settled)), `${kind} baseline is the settled journal`);
+      assert.notEqual(injected.all, baseline.all, `${kind} injection changed the state`);
+      assert.deepEqual(afterRefusal, injected, `${kind} refusal changed the injected state`);
+      assert.deepEqual(restored, baseline, `${kind} restore is not the original state`);
+      assert.deepEqual(afterReplay, baseline, `${kind} replay changed the original state`);
+      assert.ok(drift.injection.after.sql > drift.injection.before.sql, `${kind} injection was not counted`);
+      for (const step of ["refusal", "replay"]) {
+        assert.ok(Number.isSafeInteger(drift[step].before.sql) && Number.isSafeInteger(drift[step].before.sync));
+        assert.deepEqual(drift[step].after, drift[step].before, `${kind} ${step} wrote to SQLite`);
+        assert.deepEqual(drift[step].bucketTrace, [], `${kind} ${step} called a bucket`);
+      }
     });
   }
 

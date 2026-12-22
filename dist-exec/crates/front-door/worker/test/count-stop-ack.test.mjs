@@ -314,14 +314,21 @@ test("live drift in the owner, the admitted task or the durable witness fails cl
     ["task", { ...LIVE, task: sha("a different native task") }],
     ["witness", { ...LIVE, witness: JSON.stringify([{ seq: 20, state: "dispatched", body_hex: "bb" }]) }],
   ];
+  // The same three states as the native drift: a baseline read before injection, the post-injection snapshot
+  // that a refused replay must leave unchanged, and a restore that must return the baseline exactly.
+  const snapshot = async () => ({ status: await call(sess.mf, "status"), rows: await call(sess.mf, "proofRows") });
+  const baseline = await snapshot();
   for (const [kind, live] of drifts) {
     assert.deepEqual(await call(sess.mf, "setLive", live), { ok: true }, kind);
+    const postInjection = await snapshot();
+    assert.deepEqual(postInjection, baseline, `${kind}: the injection touches the live witness only`);
     assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: false }, `${kind} drift untrusts the proof`);
-    // A replay that would otherwise be accepted is refused and writes nothing.
+    // A replay that would otherwise be accepted is refused and leaves the post-injection state unchanged.
     assert.deepEqual(await call(sess.mf, "ackStop", proofFor()), { ok: false, error: "stop_ack_witness_mismatch" }, kind);
-    assert.deepEqual(await call(sess.mf, "proofRows"), rows, `${kind} drift leaves the stored proof unchanged`);
-    // Restoring the exact live state restores trust, so the drift is the only cause.
+    assert.deepEqual(await snapshot(), postInjection, `${kind}: a refused replay leaves the post-injection state unchanged`);
+    // Restoring the exact live state restores trust and the exact baseline, so the drift is the only cause.
     assert.deepEqual(await call(sess.mf, "setLive", LIVE), { ok: true });
+    assert.deepEqual(await snapshot(), baseline, `${kind}: restore returns the exact baseline`);
     assert.deepEqual(await call(sess.mf, "stopAck"), { ok: true, trusted: true, ack: ackOf(proofFor()) }, kind);
   }
 });

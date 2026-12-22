@@ -349,5 +349,8 @@ settlement's final transaction recompares the live journal with the witness, not
 
 Replay is decided before any binding RPC, verification or write. An exact stored proof answers
 read-only, with no SQLite mutation, no sync and no bucket call. Drift is refused as `stop_ack_drift`
-with no write. The qualification test counts mutations and syncs and checks the bucket trace around each
-replay and each refused drift. Release and resume are unchanged and remain blocked while the generation is held.
+with no write. For each drift the qualification proves three separate states: the injected snapshot differs
+only in the drifted field, the refused settle leaves that snapshot unchanged, and the restore returns the
+exact original, which then replays. It counts mutations and syncs and checks the bucket trace around each
+settle. `test/count-stop-ack-adapter.test.mjs` runs the same checks on the real adapter with a seeded STOP;
+only the native run shows that a joined STOP settles. Release and resume are unchanged and remain blocked while the generation is held.

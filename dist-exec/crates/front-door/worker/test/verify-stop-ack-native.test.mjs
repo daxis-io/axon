@@ -44,10 +44,18 @@ function fixture() {
     stopAckAfterRestart: { ok: true, trusted: true, ack }, stopAckAfterRefusedResume: { ok: true, trusted: true, ack },
     stopAckAfterReplay: { ok: true, trusted: true, ack },
     replay: { before: { ok: true, sql: 3, sync: 2 }, after: { ok: true, sql: 3, sync: 2 }, bucketTrace: [] },
-    drift: Object.fromEntries(["stored-owner", "live-task", "live-witness"].map((kind) => [kind, {
-      value: sha(kind), original: sha(`original ${kind}`), refused: { status: "rejected", reason: "stop_ack_drift" }, untrusted: true,
-    }])),
   };
+  const count = (sql) => ({ ok: true, sql, sync: 2 });
+  const baseline = { journal: sha(JSON.stringify(normal.settled)), all: sha("baseline") };
+  normal.drift = Object.fromEntries(["stored-owner", "live-task", "live-witness"].map((kind) => {
+    const injected = { journal: kind === "stored-owner" ? baseline.journal : sha(`journal ${kind}`), all: sha(`state ${kind}`) };
+    return [kind, {
+      value: sha(kind), original: sha(`original ${kind}`), refused: { status: "rejected", reason: "stop_ack_drift" }, untrusted: true,
+      injection: { before: count(3), after: count(4) }, refusal: { before: count(4), after: count(4), bucketTrace: [] },
+      replay: { before: count(5), after: count(5), bucketTrace: [] },
+      states: { baseline, injected, afterRefusal: injected, restored: baseline, afterReplay: baseline },
+    }];
+  }));
   joined.results[SETTLEMENT] = normal;
   for (const mode of NEGATIVES) joined.results[mode] = { stopAck: UNTRUSTED };
   for (const mode of MODES) if (!joined.results[mode]) joined.results[mode] = {};
@@ -149,6 +157,28 @@ test("a missing live drift, or one that was not refused read-only, fails", () =>
   const accepted = fixture();
   accepted.joined.results[SETTLEMENT].drift["stored-owner"].refused = { status: "acknowledged" };
   assert.throws(() => gate(accepted), /deepEqual|strictly/);
+});
+
+test("each drift needs its own injected, unchanged-after-refusal and exactly restored state, with no write", () => {
+  const forgeries = [
+    [/baseline is the settled journal/, (d) => { d.states.baseline = { ...d.states.baseline, journal: sha("stale") }; }],
+    [/injection changed the state/, (d) => { d.states.injected = d.states.baseline; }],
+    [/refusal changed the injected state/, (d) => { d.states.afterRefusal = d.states.baseline; }],
+    [/restore is not the original state/, (d) => { d.states.restored = d.states.injected; }],
+    [/replay changed the original state/, (d) => { d.states.afterReplay = d.states.injected; }],
+    [/injection was not counted/, (d) => { d.injection.after = d.injection.before; }],
+    [/refusal wrote to SQLite/, (d) => { d.refusal.after = { ...d.refusal.after, sync: 3 }; }],
+    [/replay wrote to SQLite/, (d) => { d.replay.after = { ...d.replay.after, sql: 6 }; }],
+    [/refusal called a bucket/, (d) => { d.refusal.bucketTrace = [{ op: "head", target: "CONTROL" }]; }],
+    [/replay called a bucket/, (d) => { d.replay.bucketTrace = [{ op: "get", target: "OUTPUT" }]; }],
+  ];
+  for (const kind of ["stored-owner", "live-task", "live-witness"]) {
+    for (const [message, forge] of forgeries) {
+      const f = fixture();
+      forge(f.joined.results[SETTLEMENT].drift[kind]);
+      assert.throws(() => gate(f), message, `${kind} ${message}`);
+    }
+  }
 });
 
 test("the TAP gate rejects a skipped, todo, failing or missing native mode", () => {
