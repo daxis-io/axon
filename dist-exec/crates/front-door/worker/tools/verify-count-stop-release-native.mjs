@@ -46,6 +46,7 @@ for (const path of ["build/index.js", "build/index_bg.wasm"]) {
 }
 
 const tap = read("test.tap");
+const fullSuccessor = process.env.AXON_COUNT_FULL_SUCCESSOR_PROOF === "1";
 const outcomes = {
   resume: ["stale slot ETag after CAS", "exact release replay", "stale release after successor",
     "stale predecessor boot at successor gate", "reused boot with successor profile"],
@@ -58,10 +59,11 @@ const outcomes = {
   "evidence-drift": ["pending Store read after acknowledgement", "changed exit after acknowledgement",
     "changed part after acknowledgement", "changed reservation after acknowledgement"],
 };
+if (fullSuccessor) outcomes["full-successor"] = [...outcomes.resume];
 const prefix = "capture-joined-exchange-native-settlement-";
 const modes = ["same-writer", "writer-stopped", ...Object.keys(outcomes).map(name => "release-" + name)]
   .map(mode => prefix + mode);
-const expectedTests = 15;
+const expectedTests = fullSuccessor ? 16 : 15;
 assert.deepEqual(Object.keys(input.results).sort(), [...modes].sort());
 const roots = [
   "the joined table facade exposes one exact bounded GET per pinned object",
@@ -216,8 +218,8 @@ for (const mode of modes.slice(2)) {
   assert.equal(release.newerReply.error, "resume_not_verified");
   assert.deepEqual(release.olderReply, { ok: false, error: "superseded_attempt", attempt_seq: 3 });
   assert.deepEqual(release.resumed, { ok: true, resumed: true, epoch: 2 });
-  assert.equal(release.final.generation.active, 2);
-  assert.equal(release.final.retained, afterRelease.retained + 1);
+  assert.equal(release.final.generation.active, next.full ? null : 2);
+  assert.equal(release.final.retained, afterRelease.retained + (next.full ? 3 : 1));
   assert.equal(release.predecessorSha256, sha(JSON.stringify(settled)));
   assert.ok(validWriter(next.writer));
   for (const field of ["boot_id", "launch_id", "writer_id"]) assert.notEqual(next.writer[field], proof.writer[field]);
@@ -233,5 +235,91 @@ for (const mode of modes.slice(2)) {
   assert.equal(next.object.provenance, nextOp.boundary.operation_id);
   assert.equal(next.object.etag, nextOp.receipt.etag);
   assert.equal(nextOp.boundary.record_sha256, sha(next.object.text));
+  if (outcome === "full-successor") verifySuccessor(next);
+}
+function verifySuccessor({ full: proof, writer, execution, reservationKey, evidence }) {
+  const { beforeShort, beforeReplay, afterReplay, effects, journal, response, binding } = proof;
+  assert.deepEqual(proof.short, [413, { error: "read_limit_exceeded" }]);
+  assert.deepEqual(proof.replay, [409, { error: "execution_used" }]);
+  assert.deepEqual(proof.oldCAS, { status: "rejected", reason: "execution_grant" });
+  assert.deepEqual(afterReplay, { ...beforeReplay, relayCalls: beforeReplay.relayCalls + 1 });
+  assert.equal(proof.status, 200);
+  assert.equal(journal.capture.state, "closed");
+  const identity = JSON.parse(journal.capture.identity);
+  assert.deepEqual([identity.epoch, identity.generation, identity.execution, identity.owner, identity.writer_id],
+    [2, 2, execution, proof.markerOwner, writer.writer_id]);
+  assert.equal(identity.reservation, evidence.admissions[0].boundary.operation_id);
+  assert.equal(identity.slot_etag, journal.effects[0].etag);
+  assert.equal(identity.marker, journal.effects[1].operation_id);
+  assert.equal(identity.receipt_sha256, evidence.admissions[0].boundary.record_sha256);
+  assert.deepEqual(journal.operations.map(row => [row.epoch, row.generation, row.execution_id, row.action, row.state]),
+    [[2, 2, execution, "marker_create", "settled"], [2, 2, execution, "marker_remove", "settled"]]);
+  assert.equal(binding.execution_id, execution);
+  assert.equal(binding.table_uri, input.joinedFixture.tableUri);
+  assert.equal(binding.active_snapshot_sha256, input.joinedFixture.activeSnapshot);
+  assert.equal(binding.manifest_sha256, identity.manifest_sha256);
+  assert.equal(binding.delta_version, 0);
+  assert.equal(sha(binding.enforcement_owner), input.owner);
+  assert.equal(response.headers["content-type"], "application/vnd.apache.arrow.stream");
+  assert.equal(response.headers["cache-control"], "no-store");
+  for (const [name, expected] of Object.entries({
+    "execution-id": execution, "snapshot-manifest": identity.manifest_sha256, "snapshot-version": "0",
+    "snapshot-files": "1", "scan-bytes": "33316", "leaf-invocations": "1", "native-invocations": "1",
+  })) assert.equal(response.headers["x-axon-" + name], expected);
+  assert.deepEqual(proof.dispatches.map(({ path, status }) => [path, status]),
+    [["/probe-leaf/v3/count", 200], ["/probe-native/v3/tasks", 200]]);
+  const [leaf, native] = proof.dispatches;
+  assert.equal(leaf.sha256, journal.dispatch.task_sha256);
+  assert.equal(leaf.task.identity.execution_id, execution);
+  const table = leaf.task.task.ScanToObjects.scan.table;
+  assert.deepEqual([table.root_uri, table.snapshot_version, table.column_mapping_mode, table.reader_features],
+    [binding.table_uri, 0, "None", []]);
+  assert.equal(native.sha256, journal.exchange.native_task);
+  const [reply] = proof.nativeCalls;
+  assert.equal(reply.bodySha256, native.sha256);
+  assert.equal(reply.terminalSha256, sha(reply.terminalWire));
+  assert.equal(reply.status, 200);
+  assert.ok(reply.complete && reply.result.outcome.Ok);
+  assert.deepEqual(reply.result.identity, native.task.identity);
+  assert.equal(native.task.identity.execution_id, execution);
+  assert.equal(beforeReplay.nativeCalls - beforeShort.nativeCalls, proof.nativeCalls.length);
+  assert.equal(beforeReplay.nativeStoreCalls - beforeShort.nativeStoreCalls, proof.nativeStoreCalls.length);
+  assert.ok(proof.nativeStoreCalls.every(call => call.complete && call.http === 200 && call.task === native.sha256));
+  assert.deepEqual(beforeReplay.external, beforeShort.external);
+  assert.deepEqual(proof.events.filter(event => event.path === "/wasm").map(event => event.status), [200]);
+  assert.deepEqual(journal.tableReads.map(row => [row.requested, row.state]), [[16384, "complete"], [548, "complete"]]);
+  assert.equal(journal.tableReads[1].sha256, input.manifest[1].sha256);
+  assert.equal(journal.execution.length, 21);
+  assert.ok(journal.execution.every(row => row.state === "settled" && row.bucket_attempted === 1 &&
+    row.key.includes(execution) && row.identity === journal.capture.identity));
+  assert.deepEqual(journal.effects.map(row => [row.op, row.state]),
+    [["create", "settled"], ["create", "settled"], ["remove", "settled"], ["cas", "settled"]]);
+  assert.deepEqual(proof.marker, { observed: "absent" });
+  assert.equal(proof.slot.text, `released:${proof.markerOwner}`);
+  assert.equal(proof.slot.etag, journal.effects[3].etag);
+  assert.ok(validWriterExit(proof.exit, writer));
+  assert.ok(proof.reducerExit.confirmed && !proof.reducerExit.escalated);
+  const [reserve, slot, marker, ...rest] = effects;
+  assert.deepEqual([reserve.key, reserve.op, reserve.onlyIf, reserve.operation],
+    [reservationKey, "put", { etagDoesNotMatch: "*" }, identity.reservation]);
+  assert.deepEqual([slot.key, marker.key], journal.effects.slice(0, 2).map(row => row.key));
+  assert.ok([slot, marker].every(row => row.op === "put" && row.onlyIf?.etagDoesNotMatch === "*"));
+  const tail = rest.splice(-2);
+  assert.deepEqual(tail.map(row => [row.key, row.op]), [[marker.key, "delete"], [slot.key, "put"]]);
+  assert.deepEqual(tail[1].onlyIf, { etagMatches: identity.slot_etag });
+  assert.deepEqual(rest.map(row => [row.key, row.operation, row.onlyIf]),
+    journal.execution.map(row => [row.key, row.operation_id,
+      row.op === "create" ? { etagDoesNotMatch: "*" } : { etagMatches: row.condition }]));
+  const published = journal.execution.at(-1);
+  assert.equal(proof.published.provenance, published.operation_id);
+  assert.equal(proof.published.etag, published.etag);
+  assert.equal(Buffer.from(proof.published.text).toString("hex"), published.body_hex);
+  assert.equal(journal.execution.filter(row => row.key === published.key && JSON.parse(Buffer.from(row.body_hex, "hex").toString()).state?.Published).length, 1);
+  assert.equal(response.sha256, fileHash(join(directory, "full-successor", "result.arrow")));
+  console.log(JSON.stringify({ execution, epoch: identity.epoch, generation: identity.generation,
+    beforeShort, beforeReplay, afterReplay, bucketPuts: effects.filter(row => row.op === "put").length,
+    bucketDeletes: effects.filter(row => row.op === "delete").length, leafDispatches: proof.dispatches.filter(row =>
+      row.path === "/probe-leaf/v3/count").length, reducerDispatches: proof.nativeCalls.length,
+    publication: proof.published.provenance }));
 }
 console.log(JSON.stringify({ ...provenance, modes, successfulTestCases: expectedTests, localOnly: true }));

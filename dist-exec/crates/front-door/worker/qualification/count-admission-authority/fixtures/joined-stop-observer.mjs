@@ -1,6 +1,6 @@
 // Only the loopback test may boot this entrypoint. All bucket side effects still use real R2.
 import { reservationKey } from "../gate.js";
-import { lockReleaseControl, markerScope, releaseEnabled } from "../marker-lifecycle.mjs";
+import { fullSuccessorEnabled, lockReleaseControl, markerScope, releaseEnabled } from "../marker-lifecycle.mjs";
 import receiver, { CountCoordinatorStore, MarkerAdmissionLifecycle } from "../receiver.mjs";
 import harness from "../harness.mjs";
 import { executionJournal } from "../execution-probe.mjs";
@@ -13,8 +13,29 @@ async function trace(env, event) {
   })).arrayBuffer();
 }
 
+// Only execution-local singleton tables get a second namespace. The lifecycle row, STOP ack,
+// operations, collisions and successor reservation all stay in the original transaction domain.
+const laneTables = /\b(marker_effects|capture_grant|joined_dispatch|joined_exchange|joined_table_reads|joined_exchange_reads|joined_writer|joined_native_drain|marker_write_versions|execution_probe|execution_effects)\b/g;
+const laneMethods = new Set(["markerJournal", "markerEffect", "capturePhase", "executionCall",
+  "joinedLeaf", "joinedStopStatus", "joinedNative", "recordNativeDrain"]);
+
 export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
   #controlLocked = false;
+  #successorLane;
+
+  async successorCall(method, ...args) {
+    const refused = reason => method === "joinedLeaf" ? false :
+      method === "joinedStopStatus" ? 503 : { status: "rejected", reason };
+    if (!this.#successorLane || !laneMethods.has(method)) return refused("successor_disabled");
+    if (method === "markerJournal") return this.#successorLane.markerJournal();
+    const unlock = this[lockReleaseControl]();
+    if (!unlock) return refused("release_control_unavailable");
+    try {
+      return await this.#successorLane[method](...args);
+    } finally {
+      unlock();
+    }
+  }
 
   // This capability is wired only in the isolated local graph. All fixture writes to the
   // held keys or physical STOP go through this DO, and the coordinator Store is read-only.
@@ -24,9 +45,14 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
     return () => { this.#controlLocked = false; };
   }
 
-  async releaseFixture({ op, object, body, writer, state }) {
+  async releaseFixture({ op, object, body, writer, state, nonce }) {
     if (!releaseEnabled(this.env)) return { ok: false };
     const scope = markerScope(this.env);
+    if (op === "late-predecessor-cas" && this.env.COUNT_FULL_SUCCESSOR) {
+      const [first] = executionJournal(this.ctx.storage.sql);
+      if (body?.op !== "cas" || body.args?.key !== first?.key.slice(scope.prefix.length)) return { ok: false };
+      return this.executionCall(nonce, body);
+    }
     if (op === "try-successor") {
       return this.admitSuccessor({ key: reservationKey({ ...this.env,
         COUNT_STORE_EXECUTION_ID: this.env.COUNT_RELEASE_SUCCESSOR.execution }), body }, writer);
@@ -117,7 +143,9 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
         },
         async put(key, body, options) {
           const operation = options?.customMetadata?.operation;
-          const row = operation ? executionJournal(ctx.storage.sql).find(row => row.operation_id === operation) : null;
+          const next = env.COUNT_FULL_SUCCESSOR;
+          const sql = next && key.includes(next.execution) ? successorSql : ctx.storage.sql;
+          const row = operation ? executionJournal(sql).find(row => row.operation_id === operation) : null;
           await trace(env, { target: name, op: "put", key, operation, onlyIf: options?.onlyIf,
             journal: row && { seq: row.seq, state: row.state, attempted: row.bucket_attempted, key: row.key,
               operation: row.operation_id, condition: row.condition, etag: row.etag } });
@@ -136,7 +164,28 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
         },
       };
     };
-    super(ctx, { ...env, CONTROL: wrap("CONTROL"), OUTPUT: wrap("OUTPUT") });
+    const successorSql = { exec: (query, ...args) => ctx.storage.sql.exec(
+      query.replace(laneTables, "successor_$1"), ...args) };
+    const observed = { ...env, CONTROL: wrap("CONTROL"), OUTPUT: wrap("OUTPUT") };
+    super(ctx, observed);
+    const pin = env.COUNT_FULL_SUCCESSOR;
+    if (!pin || !releaseEnabled(env) || env.STOP_RELEASE_CONTROL !== "authority-only") return;
+    const { execution, markerOwner, capture } = pin;
+    if (execution !== env.COUNT_RELEASE_SUCCESSOR.execution || execution === env.COUNT_STORE_EXECUTION_ID ||
+        !/^[0-9a-f]{64}$/.test(markerOwner) || markerOwner === env.COUNT_MARKER_OWNER ||
+        capture.receipt_sha256 !== env.COUNT_RELEASE_SUCCESSOR.receipt_sha256 || !env.COUNT_SUCCESSOR_STORE) {
+      throw new Error("invalid successor qualification pin");
+    }
+    const laneEnv = { ...observed, COUNT_RELEASE_FULL_SUCCESSOR: "1", COUNT_STORE_EXECUTION_ID: execution,
+      COUNT_MARKER_OWNER: markerOwner, COUNT_CAPTURE_IDENTITY: JSON.stringify(capture),
+      STORE_COORDINATOR: env.COUNT_SUCCESSOR_STORE, COUNT_QUALIFICATION_FAULT: "" };
+    if (!fullSuccessorEnabled(laneEnv)) throw new Error("successor qualification disabled");
+    const laneCtx = {
+      id: ctx.id, blockConcurrencyWhile: callback => ctx.blockConcurrencyWhile(callback),
+      storage: { sql: successorSql, sync: () => ctx.storage.sync(),
+        transactionSync: callback => ctx.storage.transactionSync(callback) },
+    };
+    this.#successorLane = new MarkerAdmissionLifecycle(laneCtx, laneEnv, true);
   }
 }
 

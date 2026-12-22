@@ -47,6 +47,7 @@ const leafBuild = process.env.AXON_COUNT_JOINED_LEAF_BUILD;
 const taskSecret = "local-task-secret";
 const reducerBin = process.env.AXON_COUNT_JOINED_REDUCER_BIN;
 const writerProof = process.env.AXON_COUNT_JOINED_WRITER_PROOF === "1";
+const successorProof = process.env.AXON_COUNT_FULL_SUCCESSOR_PROOF === "1";
 const releaseProof = process.env.AXON_COUNT_JOINED_STOP_RELEASE_PROOF === "1";
 const exchangeReceipts = process.env.AXON_COUNT_EXCHANGE_RECEIPTS;
 
@@ -119,7 +120,7 @@ async function scopeRelay(t, target) {
 }
 
 // Relay only inside the qualification harness. The grant nonce stays in test memory.
-async function executionRelay(t, base, id, mode, held, barrier) {
+async function executionRelay(t, base, id, mode, held, barrier, forward = fetch) {
   const stage = `x/${id}/_control/${id}/partial/_stage.json`;
   assert.equal(base.protocol, "http:");
   assert.equal(base.hostname, "127.0.0.1");
@@ -141,7 +142,7 @@ async function executionRelay(t, base, id, mode, held, barrier) {
       .filter(([key]) => key === "content-type" || key === "x-leaf-shared-secret" || key.startsWith("x-axon-count-")));
     if (path === "/probe-leaf/v3/count") relay.leafRequest = { path, body, headers };
     if (path === "/probe-native/v3/tasks") await relay.beforeNative?.(body, headers);
-    const upstream = await fetch(new URL(path, base), {
+    const upstream = await forward(new URL(path, base), {
       method: "POST", headers, body: wire ? JSON.stringify(wire) : body, redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
@@ -383,13 +384,15 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       assert.equal(upstreamCalls, 1);
     });
   }
+  if (successorProof) assert.ok(releaseProof);
   if (releaseProof) assert.ok(writerProof);
   if (writerProof) {
     assert.ok(reducerBin && leafBuild && exchangeReceipts && receiptPath);
     modes.splice(0, modes.length, "capture-joined-exchange-native-settlement-same-writer",
       "capture-joined-exchange-native-settlement-writer-stopped");
     if (releaseProof) modes.push(...["resume", "delete-lost", "slot-lost", "marker-replaced",
-      "slot-replaced", "resume-stopped", "successor-stopped", "evidence-drift"]
+      "slot-replaced", "resume-stopped", "successor-stopped", "evidence-drift",
+      ...(successorProof ? ["full-successor"] : [])]
       .map(name => `capture-joined-exchange-native-settlement-release-${name}`));
   }
   for (const mode of modes) {
@@ -407,6 +410,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const writerOwner = writerProof ? countWriterOwner() : null;
       const releaseCase = releaseProof && mode.includes("-release-");
       const successorOwner = releaseCase ? countWriterOwner() : null;
+      const fullSuccessor = successorProof && mode.endsWith("-release-full-successor");
+      const successorMarkerOwner = fullSuccessor ? sha("axon local COUNT successor marker owner") : markerOwnerPin;
+      const successorBearer = fullSuccessor ? sha("local successor authorized COUNT bearer") : bearer;
       const resumeAuthorizations = new Map();
       let releaseFault;
       let driftExitBoot;
@@ -427,7 +433,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const nativeCalls = [];
       const nativeStoreCalls = [];
       const reducerCaller = sha(`local reducer caller ${mode}`);
-      let nativeAddress;
+      const nativeAddresses = {};
       let reducer;
       const events = [];
       const executionProbe = mode.startsWith("capture-execution-") || joined;
@@ -478,6 +484,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
       const successorExecution = sha("local COUNT successor execution");
       const successorBinding = { ...requestBinding, execution_id: successorExecution };
       const successorProfile = successorOwner && { ...profile, binding: successorBinding,
+        ...(fullSuccessor && { bearer_sha256: sha(successorBearer), source_directory: join(dir, "successor-source") }),
         readiness: { launch_id: successorOwner.launchId, bearer_sha256: sha(successorOwner.readinessBearer) } };
       const successorBytes = JSON.stringify(successorProfile);
       const successorSha = sha(successorBytes);
@@ -489,6 +496,26 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         { key: tablePrefix + "_fixture.json", requested: 16384, bytes: Buffer.byteLength(manifestJson) },
         { key: tablePrefix + parquet, requested: manifest[1].byte_size, bytes: manifest[1].byte_size },
       ];
+      const nativeService = successor => async request => {
+        const record = { complete: false };
+        nativeCalls.push(record);
+        const body = await request.text();
+        Object.assign(record, { bodySha256: sha(body), task: JSON.parse(body), ...(writerOwner && { taskWire: body }) });
+        const reply = await fetch(new URL("/v3/tasks", nativeAddresses[successor]), {
+          method: "POST", body, headers: request.headers, redirect: "error", signal: AbortSignal.timeout(5000),
+        }).catch(error => {
+          if (!interruptedSettlement) throw error;
+          record.transportLost = true;
+          return null;
+        });
+        if (!reply) return Response.json({ error: "native_transport_lost" }, { status: 502 });
+        const bytes = await reply.arrayBuffer();
+        Object.assign(record, { complete: true, status: reply.status, ...(writerOwner && {
+          terminalSha256: sha(Buffer.from(bytes)), terminalWire: Buffer.from(bytes).toString("utf8"),
+        }), result: JSON.parse(Buffer.from(bytes)),
+          metrics: JSON.parse(reply.headers.get("x-axon-export-metrics") ?? "null") });
+        return new Response(bytes, { status: reply.status, headers: reply.headers });
+      };
       const boot = (port, fault, probeEnabled = executionProbe, bootModules = modules, joinedEnabled = joined,
         stopObserver = settleNative ? { dropAck: lostBucketAck } : null) => new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port, cf: false, telemetry: { enabled: false },
@@ -511,6 +538,9 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               COUNT_RELEASE_SUCCESSOR: { execution: successorExecution,
                 profile_sha256: successorSha, receipt_sha256: successorCapture?.receipt_sha256 ?? null },
               ...(releaseFault && { STOP_RELEASE_FAULT: releaseFault }) }),
+            ...(fullSuccessor && successorCapture && { COUNT_FULL_SUCCESSOR: {
+              execution: successorExecution, markerOwner: successorMarkerOwner, capture: successorCapture,
+            } }),
             ...(stopObserver?.dropAck && { STOP_DROP_BUCKET_ACK: "1" }),
             ...(stopObserver?.etagView && { STOP_ETAG_VIEW: stopObserver.etagView }),
             ...(exchange && { COUNT_JOINED_EXCHANGE: "1", COUNT_REDUCER_CALLER: reducerCaller,
@@ -553,30 +583,14 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               }
               return new Response(null, { status: 204 });
             } }),
+            ...(fullSuccessor && successorCapture && { COUNT_SUCCESSOR_STORE: {
+              name: "successor", entrypoint: "CountCoordinatorStore",
+            } }),
             ...(joined && {
               COUNT_DISPATCH: { name: "receiver", entrypoint: "CountDispatch" },
               COUNT_LEAF: { name: "leaf", entrypoint: "CountLeaf" },
             }),
-            ...(exchange && { COUNT_NATIVE: async request => {
-              const record = { complete: false };
-              nativeCalls.push(record);
-              const body = await request.text();
-              Object.assign(record, { bodySha256: sha(body), task: JSON.parse(body), ...(writerOwner && { taskWire: body }) });
-              const reply = await fetch(new URL("/v3/tasks", nativeAddress), {
-                method: "POST", body, headers: request.headers, redirect: "error", signal: AbortSignal.timeout(5000),
-              }).catch(error => {
-                if (!interruptedSettlement) throw error;
-                record.transportLost = true;
-                return null;
-              });
-              if (!reply) return Response.json({ error: "native_transport_lost" }, { status: 502 });
-              const bytes = await reply.arrayBuffer();
-              Object.assign(record, { complete: true, status: reply.status, ...(writerOwner && {
-                terminalSha256: sha(Buffer.from(bytes)), terminalWire: Buffer.from(bytes).toString("utf8"),
-              }), result: JSON.parse(Buffer.from(bytes)),
-                metrics: JSON.parse(reply.headers.get("x-axon-export-metrics") ?? "null") });
-              return new Response(bytes, { status: reply.status, headers: reply.headers });
-            } }),
+            ...(exchange && { COUNT_NATIVE: nativeService(false) }),
             HOLD: async request => {
               held.push(new URL(request.url).pathname);
               await barrier.promise;
@@ -588,9 +602,12 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           bindings: {
             COUNT_LIFECYCLE_SCOPE: scope, COUNT_STORE_ENABLED: "1",
             COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: successorExecution, COUNT_STORE_OWNER_SHA256: owner,
-            COUNT_MARKER_OWNER: markerOwner, COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
+            COUNT_MARKER_OWNER: successorMarkerOwner, COUNT_MARKER_OUTPUT_ROOT: outputRoot, COUNT_MARKER_CONTROL: controlBucket,
             COUNT_EXECUTION_PROBE: "1", COUNT_JOINED_DISPATCH: "1", COUNT_JOINED_EXCHANGE: "1", COUNT_JOINED_STOP_SETTLEMENT: "1",
-            COUNT_JOINED_WRITER: "1", COUNT_JOINED_STOP_RELEASE: "1", COUNT_RELEASE_RESERVATION_ONLY: "1",
+            COUNT_JOINED_WRITER: "1", COUNT_JOINED_STOP_RELEASE: "1",
+            ...(fullSuccessor ? { COUNT_RELEASE_FULL_SUCCESSOR: "1", COUNT_REDUCER_CALLER: reducerCaller,
+              COUNT_OWNER_SHA256: owner, COUNT_DISPATCH_HMAC_KEY: "a".repeat(64),
+              LEAF_SHARED_SECRET: taskSecret, OUTPUT_URI_PREFIX: outputRoot } : { COUNT_RELEASE_RESERVATION_ONLY: "1" }),
             COUNT_CAPTURE_IDENTITY: JSON.stringify(successorCapture),
             ...(mode.endsWith("-successor-stopped") && { COUNT_QUALIFICATION_FAULT: "stop-before-successor-authority" }),
           },
@@ -601,6 +618,11 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           serviceBindings: {
             COUNT_WRITER_OWNER: request => successorOwner.service(request),
             STORE_COORDINATOR: { name: "successor", entrypoint: "CountCoordinatorStore" },
+            ...(fullSuccessor && {
+              COUNT_DISPATCH: { name: "successor", entrypoint: "CountDispatch" },
+              COUNT_LEAF: { name: "successor-leaf", entrypoint: "CountLeaf" },
+              COUNT_NATIVE: nativeService(true),
+            }),
             ...(mode.endsWith("-successor-stopped") && { HOLD: async request => {
               assert.equal(new URL(request.url).pathname, "/successor-admission");
               const stop = await admin("/lc/releaseFixture", { op: "stop", object: "stop", body: "STOP at successor admission" });
@@ -608,22 +630,22 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               return new Response(null, { status: 204 });
             } }),
           },
-        }] : []), ...(joined ? [{
-          name: "leaf", modules: leafModules, modulesRoot: leafBuild, compatibilityDate: "2026-11-01",
+        }] : []), ...(joined ? (fullSuccessor && successorCapture ? ["receiver", "successor"] : ["receiver"]).map(target => ({
+          name: target === "receiver" ? "leaf" : "successor-leaf", modules: leafModules, modulesRoot: leafBuild, compatibilityDate: "2026-11-01",
           bindings: { LEAF_SHARED_SECRET: taskSecret, TABLE_URI_PREFIX: joinedBinding.table_uri,
             COUNT_TABLE_FIXTURE: JSON.stringify(tableFixture),
             ...(exchange && { COUNT_JOINED_EXCHANGE: "1" }),
             OUTPUT_URI_PREFIX: outputRoot, MAX_CONCURRENT_SCANS: "1", MAX_BUFFERED_BYTES: "16777216" },
-          r2Buckets: ["TABLES"],
+          r2Buckets: { TABLES: "TABLES" },
           serviceBindings: {
-            AUTHORITY: { name: "receiver", entrypoint: "JoinedLeafAuthority" },
-            STOP_STATUS: { name: "receiver", entrypoint: "JoinedLeafAuthority" },
+            AUTHORITY: { name: target, entrypoint: "JoinedLeafAuthority" },
+            STOP_STATUS: { name: target, entrypoint: "JoinedLeafAuthority" },
             TRACE: async request => {
               events.push({ path: new URL(request.url).pathname, ...await request.json() });
               return new Response(null, { status: 204 });
             },
           },
-        }] : [])],
+        })) : [])],
       }));
       let mf = boot(0, {
         "lost-ack": "lose-response-after-put",
@@ -660,7 +682,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
         await rm(dir, { recursive: true, force: true });
       });
       const base = await mf.ready;
-      if (exchange) {
+      const startReducer = async successor => {
         const nativeRelay = await server(st, async (req, res) => {
           assert.equal(req.url, "/v1/count-store");
           const body = await bodyOf(req, 9216);
@@ -672,7 +694,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
             held.push("/native-stop-poll");
             await barrier.promise;
           }
-          const upstream = await fetch(new URL("/reducer/v1/count-store", base), {
+          const forward = successor ? async (...args) => (await mf.getWorker("successor")).fetch(...args) : fetch;
+          const upstream = await forward(new URL("/reducer/v1/count-store", base), {
             method: "POST", body, headers: req.headers, redirect: "error", signal: AbortSignal.timeout(4000),
           });
           const reply = await upstream.text();
@@ -681,18 +704,20 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           if (entry.key === "_ops/stop.json") entry.stop = observation;
           res.writeHead(upstream.status).end(reply);
         });
-        reducer = startBoundedChild(st, reducerBin, [], { env: {
+        const child = startBoundedChild(st, reducerBin, [], { env: {
           LEAF_SHARED_SECRET: taskSecret, TABLE_URI_PREFIX: `file://${dir}/reducer-no-tables/`,
           OUTPUT_URI_PREFIX: outputRoot, LISTEN_ADDR: "127.0.0.1:0", MAX_CONCURRENT_SCANS: "1",
           MAX_BUFFERED_BYTES: "16777216", STOP_CHECK_MS: "0", REQUEST_TIMEOUT_MS: "10000",
           SCRATCH_DIR: join(dir, "reducer-scratch"), AXON_COUNT_REDUCER_CALLER: reducerCaller,
-          AXON_COUNT_REDUCER_EXECUTION: execution, AXON_COUNT_REDUCER_STORE_ENDPOINT: nativeRelay + "/v1/count-store",
+          AXON_COUNT_REDUCER_EXECUTION: successor ? successorExecution : execution, AXON_COUNT_REDUCER_STORE_ENDPOINT: nativeRelay + "/v1/count-store",
         } });
-        nativeAddress = "http://" + await reducer.announce(line => {
+        nativeAddresses[successor] = "http://" + await child.announce(line => {
           assert.match(line, /^127\.0\.0\.1:[1-9][0-9]{0,4}$/);
           return line;
         });
-      }
+        return child;
+      };
+      if (exchange) reducer = await startReducer(false);
       let control = await mf.getR2Bucket("CONTROL", "receiver");
       let output = await mf.getR2Bucket("OUTPUT", "receiver");
       if (joined) {
@@ -736,7 +761,7 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
           AXON_COUNT_QUALIFICATION_STORE_ENDPOINT: successorEndpoint ?? relay?.endpoint ?? endpoint,
           ...(writerOwner && { AXON_COUNT_QUALIFICATION_WRITER_TOKEN: (successorEndpoint ? successorOwner : writerOwner).token }),
           ...((executionProbe || mode === "default") && { AXON_COUNT_QUALIFICATION_EXECUTION: exchange ? "exchange" : joined ? "dispatch" : "1" }),
-          ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: markerOwnerPin } : {}),
+          ...(markerMode || mode === "default" ? { AXON_COUNT_QUALIFICATION_MARKER_OWNER: successorEndpoint ? successorMarkerOwner : markerOwnerPin } : {}),
           ...((captureMode || mode === "default") && { AXON_COUNT_QUALIFICATION_CAPTURE: "1" }),
           LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
           TABLE_AWS_ENDPOINT: spies.endpoints.table,
@@ -862,6 +887,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
               fixture: (op, object, options) => admin("/lc/releaseFixture", { op, object, ...options }),
               driftExit: boot => { driftExitBoot = boot; }, resumeAuthorizations, finishSlotAck: slotAck.resolve,
               async successor() {
+                if (fullSuccessor) {
+                  const exit = await reducer.stop();
+                  assert.ok(exit.confirmed && !exit.escalated);
+                }
                 const successorDeadline = Date.now() + 8000;
                 const successorReceipt = JSON.stringify({
                   deadline_at_ms: successorDeadline, leaf_read_bytes: 16932, planning_read_bytes: planningCap,
@@ -870,7 +899,10 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                 successorCapture = { ...captureIdentity, deadline_at_ms: successorDeadline, receipt_sha256: sha(successorReceipt) };
                 await restart();
                 const calls = [];
-                const endpoint = await server(st, async (req, res) => {
+                const forward = async (...args) => (await mf.getWorker("successor")).fetch(...args);
+                const successorRelay = fullSuccessor &&
+                  await executionRelay(st, base, successorExecution, mode, held, barrier, forward);
+                const endpoint = successorRelay ? successorRelay.endpoint : (await server(st, async (req, res) => {
                   assert.equal(req.url, "/v1/count-store");
                   const body = await bodyOf(req);
                   const upstream = await (await mf.getWorker("successor")).fetch(new URL(req.url, base), {
@@ -879,10 +911,81 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   const reply = await upstream.text();
                   calls.push({ op: JSON.parse(body).op, reply: JSON.parse(reply) });
                   res.writeHead(upstream.status).end(reply);
-                });
-                const next = spawnReceiver(endpoint + "/v1/count-store");
+                })) + "/v1/count-store";
+                const next = spawnReceiver(endpoint);
                 const address = await announceReceiver(next);
                 const writer = await successorOwner.bind(next, address, successorSha, successorProfile.deadline_at_ms);
+                if (fullSuccessor) {
+                  const successorReducer = await startReducer(true);
+                  const observe = async () => ({
+                    storage: await lc("writeCount"), state: await lc("status"), physical: await snapshot(),
+                    bucketCalls: stopTrace.length, relayCalls: successorRelay.calls.length,
+                    nativeCalls: nativeCalls.length, nativeStoreCalls: nativeStoreCalls.length, events: events.length,
+                    external: [spies.total(), s3.calls.length],
+                  });
+                  const beforeShort = await observe();
+                  const short = await requestCount(caseCap - 1, successorDeadline, successorBinding, successorBearer, address);
+                  assert.deepEqual(short, [413, { error: "read_limit_exceeded" }]);
+                  assert.deepEqual(await observe(), beforeShort);
+                  await assert.rejects(readdir(successorProfile.source_directory), { code: "ENOENT" });
+                  await mkdir(join(successorProfile.source_directory, "_delta_log"), { recursive: true });
+                  const fixtureFiles = [...paths, log1, "new-data.parquet"];
+                  const fixtureBytes = [...sourceBytes, Buffer.from(v1), sourceBytes[1]];
+                  await Promise.all(fixtureFiles.map((file, i) =>
+                    writeFile(join(successorProfile.source_directory, file), fixtureBytes[i])));
+                  const [status, result, headers] = await requestCount(caseCap, successorDeadline, successorBinding, successorBearer, address);
+                  const diagnostic = {
+                    status, response: Buffer.isBuffer(result) ? { sha256: sha(result), headers } : result,
+                    calls: successorRelay.calls.map(({ path, status, reply }) => ({ path, status, reply })),
+                    journal: await (await forward(new URL("/marker-journal", base), { method: "POST" })).json(),
+                    nativeCalls: nativeCalls.slice(beforeShort.nativeCalls), events: events.slice(beforeShort.events),
+                  };
+                  const receipts = join(exchangeReceipts, "full-successor");
+                  await mkdir(join(receipts, "fixture", "_delta_log"), { recursive: true });
+                  await writeFile(join(receipts, "capture-joined-exchange.json"), JSON.stringify(diagnostic, null, 2));
+                  assert.equal(status, 200, JSON.stringify(diagnostic.response));
+                  await writeFile(join(receipts, "result.arrow"), result);
+                  await Promise.all(fixtureFiles.map((file, i) => writeFile(join(receipts, "fixture", file), fixtureBytes[i])));
+                  const row = diagnostic.journal.execution.at(-1);
+                  const published = await read(row.key.slice(root.length));
+                  assert.equal(published.text, Buffer.from(row.body_hex, "hex").toString());
+                  assert.equal(published.etag, row.etag);
+                  assert.equal(published.provenance, row.operation_id);
+                  const oldRow = joinedWriter.settled.execution.at(-1);
+                  const beforeReplay = await observe();
+                  const replay = await requestCount(caseCap, successorDeadline, successorBinding, successorBearer, address);
+                  assert.deepEqual(replay, [409, { error: "execution_used" }]);
+                  const replayCalls = successorRelay.calls.slice(beforeReplay.relayCalls);
+                  assert.deepEqual(replayCalls.map(({ path, body, reply }) => [path, JSON.parse(body).op, JSON.parse(reply)]),
+                    [["/v1/count-store", "capture_lane", { status: "used" }]]);
+                  const oldCAS = await admin("/lc/releaseFixture", { op: "late-predecessor-cas", nonce: probeRelay.nonce, body: {
+                    op: "cas", args: { key: oldRow.key.slice(root.length), etag: oldRow.condition, body_hex: oldRow.body_hex },
+                  } });
+                  assert.deepEqual(oldCAS, { status: "rejected", reason: "execution_grant" });
+                  const oldNative = await fetch(new URL("/probe-native/v3/tasks", base), {
+                    method: "POST", headers: { "x-leaf-shared-secret": taskSecret }, body: joinedWriter.nativeCalls[0].taskWire,
+                  });
+                  assert.deepEqual([oldNative.status, await oldNative.json()], [403, { error: "native_grant" }]);
+                  const afterReplay = await observe();
+                  assert.deepEqual(afterReplay, { ...beforeReplay, relayCalls: beforeReplay.relayCalls + replayCalls.length });
+                  const trace = stopTrace.slice(beforeShort.bucketCalls, beforeReplay.bucketCalls);
+                  const effects = trace.filter(event => ["put", "delete"].includes(event.op));
+                  const exit = await successorOwner.confirmExit();
+                  const reducerExit = await successorReducer.stop();
+                  assert.ok(exit && reducerExit.confirmed && !reducerExit.escalated);
+                  const evidence = await (await forward(new URL("/receiver-evidence", base))).json();
+                  const reservationKey = root + `_ops/count-admission-v1/${owner}/${successorExecution}`;
+                  return { full: { ...diagnostic, published, beforeShort, short, beforeReplay, afterReplay, replay,
+                    oldCAS, effects, exit, reducerExit, binding: successorBinding, markerOwner: successorMarkerOwner,
+                    slot: await read(`_ops/owners/${successorExecution}`),
+                    marker: await read(`_ops/running/${successorExecution}~${successorMarkerOwner}`),
+                    dispatches: successorRelay.calls.slice(0, beforeReplay.relayCalls)
+                      .filter(call => call.path !== "/v1/count-store")
+                      .map(({ path, status, body }) => ({ path, status, sha256: sha(body), task: JSON.parse(body) })),
+                    nativeStoreCalls: nativeStoreCalls.slice(beforeShort.nativeStoreCalls),
+                  }, evidence, reservationKey, object: await read(reservationKey.slice(root.length)),
+                  writer, execution: successorExecution };
+                }
                 const query = await requestCount(caseCap, successorDeadline, successorBinding, bearer, address);
                 const response = await (await mf.getWorker("successor")).fetch(new URL("/receiver-evidence", base));
                 assert.equal(response.status, 200);
