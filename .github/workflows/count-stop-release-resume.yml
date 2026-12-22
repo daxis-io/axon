@@ -27,7 +27,9 @@ jobs:
       AXON_COUNT_FULL_SUCCESSOR_PROOF: ${{ (github.head_ref == 'polly/qualify-full-successor-count' || github.ref_name == 'polly/qualify-full-successor-count') && '1' || '0' }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      PARENT: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+      PARENT: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
+      PR_BASE: ${{ github.event.pull_request.base.sha }}
+      FULL_SUCCESSOR_BASE: 0a335cccee4f632d9a06b27e1e06a8c513a17c23
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
     defaults:
       run:
@@ -64,14 +66,18 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           test -z "$(git status --porcelain)"
           git merge-base --is-ancestor 78f3f93e452339f6d004c2b30bceb249eb64afa7 "$CANDIDATE"
+          if [ "$AXON_COUNT_FULL_SUCCESSOR_PROOF" = 1 ]; then
+            if [ -n "$PR_BASE" ]; then
+              test "$(git merge-base "$PR_BASE" "$CANDIDATE")" = "$FULL_SUCCESSOR_BASE"
+              PARENT="$FULL_SUCCESSOR_BASE"
+              printf 'PARENT=%s\n' "$PARENT" >> "$GITHUB_ENV"
+            fi
+            test "$PARENT" = "$FULL_SUCCESSOR_BASE"
+          fi
           test -n "$PARENT"
           git merge-base --is-ancestor "$PARENT" "$CANDIDATE"
-          if [ "$AXON_COUNT_FULL_SUCCESSOR_PROOF" = 1 ]; then
-            test "$PARENT" = 0a335cccee4f632d9a06b27e1e06a8c513a17c23
-            test "$(git merge-base "$PARENT" "$CANDIDATE")" = "$PARENT"
-          fi
-          jq -n --arg head "$CANDIDATE" --arg parent "$PARENT" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
-            '{candidate:$head, parent:$parent, candidateTree:$tree, qualification:"joined-stop-release-resume"}' > "$receipts/provenance.json"
+          jq -n --arg head "$CANDIDATE" --arg parent "$PARENT" --arg prBase "$PR_BASE" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            '{candidate:$head, parent:$parent, prBase:$prBase, candidateTree:$tree, qualification:"joined-stop-release-resume"}' > "$receipts/provenance.json"
       - uses: actions/setup-python@v5
         if: env.AXON_COUNT_FULL_SUCCESSOR_PROOF == '1'
         with:

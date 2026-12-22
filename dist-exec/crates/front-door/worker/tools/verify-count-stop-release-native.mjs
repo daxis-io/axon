@@ -260,6 +260,17 @@ function verifySuccessor({ full: proof, writer, execution, reservationKey, evide
   assert.equal(binding.table_uri, input.joinedFixture.tableUri);
   assert.equal(binding.active_snapshot_sha256, input.joinedFixture.activeSnapshot);
   assert.equal(binding.manifest_sha256, identity.manifest_sha256);
+  assert.equal(binding.manifest_sha256, sha(JSON.stringify(input.manifest)));
+  const fixture = join(directory, "full-successor", "fixture");
+  for (const object of input.manifest) {
+    const bytes = readFileSync(join(fixture, object.path));
+    assert.equal(bytes.length, object.byte_size);
+    assert.equal(sha(bytes), object.sha256);
+  }
+  const parquet = input.manifest[1];
+  assert.equal(binding.active_snapshot_sha256, sha(JSON.stringify([0, [[parquet.path, parquet.byte_size, parquet.sha256]]])));
+  assert.equal(fileHash(join(fixture, "_delta_log", "00000000000000000001.json")), input.joinedFixture.v1LogSha256);
+  assert.equal(fileHash(join(fixture, "new-data.parquet")), input.joinedFixture.v1DataSha256);
   assert.equal(binding.delta_version, 0);
   assert.equal(sha(binding.enforcement_owner), input.owner);
   assert.equal(response.headers["content-type"], "application/vnd.apache.arrow.stream");
@@ -318,6 +329,8 @@ function verifySuccessor({ full: proof, writer, execution, reservationKey, evide
   assert.equal(Buffer.from(proof.published.text).toString("hex"), published.body_hex);
   assert.equal(journal.execution.filter(row => row.key === published.key && JSON.parse(Buffer.from(row.body_hex, "hex").toString()).state?.Published).length, 1);
   assert.equal(response.sha256, fileHash(join(directory, "full-successor", "result.arrow")));
+  const oracleInput = JSON.parse(read("full-successor/capture-joined-exchange.json"));
+  for (const key of ["journal", "nativeCalls", "events", "response"]) assert.deepEqual(oracleInput[key], proof[key]);
   console.log(JSON.stringify({ execution, epoch: identity.epoch, generation: identity.generation,
     beforeShort, beforeReplay, afterReplay, bucketPuts: effects.filter(row => row.op === "put").length,
     bucketDeletes: effects.filter(row => row.op === "delete").length, leafDispatches: proof.dispatches.filter(row =>
