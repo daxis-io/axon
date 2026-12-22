@@ -7,7 +7,7 @@ import time
 from threading import Event, Thread
 
 stage, assets, report = map(Path, sys.argv[1:4])
-head, uid, gid, unit = sys.argv[4:]
+head, uid, gid, unit, width = sys.argv[4:]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ballista-width-one-bridge"))
 from join import main
 
@@ -41,7 +41,7 @@ watch = Thread(target=monitor, daemon=True)
 watch.start()
 try:
     rc = main(stage / "work", report, head, noble_root=stage / "root",
-              sidecar_uid=int(uid), sidecar_gid=int(gid), assets=assets)
+              sidecar_uid=int(uid), sidecar_gid=int(gid), assets=assets, width=int(width))
 finally:
     stop.set()
     watch.join()

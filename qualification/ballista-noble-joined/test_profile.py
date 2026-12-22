@@ -22,6 +22,10 @@ class TestProfile(unittest.TestCase):
         self.assertEqual(command[-9:], [ELF, "executor", "1", "ax-e1", "2", "3", "4",
                                        "/tmp/executor", "/mnt/bindings.json"])
         self.assertNotIn("/host/scratch", command)
+        second = native_args(Path("/image"), ["executor", "1", "ax-e2", "5", "6", "7",
+                                                "/host/scratch", "/host/bindings.json"])
+        self.assertEqual(second[-2:], ["/tmp/executor-ax-e2", "/mnt/bindings.json"])
+        self.assertIn('mkdir -m 0700 -- "${8}"', second[second.index("-euc") + 1])
         with self.assertRaises(AssertionError):
             native_args(Path("/image"), ["arbitrary"])
 
@@ -56,6 +60,13 @@ class TestProfile(unittest.TestCase):
                                ("executor", "executor"), ("query", "client")):
                 (root / (file + ".log")).write_text(f"noble_native {key} {role}\n")
             self.assertEqual(len(identities(key, root)), 4)
+            (root / "executor-ax-e1.log").write_text(f"noble_native {key} executor\n")
+            (root / "executor-ax-e2.log").write_text(f"noble_native {key} executor\n")
+            peers = ("executor-ax-e1", "executor-ax-e2")
+            self.assertEqual(len(identities(key, root, peers)), 5)
+            (root / "executor-ax-e2.log").write_text("noble_native 0:0 executor\n")
+            with self.assertRaises(AssertionError):
+                identities(key, root, peers)
             with self.assertRaises(AssertionError):
                 identities("0:0", root)
             (root / "query.log").write_text("noble_native 0:0 client\n")

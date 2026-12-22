@@ -45,7 +45,7 @@ def remaining(end_ns):
     return seconds
 
 
-async def assignment(gate, scheduler_port, scheduler_log, end_ns):
+async def assignment(gate, scheduler_port, scheduler_log, end_ns, executor=None):
     while True:
         with scheduler_log.open("rb") as handle:
             log = handle.read(REQUEST_MAX + 1)
@@ -56,7 +56,7 @@ async def assignment(gate, scheduler_port, scheduler_log, end_ns):
             timeout = remaining(end_ns)
             view = await asyncio.wait_for(
                 asyncio.to_thread(stage_view, scheduler_port, job, timeout), timeout)
-            if view and (found := observe(lines, job, view, gate.seen)):
+            if view and (found := observe(lines, job, view, gate.seen, executor=executor)):
                 return found
         await asyncio.sleep(min(0.005, remaining(end_ns)))
 
@@ -126,8 +126,10 @@ async def serve(args):
             end = held + 250 * NS
             report("accepted", held_since_ns=held)
             body = await asyncio.wait_for(read_request(reader), remaining(end))
-            found = await assignment(gate, args.scheduler_port, args.scheduler_log, end)
+            found = await assignment(gate, args.scheduler_port, args.scheduler_log, end, args.executor)
             pin = gate.permit(found, body, held, clock)
+            if args.executor:
+                (args.run_dir / ("hold-" + pin["request_sha256"])).touch(exist_ok=False)
             report("assignment_readback", assignment=asdict(found), **pin)
             status, payload = await asyncio.to_thread(
                 forward, gate, args.bridge_port, body, held, pin)
@@ -165,4 +167,5 @@ if __name__ == "__main__":
     parser.add_argument("scheduler_log", type=Path)
     for field in ("scheduler_port", "bridge_port", "expires_at_ms", "uncertainty_ms"):
         parser.add_argument(field, type=int)
+    parser.add_argument("--executor", choices=("ax-e1", "ax-e2"))
     asyncio.run(serve(parser.parse_args()))

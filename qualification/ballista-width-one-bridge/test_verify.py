@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
+from join import held_requests
 from relay_gate import canonical, sha256
 from verify import verify
 
@@ -66,3 +67,51 @@ class Acceptance(unittest.TestCase):
             mutate(changed)
             with self.assertRaises(AssertionError):
                 verify(*changed)
+
+    def test_width_two_acceptance_requires_distinct_writers_and_overlap(self):
+        case = sample()
+        by_executor = {}
+        logs = {}
+        for index, executor in enumerate(("ax-e1", "ax-e2")):
+            relay = case[4][1 + 3 * index:4 + 3 * index]
+            digest = relay[0]["request_sha256"]
+            for e in relay:
+                e["executor"] = executor
+            relay[2]["clock"]["after_ns"] = 12
+            work = [e for e in case[5] if e["request_sha256"] == digest]
+            for e in work:
+                e["executor"] = executor
+            terminal, = [e for e in work if e["event"] == "leaf-terminal"]
+            terminal["observer"] = {"before_ns": 10, "after_ns": 10}
+            for name, instant in (("range-ready", 5), ("gate-held", 6),
+                                  ("gate-open", 8), ("range-returned", 9)):
+                case[5].append(dict(terminal, event=name, observer={"before_ns": instant, "after_ns": instant}))
+            by_executor[executor] = case[6][3 * index:3 + 3 * index]
+            for e in by_executor[executor]:
+                e["assignment"]["executor"] = executor
+            logs[executor] = case[7].splitlines()[index]
+        case[4][0]["executor"] = "ax-e1"
+        case[4].append(dict(case[4][0], executor="ax-e2"))
+        case[6:8] = [by_executor, logs]
+        ids = tuple(by_executor)
+        checked = verify(*case, executors=ids)
+        self.assertEqual([x["executor"] for x in checked["accepted"]], list(ids))
+        held = [e for e in case[5] if e["event"] == "gate-held"]
+        self.assertIsNone(held_requests(held[:1]))
+        self.assertEqual(set(held_requests(held)), set(ids))
+
+        def event(entries, kind):
+            return next(e for e in entries if (e["executor"], e["event"]) == ("ax-e2", kind))
+
+        for change in (
+            lambda x: event(x[4], "assignment_readback").update(executor="ax-e1"),
+            lambda x: x[7].update({"ax-e2": x[7]["ax-e1"]}),
+            lambda x: event(x[5], "gate-held").update(event="range-not-held"),
+            lambda x: event(x[5], "gate-open")["observer"].update(before_ns=6),
+            lambda x: event(x[5], "range-ready").update(executor="ax-e1"),
+            lambda x: event(x[5], "leaf-terminal").update(event="gate-expired"),
+        ):
+            mutated = deepcopy(case)
+            change(mutated)
+            with self.assertRaises(AssertionError):
+                verify(*mutated, executors=ids)
