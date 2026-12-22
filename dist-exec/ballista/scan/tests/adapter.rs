@@ -100,6 +100,17 @@ async fn staged_sql_matches_kernel_with_both_assignment_widths() {
             );
         }
 
+        parity(&ctx, &local, "SELECT id FROM fact").await;
+        let repeated = runner.take_calls();
+        assert_eq!(repeated.len(), calls.len());
+        assert!(
+            repeated
+                .iter()
+                .all(|attempt| attempt.job == repeated[0].job)
+        );
+        assert!(calls.iter().all(|attempt| attempt.job == calls[0].job));
+        assert_ne!(calls[0].job, repeated[0].job);
+
         let (_, result) = query(&ctx, "SELECT COUNT(*) FROM fact").await.unwrap();
         assert_eq!(i64_cell(&result[0], 0), 105);
         // No columns means zero projected compressed bytes. Packing keeps all
@@ -301,23 +312,43 @@ async fn retrying_a_multi_slice_task_preserves_the_exact_rows() {
 
 #[tokio::test]
 async fn dropping_a_scan_stream_releases_the_runner_permit() {
+    runner_permit_wait(false).await;
+}
+
+#[tokio::test]
+async fn query_deadline_expires_while_waiting_for_the_runner_permit() {
+    runner_permit_wait(true).await;
+}
+
+async fn runner_permit_wait(use_deadline: bool) {
     use std::num::NonZeroUsize;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use axon_ballista_scan::{ScanAttempt, ScanError, ScanRunner};
     use axon_scan_task::ScanTask;
+    use datafusion::common::DataFusionError;
     use datafusion::execution::TaskContext;
     use futures::{
         FutureExt, StreamExt,
         stream::{self, BoxStream},
     };
 
+    use tokio::time::Instant;
+
     #[derive(Default)]
-    struct WaitingRunner(AtomicUsize);
+    struct WaitingRunner {
+        calls: AtomicUsize,
+        deadline: Mutex<Option<Instant>>,
+    }
 
     #[async_trait::async_trait]
     impl ScanRunner for WaitingRunner {
+        fn deadline(&self) -> Option<Instant> {
+            *self.deadline.lock().unwrap()
+        }
+
         async fn scan(
             &self,
             _: ScanAttempt,
@@ -325,7 +356,7 @@ async fn dropping_a_scan_stream_releases_the_runner_permit() {
             _: arrow::datatypes::SchemaRef,
         ) -> Result<BoxStream<'static, Result<arrow::array::RecordBatch, ScanError>>, ScanError>
         {
-            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 Ok(Box::pin(stream::pending()))
             } else {
                 Ok(Box::pin(stream::empty()))
@@ -355,9 +386,18 @@ async fn dropping_a_scan_stream_releases_the_runner_permit() {
     let mut first = scan.execute(0, task.clone()).unwrap();
     let mut waiting = scan.execute(1, task).unwrap();
     assert!(first.next().now_or_never().is_none());
+    if use_deadline {
+        *runner.deadline.lock().unwrap() = Some(Instant::now() + Duration::from_millis(100));
+        let result = tokio::time::timeout(Duration::from_secs(2), waiting.next())
+            .await
+            .unwrap();
+        assert!(matches!(result, Some(Err(DataFusionError::Execution(_)))));
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
+        return;
+    }
     assert!(waiting.next().now_or_never().is_none());
     assert_eq!(
-        runner.0.load(Ordering::Relaxed),
+        runner.calls.load(Ordering::Relaxed),
         1,
         "second scan entered before cancellation"
     );
@@ -368,7 +408,7 @@ async fn dropping_a_scan_stream_releases_the_runner_permit() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(runner.0.load(Ordering::Relaxed), 2);
+    assert_eq!(runner.calls.load(Ordering::Relaxed), 2);
 }
 
 fn with_changed_field(payload: &[u8], path: &[&str], value: Value) -> Vec<u8> {

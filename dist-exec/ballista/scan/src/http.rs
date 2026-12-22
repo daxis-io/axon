@@ -189,9 +189,9 @@ impl HttpScanRunner {
             _ => return Err(ScanError::Terminal),
         }
         let mut content_types = parts.headers.get_all(CONTENT_TYPE_HEADER).iter();
-        if !content_types
+        if content_types
             .next()
-            .is_some_and(|value| value == CONTENT_TYPE)
+            .is_none_or(|value| value != CONTENT_TYPE)
             || content_types.next().is_some()
         {
             return Err(ScanError::Terminal);
@@ -487,18 +487,18 @@ fn check_ipc_layout(mut bytes: &[u8], expect_batch: bool) -> ScanResult<()> {
         match message.header_type() {
             MessageHeader::Schema if !schema && len == 0 => schema = true,
             MessageHeader::DictionaryBatch if schema && !batch && expect_batch => {
-                if !message
+                if message
                     .header_as_dictionary_batch()
                     .and_then(|dict| dict.data())
-                    .is_some_and(|data| data.compression().is_none())
+                    .is_none_or(|data| data.compression().is_some())
                 {
                     return Err(ScanError::Terminal);
                 }
             }
             MessageHeader::RecordBatch if schema && !batch && expect_batch => {
-                if !message
+                if message
                     .header_as_record_batch()
-                    .is_some_and(|data| data.compression().is_none())
+                    .is_none_or(|data| data.compression().is_some())
                 {
                     return Err(ScanError::Terminal);
                 }
