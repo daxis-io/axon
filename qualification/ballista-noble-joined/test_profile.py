@@ -9,7 +9,7 @@ from textwrap import dedent
 import unittest
 from unittest.mock import Mock, patch
 
-from noble_profile import CA_SHA256, ELF, identities, native_args, native_error_codes, verify_ca, verify_self_check
+from noble_profile import CA_SHA256, ELF, identities, native_args, native_error_codes, verify_ca, verify_self_check, write_resources
 
 
 HERE = Path(__file__).resolve().parent
@@ -118,17 +118,25 @@ class TestProfile(unittest.TestCase):
             self.assertEqual([event["event"] for event in receipt["worker_events"]], ["closed"])
             self.assertEqual(receipt["relay_events"], [refusal])
 
-    def test_width_two_timeout_stops_both_generations_and_retains_red_receipt(self):
+    def test_width_two_failure_receipts_keep_only_computed_evidence(self):
+        for query_timeout in (True, False):
+            with self.subTest(query_timeout=query_timeout):
+                self._check_width_two_drain_failure(query_timeout)
+
+    def _check_width_two_drain_failure(self, query_timeout):
         with patch.object(sys, "path", [str(HERE.parent / "ballista-width-one-bridge"), *sys.path]):
             import join
 
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             roles = {}
-            checkpoint = {"wall_ns": 1, "before_ns": 1, "after_ns": 1}
+            stamp = join.clock()
+            checkpoint = vars(stamp)
             ready = [{"event": "ready", "url": f"http://127.0.0.1:31{i}/scan"} for i in (1, 2)]
             relay = [{"event": "relay_ready", "port": 410 + i, "checkpoint": checkpoint,
                       "uncertainty_ms": 5} for i in (1, 2)]
+            (work / "native-root.json").write_text('{"root_identity":"test"}')
+            edges = [{"producer": "ax-e1", "consumer": "ax-e2", "bucket": 0}]
 
             def popen(args, *, stdout, **kwargs):
                 if stdout == subprocess.PIPE:
@@ -139,6 +147,8 @@ class TestProfile(unittest.TestCase):
                 else:
                     name = Path(stdout.name).stem
                     proc = Mock(returncode=0 if name == "self_check" else None)
+                    if name == "query":
+                        stdout.write(b'{"rows":[]}\n')
                 proc.poll.side_effect = lambda: proc.returncode
                 proc.wait.return_value = 0
 
@@ -156,18 +166,24 @@ class TestProfile(unittest.TestCase):
 
             def wait_for(_, timeout=8):
                 if timeout == 4:
-                    raise TimeoutError
+                    if query_timeout:
+                        raise TimeoutError
+                    return {"ax-e1": "a" * 64, "ax-e2": "b" * 64}
                 return next(waits)
 
             readlink = os.readlink
+            jobs = iter([[], [{"job_id": "Demo"}]])
             with (patch.object(join.os, "chown"), patch.object(join.os, "fchown"),
                   patch.object(join.os, "readlink", side_effect=lambda path, **kw:
                                "namespace" if str(path).startswith("/proc/") else readlink(path, **kw)),
                   patch.object(join.resource, "setrlimit"), patch.object(join.signal, "signal"),
                   patch.object(join.subprocess, "Popen", side_effect=popen),
                   patch("noble_profile.verify_self_check"), patch.object(join, "wait_for", side_effect=wait_for),
+                  patch("noble_profile.identities", return_value={}),
                   patch.object(join, "ports", side_effect=[[1], [2, 3, 4, 5]]),
-                  patch.object(join, "api", return_value=[])):
+                  patch.object(join, "clock", return_value=stamp),
+                  patch.object(join, "api", side_effect=lambda _, route: next(jobs) if route == "/api/jobs" else []),
+                  patch.object(join, "verify", return_value={"peer_edges": edges}) as verify):
                 self.assertTrue(join.main(work, work, "head", noble_root=work, sidecar_uid=1,
                                           sidecar_gid=1, width=2))
 
@@ -175,10 +191,15 @@ class TestProfile(unittest.TestCase):
             self.assertEqual(receipt["width"], 2)
             self.assertFalse(receipt["query_gates_passed"])
             self.assertNotIn("result", receipt)
-            self.assertEqual(receipt["failures"], [
-                {"phase": "query", "kind": "TimeoutError"},
-                {"phase": "drain", "kind": "worker_close_missing"},
-            ])
+            failure = {"phase": "drain", "kind": "worker_close_missing"}
+            if query_timeout:
+                self.assertNotIn("peer_edges", receipt)
+                self.assertEqual(receipt["failures"], [{"phase": "query", "kind": "TimeoutError"}, failure])
+                verify.assert_not_called()
+            else:
+                self.assertEqual(receipt["peer_edges"], edges)
+                self.assertEqual(receipt["failures"], [failure])
+                verify.assert_called_once()
             for name in ("query", "worker-ax-e1", "worker-ax-e2", "executor-ax-e1", "executor-ax-e2"):
                 roles[name].send_signal.assert_called_once()
             self.assertEqual([e["executor"] for e in receipt["worker_events"] if e["event"] == "closed"],
@@ -189,24 +210,47 @@ class TestProfile(unittest.TestCase):
             import join
 
         elapsed = 0
+        signals = []
 
         def wait(timeout):
             nonlocal elapsed
             elapsed += timeout
             raise subprocess.TimeoutExpired("stuck", timeout)
 
-        processes = {f"lane-{i}": Mock() for i in range(8)}
-        for proc in processes.values():
+        names = ["executor-ax-e1", "scheduler", "executor-ax-e2", *(f"lane-{i}" for i in range(5))]
+        processes = {name: Mock() for name in names}
+        for name, proc in processes.items():
             proc.poll.return_value = None
             proc.wait.side_effect = wait
+            proc.send_signal.side_effect = lambda _, name=name: signals.append((name, elapsed))
         failures = []
         with patch.object(join.time, "monotonic", side_effect=lambda: elapsed):
             join.drain_parallel(processes, failures)
         self.assertEqual(elapsed, 6)
         self.assertEqual(len(failures), 16)
+        self.assertEqual(signals[-1], ("scheduler", 3))
+        self.assertEqual(len(signals), len(processes))
         for proc in processes.values():
             proc.send_signal.assert_called_once()
             proc.kill.assert_called_once()
+
+    def test_width_two_records_pid_values_even_if_the_limit_is_wrong(self):
+        with TemporaryDirectory() as tmp:
+            cg = Path(tmp)
+            report = cg / "resources.json"
+            (cg / "pids.peak").write_text("122\n")
+            for limit in ("max", "128", "256"):
+                with self.subTest(limit=limit):
+                    (cg / "pids.max").write_text(limit + "\n")
+                    if limit == "256":
+                        write_resources(report, {}, cg, 2)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "PIDS_RECEIPT_LIMIT"):
+                            write_resources(report, {}, cg, 2)
+                    self.assertEqual(json.loads(report.read_text()),
+                                     {"pids_max": int(limit) if limit.isdecimal() else limit, "pids_peak": 122})
+            write_resources(report, {"placeholder": 1}, cg, 1)
+            self.assertEqual(json.loads(report.read_text()), {"placeholder": 1})
 
     def test_listener_probe_failure_is_not_an_empty_listener_list(self):
         script = (HERE / "namespace.sh").read_text()

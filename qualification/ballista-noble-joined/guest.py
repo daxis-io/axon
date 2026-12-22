@@ -1,5 +1,4 @@
 """Run the shared join and collect bounded systemd cgroup counters."""
-import json
 import os
 from pathlib import Path
 import sys
@@ -11,6 +10,7 @@ head, uid, gid, unit, width = sys.argv[4:]
 width = int(width)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ballista-width-one-bridge"))
 from join import main
+from noble_profile import write_resources
 
 begin = time.monotonic()
 cg = Path("/sys/fs/cgroup/system.slice") / unit
@@ -60,11 +60,6 @@ resources = {
     "native_tmpfs_limit_bytes": 64 * 1024 * 1024,
     "sidecar_tmpfs_limit_bytes": 64 * 1024 * 1024,
 }
-if width == 2:
-    limit = int((cg / "pids.max").read_text())
-    peak = int((cg / "pids.peak").read_text())
-    assert limit == 256 and 0 < peak <= limit
-    resources.update(pids_max=limit, pids_peak=peak)
-(report / "resources.json").write_text(json.dumps(resources, sort_keys=True) + "\n")
+write_resources(report / "resources.json", resources, cg, width)
 print("resources_collected", flush=True)
 sys.exit(rc)

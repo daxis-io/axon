@@ -1,0 +1,38 @@
+name: Ballista Noble offline tests
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ballista-noble-offline.yml
+      - .github/workflows/ballista-noble-joined.yml
+      - qualification/ballista-noble-joined/**
+      - qualification/ballista-noble-loader/**
+      - qualification/ballista-width-one-bridge/**
+      - qualification/offline-width-one-worker-bridge/**
+      - qualification/ballista-axon-wasm-linux/**
+
+permissions:
+  contents: read
+
+jobs:
+  offline-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '25.4.0'
+      - name: Check sealed inputs and run the offline suites
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(node -v)" = v25.4.0
+          python3.12 --version
+          sha256sum -c qualification/ballista-width-one-bridge/INPUTS.sha256
+          (cd qualification/ballista-width-one-bridge && python3.12 -B -m unittest -v)
+          python3.12 -B qualification/ballista-noble-joined/test_profile.py
+          node --test qualification/offline-width-one-worker-bridge/deadline.test.mjs

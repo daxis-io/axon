@@ -1,6 +1,7 @@
 """Exact-root native launch. The reviewed fixture observer and Workerd stay outside the root."""
 from pathlib import Path
 import hashlib
+import json
 import re
 
 
@@ -21,6 +22,17 @@ def verify_ca(path):
     if digest != CA_SHA256:
         raise ValueError("CA_PIN_MISMATCH")
     return digest
+
+
+def write_resources(path, resources, cg, width):
+    if width == 2:
+        for name in ("pids.max", "pids.peak"):
+            value = (cg / name).read_text().strip()
+            resources[name.replace(".", "_")] = int(value) if value.isdecimal() else value
+    path.write_text(json.dumps(resources, sort_keys=True) + "\n")
+    if width == 2:
+        peak = resources["pids_peak"]
+        assert resources["pids_max"] == 256 and type(peak) is int and 0 < peak <= 256, "PIDS_RECEIPT_LIMIT"
 
 
 def native_args(root, args):

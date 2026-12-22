@@ -77,16 +77,30 @@ def held_requests(events):
 
 def drain_parallel(processes, fail):
     """Use one grace period and one reap period for all width-two processes."""
-    for name, proc in processes.items():
+    def request_stop(name, proc):
         if proc.poll() is None:
             proc.send_signal(signal.SIGUSR2 if name.startswith("worker") else signal.SIGTERM)
+
     deadline = time.monotonic() + 4
-    for name, proc in processes.items():
+    ordered = {n: p for n, p in processes.items() if n != "scheduler"}
+    for name, proc in ordered.items():
+        request_stop(name, proc)
+    if (scheduler := processes.get("scheduler")) is not None:
+        # Executors can report shutdown to the scheduler. Reserve one second for its own stop.
+        for name, proc in ordered.items():
+            if name.startswith("executor-"):
+                try:
+                    proc.wait(timeout=max(0, deadline - 1 - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass  # The shared grace check below still owns the terminal verdict.
+        request_stop("scheduler", scheduler)
+        ordered["scheduler"] = scheduler
+    for name, proc in ordered.items():
         try:
             proc.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             fail.append({"phase": "drain", "kind": name})
-    pending = {name: proc for name, proc in processes.items() if proc.poll() is None}
+    pending = {name: proc for name, proc in ordered.items() if proc.poll() is None}
     for proc in pending.values():
         proc.kill()
     deadline = time.monotonic() + 2
@@ -311,6 +325,8 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
         receipt["failures"] = fail
         if noble_root is None or not fail:
             receipt["result"] = result
+        elif wide and "peer_edges" in result:
+            receipt["peer_edges"] = result["peer_edges"]
         receipt["worker_events"] = worker_rows
         receipt["relay_events"] = [row for e in ids if relay_paths[e].is_file()
                                    for row in relay_rows(e, partial=noble_root is not None and bool(fail))]

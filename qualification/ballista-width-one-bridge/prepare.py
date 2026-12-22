@@ -18,10 +18,16 @@ INPUTS = "2afa1999be2f560a0442f30da4a813fb38cb02273158b4d81c029182f8857cc5"
 ELF_RELEASE_ASSET = 923139925
 ELF_RELEASE_URL = (f"https://github.com/{pins.REPO}/releases/download/"
                    f"qualification/ballista-elf-50558697070-1/{pins.ARTIFACT_NAME}.zip")
+PREP_CODES = {
+    "PREP_TOKEN_MISSING", "HTTP_REQUEST_FAILED", "UNAPPROVED_REDIRECT", "METADATA_LIMIT",
+    "ELF_RELEASE_PIN", "BODY_LIMIT", "WRONG_SIZE", "WRONG_DIGEST", "ZIP_MEMBERSHIP", "XZ_METADATA",
+    "ARTIFACT_EXPIRED_OR_TOO_CLOSE", "NOBLE_INDEX_PIN", "NOBLE_CHILD_PIN",
+    "WORKER_RUN_PIN", "WORKER_ARTIFACT_PIN", "INPUT_BUNDLE_PIN", "INPUT_MEMBER",
+}
 
 
-def release_elf(root):
-    info = retained.small_json(f"{retained.GITHUB}/releases/assets/{ELF_RELEASE_ASSET}")
+def release_elf(root, headers):
+    info = retained.small_json(f"{retained.GITHUB}/releases/assets/{ELF_RELEASE_ASSET}", headers)
     retained.require(info["id"] == ELF_RELEASE_ASSET and info["size"] == pins.ZIP[0]
                      and info["digest"] == "sha256:" + pins.ZIP[1]
                      and info["browser_download_url"] == ELF_RELEASE_URL, "ELF_RELEASE_PIN")
@@ -42,11 +48,13 @@ def tools(root):
 
 
 def main(root, report, exact_image=False):
-    token = os.environ.pop("PREP_ACTIONS_TOKEN")
     stage = "elf"
     try:
+        token = os.environ.pop("PREP_ACTIONS_TOKEN", "")
+        retained.require(token, "PREP_TOKEN_MISSING")
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
         if exact_image:
-            release_elf(root)
+            release_elf(root, headers)
             elf_source = {"elf_release_asset": ELF_RELEASE_ASSET, "elf_zip": pins.ZIP[1],
                           "elf_source_run": pins.SOURCE_RUN, "elf_source_artifact": pins.ARTIFACT_ID}
         else:
@@ -58,7 +66,6 @@ def main(root, report, exact_image=False):
         else:
             (root / "axon-ballista-spike").chmod(0o500)
         stage = "worker"
-        headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
         base = retained.GITHUB
         url = f"{base}/actions/artifacts/{WORKER_ARTIFACT}"
         run = retained.small_json(f"{base}/actions/runs/{WORKER_RUN}/attempts/1", headers)
@@ -79,8 +86,10 @@ def main(root, report, exact_image=False):
         retained.record(report, status="pass", elf=pins.ELF[1], **elf_source,
                         worker_zip=WORKER[1], worker_expires=info["expires_at"], **(
                             {"noble_manifest": pins.MANIFEST[1]} if exact_image else {}))
-    except Exception:
-        retained.record(report, status="fail", stage=stage)
+    except Exception as error:
+        detail = str(error) if type(error) is ValueError else ""
+        retained.record(report, status="fail", stage=stage,
+                        code=detail if detail in PREP_CODES else "PREP_FAILED")
         return 1
     return 0
 

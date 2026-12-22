@@ -28,11 +28,15 @@ A pass requires a green job and a `verdict.json` with `"status": "pass"` for tha
 image manifest, ELF and external CA digests.
 
 [Run 50983076750](https://github.com/daxis-io/axon/actions/runs/50983076750) failed on the original code.
+[Run 50989715859](https://github.com/daxis-io/axon/actions/runs/50989715859) passed the corrected
+exact-Noble width-one profile. It did not exercise two-executor placement or the peer shuffle gate.
 After review and merge, one new manual dispatch is allowed with separate owner approval.
 Use the exact landed main SHA as `reviewed_sha` and verify both pinned inputs are available.
 The ELF ZIP comes from [release asset 923139925](https://github.com/daxis-io/axon/releases/download/qualification/ballista-elf-50558697070-1/ballista-axon-joined-elf-50558697070-1.zip).
 It is byte-identical to Actions artifact `17337754911` from run `50558697070`. Prep
 checks the exact asset, size and ZIP hash before extraction and retains the existing inner checks.
+The existing Actions token authenticates release metadata on the API only. The ZIP and its
+redirect are fetched anonymously. Failed prep retains a stage and fixed reason code.
 The ELF no longer depends on that Actions artifact's expiry. Worker artifact `16602725559`
 expires 2027-01-11 at 06:13:13 UTC. Prep refuses during its last three minutes.
 
@@ -62,11 +66,17 @@ signed difference between the relay response sample and the Workerd stdout sampl
 observer timestamps need not appear in handler order. Exact identity, hold-before-release, and
 deadline checks still apply. Failed overlap, timeout, a collapsed assignment or ambiguous evidence
 fails the run. Both STOP files and Workerd close events, final listener absence and by-unit cleanup
-are required. Width two shares a 4 s grace, 2 s reap and 2 s Worker reader join budget and records
-`pids.peak` against `TasksMax=256`. Width one retains `TasksMax=128`. Width two does not repeat
+are required. Drain failures retain any computed peer edges without returning a passing result.
+Width two shares a 4 s grace, 2 s reap and 2 s Worker reader join budget. Executors can report
+shutdown before the scheduler is signalled, with one second reserved in the same grace period.
+The receipt retains `pids.peak` even if the limit check fails. Width one retains `TasksMax=128`.
+Width two does not repeat
 the cancellation experiment or test real R2, placement across machines, or throughput.
 
-After independent exact-head review and one-shot authorization, check that the landed main SHA and
+The path-filtered `Ballista Noble offline tests` PR job runs the three suites on Ubuntu 24.04
+with Python 3.12 and Node 25.4.0. It does not acquire artifacts or start Ballista or Workerd.
+
+After independent exact-head review, green offline Linux CI and one-shot authorization, check that the landed main SHA and
 tree are covered by the review, no matching width-two dispatch exists or is in flight, and both
 inputs remain available. Dispatch `ballista-noble-joined.yml` on `main` with that full SHA in
 `reviewed_sha` and `proof_width=2`. Do not retry or substitute bytes on expiry. The workflow retains
