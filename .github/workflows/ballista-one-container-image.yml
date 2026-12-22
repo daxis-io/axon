@@ -1,9 +1,35 @@
 name: Ballista one-container image
 
 on:
+  workflow_call:
+    inputs:
+      expected_config:
+        type: string
+        required: true
+    outputs:
+      artifact_name:
+        value: ${{ jobs.linux-amd64.outputs.artifact_name }}
+      manifest_digest:
+        value: ${{ jobs.linux-amd64.outputs.manifest_digest }}
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ballista-one-container-image.yml
+      - .github/workflows/ballista-image-publish.yml
+      - qualification/ballista-image-publish/**
+      - qualification/ballista-one-container-image/**
+      - qualification/ballista-noble-loader/noble-index.json
+      - qualification/ballista-noble-loader/package_image.py
+      - qualification/ballista-noble-loader/prepare.py
+      - qualification/ballista-noble-loader/pins.py
+      - qualification/ballista-noble-joined/ca.pem
+      - qualification/ballista-width-one-bridge/setup/bindings.json
+      - qualification/ballista-width-one-bridge/setup/Expected.json
   pull_request:
     paths:
       - .github/workflows/ballista-one-container-image.yml
+      - .github/workflows/ballista-image-publish.yml
+      - qualification/ballista-image-publish/**
       - qualification/ballista-one-container-image/**
       - qualification/ballista-noble-loader/noble-index.json
       - qualification/ballista-noble-loader/package_image.py
@@ -21,7 +47,20 @@ permissions:
   contents: read
 
 jobs:
+  publish-offline:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -v -s qualification/ballista-image-publish
+
   linux-amd64:
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      manifest_digest: ${{ steps.package.outputs.manifest_digest }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -76,3 +115,31 @@ jobs:
             cat "$scratch/results.jsonl"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare and verify the qualified image for transfer
+        id: package
+        env:
+          EXPECTED_CONFIG: ${{ inputs.expected_config }}
+        run: |
+          scratch="$RUNNER_TEMP/ballista-one-container-image"
+          image="$RUNNER_TEMP/qualified-ballista"
+          config=$(docker image inspect ballista-one-container:ci --format '{{.Id}}')
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$config" = "$EXPECTED_CONFIG"
+          fi
+          skopeo copy --format v2s2 --dest-compress \
+            "docker-archive:$scratch/image.tar" "dir:$image"
+          manifest=$(python3 -B qualification/ballista-image-publish/publish.py verify "$image" "$config")
+          printf 'artifact_name=qualified-ballista-%s\nmanifest_digest=%s\n' \
+            "$GITHUB_RUN_ATTEMPT" "$manifest" >> "$GITHUB_OUTPUT"
+          printf '### Qualified Ballista image\n\n- Commit %s\n- Config %s\n- Transfer manifest %s\n' \
+            "$GITHUB_SHA" "$config" "$manifest" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'workflow_dispatch' && inputs.expected_config != ''
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ runner.temp }}/qualified-ballista
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
