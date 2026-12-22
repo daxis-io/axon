@@ -16,7 +16,7 @@ The job uploads short-lived receipts with stage names, byte counts, checksums,
 elapsed times and cleanup status. Transfer payloads generate in memory and
 are never written to disk.
 
-Pins include Node 22.17.0, Wrangler 4.177.0, Miniflare 5.20261217.1, workerd
+Pins include Node 22.19.0, Wrangler 4.177.0, Miniflare 5.20261217.1, workerd
 1.20261217.1, grpc-js 1.14.7, proto-loader 0.8.1 and BuildKit 0.20.2. The
 Dockerfile contains the Node Alpine manifest digest. Wrangler's public
 egress helper image is pinned by digest in Wrangler 4.177.0. Docker Engine

@@ -116,8 +116,9 @@ export async function startNode(node, ports, host = "0.0.0.0") {
         stats.ready = false;
       }
     });
-    socket.once("data", (data) => {
-      if (data.length !== 1 || data[0] !== 2 || readyReverse) {
+    socket.once("readable", () => {
+      // Peer HTTP/2 SETTINGS can arrive in the same TCP read as the enable byte.
+      if (socket.read(1)?.[0] !== 2 || readyReverse) {
         socket.destroy();
         return;
       }
