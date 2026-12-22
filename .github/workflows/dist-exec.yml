@@ -45,6 +45,8 @@ jobs:
         working-directory: dist-exec
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
@@ -92,6 +94,31 @@ jobs:
       - run: crates/scan-leaf-worker/scripts/smoke.sh
         env:
           CLOUDFLARE_CF_FETCH_ENABLED: "false"
+      - name: Test the private scan stream in local workerd
+        env:
+          CLOUDFLARE_CF_FETCH_ENABLED: "false"
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/scan-stream.XXXXXX")
+          python3 -m venv "$scratch/venv"
+          python="$scratch/venv/bin/python"
+          "$python" -m pip install --disable-pip-version-check 'pyarrow==21.0.0'
+          "$python" -B crates/scan-leaf-worker/tests/workerd_stream.py "$scratch"
+          AXON_STREAM_FIXTURES="$scratch" cargo test --locked -p axon-scan-coordinator --test plan export_workerd_stream_tasks -- --ignored --exact
+          cd crates/scan-leaf-worker
+          node tests/workerd-stream.mjs "$scratch" "$python"
+      - name: Measure base Worker WASM
+        if: github.event_name == 'pull_request'
+        run: |
+          base="$RUNNER_TEMP/scan-leaf-base"
+          git worktree add --detach "$base" "${{ github.event.pull_request.base.sha }}"
+          (
+            cd "$base/dist-exec/crates/scan-leaf-worker"
+            worker-build --profile release-worker --no-opt -- --locked
+            wasm=build/index_bg.wasm
+            test -s "$wasm"
+            echo "Base Worker WASM raw: $(wc -c < "$wasm") bytes"
+            echo "Base Worker WASM gzip: $(gzip -nc "$wasm" | wc -c) bytes"
+          )
       - name: Build hosted Worker WASM
         working-directory: dist-exec/crates/scan-leaf-worker
         run: worker-build --profile release-worker --no-opt -- --locked
@@ -106,7 +133,7 @@ jobs:
             exit 1
           fi
           bytes=$(wc -c < "$wasm")
-          gzip_bytes=$(gzip -c "$wasm" | wc -c)
+          gzip_bytes=$(gzip -nc "$wasm" | wc -c)
           echo "Worker WASM raw: $bytes bytes (limit 67108864)"
           echo "Worker WASM gzip: $gzip_bytes bytes (no compressed limit)"
           test "$bytes" -le 67108864

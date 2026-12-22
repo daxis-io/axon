@@ -5,6 +5,8 @@ mod r2_store;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
+    mod stream;
+
     use super::pure::{
         body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, read_header,
         secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
@@ -232,8 +234,21 @@ mod worker_impl {
     #[event(fetch)]
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
+        let stream_started = (path == axon_scan_task::stream::PATH).then(|| WallClock.now_ms());
         let v3 = path == V3_TASKS || path == V3_COUNT;
-        if path != "/healthz" && path != "/scan" && path != METRICS && !v3 {
+        if path != "/healthz"
+            && path != "/scan"
+            && path != METRICS
+            && !v3
+            && stream_started.is_none()
+        {
+            return error(404, "not_found");
+        }
+        if stream_started.is_some()
+            && !env
+                .var("ENABLE_SCAN_STREAM")
+                .is_ok_and(|v| v.to_string() == "1")
+        {
             return error(404, "not_found");
         }
         if path == "/healthz" {
@@ -319,7 +334,8 @@ mod worker_impl {
             &config.prefix,
             env.bucket("OUTPUT").is_ok(),
         ) {
-            StopSource::ScanOnly => None,
+            StopSource::ScanOnly if stream_started.is_none() => None,
+            StopSource::ScanOnly => return error(503, "output_not_configured"),
             StopSource::OutputUnbound => return error(503, "output_not_configured"),
             StopSource::Record(root) => match StopAuthority::bind(&env, root, &counters) {
                 Some(stop) => Some(stop),
@@ -333,8 +349,13 @@ mod worker_impl {
             }
         }
         let gate = GATE.with(Rc::clone);
-        let expires_at = WallClock.now_ms().saturating_add(config.lease_ms);
-        let _permit = match gate.acquire(config.concurrency, WallClock.now_ms(), config.lease_ms) {
+        let now = WallClock.now_ms();
+        let expires_at = now.saturating_add(config.lease_ms);
+        let permit = match if stream_started.is_some() {
+            gate.acquire_stream(config.concurrency, now)
+        } else {
+            gate.acquire(config.concurrency, now, config.lease_ms)
+        } {
             Some(p) => p,
             None => {
                 bump(&counters.refused_busy);
@@ -374,6 +395,12 @@ mod worker_impl {
             Ok(json) => json,
             Err(_) => return error(400, "invalid_task_json"),
         };
+        if let Some(started) = stream_started {
+            let Some(stop) = stop else {
+                return error(503, "output_not_configured");
+            };
+            return stream::respond(json, started, &env, config, permit, counters, stop);
+        }
         if v3 {
             return v3_task(
                 json,

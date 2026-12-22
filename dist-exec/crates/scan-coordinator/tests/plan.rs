@@ -2150,3 +2150,94 @@ async fn local_missing_data_file_fails_at_its_read_not_as_an_escape() {
         "{result:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "exports read-only fixtures for the local workerd stream test"]
+async fn export_workerd_stream_tasks() {
+    let output = std::path::PathBuf::from(std::env::var_os("AXON_STREAM_FIXTURES").unwrap());
+    let mut cases = BTreeMap::new();
+    for (name, table, version, projection, row_groups) in [
+        ("dv", MULTI_RG, 1, all_columns(MULTI_RG), 2),
+        ("before_dv", MULTI_RG, 0, all_columns(MULTI_RG), 2),
+        (
+            "partitioned",
+            "basic_partitioned",
+            1,
+            all_columns("basic_partitioned"),
+            2,
+        ),
+        (
+            "timestamp_ntz",
+            "data-reader-timestamp_ntz",
+            1,
+            all_columns("data-reader-timestamp_ntz"),
+            2,
+        ),
+        ("count", "basic_partitioned", 1, vec![], 2),
+        (
+            "generated",
+            "generated",
+            0,
+            ["id", "event_ts", "amount", "payload"]
+                .map(String::from)
+                .into(),
+            128,
+        ),
+        ("slow", "slow", 0, vec!["payload".into()], 128),
+        ("empty", MULTI_RG, 1, all_columns(MULTI_RG), 2),
+    ] {
+        let source = if matches!(table, "generated" | "slow") {
+            output.join(table).to_str().unwrap().to_owned()
+        } else {
+            table_path(table)
+        };
+        let columns: Vec<_> = projection.iter().map(String::as_str).collect();
+        let mut req = request(&columns);
+        req.snapshot_version = Some(version);
+        req.limits.max_buffered_bytes = 16 << 20;
+        req.limits.max_output_bytes = 64 << 20;
+        let limits = req.limits.clone();
+        let plan = ScanCoordinator::try_new(&source)
+            .unwrap()
+            .with_max_row_groups_per_task(row_groups)
+            .plan_scan(req)
+            .await
+            .unwrap();
+        assert!(
+            plan.tasks.iter().all(|t| t.placement == Placement::Leaf),
+            "{name}"
+        );
+        let tasks: Vec<_> = plan
+            .tasks
+            .iter()
+            .map(|planned| {
+                let mut v1 = planned.task.v1().clone();
+                v1.table.root_uri = format!("s3://tables/fixtures/{table}/");
+                for file in &mut v1.files {
+                    file.path = relative(&plan, &file.path).into();
+                }
+                if name == "empty" {
+                    v1.residual_filter =
+                        Some(serde_json::to_value(Predicate::literal(false)).unwrap());
+                }
+                v1.validate().unwrap();
+                let v2 = v1.clone().into_v2(limits.clone());
+                v2.validate().unwrap();
+                json!({"v1": v1, "v2": v2})
+            })
+            .collect();
+        if name == "count" {
+            assert!(tasks.len() > 1);
+            assert_eq!(plan.stats.files, 6);
+        }
+        cases.insert(
+            name,
+            json!({"source": source, "table": table, "tasks": tasks}),
+        );
+    }
+    std::fs::write(
+        output.join("cases.json"),
+        serde_json::to_vec(&cases).unwrap(),
+    )
+    .unwrap();
+}

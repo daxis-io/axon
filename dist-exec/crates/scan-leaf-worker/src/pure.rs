@@ -47,7 +47,7 @@ mod tests {
         assert!(!body_chunk_ok(3, 3, 5));
         assert_eq!(clamp(10, 5), 5);
         assert_eq!(clamp(3, 5), 3);
-        let gate = Gate::default();
+        let gate = Rc::new(Gate::default());
         let permit = gate.acquire(1, 0, 100).unwrap();
         assert!(gate.acquire(1, 0, 100).is_none());
         drop(permit);
@@ -56,6 +56,7 @@ mod tests {
 }
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use axon_scan_task::location::{LocationError, TableRoot};
 use axon_scan_task::v3::OutputRootV3;
@@ -93,6 +94,10 @@ impl Prefix {
         self.root
             .resolve_file(location)
             .map(|location| location.object_key)
+    }
+
+    pub fn contains(&self, root: &TableRoot) -> bool {
+        self.root.contains_root(root)
     }
 }
 
@@ -302,27 +307,39 @@ impl Config {
 }
 #[derive(Default)]
 pub struct Gate {
-    leases: RefCell<Vec<(u64, u64)>>,
+    leases: RefCell<Vec<(u64, Option<u64>)>>,
     next_id: Cell<u64>,
 }
-pub struct Permit<'a> {
-    gate: &'a Gate,
+pub struct Permit {
+    gate: Rc<Gate>,
     id: u64,
 }
 impl Gate {
-    pub fn acquire(&self, max: usize, now: u64, ttl: u64) -> Option<Permit<'_>> {
+    pub fn acquire(self: &Rc<Self>, max: usize, now: u64, ttl: u64) -> Option<Permit> {
+        self.reserve(max, now, Some(now.saturating_add(ttl)))
+    }
+
+    pub fn acquire_stream(self: &Rc<Self>, max: usize, now: u64) -> Option<Permit> {
+        // A stream holds its slot until the body settles or is dropped, including after expiry.
+        self.reserve(max, now, None)
+    }
+
+    fn reserve(self: &Rc<Self>, max: usize, now: u64, expiry: Option<u64>) -> Option<Permit> {
         let mut leases = self.leases.borrow_mut();
-        leases.retain(|(_, expires)| *expires > now);
+        leases.retain(|(_, expires)| expires.is_none_or(|expires| expires > now));
         if leases.len() >= max {
             return None;
         }
         let id = self.next_id.get();
         self.next_id.set(id.checked_add(1)?);
-        leases.push((id, now.saturating_add(ttl)));
-        Some(Permit { gate: self, id })
+        leases.push((id, expiry));
+        Some(Permit {
+            gate: self.clone(),
+            id,
+        })
     }
 }
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
         self.gate
             .leases
@@ -387,7 +404,7 @@ mod review_tests {
     }
     #[test]
     fn lease_expiry_and_late_drop_do_not_release_new_permits() {
-        let gate = Gate::default();
+        let gate = Rc::new(Gate::default());
         let old = gate.acquire(1, 100, 10).unwrap();
         assert!(gate.acquire(1, 109, 10).is_none());
         let new = gate.acquire(1, 110, 10).unwrap();
@@ -395,6 +412,16 @@ mod review_tests {
         assert!(gate.acquire(1, 111, 10).is_none());
         drop(new);
         assert!(gate.acquire(1, 111, 10).is_some());
+    }
+
+    #[test]
+    fn stream_slot_is_shared_but_never_reclaimed_by_lease_expiry() {
+        let gate = Rc::new(Gate::default());
+        let stream = gate.acquire_stream(1, 0).unwrap();
+        assert!(gate.acquire(1, u64::MAX, 1).is_none());
+        assert!(gate.acquire_stream(1, u64::MAX).is_none());
+        drop(stream);
+        assert!(gate.acquire(1, 1, 1).is_some());
     }
     #[test]
     fn request_limits_and_config_are_checked() {
@@ -607,7 +634,7 @@ mod review_tests {
     #[test]
     fn lease_expiry_answers_503_lease_expired_with_retry_after() {
         // Admitted at t = 1000 with a 1000 ms lease, as the handler admits a request.
-        let gate = Gate::default();
+        let gate = Rc::new(Gate::default());
         let (admitted, lease_ms) = (1_000, 1_000);
         let _permit = gate.acquire(1, admitted, lease_ms).unwrap();
         let expires_at = admitted + lease_ms;

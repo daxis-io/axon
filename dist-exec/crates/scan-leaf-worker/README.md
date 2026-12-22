@@ -80,3 +80,5 @@ admission and routing before this leaf can serve an authorized hosted COUNT.
 For local testing, install Rust 1.95, wasm32-unknown-unknown, clang for wasm, worker-build 0.9.0, wasm-bindgen-cli 0.2.130, and Node, then run `npm ci` and `scripts/smoke.sh`. On macOS export `CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang` and `AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar`. The smoke test uses wrangler local R2 and needs no Cloudflare account; it runs the existing split-DV fixture generator test and deletes its own temporary data. It also runs global and grouped version 2 `COUNT(DISTINCT)` tasks with 4 output partitions and checks the partitioned results. `release-worker` is a workspace profile because Cargo profiles are workspace-wide.
 
 The build uses `--no-opt` to avoid an additional wasm-opt download and optimization pass in the local smoke; the resulting artifact is checked against the uncompressed size limit. The saved Cloudflare limits list no compressed limit for either plan.
+
+The optional private row-stream route has a separate [wire contract](STREAM.md).
