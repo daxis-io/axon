@@ -3,10 +3,12 @@
 import json
 import os
 import select
+import signal
 import subprocess
+import sys
 import time
 
-from model import LOCKDOWN_ENV, Refused, canonical, require
+from model import LOCKDOWN_ENV, Refused, canonical, require, write_private
 
 
 def launch(command, payload, *, cwd, env=LOCKDOWN_ENV):
@@ -45,7 +47,7 @@ def wait_until(deadline, action, *, wall=time.time, monotonic=time.monotonic, sl
         sleep(min(remaining, 1))
 
 
-def retry_cutoff(action, alert, *, expires, cancelled, wall=time.time, sleep=time.sleep):
+def retry_cutoff(action, alert, *, expires, cancelled, finished=None, wall=time.time, sleep=time.sleep):
     delay = 2
     next_alert = 0
     rejected = False
@@ -64,7 +66,9 @@ def retry_cutoff(action, alert, *, expires, cancelled, wall=time.time, sleep=tim
                 rejected = True
                 next_alert = 0
             if result.get("cost_verified"):
-                if not result.get("cutoff_verified"):
+                if finished and result.get("pending"):
+                    finished(result)
+                elif not result.get("cutoff_verified"):
                     alert("The app and door are gone, but STOP restoration could not be verified.")
                 return
         if wall() >= next_alert:
@@ -84,16 +88,30 @@ def retry_cutoff(action, alert, *, expires, cancelled, wall=time.time, sleep=tim
             delay = min(delay * 2, 60)
 
 
-def mac_alert(message, previous=None):
+def mac_alert(message, previous=None, *, fallback, replace=False):
     if previous is not None and previous.poll() is None:
-        return previous
+        if not replace:
+            return previous
+        try:
+            os.killpg(previous.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    # A detached helper can record a GUI failure even after the watchdog exits.
+    return subprocess.Popen([sys.executable, "-B", __file__, str(fallback), message], env=LOCKDOWN_ENV,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
+def show_dialog(fallback, message):
     script = ('on run argv\n'
               'display dialog (item 1 of argv) with title "Ballista cutoff" '
               'buttons {"OK"} default button "OK" with icon caution\n'
               'end run')
-    return subprocess.Popen(["/usr/bin/osascript", "-e", script, message], env=LOCKDOWN_ENV,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True)
+    try:
+        subprocess.run(["/usr/bin/osascript", "-e", script, message], env=LOCKDOWN_ENV,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.SubprocessError):
+        write_private(fallback, {"message": message, "shown": False})
 
 
 def prevent_sleep():
@@ -132,3 +150,7 @@ def credentials(value):
         require(value["ghcr_user"].isascii() and value["ghcr_user"].replace("-", "").isalnum(),
                 "invalid GHCR username")
     return value
+
+
+if __name__ == "__main__":
+    show_dialog(*sys.argv[1:])

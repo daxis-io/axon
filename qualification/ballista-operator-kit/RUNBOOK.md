@@ -90,8 +90,9 @@ decisions and actions the owner must do personally.
     authorization refusal it retries about once per
     minute while the token is valid. After expiry it only alerts. A dialog
     stays open until dismissed.
-17. **Run teardown, then verify. Owner enters credentials.** If anything
-    remains, use the same manifest, approval, and state. If needed, supply an
+17. **Run teardown, then verify. Owner enters credentials.** Always do this
+    if the run did not report teardown `verified` or its terminal closed,
+    even if no alert appeared. Use the same manifest, approval, and state. If needed, supply an
     active replacement token with the same account and permissions. It works
     for cleanup only.
 18. **Confirm teardown.** Check that the kit reports `verified` and no pending

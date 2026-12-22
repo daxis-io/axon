@@ -44,15 +44,15 @@ manifest. Retain the reviewed tool tree at that path.
 
 The manifest keys are:
 
-| Key                                              | Required value                                                                                                                                                 |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema`                                         | `1`                                                                                                                                                            |
-| `account`, `commit`, `run_id`                    | Account ID, merged 40-hex checkout SHA, fresh 16-hex run ID                                                                                                    |
-| `diagnostic`                                     | Approved boolean for the optional operator port observation                                                                                                    |
-| `image`                                          | `source` as `ghcr.io/daxis-io/REPOSITORY@sha256:DIGEST`, `digest` with the `sha256:` prefix, `build_commit`, numeric `build_run`, and reviewed `config_digest` |
-| `worker_sha256`, `scan_sha256`, `fixture_sha256` | Exact hashes from `pins.json`                                                                                                                                  |
-| `worker_commit`, `esbuild_sha256`                | Approved source commit and esbuild binary digest from `pins.json`                                                                                              |
-| `wrangler`                                       | `version: "4.177.0"`, `node: "22.19.0"`, and `cli_sha256`                                                                                                      |
+| Key                                              | Required value                                                                                                                                                    |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`                                         | `1`                                                                                                                                                               |
+| `account`, `commit`, `run_id`                    | Account ID, merged 40-hex checkout SHA, fresh 16-hex run ID                                                                                                       |
+| `diagnostic`                                     | Approved boolean for the optional operator port observation                                                                                                       |
+| `image`                                          | `source` as `ghcr.io/daxis-io/axon-ballista@sha256:DIGEST`, `digest` with the `sha256:` prefix, `build_commit`, numeric `build_run`, and reviewed `config_digest` |
+| `worker_sha256`, `scan_sha256`, `fixture_sha256` | Exact hashes from `pins.json`                                                                                                                                     |
+| `worker_commit`, `esbuild_sha256`                | Approved source commit and esbuild binary digest from `pins.json`                                                                                                 |
+| `wrangler`                                       | `version: "4.177.0"`, `node: "22.19.0"`, and `cli_sha256`                                                                                                         |
 
 Only the exact clean tracked checkout at the approved commit, reachable from
 the local `origin/main` ref, is accepted. Refresh that ref independently
@@ -123,11 +123,19 @@ The watchdog alerts on the first failure and retries with a two-second delay
 capped at one minute. After HTTP 401 or 403 it recommends a replacement token
 and retries about once per minute until the recorded expiry. After expiry it
 only alerts. A logged-in Mac can show one dialog that stays open until
-dismissed. The watchdog continues independently of the dialog. Keep the Mac
+dismissed. A failed dialog writes `cutoff-alert.json`. The watchdog announces
+any resources that still need teardown once app and door absence is confirmed.
+The watchdog continues independently of the dialog. Keep the Mac
 on AC power. The watchdog survives terminal closure and runs on wake if the
 deadline passed while asleep. Other resources remain recoverable with
 `teardown`. A 404 from an absent app's instance endpoint establishes
 control-plane absence. The hosted run still needs placement evidence.
+
+The kit saves `door-record.json` before reading secondary evidence. Each
+optional read gets up to two seconds. Missing or malformed replies are
+listed with fixed reasons in `before-delete.json` and the verdict. A
+correct query with incomplete required evidence does not pass. Cleanup
+still proceeds.
 
 ## Provider contract and checks
 

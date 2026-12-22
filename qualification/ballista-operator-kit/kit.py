@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import signal
+import shlex
 import subprocess
 import sys
 import termios
@@ -107,8 +108,17 @@ def cutoff(args, plan):
             except (OSError, ValueError, KeyError, TypeError, Refused):
                 return False
 
-        def alert(reason):
+        def show(message, *, replace=False):
             nonlocal dialog
+            try:
+                dialog = mac_alert(message, dialog, fallback=journal.dir / "cutoff-alert.json", replace=replace)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    attempt.evidence("cutoff-alert", {"message": message, "shown": False})
+                except (OSError, Refused):
+                    pass
+
+        def alert(reason):
             try:
                 app = journal.entry("app", plan.names["app"]) or {}
                 door = journal.entry("worker", plan.names["door"]) or {}
@@ -120,17 +130,20 @@ def cutoff(args, plan):
                        f"Then inspect and delete {plan.names['door']} "
                        f"(ID {door.get('identity', 'see run.json')}) under Workers & Pages. "
                        "If the token was refused or expired, use a replacement token for teardown.")
-            try:
-                dialog = mac_alert(message, dialog)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    attempt.evidence("cutoff-alert", {"message": message, "shown": False})
-                except (OSError, Refused):
-                    pass
+            show(message)
+
+        def finished(result):
+            remaining = "\n".join(f"- {item['kind']} {item['name']}" for item in result["pending"])
+            command = shlex.join([sys.executable, "-B", str(HERE / "kit.py"), "teardown",
+                                  "--manifest", str(args.manifest), "--approval", str(args.approval),
+                                  "--state", str(journal.dir)])
+            stop = "" if result["cutoff_verified"] else "The STOP restore could not be verified. "
+            show(f"App and door are gone. {stop}Remaining resources:\n{remaining}\n\nRun teardown, then verify:\n{command}",
+                 replace=True)
 
         wait_until(packet["cutoff"], lambda: retry_cutoff(
             lambda: attempt.cleanup(cutoff=True), alert, expires=timestamp(owner["token_expires_at"]),
-            cancelled=cancelled), cancelled=cancelled)
+            cancelled=cancelled, finished=finished), cancelled=cancelled)
         return 0
     finally:
         if power.poll() is None:

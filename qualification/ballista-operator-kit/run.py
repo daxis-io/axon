@@ -1,6 +1,7 @@
 """Single-attempt control flow. Side effects are supplied by an adapter."""
 
 from contextlib import nullcontext
+import signal
 import time
 
 from model import CUTOFF, EXPECTED, FIXTURE, CredentialRejected, IdentityMismatch, Refused, canonical, contains_secret, digest, require, write_private
@@ -197,9 +198,18 @@ class Attempt:
             self.cloud.delete(kind, name, identity)
             self.wait_identity(kind, name, observe, before=identity, after=None)
         if kind == "app" and identity:
-            require(no_running_instances(self.cloud.instances(identity)),
-                    "instances still reported after app deletion")
+            self.wait_instances(identity)
         self.journal.mark(kind, name, "deleted")
+
+    def wait_instances(self, app_id):
+        deadline = self.now() + 10
+        for _ in range(11):
+            if no_running_instances(self.cloud.instances(app_id)):
+                return
+            if self.now() >= deadline:
+                break
+            self.sleep(1)
+        raise Refused("instances still reported after app deletion")
 
     def cutoff_complete(self):
         record = self.journal.read()
@@ -253,8 +263,7 @@ class Attempt:
         def verify_instances():
             app = self.journal.entry("app", app_name)
             if app and app.get("identity"):
-                require(no_running_instances(self.cloud.instances(app["identity"])),
-                        "instances still reported after cutoff deletions")
+                self.wait_instances(app["identity"])
 
         instances_clear = step("Verify Container instances", verify_instances)
         result = self.leftovers(errors, save=False)
@@ -285,6 +294,7 @@ class Attempt:
     def verify(self):
         before = self.journal.read().get("baseline")
         after = self.cloud.inventory()
+        require(valid_evidence("inventory", after), "verification inventory reply missing or malformed")
         pending = self.journal.pending()
         diff = {}
         for kind, values in after.items():
@@ -325,39 +335,86 @@ def classify(record, verified):
             "pass": bool(query_pass and clean and verified)}
 
 
-def collect_evidence(attempt, record, started):
+class EvidenceReadExpired(Exception):
+    pass
+
+
+def read_evidence(getter):
+    # Optional network reads must not hold up teardown through provider timeouts or paging.
+    def expired(*_):
+        raise EvidenceReadExpired()
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, 2)
+    try:
+        return getter()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def valid_evidence(name, value):
+    if name == "instances":
+        return isinstance(value, list) and all(isinstance(row, dict) and isinstance(row.get("id"), str)
+            and isinstance(row.get("status"), dict) and isinstance(row["status"].get("state"), str)
+            for row in value)
+    if name == "usage":
+        return isinstance(value, dict) and all(isinstance(value.get(k), dict) for k in ("maximum", "usage", "utilization")) \
+            and all(type(value[section].get(k)) in (int, float) for section in ("maximum", "usage")
+                    for k in ("vcpus", "memory_mib", "disk_mb")) and type(value["usage"].get("instances")) is int
+    if name == "inventory":
+        return isinstance(value, dict) and set(value) == {"app", "worker", "bucket", "image"} \
+            and all(isinstance(rows, dict) for rows in value.values())
+    return isinstance(value, list) and bool(value) and all(isinstance(row, dict)
+        and set(row) == {"event", "role", "reason", "elapsed_ms"} for row in value)
+
+
+def collect_evidence(attempt, record, started, missing):
+    def instances():
+        app = attempt.journal.entry("app", attempt.plan.names["app"])
+        return attempt.cloud.instances(app["identity"]) if app and app.get("identity") else None
+
     values = {}
-    missing = []
-    app = attempt.journal.entry("app", attempt.plan.names["app"])
     for name, getter in (
-        ("instances", lambda: attempt.cloud.instances(app["identity"])),
+        ("instances", instances),
         ("usage", attempt.cloud.usage),
         ("inventory", attempt.cloud.inventory),
         ("process_events", lambda: attempt.cloud.process_events(started, attempt.now())),
     ):
         try:
-            if name == "instances" and not app:
-                missing.append(name)
-                continue
-            value = getter()
-            if value is not None and (name != "process_events" or value):
-                values[name] = value
+            value = read_evidence(getter)
+            if not valid_evidence(name, value):
+                missing[name] = "reply missing or malformed"
+            elif contains_secret(canonical(value), attempt.secrets):
+                missing[name] = "secret-pattern match"
             else:
-                missing.append(name)
-        except Refused:
-            missing.append(name)
-    if record is None:
-        missing.extend(["saved_answer", "scan_receipts", "process_exit"])
-    else:
-        if "answer" not in record:
-            missing.append("saved_answer")
-        if len([scan for scan in record.get("scans", []) if scan.get("receipt")]) != 2:
-            missing.append("scan_receipts")
-        if "exit" not in record:
-            missing.append("process_exit")
-    bundle = {"run": attempt.journal.read(), "door": record, "evidence": values, "missing": missing}
-    attempt.evidence("before-delete", bundle)
-    return bundle
+                values[name] = value
+        except (EvidenceReadExpired, TimeoutError):
+            missing[name] = "read timed out"
+        except Exception:
+            missing[name] = "read failed"
+
+    if not record or not isinstance(record.get("answer"), dict):
+        missing["saved_answer"] = "door answer unavailable"
+    scans = record.get("scans") if record else None
+    if not isinstance(scans, list) or len([scan for scan in scans
+                                           if isinstance(scan, dict) and scan.get("receipt")]) != 2:
+        missing["scan_receipts"] = "two scan receipts unavailable"
+    if not record or not isinstance(record.get("exit"), dict):
+        missing["process_exit"] = "door exit receipt unavailable"
+
+    # The snapshot can still preserve the door record if its first disk write failed.
+    snapshot_record = record
+    try:
+        if contains_secret(canonical(record), attempt.secrets):
+            snapshot_record = None
+    except (TypeError, ValueError):
+        snapshot_record = None
+    try:
+        attempt.evidence("before-delete", {"run": attempt.journal.read(), "door": snapshot_record, "evidence": values,
+                                           "missing": list(missing), "missing_reasons": missing})
+    except Exception:
+        missing["before-delete.json"] = "snapshot could not be saved"
 
 
 def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, protect_cleanup=nullcontext):
@@ -367,6 +424,7 @@ def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, prote
         require("baseline" not in run, "a run has already started in this directory")
         run["baseline"] = baseline
     record = None
+    missing = {}
     errors = []
     execution_id = "attempt-" + attempt.plan.data["run_id"]
     try:
@@ -381,10 +439,15 @@ def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, prote
         errors.append("unexpected failure; raw error withheld")
     finally:
         with protect_cleanup():
+            if record is not None:
+                try:
+                    attempt.evidence("door-record", record)
+                except Exception:
+                    missing["door-record.json"] = "door record could not be saved"
             try:
-                bundle = collect_evidence(attempt, record, started)
+                collect_evidence(attempt, record, started, missing)
             except Exception:
-                bundle = {"missing": ["before-delete evidence unavailable"]}
+                missing["before-delete.json"] = "snapshot could not be saved"
             try:
                 attempt.cloud.close_bridge()
             except Exception:
@@ -396,11 +459,19 @@ def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, prote
             try:
                 check = attempt.verify()
             except Exception:
-                check = {"verified": False, "pending": attempt.journal.pending(), "manual": teardown["manual"]}
-            result = classify(record, check["verified"] and not teardown["errors"])
-            result.update(errors=errors + teardown["errors"], missing=bundle["missing"],
+                missing["verification"] = "read or save failed"
+                check = {"verified": False, "manual": teardown["manual"]}
+            try:
+                result = classify(record, check["verified"] and not teardown["errors"])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                missing["door_record"] = "reply malformed"
+                result = classify(None, check["verified"] and not teardown["errors"])
+            result.update(errors=errors + teardown["errors"], missing=list(missing), missing_reasons=missing,
+                          evidence="incomplete" if missing else "complete",
                           manual=list(dict.fromkeys(teardown["manual"] + check["manual"])))
-            if result["errors"]:
+            if missing and result["query"] == "passed":
+                result["outcome"] = "query correct, evidence incomplete"
+            if missing or result["errors"]:
                 result["pass"] = False
             attempt.evidence("verdict", result)
     return result

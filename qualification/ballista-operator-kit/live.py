@@ -545,7 +545,10 @@ class Cloud:
             "parameters": {"filters": [{"key": "$metadata.service", "operation": "=",
                                         "type": "string", "value": self.plan.names["door"]}]},
         })
-        rows = value.get("events", {}).get("events", [])
+        envelope = value.get("events") if isinstance(value, dict) else None
+        rows = envelope.get("events") if isinstance(envelope, dict) else None
+        require(isinstance(rows, list) and all(isinstance(item, dict) for item in rows),
+                "telemetry reply missing event rows")
         # Retain only fixed supervisor events, never whole invocation log bodies.
         events = []
         for item in rows:

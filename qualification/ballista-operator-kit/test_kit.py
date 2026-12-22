@@ -9,6 +9,7 @@ from pathlib import Path
 import pty
 import select
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,7 +27,7 @@ from model import (
 )
 from run import Attempt, classify, execute
 from stage import stage, verify_workers
-from watch import mac_alert, read_pipe, retry_cutoff, wait_until
+from watch import mac_alert, read_pipe, retry_cutoff, show_dialog, wait_until
 
 
 class SimulatedCrash(BaseException):
@@ -160,11 +161,12 @@ class Stub:
 
     def usage(self):
         self.event("usage")
-        return {"instances": 0}
+        return {"usage": {"instances": 0, "vcpus": 0, "memory_mib": 0, "disk_mb": 0},
+                "maximum": {"vcpus": 1, "memory_mib": 8192, "disk_mb": 16000}, "utilization": {}}
 
     def process_events(self, start, end):
         self.event("process-events")
-        return [{"event": "exit"}]
+        return [{"event": "exit", "role": "supervisor", "reason": "signal", "elapsed_ms": 10}]
 
 
 class KitTests(unittest.TestCase):
@@ -987,17 +989,24 @@ class KitTests(unittest.TestCase):
         first, second = Mock(), Mock()
         first.poll.return_value = None
         with patch("watch.subprocess.Popen", side_effect=[first, second]) as launch:
-            shown = mac_alert("Use the dashboard")
+            fallback = self.root / "cutoff-alert.json"
+            shown = mac_alert("Use the dashboard", fallback=fallback)
             self.assertIs(shown, first)
             args = launch.call_args.args[0]
-            self.assertIn("display dialog", args[2])
-            self.assertNotIn("giving up", args[2])
-            self.assertEqual(args[3], "Use the dashboard")
+            self.assertEqual(args[-2:], [str(fallback), "Use the dashboard"])
             self.assertTrue(launch.call_args.kwargs["start_new_session"])
-            self.assertIs(mac_alert("Still unresolved", shown), first)
+            self.assertIs(mac_alert("Still unresolved", shown, fallback=fallback), first)
             launch.assert_called_once()
-            first.poll.return_value = 0
-            self.assertIs(mac_alert("Still unresolved", shown), second)
+            with patch("watch.os.killpg") as kill:
+                self.assertIs(mac_alert("Remaining resources", shown, fallback=fallback, replace=True), second)
+                kill.assert_called_once_with(first.pid, signal.SIGTERM)
+
+    def test_mac_dialog_nonzero_exit_saves_fallback(self):
+        fallback = self.root / "cutoff-alert.json"
+        with patch("watch.subprocess.run", side_effect=subprocess.CalledProcessError(1, "osascript")) as run:
+            show_dialog(fallback, "Use teardown")
+        self.assertNotIn("giving up", run.call_args.args[0][2])
+        self.assertEqual(json.loads(fallback.read_text()), {"message": "Use teardown", "shown": False})
 
     def test_second_interrupt_does_not_abort_cleanup(self):
         stub, attempt = self.fixture()
@@ -1018,6 +1027,96 @@ class KitTests(unittest.TestCase):
         self.assertIn("operator interrupted the run", result["errors"])
         self.assertIn("delete:app:" + self.plan.names["app"], stub.calls)
         self.assertEqual(stub.posts, 0)
+
+    def test_each_bad_evidence_read_preserves_the_door_record_and_cleans_up(self):
+        malformed = {"instances": [{"id": "missing-status"}], "usage": {"usage": {}},
+                     "inventory": {"worker": {}}, "process_events": [{"event": "missing-fields"}]}
+        for name, missing_fields in {**malformed, "verification": malformed["inventory"]}.items():
+            for fault in ("null", "wrong type", "missing field", "error", "timeout"):
+                with self.subTest(name=name, fault=fault):
+                    stub, attempt = self.fixture()
+                    method = "inventory" if name == "verification" else name
+                    original = getattr(stub, method)
+                    injected = False
+
+                    def read(*args):
+                        nonlocal injected
+                        if not injected and stub.posts and (name != "verification" or not stub.live):
+                            self.assertTrue((attempt.journal.dir / "door-record.json").exists())
+                            injected = True
+                            if fault == "timeout":
+                                raise TimeoutError("secret-runtime-value")
+                            if fault == "error":
+                                raise TypeError("secret-runtime-value")
+                            return {"null": None, "wrong type": 42, "missing field": missing_fields}[fault]
+                        return original(*args)
+
+                    with patch.object(stub, method, side_effect=read):
+                        result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                                         lambda x: x, lambda _: None)
+                    self.assertTrue(injected)
+                    self.assertEqual(result["outcome"], "query correct, evidence incomplete")
+                    self.assertEqual(result["query"], "passed")
+                    self.assertFalse(result["pass"])
+                    self.assertEqual(result["teardown"], "not verified" if name == "verification" else "verified")
+                    self.assertEqual(result["missing"], [name])
+                    self.assertEqual(stub.posts, 1)
+                    self.assertFalse(stub.live)
+                    self.assertEqual(json.loads((attempt.journal.dir / "door-record.json").read_text()), stub.door)
+                    snapshot = (attempt.journal.dir / "before-delete.json").read_bytes()
+                    self.assertNotIn(b"secret-runtime-value", snapshot)
+                    bundle = json.loads(snapshot)
+                    self.assertEqual(set(bundle["evidence"]), set(malformed) - {name})
+                    if name == "verification":
+                        self.assertEqual(bundle["missing"], [])
+                        self.assertEqual(result["missing_reasons"][name], "read or save failed")
+                    else:
+                        self.assertEqual(bundle["missing"], [name])
+                        reasons = {"error": "read failed", "timeout": "read timed out"}
+                        self.assertEqual(bundle["missing_reasons"][name], reasons.get(fault, "reply missing or malformed"))
+
+    def test_snapshot_preserves_the_door_record_when_first_write_fails(self):
+        stub, attempt = self.fixture()
+        save = attempt.evidence
+
+        def fail_first(name, value):
+            if name == "door-record":
+                raise OSError("transient local write failure")
+            save(name, value)
+
+        with patch.object(attempt, "evidence", side_effect=fail_first):
+            result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                             lambda x: x, lambda _: None)
+        self.assertEqual(result["outcome"], "query correct, evidence incomplete")
+        self.assertEqual(result["missing"], ["door-record.json"])
+        self.assertEqual(result["teardown"], "verified")
+        self.assertEqual(json.loads((attempt.journal.dir / "before-delete.json").read_text())["door"], stub.door)
+        self.assertFalse(stub.live)
+
+    def test_stalled_optional_read_times_out_and_other_evidence_and_cleanup_proceed(self):
+        stub, attempt = self.fixture()
+        def stalled(*_):
+            time.sleep(30)
+
+        started = time.monotonic()
+        with patch.object(stub, "process_events", side_effect=stalled):
+            result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                             lambda x: x, lambda _: None)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(result["missing_reasons"], {"process_events": "read timed out"})
+        self.assertEqual(result["teardown"], "verified")
+        self.assertFalse(stub.live)
+
+    def test_teardown_waits_for_stopping_instance_before_removing_other_items(self):
+        stub, attempt = self.fixture()
+        attempt.prepare(self.files, "secret-runtime-value", "secret-leaf-value")
+        replies = [[{"id": "instance-one", "status": {"state": "stopping"}}],
+                   [{"id": "instance-one", "status": {"state": "stopped"}}]]
+        with patch.object(stub, "instances", side_effect=replies) as instances:
+            result = attempt.cleanup()
+        self.assertEqual(instances.call_count, 2)
+        self.assertEqual(result["pending"], [])
+        self.assertFalse(stub.live)
 
     def test_verdict_rejects_forced_or_interrupted_shutdown_with_correct_answer(self):
         stub, _, good = self.run_case()
@@ -1089,6 +1188,14 @@ class KitTests(unittest.TestCase):
                     self.assertIn("Cloudflare dashboard", alert)
                     self.assertIn("identity-" + self.plan.names["app"], alert)
                     self.assertIn("identity-" + self.plan.names["door"], alert)
+                    final = scratch / "final-alert.json"
+                    while time.monotonic() < deadline and not final.exists():
+                        time.sleep(0.05)
+                    notice = json.loads(final.read_text())["text"]
+                    self.assertIn("teardown", notice)
+                    self.assertIn(self.plan.names["leaf"], notice)
+                    self.assertIn(self.plan.names["tables"], notice)
+                    self.assertIn(self.plan.image_tag, notice)
                     remaining = json.loads((scratch / "resources.json").read_text())
                     self.assertIn("object:" + attempt.stop_name, remaining)
                     self.assertNotIn("worker:" + self.plan.names["door"], remaining)
