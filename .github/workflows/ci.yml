@@ -364,21 +364,22 @@ jobs:
         working-directory: apps/axon-web
         run: npm run test:sdk
 
+      - name: Test the bounded browser install helper
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
+        working-directory: apps/axon-web
+        timeout-minutes: 3
+        run: python3 scripts/install-playwright-browsers.test.py -v
+
       - name: Install browsers for the production bundle and external-memory qualification
         id: browser_install
         if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         working-directory: apps/axon-web
-        # Keep apt outside the payload retry loop so a timeout cannot leave a dpkg lock for the next attempt.
+        # Keep apt outside the download retry loop so a timeout cannot leave a dpkg lock for the next
+        # attempt. The helper's own deadlines total 25 minutes; this cap is the outer bound.
         timeout-minutes: 26
         run: |
-          npx playwright install-deps chromium firefox webkit
-          for attempt in 1 2 3; do
-            if timeout 480 npx playwright install chromium firefox webkit; then
-              exit 0
-            fi
-            echo "playwright install attempt ${attempt} failed or stalled; retrying"
-          done
-          exit 1
+          node_modules/.bin/playwright --version
+          python3 scripts/install-playwright-browsers.py
 
       - name: Set up Python for the Turntable Arrow oracle
         if: >-
