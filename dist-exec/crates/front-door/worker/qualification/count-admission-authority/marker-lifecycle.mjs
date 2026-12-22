@@ -3,10 +3,10 @@
 import { AdmissionLifecycle } from "./harness.mjs";
 import { cleanProbe, executionClosed, executionEffect, executionJournal, probeJournal } from "./execution-probe.mjs";
 import { authorizeLeaf, dispatchJournal, joinedEffect, leafPut, submit } from "./joined-dispatch.mjs";
-import { reservationKey, sha256Hex, WRITE_REFUSED } from "./gate.js";
+import { admit, reservationKey, sha256Hex, verifier, WRITE_REFUSED } from "./gate.js";
 
 import { authorizeNative, bytes, exchangeComplete, exchangeEnabled, exchangeGet, exchangeJournal,
-  exchangePut, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal, stopKey, strongETag } from "./joined-exchange.mjs";
+  exchangePut, exactSnapshot, fields, initializeExchange, tableJournal, tableRead, exchangeReadJournal, stopKey, strongETag } from "./joined-exchange.mjs";
 
 import { fenceJoinedStop, settlementEnabled } from "./joined-stop.mjs";
 import { observeWriterExit, validWriter, validWriterExit, writerEnabled } from "./joined-writer.mjs";
@@ -21,6 +21,12 @@ const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).joi
 const unhex = value => Uint8Array.from(value.match(/../g), b => Number.parseInt(b, 16));
 const unknown = { status: "unknown", attempted: true };
 const rejected = reason => ({ status: "rejected", reason });
+// Only the local observer fixture supplies this capability, over the same physical STOP writer.
+export const lockReleaseControl = Symbol("lockReleaseControl");
+const verifyResume = Symbol("verifyResume");
+const validVersion = version => typeof version === "string" && version.length > 0;
+export const releaseEnabled = env => writerEnabled(env) && env.COUNT_JOINED_STOP_RELEASE === "1";
+
 const epoch = 1;
 const generation = 1;
 const maxMarker = 4096;
@@ -46,13 +52,17 @@ async function bounded(bucket, key, maxBytes) {
   const object = await bucket.get(key);
   if (object === null) return null;
   if (object.size > maxBytes) throw new Error("oversized observation");
-  return { bytes: new Uint8Array(await object.arrayBuffer()), etag: object.etag,
+  return { bytes: new Uint8Array(await object.arrayBuffer()), etag: object.etag, version: object.version,
     operation: object.customMetadata?.operation };
 }
 
 export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   static markerStorage = env => env.markerReader();
   #settlingStop = false;
+  static verifier = {
+    ...verifier,
+    resume: (identity, evidence) => evidence[verifyResume]?.(identity) ?? verifier.resume(identity, evidence),
+  };
 
   constructor(ctx, env) {
     // The reader closes over this DO's journal and configured bucket, never an RPC argument.
@@ -90,6 +100,21 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       }
       if (settlementEnabled(env)) {
         sql.exec("CREATE TABLE IF NOT EXISTS joined_native_drain (task TEXT PRIMARY KEY)");
+      }
+      if (releaseEnabled(env)) {
+        sql.exec(`CREATE TABLE IF NOT EXISTS joined_stop_release (
+          epoch INTEGER PRIMARY KEY, identity TEXT NOT NULL, delete_acked INTEGER NOT NULL DEFAULT 0,
+          slot_attempted INTEGER NOT NULL DEFAULT 0, slot_etag TEXT, slot_version TEXT, receipt TEXT
+        )`);
+        if (!sql.exec("PRAGMA table_info(joined_stop_release)").toArray().some(column => column.name === "slot_version")) {
+          sql.exec("ALTER TABLE joined_stop_release ADD COLUMN slot_version TEXT");
+        }
+        sql.exec(`CREATE TABLE IF NOT EXISTS marker_write_versions (
+          seq INTEGER PRIMARY KEY, version TEXT NOT NULL
+        )`);
+        sql.exec(`CREATE TABLE IF NOT EXISTS joined_successor (
+          epoch INTEGER PRIMARY KEY, writer TEXT NOT NULL, reservation TEXT NOT NULL UNIQUE
+        )`);
       }
       if (env.COUNT_EXECUTION_PROBE !== "1") return;
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS execution_probe (
@@ -152,6 +177,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
   registerWriterReservation(args, writer) {
     const env = this.env;
     const op = args?.operation;
+    if (releaseEnabled(env) && args?.epoch === 2 && args.generation === 2) {
+      return this.#registerSuccessor(args, writer);
+    }
     if (!writerEnabled(env) || !validWriter(writer) || op?.action !== "publish" ||
         op.key !== env.COUNT_STORE_ROOT + reservationKey(env) ||
         op.record_sha256 !== JSON.parse(env.COUNT_CAPTURE_IDENTITY).receipt_sha256) {
@@ -172,8 +200,72 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     });
   }
 
+  async admitSuccessor({ key, body } = {}, writer) {
+    const env = this.env;
+    const refused = reason => ({ status: "refused", stage: "authority", reason, writes: 0, dispatches: 0 });
+    if (!releaseEnabled(env) || !this.#successorReady(writer)) return refused("successor_identity");
+    const unlock = this[lockReleaseControl]?.();
+    if (!unlock) return refused("release_control_unavailable");
+    try {
+      if (await env.CONTROL.head(env.COUNT_STORE_ROOT + stopKey) !== null) return refused("stopped");
+      const counts = { puts: 0, deletes: 0 };
+      let dispatches = 0;
+      const result = await admit({ ...env, COUNT_STORE_EXECUTION_ID: env.COUNT_RELEASE_SUCCESSOR.execution,
+        COUNT_LIFECYCLE: { getByName: () => this } }, counts, {
+        key, body, epoch: 2, generation: 2, writer, beforePut: () => { dispatches++; },
+      });
+      return { ...result, dispatches };
+    } finally {
+      unlock();
+    }
+  }
+
+  #successor() {
+    return this.ctx.storage.sql.exec("SELECT * FROM joined_successor WHERE epoch = 2").toArray()[0];
+  }
+
+  #successorReady(writer) {
+    const state = this.status();
+    const predecessor = this.#writer();
+    const pin = this.env.COUNT_RELEASE_SUCCESSOR;
+    if (!state.scope_bound || state.stop.installed || state.epoch !== 2 || state.generation.active !== 2 ||
+        !this.#committedRelease() || !predecessor || !validWriter(writer) ||
+        writer.profile_sha256 !== pin?.profile_sha256) return false;
+    const previous = JSON.parse(predecessor.writer);
+    return ["boot_id", "launch_id", "writer_id"].every(key => writer[key] !== previous[key]);
+  }
+
+  #registerSuccessor(args, writer) {
+    const op = args.operation;
+    const env = this.env;
+    const pin = env.COUNT_RELEASE_SUCCESSOR;
+    const execution = pin?.execution;
+    if (!execution || execution === env.COUNT_STORE_EXECUTION_ID || !this.#successorReady(writer) ||
+        op?.action !== "publish" || op.record_sha256 !== pin.receipt_sha256 ||
+        op.key !== env.COUNT_STORE_ROOT + reservationKey({ ...env, COUNT_STORE_EXECUTION_ID: execution })) {
+      return { ok: false, error: "successor_identity" };
+    }
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.#successor();
+      const identity = JSON.stringify(writer);
+      if (prior && (prior.writer !== identity || prior.reservation !== op.operation_id)) {
+        return { ok: false, error: "writer_conflict" };
+      }
+      const result = super.registerOperation(args);
+      if (result.disposition === "dispatch") {
+        this.ctx.storage.sql.exec("INSERT INTO joined_successor VALUES (2, ?, ?)", identity, op.operation_id);
+      }
+      return result;
+    });
+  }
+
   durableWriterReservation(operation) {
     if (!writerEnabled(this.env)) return null;
+    const successor = releaseEnabled(this.env) ? this.#successor() : null;
+    if (successor?.reservation === operation.operation_id) {
+      const writer = JSON.parse(successor.writer);
+      return this.#successorReady(writer) ? { ...this.durableIdentity(operation), writer } : null;
+    }
     const row = this.#writer();
     return row?.reservation === operation.operation_id
       ? { ...this.durableIdentity(operation), writer: JSON.parse(row.writer) }
@@ -200,7 +292,29 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       terminal_sha256: row.terminal_sha256 }, exit, stopAck };
   }
 
-  joinedWriterProof() {
+  async verifiedJoinedStopAck() {
+    const observed = this.stopAck();
+    if (!observed.trusted) return observed;
+    const rows = executionJournal(this.ctx.storage.sql);
+    const { ack } = observed;
+    const { stop, generation: active } = this.status();
+    const exact = ack.epoch === stop.epoch && ack.stop_seq === stop.seq &&
+      ack.stop_request_id === stop.request_id && ack.generation === active.active && rows.every(row => row.state === "settled") &&
+      ack.fence === await fenceEvidence({ part: rows[15], terminal: rows.at(-1) }) &&
+      JSON.stringify(executionJournal(this.ctx.storage.sql)) === JSON.stringify(rows) &&
+      JSON.stringify(this.stopAck()) === JSON.stringify(observed);
+    return exact ? observed : { ok: true, trusted: false };
+  }
+
+  async joinedWriterProof() {
+    if (!releaseEnabled(this.env)) return this.#joinedWriterProof();
+    const verified = await this.verifiedJoinedStopAck();
+    const joined = this.#joinedWriterProof();
+    return verified.trusted && JSON.stringify(verified.ack) === JSON.stringify(joined.proof?.stopAck)
+      ? joined : { ok: true, trusted: false };
+  }
+
+  #joinedWriterProof() {
     const untrusted = { ok: true, trusted: false };
     if (!writerEnabled(this.env)) return untrusted;
     const stored = this.#writer()?.proof;
@@ -218,6 +332,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     if (first?.state !== "settled" || create?.state !== "settled") return false;
     const observed = await bounded(this.env.CONTROL, prefix + marker, maxMarker);
     const held = await bounded(this.env.CONTROL, prefix + slot, maxMarker);
+    const versions = releaseEnabled(this.env) ? this.#markerVersions() : null;
+    if (releaseEnabled(this.env) && (!versions || observed?.version !== versions.marker || held?.version !== versions.slot)) return false;
     return observed?.etag === create.etag && observed && hex(observed.bytes) === create.observed_hex &&
       held?.etag === first.etag && held && hex(held.bytes) === hex(encoder.encode(owner));
   }
@@ -258,7 +374,13 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     return sql.exec("PRAGMA table_info(joined_exchange)").toArray().length ? exchangeJournal(sql) : null;
   }
 
-  exchangeLane(writer) {
+  exchangeLane(writer, successor) {
+    if (successor) {
+      if (!releaseEnabled(this.env)) return rejected("release_disabled");
+      if (this.status().stop.installed) return { status: "stopped" };
+      if (!this.#successorReady(writer)) return rejected("successor_identity");
+      return { status: this.#successor() ? "used" : "ready" };
+    }
     if (!exchangeEnabled(this.env) || this.ctx.id.name !== markerScope(this.env).scope) return rejected("exchange_scope");
     if (writerEnabled(this.env)) {
       const row = this.#writer();
@@ -330,7 +452,10 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
         epoch, args.request_id, stop.seq, generation).toArray()[0];
       if (stored) {
-        if (writerEnabled(env) && !this.joinedWriterProof().trusted) return rejected("writer_proof_drift");
+        if (releaseEnabled(env) && (!(await this.verifiedJoinedStopAck()).trusted || !current())) {
+          return rejected("stop_ack_drift");
+        }
+        if (writerEnabled(env) && !this.#joinedWriterProof().trusted) return rejected("writer_proof_drift");
         return this.#replayStop(stored, scope, stop, args.request_id);
       }
       if (!this.#localWorkSettled()) return rejected("local_work_unsettled");
@@ -406,6 +531,221 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
     }
   }
 
+  #releaseRow() {
+    return this.ctx.storage.sql.exec("SELECT * FROM joined_stop_release WHERE epoch = ?", epoch).toArray()[0];
+  }
+
+  #committedRelease(row = this.#releaseRow()) {
+    if (!row?.receipt) return null;
+    const receipt = JSON.parse(row.receipt);
+    // A receipt from the ETag-only fixture cannot authorize resume after the profile upgrade.
+    return validVersion(receipt.marker_version) && validVersion(receipt.held_slot_version) &&
+      validVersion(receipt.released_slot_version) && receipt.released_slot_version === row.slot_version &&
+      receipt.released_slot_etag === row.slot_etag ? receipt : null;
+  }
+
+  #markerVersions() {
+    const rows = this.ctx.storage.sql.exec("SELECT version FROM marker_write_versions ORDER BY seq").toArray();
+    return rows.length === 2 ? { slot: rows[0].version, marker: rows[1].version } : null;
+  }
+
+  #releaseEvidence(args) {
+    const status = this.status();
+    const joined = this.#joinedWriterProof();
+    const scope = markerScope(this.env);
+    const ack = joined.proof?.stopAck;
+    const slot = this.#step(1);
+    const marker = this.#step(2);
+    const versions = this.#markerVersions();
+    if (!versions || !status.scope_bound || this.ctx.id.name !== scope.scope || !status.stop.installed ||
+        status.stop.epoch !== args.epoch || status.stop.seq !== args.stop_seq ||
+        status.stop.request_id !== args.request_id || status.generation.active !== args.generation ||
+        status.operations.pending || status.operations.blocked || !joined.trusted ||
+        ack.epoch !== args.epoch || ack.generation !== args.generation || ack.stop_seq !== args.stop_seq ||
+        ack.stop_request_id !== args.request_id || ack.scope !== scope.scope || ack.owner !== scope.owner ||
+        slot?.state !== "settled" || slot.key !== scope.prefix + scope.slot || !strongETag.test(slot.etag) ||
+        slot.body_hex !== hex(encoder.encode(scope.owner)) ||
+        marker?.state !== "settled" || marker.key !== scope.prefix + scope.marker || !strongETag.test(marker.etag) ||
+        !marker.observed_hex || marker.observed_hex !== marker.body_hex || this.#step(3) || this.#step(4)) return null;
+
+    const { capture, reservation, native } = joined.proof;
+    const pin = JSON.parse(this.env.COUNT_CAPTURE_IDENTITY);
+    const rows = executionJournal(this.ctx.storage.sql);
+    const terminal = rows.at(-1);
+    const cancelled = JSON.parse(new TextDecoder().decode(unhex(terminal.body_hex))).state?.Cancelled;
+    const markerOp = this.durableIdentity({ operation_id: marker.operation_id });
+    if (Object.keys(pin).some(key => pin[key] !== capture[key]) ||
+        capture.execution !== scope.execution || capture.owner !== scope.owner ||
+        capture.marker !== marker.operation_id || capture.slot_etag !== slot.etag ||
+        reservation.object_key !== scope.prefix + reservationKey(this.env) ||
+        !markerOp.ok || markerOp.state !== "settled" || markerOp.action !== "marker_create" ||
+        markerOp.epoch !== args.epoch || markerOp.generation !== args.generation ||
+        markerOp.execution_id !== scope.execution || markerOp.object_key !== scope.root + scope.marker ||
+        rows.some(row => row.state !== "settled" || row.bucket_attempted !== 1 || row.identity !== this.#capture().identity) ||
+        native.grant !== rows[14].operation_id || native.task !== ack.task ||
+        cancelled?.fenced !== true || cancelled.reason !== `local COUNT STOP ${args.request_id}`) return null;
+    return { proof: joined.proof, rows, slot, marker, markerOp, versions };
+  }
+
+  // Local CONTROL has a single writer for these marker keys. R2 DELETE has no ETag precondition.
+  // A DELETE with no durable acknowledgement therefore stays pending even if the key is absent.
+  async releaseJoinedStop(args) {
+    if (!releaseEnabled(this.env) || !fields(args, "epoch,generation,request_id,stop_seq") ||
+        args.epoch !== epoch || args.generation !== generation ||
+        !Number.isSafeInteger(args.stop_seq) || args.stop_seq < 1 ||
+        !/^[0-9a-f]{64}$/.test(args.request_id ?? "")) return rejected("release_identity");
+    const status = this.status();
+    if (!status.scope_bound || !status.stop.installed || status.stop.epoch !== args.epoch ||
+        status.stop.seq !== args.stop_seq || status.stop.request_id !== args.request_id) return rejected("release_stale");
+    let tracked = this.#releaseRow();
+    if (status.generation.active === null) {
+      const receipt = this.#committedRelease(tracked);
+      return receipt?.epoch === args.epoch && receipt.generation === args.generation &&
+        receipt.stop_request_id === args.request_id && receipt.stop_seq === args.stop_seq
+        ? { status: "released", receipt } : rejected("release_unverified");
+    }
+    const unlock = this[lockReleaseControl]?.();
+    if (!unlock) return rejected("release_control_unavailable");
+    try {
+      const verified = await this.verifiedJoinedStopAck();
+      if (!verified.trusted) return rejected("release_unverified");
+      const evidence = this.#releaseEvidence(args);
+      if (!evidence || JSON.stringify(verified.ack) !== JSON.stringify(evidence.proof.stopAck)) {
+        return rejected("release_unverified");
+      }
+      const { proof, rows, marker, slot, markerOp, versions } = evidence;
+      const scope = markerScope(this.env);
+      const bucket = this.env.CONTROL;
+      const storeStopped = async () => await bucket.head(scope.prefix + stopKey) !== null;
+      if (await storeStopped()) return rejected("release_store_stop");
+      const snapshot = JSON.stringify(evidence);
+      const current = () => JSON.stringify(this.#releaseEvidence(args)) === snapshot;
+      const id = await sha256Hex(encoder.encode(snapshot));
+      const reservation = await bounded(bucket, proof.reservation.object_key, maxMarker);
+      const result = this.ctx.storage.sql.exec("SELECT result FROM operations WHERE operation_id = ?",
+        proof.reservation.operation_id).one().result;
+      const exit = await observeWriterExit(this.env, proof.writer);
+      if (JSON.stringify(exit) !== JSON.stringify(proof.exit) ||
+          !reservation || reservation.operation !== proof.reservation.operation_id ||
+          reservation.etag !== JSON.parse(result).etag || reservation.bytes.length !== proof.reservation.bytes ||
+          await sha256Hex(reservation.bytes) !== proof.reservation.record_sha256 ||
+          await sha256Hex(unhex(marker.observed_hex)) !== markerOp.record_sha256 ||
+          !await exactSnapshot(this.env, scope, rows) || !current() ||
+          tracked && tracked.identity !== id) return rejected("release_unverified");
+
+      const sql = this.ctx.storage.sql;
+      const markerNow = () => bounded(bucket, marker.key, maxMarker);
+      const slotNow = () => bounded(bucket, slot.key, maxMarker);
+      const held = object => object?.version === versions.slot && object.etag === slot.etag && hex(object.bytes) === slot.body_hex;
+      const exactMarker = object => object?.version === versions.marker && object.etag === marker.etag &&
+        hex(object.bytes) === marker.observed_hex;
+      const released = encoder.encode(`released:${scope.owner}`);
+      const exactSlot = object => object && strongETag.test(object.etag) &&
+        object.operation === id && hex(object.bytes) === hex(released);
+      if (!tracked) {
+        if (!exactMarker(await markerNow()) || !current()) return rejected("release_marker_changed");
+        if (!held(await slotNow()) || !current()) return rejected("release_slot_changed");
+        sql.exec("INSERT INTO joined_stop_release (epoch, identity) VALUES (?, ?)", epoch, id);
+        await this.ctx.storage.sync();
+        if (await storeStopped() || !held(await slotNow()) || !exactMarker(await markerNow()) || !current()) {
+          return rejected("release_marker_changed");
+        }
+        await bucket.delete(marker.key);
+        if (await markerNow() || !current()) return unknown;
+        sql.exec("UPDATE joined_stop_release SET delete_acked = 1 WHERE epoch = ? AND identity = ?", epoch, id);
+        await this.ctx.storage.sync();
+        tracked = this.#releaseRow();
+      }
+      if (!tracked.delete_acked) return rejected("release_delete_pending");
+      if (await markerNow() || !current()) return rejected("release_marker_changed");
+      let ackedETag = tracked.slot_etag;
+      let ackedVersion = tracked.slot_version;
+      if (!tracked.slot_attempted) {
+        if (!held(await slotNow()) || !current()) return rejected("release_slot_changed");
+        sql.exec("UPDATE joined_stop_release SET slot_attempted = 1 WHERE epoch = ? AND identity = ?", epoch, id);
+        await this.ctx.storage.sync();
+        if (await storeStopped() || await markerNow() || !held(await slotNow()) || !current()) {
+          return rejected("release_slot_changed");
+        }
+        const landed = await bucket.put(slot.key, released, {
+          onlyIf: { etagMatches: slot.etag }, customMetadata: { operation: id },
+        });
+        if (!strongETag.test(landed?.etag) || !validVersion(landed.version) || !current()) return unknown;
+        ackedETag = landed.etag;
+        ackedVersion = landed.version;
+        sql.exec("UPDATE joined_stop_release SET slot_etag = ?, slot_version = ? WHERE epoch = ? AND identity = ?",
+          ackedETag, ackedVersion, epoch, id);
+        await this.ctx.storage.sync();
+      }
+      const observed = await slotNow();
+      if (!exactSlot(observed) || ackedETag !== observed.etag || ackedVersion !== observed.version || await markerNow() ||
+          !await exactSnapshot(this.env, scope, rows) || await storeStopped()) return rejected("release_cleanup_unverified");
+
+      const receipt = { ...proof.stopAck, execution: scope.execution,
+        reservation: proof.reservation.operation_id, writer_id: proof.writer.writer_id,
+        terminal_sha256: proof.native.terminal_sha256, cleanup_id: id,
+        marker_etag: marker.etag, marker_version: versions.marker, held_slot_etag: slot.etag,
+        held_slot_version: versions.slot, released_slot_etag: observed.etag, released_slot_version: observed.version };
+      const committed = this.ctx.storage.transactionSync(() => {
+        const row = this.#releaseRow();
+        if (!current() || row?.identity !== id || !row.delete_acked || row.slot_etag !== observed.etag ||
+            row.slot_version !== observed.version || row.receipt) return false;
+        sql.exec("UPDATE joined_stop_release SET receipt = ? WHERE epoch = ?", JSON.stringify(receipt), epoch);
+        sql.exec("UPDATE lifecycle SET active_generation = 0 WHERE id = 1");
+        return true;
+      });
+      if (!committed) return unknown;
+      await this.ctx.storage.sync();
+      return { status: "released", receipt };
+    } finally {
+      unlock();
+    }
+  }
+
+  installStop(args) {
+    const state = this.status();
+    if (!releaseEnabled(this.env) || state.epoch !== 2 || state.stop.installed) return super.installStop(args);
+    // A new logical STOP is ordered with the successor's guarded reservation too.
+    const unlock = this[lockReleaseControl]?.();
+    if (!unlock) return { ok: false, error: "release_control_unavailable" };
+    try {
+      return super.installStop(args);
+    } finally {
+      unlock();
+    }
+  }
+
+  async resume(args) {
+    const env = this.env;
+    if (!releaseEnabled(env)) return super.resume(args);
+    const state = this.status();
+    const receipt = this.#committedRelease();
+    if (state.stop.installed && state.generation.active === null &&
+        (!receipt || receipt.epoch !== state.stop.epoch || receipt.stop_seq !== state.stop.seq ||
+          receipt.stop_request_id !== state.stop.request_id || !this[lockReleaseControl] ||
+          await env.CONTROL.head(env.COUNT_STORE_ROOT + stopKey) !== null)) {
+      return { ok: false, error: "release_or_store_stop" };
+    }
+    const input = args?.evidence;
+    if (!input || typeof input !== "object" || Array.isArray(input)) return super.resume(args);
+    let unlock;
+    try {
+      return await super.resume({ ...args, evidence: { ...input, [verifyResume]: async identity => {
+        const response = await env.COUNT_RESUME_OBSERVER.fetch("http://observer/resume", {
+          method: "POST", body: JSON.stringify({ identity, authorization: input.authorization }),
+        });
+        if (!response.ok) return null;
+        const observed = await response.json();
+        // A STOP writer may run while verification awaits. Take the local CONTROL lock
+        // before the final STOP observation and keep it through the base SQLite commit.
+        unlock = this[lockReleaseControl]?.();
+        return unlock && await env.CONTROL.head(env.COUNT_STORE_ROOT + stopKey) === null ? observed : null;
+      } } });
+    } finally {
+      unlock?.();
+    }
+  }
+
   // Live joined witness for the base lifecycle's stopAck and mint. Synchronous reads only: the admitted
   // owner, the native task, and the exact 20-row execution journal the acknowledgement is bound to.
   [stopAckWitness]() {
@@ -471,11 +811,12 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       sql.exec("UPDATE execution_effects SET body_hex = ? WHERE seq = ?", value ?? terminal.body_hex, terminal.seq);
       return { ok: true, old: terminal.body_hex };
     }
-    if (kind === "stored-owner") {
+    if (kind === "stored-owner" || kind === "stored-fence" && releaseEnabled(this.env)) {
       const row = sql.exec("SELECT epoch, stop_request_id, stop_seq, generation, identity FROM stop_ack").toArray()[0];
       const ack = JSON.parse(row.identity);
-      const old = ack.owner;
-      ack.owner = value ?? old;
+      const field = kind === "stored-owner" ? "owner" : "fence";
+      const old = ack[field];
+      ack[field] = value ?? old;
       sql.exec("UPDATE stop_ack SET identity = ? WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
         JSON.stringify(ack), row.epoch, row.stop_request_id, row.stop_seq, row.generation);
       return { ok: true, old };
@@ -802,6 +1143,10 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       if (!landed) {
         if (seq === 2) await this.recordCollision(args);
         return { status: op === "create" ? "conflict" : "stale" };
+      }
+      if (seq <= 2 && releaseEnabled(env)) {
+        if (!validVersion(landed.version)) return unknown;
+        this.ctx.storage.sql.exec("INSERT INTO marker_write_versions VALUES (?, ?)", seq, landed.version);
       }
       result = { status: op === "create" ? "created" : "swapped", etag: landed.etag, size: landed.size };
       if (seq === 2 && env.COUNT_QUALIFICATION_FAULT === "hold-marker-ack") {
