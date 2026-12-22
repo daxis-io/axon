@@ -82,12 +82,12 @@ git worktree remove "$PKG/src"
 TGZ="$PKG/qualified/axon-browser-engine-0.1.0-preview.1.tgz"
 ```
 
-Verify the compressed tarball before the browser run. The runner also checks this hash before installing the package offline. Use Python 3.11, uv, OpenSSL and the Playwright 1.61.0 browsers. The fixture server uses a disposable local HTTPS certificate.
+Verify the compressed tarball before the browser run. The runner also checks this hash before installing the package offline. Use Python 3.11, uv, OpenSSL and the Playwright 1.57.0 browsers. The fixture server uses a disposable local HTTPS certificate. This runner is a historical exception because its source is sealed to evidence produced with Playwright 1.57.0. A rerun on a newer version requires new evidence.
 
 ```sh
 printf '%s  %s\n' e9e853847891f69d50ffbc128eb449a7920af29adc956406b01692f6261bbe37 "$TGZ" | shasum -a 256 -c -
 git fetch origin 9169a48e73da664399395e80203146db5543fba2
-uvx --from playwright==1.61.0 playwright install chromium firefox webkit
+uvx --from playwright==1.57.0 playwright install chromium firefox webkit
 Q=packages/browser-engine/qualification/scan-recovery
 OUT=$(mktemp -d)/run
 uv run --python 3.11 "$Q/run.py" "$TGZ" "$OUT"
