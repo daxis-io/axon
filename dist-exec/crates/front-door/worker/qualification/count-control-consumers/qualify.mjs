@@ -234,7 +234,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
       entry.headers = Object.fromEntries(taskHeaders.map(name => [name, req.headers[name]]));
       assert.ok(Object.values(entry.headers).every(value => typeof value === "string"));
       await faults.beforeDispatch?.(entry, sendDispatch);
-      reply = await sendDispatch(body, entry.headers);
+      reply = await sendDispatch(body, entry.headers, faults.dispatchTarget);
     } else {
       reply = await bridge.fetch("http://test.invalid/" + route, { method: "POST", body });
     }
@@ -804,15 +804,52 @@ if (process.env.COUNT_CONTROL_BUDGET_GATE === "1") {
     await s.record({}, { localTableOpens: true });
   });
 
+  test("budget-dispatch-deadline-holds-sent-slot", async t => {
+    const s = await boot(t, { budget: true });
+    const { query } = await s.spawn();
+    await s.inspect("testArm", { op: "sent", key: slot });
+    const deadline = Date.now() + 2400;
+    const pending = query({ deadline });
+    await untilPaused(s);
+    let held;
+    try {
+      assert.deepEqual(await pending, unknown);
+      const ends = Date.now() + 2000;
+      do {
+        held = await s.snapshot();
+        assert.ok(Date.now() < ends, "the sent slot must be held after the original deadline");
+        if (held.rows.control_effects[0].state === "held") break;
+        await delay(10);
+      } while (true);
+      grants(held, [0]);
+      puts(held, [slot]);
+      assert.deepEqual(held.keys, []);
+    } finally {
+      await s.inspect("testRelease");
+    }
+    const ends = Date.now() + 2000;
+    while (!await s.control.head(slot)) {
+      assert.ok(Date.now() < ends, "the originally sent write must be able to land");
+      await delay(10);
+    }
+    await s.inspect("status");
+    assert.deepEqual(await query(), used);
+    const after = await s.snapshot();
+    grants(after, [0]);
+    puts(after, [slot]);
+    assert.deepEqual(after.keys, [slot]);
+    assert.equal(after.rows.control_effects[0].resolution, "readback");
+    assert.deepEqual(after.rows.control_dispatch, held.rows.control_dispatch);
+    noLeaf(s);
+    await s.record({ deadline, held });
+  });
+
   for (const [name, fault, expected, spent, leaf] of [
     ["durable-stop", s => s.install(), stopped, 0, false],
     ["unknown-stop", s => s.inspect("testFault", { kind: "head-fails", key: stopKey }), unknown, 1, false],
     ["stop-at-leaf", s => { s.faults.stopAtClaim = true; }, stopped, 1, true],
     ["unknown-at-leaf", s => { s.faults.unknownAtClaim = true; }, unknown, 1, true],
-    ["foreign-stop-clear", async (s, entry, send) => {
-      const reply = await send(entry.wire, entry.headers, "foreign-stop");
-      assert.deepEqual([reply.status, (await reply.json()).error], [503, "stop_unknown"]);
-    }, unknown, 1, false],
+    ["foreign-stop-clear", s => { s.faults.dispatchTarget = "foreign-stop"; }, unknown, 1, false],
   ]) {
     test("budget-dispatch-" + name, async t => {
       const s = await boot(t, { budget: true, variants: name === "foreign-stop-clear" ? {
@@ -821,8 +858,11 @@ if (process.env.COUNT_CONTROL_BUDGET_GATE === "1") {
         }) },
       } : {} });
       const { query } = await s.spawn();
-      s.faults.beforeDispatch = (entry, send) => fault(s, entry, send);
+      s.faults.beforeDispatch = () => fault(s);
       assert.deepEqual(await query(), expected);
+      if (name === "foreign-stop-clear") {
+        assert.deepEqual([s.calls.at(-1).status, s.calls.at(-1).reply.error], [503, "stop_unknown"]);
+      }
       const state = await s.snapshot();
       assert.equal(state.rows.control_dispatch[0].spent, spent);
       assert.deepEqual(state.claims, []);

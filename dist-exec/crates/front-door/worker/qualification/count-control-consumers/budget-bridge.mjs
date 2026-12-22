@@ -1,6 +1,9 @@
 // Loopback-only native adapter. The dispatcher owns the only leaf binding.
 export default {
   async fetch(request, env) {
+    if (env.CONTROL || env.LEAF || env.COUNT_LEAF || !env.COORDINATOR || !env.DISPATCH || !env.STOP) {
+      return Response.json({ error: "qualification_bridge_not_configured" }, { status: 503 });
+    }
     const path = new URL(request.url).pathname;
     if (path === "/stop" && request.method === "GET") {
       return env.STOP.fetch("https://stop.internal/v1/status");

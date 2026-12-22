@@ -143,6 +143,7 @@ jobs:
             budget-dispatch-real-v0-and-restart budget-dispatch-native-reply-lost-after-leaf
             budget-dispatch-refuses-drift-and-missing-services
             budget-dispatch-lost-admit budget-dispatch-lost-bind budget-dispatch-lost-spend-ack
+            budget-dispatch-deadline-holds-sent-slot
             budget-dispatch-durable-stop budget-dispatch-unknown-stop
             budget-dispatch-stop-at-leaf budget-dispatch-unknown-at-leaf budget-dispatch-foreign-stop-clear
             budget-dispatch-held-slot budget-dispatch-held-marker

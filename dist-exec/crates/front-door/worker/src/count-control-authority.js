@@ -229,7 +229,7 @@ export class CountControlAuthority extends DurableObject {
 
     const early = this.#decided(config, request);
     if (early) return early;
-    const physical = await this.#physicalStop(config);
+    const physical = await this.#physicalStop(config, receipt?.deadline_at_ms);
     if (physical !== "running") return refuse(physical === "stopped" ? "stopped" : "stop_unknown");
     const { scope, execution_id, owner } = config;
     const marker = JSON.stringify({ version: 1, execution_id, execution_root: `${scope}x/${execution_id}/`, owner, at_ms: Date.now() });
@@ -314,7 +314,7 @@ export class CountControlAuthority extends DurableObject {
         !digest(request.task_sha256) || !posInt(request.task_bytes) || request.task_bytes > 1024 * 1024 ||
         !digest(request.identity.plan_digest) ||
         ![request.identity.stage_id, request.identity.task_id].every(value =>
-          typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value))) return refuse("invalid_dispatch");
+          typeof value === "string" && value.length > 0 && encoder.encode(value).byteLength <= 128)) return refuse("invalid_dispatch");
     return this.ctx.storage.transactionSync(() => {
       if (this.#durableStop(config) !== "running") return refuse(this.#stopped() ? "stopped" : "stop_unknown");
       const row = this.#dispatchRow();
@@ -378,12 +378,18 @@ export class CountControlAuthority extends DurableObject {
       this.#mark(kind, "undispatched", "refused_before_dispatch");
       return false;
     }
+    const deadline = kind === "stop" ? Infinity : this.#dispatchDeadline();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      this.#mark(kind, "undispatched", "deadline");
+      return false;
+    }
     let ack;
     try {
       ack = await bounded(this.env.CONTROL.put(row.object_key, encoder.encode(row.body), {
         onlyIf: { etagDoesNotMatch: "*" },
         customMetadata: { attempt: row.attempt_id },
-      }), R2_WAIT_MS);
+      }), Math.min(R2_WAIT_MS, remaining));
     } catch {
       this.#mark(kind, "held", "acknowledgement_lost");
       return false;
@@ -393,7 +399,7 @@ export class CountControlAuthority extends DurableObject {
       return false;
     }
     this.ctx.storage.sql.exec("UPDATE control_effects SET version = ?, etag = ? WHERE kind = ?", ack.version, ack.etag, kind);
-    const seen = await this.#observe(kind);
+    const seen = await this.#observe(kind, deadline);
     if (this.#resolve(kind, seen, "acknowledged")) return true;
     this.#mark(kind, "held", seen.reason);
     return false;
@@ -404,26 +410,31 @@ export class CountControlAuthority extends DurableObject {
     const { epoch, scope_bound, stop, generation } = this.#lifecycle.status();
     if (!scope_bound) return false;
     if (row.kind === "stop") return stop.installed;
-    const budget = this.#dispatchRow();
-    if (budget && Date.now() >= JSON.parse(budget.receipt).deadline_at_ms) return false;
     return !stop.installed && row.epoch === epoch && row.generation === generation.active;
   }
 
   // Reads one object back and compares it with its row: exact bytes, acknowledged version and ETag
   // (when an acknowledgement arrived) and attempt. Returns { bytes, version, etag } or { reason }.
-  async #observe(kind) {
+  async #observe(kind, deadline = Infinity) {
     const row = this.#effect(kind);
     const expected = encoder.encode(row.body);
     let object;
     let bytes;
     try {
-      object = await bounded(this.env.CONTROL.get(row.object_key), R2_WAIT_MS);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { reason: "deadline" };
+      object = await bounded(this.env.CONTROL.get(row.object_key), Math.min(R2_WAIT_MS, remaining));
       if (object === null) return { reason: "absent" };
       if (object.size !== expected.byteLength) {
         await object.body?.cancel();
         return { reason: "bytes_mismatch" };
       }
-      bytes = new Uint8Array(await bounded(object.arrayBuffer(), R2_WAIT_MS));
+      const bodyRemaining = deadline - Date.now();
+      if (bodyRemaining <= 0) {
+        await object.body?.cancel();
+        return { reason: "deadline" };
+      }
+      bytes = new Uint8Array(await bounded(object.arrayBuffer(), Math.min(R2_WAIT_MS, bodyRemaining)));
     } catch {
       return { reason: "unreadable" };
     }
@@ -447,14 +458,17 @@ export class CountControlAuthority extends DurableObject {
 
   // The lifecycle's snapshot: both objects, each still exactly the one its row settled on.
   async #readPair() {
-    const slot = await this.#observe("slot");
-    const marker = await this.#observe("marker");
+    const deadline = this.#dispatchDeadline();
+    const slot = await this.#observe("slot", deadline);
+    const marker = await this.#observe("marker", deadline);
     return slot.reason || marker.reason ? null : { ownerSlot: slot.bytes, marker: marker.bytes };
   }
 
-  async #physicalStop(config) {
+  async #physicalStop(config, deadline = Infinity) {
     try {
-      return await bounded(this.env.CONTROL.head(config.stop_key), STOP_READ_WAIT_MS) === null ? "running" : "stopped";
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return "unknown";
+      return await bounded(this.env.CONTROL.head(config.stop_key), Math.min(STOP_READ_WAIT_MS, remaining)) === null ? "running" : "stopped";
     } catch {
       return "unknown"; // An access error is not evidence of absence.
     }
@@ -494,6 +508,11 @@ export class CountControlAuthority extends DurableObject {
 
   #admission() {
     return this.ctx.storage.sql.exec("SELECT * FROM control_admission WHERE id = 1").toArray()[0] ?? null;
+  }
+
+  #dispatchDeadline() {
+    const budget = this.#dispatchRow();
+    return budget ? JSON.parse(budget.receipt).deadline_at_ms : Infinity;
   }
 
   #effect(kind) {
