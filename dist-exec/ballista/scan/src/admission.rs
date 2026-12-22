@@ -64,7 +64,7 @@ pub(crate) struct AdmittedTable {
     pub pin: TablePin,
     pub schema: SchemaRef,
     columns: Vec<String>,
-    coordinator: ScanCoordinator,
+    coordinator: Arc<ScanCoordinator>,
     request: ScanRequest,
     plans: Mutex<ProjectionCache>,
 }
@@ -96,8 +96,10 @@ impl AdmissionRegistry {
     /// Loads a table from trusted admission metadata before SQL submission.
     pub async fn admit(self: &Arc<Self>, spec: TableSpec) -> Result<Arc<dyn TableProvider>> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let coordinator = ScanCoordinator::try_new(&spec.root)
-            .map_err(|_| rejected("cannot open admitted Delta root"))?;
+        let coordinator = Arc::new(
+            ScanCoordinator::try_new(&spec.root)
+                .map_err(|_| rejected("cannot open admitted Delta root"))?,
+        );
         let request = ScanRequest {
             query_id: format!("admission-{id}"),
             snapshot_version: Some(spec.snapshot_version),
@@ -163,17 +165,21 @@ impl AdmissionRegistry {
 
     async fn plan(
         &self,
-        coordinator: &ScanCoordinator,
+        coordinator: &Arc<ScanCoordinator>,
         request: ScanRequest,
     ) -> std::result::Result<([u8; 32], Arc<Planned>), &'static str> {
         self.plans_built.fetch_add(1, Ordering::Relaxed);
         let projection = request.projection.clone();
         let limits = request.limits.clone();
         let pinned = request.snapshot_version;
-        let plan = coordinator
-            .plan_scan(request)
-            .await
-            .map_err(|_| "Delta planning failed")?;
+        // The planner's borrowing footer stream cannot cross the Send boundary of TableProvider::scan.
+        let coordinator = Arc::clone(coordinator);
+        let runtime = tokio::runtime::Handle::current();
+        let plan =
+            tokio::task::spawn_blocking(move || runtime.block_on(coordinator.plan_scan(request)))
+                .await
+                .map_err(|_| "Delta planning task failed")?
+                .map_err(|_| "Delta planning failed")?;
         if Some(plan.snapshot_version) != pinned {
             return Err("Delta planning changed the admitted snapshot");
         }

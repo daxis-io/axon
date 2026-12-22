@@ -12,7 +12,8 @@ use axon_ballista_scan::{
 };
 use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::serde::protobuf::{
-    ExecuteQueryParams, execute_query_params::Query, scheduler_grpc_client::SchedulerGrpcClient,
+    ExecuteQueryParams, KeyValuePair, execute_query_params::Query,
+    scheduler_grpc_client::SchedulerGrpcClient,
 };
 use ballista_core::version::insert_version_header;
 use datafusion::common::stats::Precision;
@@ -373,6 +374,32 @@ async fn scheduler_refuses_client_physical_plans_and_sql_writes() {
         error
             .message()
             .contains("client-supplied physical plans are disabled"),
+        "{error}"
+    );
+
+    let logical = local
+        .sql("SELECT 1")
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap();
+    let bytes = datafusion_proto::bytes::logical_plan_to_bytes(&logical).unwrap();
+    let mut request = tonic::Request::new(ExecuteQueryParams {
+        session_id: "pipelined-refusal".into(),
+        query: Some(Query::LogicalPlan(bytes.to_vec())),
+        settings: vec![KeyValuePair {
+            key: ballista_core::config::BALLISTA_EXECUTION_MODE.into(),
+            value: Some("pipelined".into()),
+        }],
+        ..ExecuteQueryParams::default()
+    });
+    insert_version_header(request.metadata_mut());
+    let error = client.execute_query_push(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error
+            .message()
+            .contains("Delta scans require staged Ballista execution"),
         "{error}"
     );
 }

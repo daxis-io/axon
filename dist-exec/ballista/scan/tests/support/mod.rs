@@ -175,6 +175,15 @@ pub struct LocalRunner {
     calls: Mutex<Vec<ScanAttempt>>,
     fault: Option<Fault>,
     emitted_before_error: Arc<AtomicUsize>,
+    active: Arc<AtomicUsize>,
+}
+
+struct ActiveRead(Arc<AtomicUsize>);
+
+impl Drop for ActiveRead {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl LocalRunner {
@@ -202,6 +211,13 @@ impl ScanRunner for LocalRunner {
         task: ScanTask,
     ) -> Result<BoxStream<'static, Result<RecordBatch, ScanError>>, ScanError> {
         self.calls.lock().unwrap().push(attempt.clone());
+        let active = ActiveRead(self.active.clone());
+        assert_eq!(
+            active.0.fetch_add(1, Ordering::Relaxed),
+            0,
+            "runner calls overlap"
+        );
+        tokio::task::yield_now().await;
         let ipc = match execute(
             &task,
             &ObjectStoreRangeReader::local(),
@@ -222,7 +238,11 @@ impl ScanRunner for LocalRunner {
         let ipc = STANDARD.decode(ipc).map_err(|_| ScanError::Terminal)?;
         let batches = StreamReader::try_new(std::io::Cursor::new(ipc), None)
             .map_err(|_| ScanError::Terminal)?
-            .map(|batch| batch.map_err(|_| ScanError::Terminal));
+            .map(move |batch| {
+                // The fixture holds this read open for the lifetime of the batch stream.
+                let _active = &active;
+                batch.map_err(|_| ScanError::Terminal)
+            });
         if attempt.slice == 0
             && let Some(fault) = self.fault
         {

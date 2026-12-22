@@ -1,3 +1,5 @@
+use ballista_core::config::ExecutionMode;
+use ballista_core::extension::SessionConfigExt;
 use std::sync::Arc;
 
 use bytes::BufMut;
@@ -48,6 +50,12 @@ impl AsLogicalPlan for ReadOnlyLogicalPlan {
         ctx: &TaskContext,
         codec: &dyn LogicalExtensionCodec,
     ) -> Result<LogicalPlan> {
+        if !matches!(
+            ctx.session_config().ballista_execution_mode(),
+            Ok(ExecutionMode::Staged)
+        ) {
+            return Err(rejected("Delta scans require staged Ballista execution"));
+        }
         let plan = self
             .0
             .try_into_logical_plan(ctx, codec)
