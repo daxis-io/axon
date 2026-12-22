@@ -3,7 +3,13 @@
 **WORKS IN LOCAL EMULATION.** Two Containers exchanged plaintext HTTP/2
 gRPC through both Durable Objects under `wrangler dev` on a GitHub-hosted
 `ubuntu-24.04` runner. The disabled relay returned gRPC `UNAVAILABLE` with
-zero bytes and zero destination RPCs.
+zero bytes and zero destination RPCs. A separate TCP probe from A to B's
+Docker bridge address succeeded. This is an emulator route that Cloudflare
+does not document for hosted Containers. In the relay trials, the gRPC
+client dialed only `127.0.0.1:50053`, its local relay paired exactly once per
+case, the server identified itself as the destination Container, and both
+DOs recorded the HTTP/2 traffic.
+[Container architecture](https://developers.cloudflare.com/containers/concepts/architecture/)
 
 [Run 51118532999](https://github.com/daxis-io/axon/actions/runs/51118532999)
 at `be587951ab6a2f874d7a83719915b6405d49f9fb` completed these checks:

@@ -12,29 +12,37 @@ function socketAt(endpoint, address) {
   return socket;
 }
 
-async function bridge(left, right, bytes) {
+async function bridge(left, right, bytes, prefix) {
   const abort = new AbortController();
   const options = { signal: abort.signal };
-  const pipe = async (source, target, direction) => {
-    const writer = target.writable.getWriter();
+  const pipe = async (source, target, direction, remainder) => {
+    const reader = source.readable.getReader();
+    const readable = new ReadableStream(
+      {
+        async pull(controller) {
+          // Bytes read with the relay header belong at the front of the HTTP/2 stream.
+          const { value, done } = remainder?.length
+            ? { value: remainder }
+            : await reader.read();
+          remainder = undefined;
+          if (done) controller.close();
+          else {
+            bytes[direction] += value.byteLength;
+            controller.enqueue(value);
+          }
+        },
+        cancel: (reason) => reader.cancel(reason),
+      },
+      { highWaterMark: 0 },
+    );
     try {
-      await source.readable.pipeTo(
-        new WritableStream({
-          async write(chunk) {
-            await writer.write(chunk);
-            bytes[direction] += chunk.byteLength;
-          },
-          close: () => writer.close(),
-          abort: (reason) => writer.abort(reason),
-        }),
-        options,
-      );
+      await readable.pipeTo(target.writable, options);
     } finally {
-      writer.releaseLock();
+      reader.releaseLock();
     }
   };
   const pipes = [
-    pipe(left, right, "towardServer"),
+    pipe(left, right, "towardServer", prefix),
     pipe(right, left, "towardClient"),
   ];
   try {
@@ -67,21 +75,26 @@ async function write(socket, bytes, end = false) {
   }
 }
 
-async function readHeader(reader) {
-  const header = new Uint8Array(headerSize);
-  let size = 0;
-  while (size < header.length) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("Truncated DO relay header");
-    const count = Math.min(value.length, header.length - size);
-    header.set(value.subarray(0, count), size);
-    size += count;
-    if (size === header.length) {
-      const test = new TextDecoder().decode(header).trimEnd();
-      if (!/^[a-z0-9-]+$/.test(test))
-        throw new Error("Invalid DO relay header");
-      return { test, remainder: value.subarray(count) };
+async function readHeader(socket) {
+  const reader = socket.readable.getReader();
+  try {
+    const header = new Uint8Array(headerSize);
+    let size = 0;
+    while (size < header.length) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("Truncated DO relay header");
+      const count = Math.min(value.length, header.length - size);
+      header.set(value.subarray(0, count), size);
+      size += count;
+      if (size === header.length) {
+        const test = new TextDecoder().decode(header).trimEnd();
+        if (!/^[a-z0-9-]+$/.test(test))
+          throw new Error("Invalid DO relay header");
+        return { test, remainder: value.subarray(count) };
+      }
     }
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -90,14 +103,13 @@ export class Relay extends DurableObject {
 
   async connect(incoming) {
     incoming.closed.catch(() => {});
-    const reader = incoming.readable.getReader();
     let test;
     let peer;
     const bytes = { towardServer: 0, towardClient: 0 };
     let stage = "do_header";
     this.active++;
     try {
-      const header = await readHeader(reader);
+      const header = await readHeader(incoming);
       test = header.test;
       if (test === "probe") {
         await write(incoming, Uint8Array.of(42), true);
@@ -109,27 +121,12 @@ export class Relay extends DurableObject {
       await peer.opened;
       this.log(test, "peer_container_open");
 
-      // Keep bytes read alongside the header at the front of the HTTP/2 stream.
-      const readable = new ReadableStream({
-        start(controller) {
-          if (header.remainder.length) controller.enqueue(header.remainder);
-        },
-        async pull(controller) {
-          const { value, done } = await reader.read();
-          if (done) controller.close();
-          else controller.enqueue(value);
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      });
       stage = "peer_pipe";
-      await bridge({ readable, writable: incoming.writable }, peer, bytes);
+      await bridge(incoming, peer, bytes, header.remainder);
     } catch (error) {
       this.log(test ?? "unidentified", stage, error);
       throw error;
     } finally {
-      reader.releaseLock();
       await Promise.allSettled([incoming.close(), peer?.close()]);
       this.active--;
       this.log(test ?? "unidentified", "destination_closed", undefined, bytes);
