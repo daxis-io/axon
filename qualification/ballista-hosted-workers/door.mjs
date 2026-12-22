@@ -73,11 +73,26 @@ export class Door extends DurableObject {
   hardStopMs = 300_000;
   running = false;
   stopping = false;
+  forcing = false;
   exited = false;
   expired = false;
   pollCount = 0;
   lastPollAt = 0;
   maxPollGapMs = 0;
+
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const run = await ctx.storage.get(RUN);
+      if (
+        run &&
+        !run.shutdown?.finishedAt &&
+        (run.answer || Date.now() < run.hardStopAt)
+      ) {
+        await this.terminate("recovery", "execution_interrupted");
+      }
+    });
+  }
 
   update(change) {
     return this.ctx.storage.transaction(async (tx) => {
@@ -161,14 +176,7 @@ export class Door extends DurableObject {
         }) === false
       )
         return;
-      const monitor = container.monitor().then(
-        () => this.recordExit(0),
-        (error) =>
-          this.recordExit(
-            Number.isInteger(error?.exitCode) ? error.exitCode : null,
-          ),
-      );
-      this.ctx.waitUntil(monitor);
+      this.ctx.waitUntil(this.monitorExit(container));
       await this.update((run) => {
         run.startAt = startAt;
       });
@@ -176,9 +184,13 @@ export class Door extends DurableObject {
     } catch {
       // Record only fixed failure codes. Container and binding errors can include infrastructure data.
     } finally {
-      await this.save(outcome);
-      if (!this.expired && Date.now() < hardStopAt) await this.shutdown("door");
-      this.running = false;
+      try {
+        await this.save(outcome);
+      } finally {
+        this.running = false;
+        if (!this.expired && Date.now() < hardStopAt)
+          await this.shutdown("door");
+      }
     }
   }
 
@@ -217,6 +229,8 @@ export class Door extends DurableObject {
   }
 
   async submit(container, hardStopAt) {
+    const stopped = await stopError(this.env);
+    if (stopped) return failure(stopped);
     if (this.exited || this.expired) return failure("container_exited");
     const queryAt = Date.now();
     const deadline = Math.min(queryAt + QUERY_MS, hardStopAt);
@@ -290,10 +304,29 @@ export class Door extends DurableObject {
     });
   }
 
+  async remember(change) {
+    try {
+      await this.update(change);
+    } catch {
+      console.warn("ballista shutdown receipt unavailable");
+    }
+  }
+
+  async monitorExit(container) {
+    let code = 0;
+    try {
+      await container.monitor();
+    } catch (error) {
+      code = Number.isInteger(error?.exitCode) ? error.exitCode : null;
+    }
+    await this.recordExit(code);
+  }
+
   async recordExit(code) {
+    const forced = this.forcing;
     this.exited = true;
-    await this.update((run) => {
-      run.exit = { code, at: Date.now() };
+    await this.remember((run) => {
+      run.exit = { code: forced ? null : code, forced, at: Date.now() };
     });
   }
 
@@ -327,39 +360,45 @@ export class Door extends DurableObject {
   }
 
   async shutdown(by) {
-    if (this.stopping) return;
     this.stopping = true;
     try {
       const container = this.ctx.container;
-      const stop = await this.update((run) => {
-        if (!run.shutdown) {
-          run.shutdown = {
-            by,
-            asked: false,
-            at: Date.now(),
-          };
-        }
-        return run.shutdown;
-      });
-      if (!stop || stop.finishedAt) return;
+      let termAt;
       if (container?.running) {
         try {
           container.signal(15);
         } catch {
           // An exit can race SIGTERM.
         }
-        const termAt = Date.now();
-        await this.update((run) => {
-          run.shutdown.asked = true;
-          run.shutdown.termAt = termAt;
+        termAt = Date.now();
+      }
+      const mark = (change) =>
+        this.remember((run) => {
+          run.shutdown ??= { by, asked: false, at: Date.now() };
+          change(run.shutdown, run);
+        });
+      if (termAt !== undefined) {
+        await mark((stop) => {
+          stop.asked = true;
+          stop.termAt = termAt;
         });
         await sleep(Math.max(0, termAt + SHUTDOWN_MS - Date.now()));
-      } else if (stop.asked) {
-        await sleep(Math.max(0, stop.termAt + SHUTDOWN_MS - Date.now()));
       }
-      if (container) await container.destroy();
-      await this.update((run) => {
-        run.shutdown.finishedAt = Date.now();
+
+      const exitedBeforeDestroy = !container?.running;
+      await mark((stop) => {
+        stop.exitedBeforeDestroy = exitedBeforeDestroy;
+      });
+      if (container?.running) {
+        this.forcing = true;
+        await container.destroy();
+      }
+      if (container?.running) throw new Error("container_still_running");
+      await mark((stop, run) => {
+        stop.exitedBeforeDestroy = !this.forcing;
+        if (this.forcing)
+          run.exit ??= { code: null, forced: true, at: Date.now() };
+        stop.finishedAt = Date.now();
       });
       await this.ctx.storage.deleteAlarm();
     } finally {
@@ -367,14 +406,31 @@ export class Door extends DurableObject {
     }
   }
 
-  async alarm() {
-    this.expired = true;
-    await this.update((run) => {
+  async terminate(by, reason) {
+    // Start the stop independently of the terminal receipt write.
+    const cleanup = this.shutdown(by);
+    const answer = this.remember((run) => {
       if (run.answer) return;
-      run.answer = failure("hard_stop");
+      run.answer = failure(reason);
       run.savedAt = Date.now();
     });
-    await this.shutdown("alarm");
+    try {
+      await cleanup;
+    } catch {
+      // A failed reschedule rejects the event so the runtime retries an alarm.
+      await this.ctx.storage.setAlarm(Date.now() + SHUTDOWN_MS);
+    } finally {
+      await answer;
+    }
+  }
+
+  async alarm() {
+    this.expired = true;
+    if (this.stopping) {
+      await this.ctx.storage.setAlarm(Date.now() + SHUTDOWN_MS);
+      return;
+    }
+    await this.terminate("alarm", "hard_stop");
   }
 }
 

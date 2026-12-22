@@ -14,9 +14,17 @@ scratch = Path(sys.argv[1]).resolve()
     "FROM ballista-one-container:ci\nCOPY --chmod=0555 probe /qualify/probe\n"
     'ENTRYPOINT ["/qualify/probe"]\n'
 )
-door = tomllib.loads((root / "wrangler.door.toml").read_text())
-stop = tomllib.loads((root / "wrangler.stop.toml").read_text())
-leaf = tomllib.loads((root / "wrangler.leaf.toml").read_text())
+def render(lane):
+    path = root / f"wrangler.{lane}.toml"
+    rendered = path.read_text()
+    for name in ("door", "leaf", "stop"):
+        rendered = rendered.replace(f"<operator-{name}-name>", f"local-ballista-{name}")
+    for name in ("control", "tables", "output"):
+        rendered = rendered.replace(f"<operator-{name}-bucket>", f"local-ballista-{name}")
+    return tomllib.loads(rendered)
+
+
+door, stop, leaf = (render(lane) for lane in ("door", "stop", "leaf"))
 assert all(not (c["workers_dev"] or c["preview_urls"] or c.get("routes")) for c in (door, stop, leaf))
 assert door["containers"][0]["max_instances"] == 1
 assert door["vars"]["OBSERVE_BALLISTA_PORTS"] == "0"

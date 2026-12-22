@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import app, { Door, ScanOutbound } from "../door.mjs";
 import { DOOR_ORIGIN } from "../contract.mjs";
 import { stopRecordAddress } from "../../../dist-exec/crates/front-door/worker/src/lib.js";
@@ -6,8 +7,21 @@ export { ScanOutbound };
 
 export class RunnerDoor extends Door {
   constructor(ctx, env) {
-    super(ctx, env);
+    super(
+      ctx,
+      ctx.id.name === "slow"
+        ? Object.create(env, { OBSERVE_BALLISTA_PORTS: { value: "0" } })
+        : env,
+    );
     if (ctx.id.name === "alarm-hung") this.hardStopMs = 18_000;
+  }
+
+  async submit(container, deadline) {
+    if (this.ctx.id.name === "stop-before-scan") {
+      const stop = stopRecordAddress(this.env.OUTPUT_URI_PREFIX).key;
+      await this.env.CONTROL.put(stop, "{}");
+    }
+    return super.submit(container, deadline);
   }
 
   observation() {
@@ -29,6 +43,14 @@ export class RunnerDoor extends Door {
 
 export class LateDoor extends RunnerDoor {}
 
+export class BoundDoor extends WorkerEntrypoint {
+  fetch(request) {
+    const { scenario } = this.ctx.props;
+    const stub = this.env.DOOR.getByName(scenario);
+    return app.fetch(request, { ...this.env, DOOR: { getByName: () => stub } });
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -37,7 +59,7 @@ export default {
     if (url.pathname === "/runner-health")
       return new Response(null, { status: 204 });
     if (!/^[a-z-]+$/.test(scenario)) return new Response(null, { status: 404 });
-    const namespace = ["late", "alarm-hung"].includes(scenario)
+    const namespace = ["late", "alarm-hung", "restart-ready"].includes(scenario)
       ? env.LATE_DOOR
       : env.DOOR;
     const stub = namespace.getByName(scenario);
@@ -69,7 +91,27 @@ export default {
         case "/_runner/scan":
           return ctx.exports
             .ScanOutbound({ props: { door: stub.id.toString() } })
-            .fetch(new Request("http://axon-leaf.internal/scan", request));
+            .fetch(
+              new Request(
+                url.searchParams.get("target") ??
+                  "http://axon-leaf.internal/scan",
+                request,
+              ),
+            );
+        case "/_runner/bound-door": {
+          const headers = new Headers({
+            "x-axon-execution-id": scenario,
+            "x-axon-door-secret": env.DOOR_SECRET,
+          });
+          if (url.searchParams.has("host"))
+            headers.set("Host", url.searchParams.get("host"));
+          return ctx.exports.BoundDoor({ props: { scenario } }).fetch(
+            new Request(DOOR_ORIGIN + "/v1/query", {
+              method: request.method,
+              headers,
+            }),
+          );
+        }
         default:
           return new Response(null, { status: 404 });
       }

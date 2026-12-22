@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "check": "for file in *.mjs rehearsal/*.mjs; do node --check \"$file\" || exit; done",
-    "test": "node --test contract.test.mjs",
+    "test": "node --test *.test.mjs",
     "format:check": "prettier --check '*.mjs' 'rehearsal/*.mjs' package.json README.md ../../.github/workflows/ballista-hosted-workers.yml"
   },
   "devDependencies": {

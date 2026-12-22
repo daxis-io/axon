@@ -10,6 +10,7 @@ import {
   doorRequest,
   expectedAnswer,
   scanTask,
+  stopError,
   typedAnswer,
 } from "./contract.mjs";
 
@@ -89,4 +90,46 @@ test("oracle includes types, nullability and exact ordered values", () => {
   changed.schema = expectedAnswer.schema;
   changed.rows.reverse();
   assert.equal(typedAnswer(changed), false);
+});
+
+test("door secret refuses missing and wrong credentials", async () => {
+  for (const supplied of [undefined, "wrong"]) {
+    const authorization = { [ID_HEADER]: "run" };
+    if (supplied !== undefined) authorization[DOOR_HEADER] = supplied;
+    const response = await doorRequest(
+      new Request(url, { headers: authorization }),
+      env,
+    );
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "unauthorized" });
+  }
+});
+
+test("STOP requires the matching root, an expected status, and a timely reply", async () => {
+  const root = "r2://ballista-output/qualification/";
+  for (const [status, reportedRoot, reason] of [
+    [204, root, null],
+    [423, root, "stopped"],
+    [204, "r2://other-output/qualification/", "stop_unknown"],
+    [200, root, "stop_unknown"],
+  ]) {
+    const response = new Response(null, {
+      status,
+      headers: { "x-axon-stop-root-v1": reportedRoot },
+    });
+    assert.equal(
+      await stopError({
+        OUTPUT_URI_PREFIX: root,
+        STOP_STATUS: { fetch: () => response },
+      }),
+      reason,
+    );
+  }
+  assert.equal(
+    await stopError({
+      OUTPUT_URI_PREFIX: root,
+      STOP_STATUS: { fetch: () => new Promise(() => {}) },
+    }),
+    "stop_unknown",
+  );
 });

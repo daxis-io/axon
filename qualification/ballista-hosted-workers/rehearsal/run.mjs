@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { closeSync, openSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { createServer, createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -271,6 +272,11 @@ async function networkChecks(app) {
     sidecar.NetworkSettings.Networks,
   )[0];
   assert.ok(address);
+  assert.equal(
+    await receives(address, 8080),
+    true,
+    "bridge positive control for port 8080",
+  );
   const witness = "198.18.0.1";
   const ports = [15000, 15001, 15002, 15003];
   for (const host of ["127.0.0.1", address]) {
@@ -334,6 +340,7 @@ async function networkChecks(app) {
   }
   return {
     hostPorts: "unreachable",
+    bridge8080: true,
     unpublishedPorts: true,
     unlistedHttp: "blocked",
   };
@@ -446,6 +453,45 @@ test("door_fixed_envelope", async () => {
   assert.deepEqual(list(), before);
 });
 
+test("door_secret_missing_or_wrong_cannot_claim", async () => {
+  const scenario = "bad-secret";
+  const before = list();
+  for (const supplied of [{}, { [DOOR_HEADER]: "wrong" }]) {
+    const response = await http(`/${scenario}/v1/query`, {
+      method: "POST",
+      headers: { [ID_HEADER]: scenario, ...supplied },
+    });
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "unauthorized" });
+  }
+  assert.equal((await door(scenario, "GET")).status, 404);
+  assert.deepEqual(list(), before);
+});
+
+test("service_binding_host_accepts_fixed_authority_and_refuses_override", async () => {
+  const scenario = "bound-host";
+  const before = list();
+  await control("fixture", "stop", "PUT");
+  try {
+    for (const [suffix, status, error] of [
+      ["", 503, "stopped"],
+      ["?host=door.internal", 503, "stopped"],
+      ["?host=door.internal%3A443", 503, "stopped"],
+      ["?host=override.example%3A15000", 400, "request_refused"],
+    ]) {
+      const response = await http(`/${scenario}/_runner/bound-door${suffix}`, {
+        method: "POST",
+      });
+      assert.equal(response.status, status);
+      assert.deepEqual(await response.json(), { error });
+    }
+    assert.equal((await door(scenario, "GET")).status, 404);
+    assert.deepEqual(list(), before);
+  } finally {
+    await prepare();
+  }
+});
+
 test("stop_present_no_claim_start_or_scan", async () => {
   await control("fixture", "stop", "PUT");
   const before = list();
@@ -470,6 +516,27 @@ test("unreadable_stop_refuses", async () => {
       body: { error: "stop_unknown" },
     });
     assert.equal((await door("unreadable", "GET")).status, 404);
+    assert.deepEqual(list(), before);
+  } finally {
+    await prepare();
+  }
+});
+
+test("stop_identity_wrong_root_status_and_timeout_fail_closed", async () => {
+  const before = list();
+  try {
+    for (const scenario of [
+      "wrong-root",
+      "unexpected-status",
+      "stop-timeout",
+    ]) {
+      await prepare(scenario);
+      assert.deepEqual(await door(scenario), {
+        status: 503,
+        body: { error: "stop_unknown" },
+      });
+      assert.equal((await door(scenario, "GET")).status, 404);
+    }
     assert.deepEqual(list(), before);
   } finally {
     await prepare();
@@ -508,6 +575,10 @@ test("exact_typed_answer_two_real_scans_concurrent_claim_and_replay", async () =
   const replay = await door(caseName);
   assert.deepEqual(replay, actualRun.response);
   assert.deepEqual(await door(caseName, "GET"), replay);
+  assert.deepEqual(await door(caseName, "POST", "another-id"), {
+    status: 409,
+    body: { error: "already_claimed" },
+  });
   assert.deepEqual(list(), before);
   const ports = await (await control(caseName, "observation", "GET")).json();
   assert.deepEqual(Object.keys(ports), ["15000", "15001", "15002", "15003"]);
@@ -550,6 +621,10 @@ test("slow_real_scan_credential_absent_and_blocked_internet", async () => {
     );
     assert.equal(response.status, 200);
     exact(response.body);
+    assert.equal(
+      await (await control("slow", "observation", "GET")).json(),
+      null,
+    );
     const slow = response.body.scans.find(
       (scan) => scan.partition === 0,
     ).receipt;
@@ -558,6 +633,24 @@ test("slow_real_scan_credential_absent_and_blocked_internet", async () => {
       response.body.resultPolls >= 12 && response.body.maxPollGapMs <= 500,
     );
     return { run: response.body, imageEvents, limitsApplied, ...extra };
+  } finally {
+    await prepare();
+  }
+});
+
+test("stop_after_start_before_first_scan", async () => {
+  await prepare();
+  try {
+    const { response, imageEvents } = await actual("stop-before-scan");
+    const run = response.body;
+    assert.ok(run.readyAt >= run.startAt);
+    assert.deepEqual(run.answer, { ok: false, reason: "stopped" });
+    assert.equal(run.queryAt, undefined);
+    assert.deepEqual(run.scans, []);
+    assert.ok(
+      !imageEvents.some((e) => e.event === "started" && e.role === "client"),
+    );
+    return { run, imageEvents };
   } finally {
     await prepare();
   }
@@ -612,6 +705,9 @@ test("hung_container_ended_by_alarm", async () => {
   );
   assert.deepEqual(terminal.answer, { ok: false, reason: "hard_stop" });
   assert.equal(terminal.shutdown.by, "alarm");
+  assert.equal(terminal.shutdown.exitedBeforeDestroy, false);
+  assert.equal(terminal.exit.forced, true);
+  assert.equal(terminal.exit.code, null);
   assert.ok(
     terminal.shutdown.asked && terminal.shutdown.termAt >= terminal.savedAt,
   );
@@ -640,6 +736,8 @@ test("unexpected_scheduler_exit_without_saved_answer", async () => {
     );
     assert.equal(response.body.answer.ok, false);
     assert.equal(response.body.exit.code, 1);
+    assert.equal(response.body.exit.forced, false);
+    assert.equal(response.body.shutdown.asked, false);
     assert.ok(
       imageEvents.some(
         (e) =>
@@ -668,6 +766,59 @@ test("late_readiness_refuses_before_query", async () => {
   return { run };
 });
 
+async function restartDuring(scenario, startedQuery) {
+  await prepare(startedQuery ? "slow" : "");
+  const before = list();
+  const pending = door(scenario).catch(() => null);
+  const app = await opened(scenario, before);
+  applyLimits(app);
+  const progress = await until(
+    "persisted active run",
+    async () => {
+      const { body } = await door(scenario, "GET");
+      if (startedQuery ? body.scans?.length : body.startAt) return body;
+    },
+    15_000,
+  );
+  assert.equal(Boolean(progress.readyAt), startedQuery);
+  assert.equal(Boolean(progress.queryAt), startedQuery);
+  assert.equal(progress.answer, undefined);
+
+  await stopWrangler();
+  assert.ok(
+    !(await pending)?.body.answer?.ok,
+    "interrupted request reported success",
+  );
+  await startWrangler();
+
+  const recovered = await door(scenario, "GET");
+  assert.equal(recovered.status, 503);
+  assert.deepEqual(recovered.body.answer, {
+    ok: false,
+    reason: "execution_interrupted",
+  });
+  assert.equal(recovered.body.startAt, progress.startAt);
+  assert.equal(recovered.body.claimedAt, progress.claimedAt);
+  assert.deepEqual(await door(scenario), recovered);
+  assert.equal(
+    docker("ps", "-q", "--no-trunc").split("\n").includes(app.Id),
+    false,
+  );
+  assert.ok(
+    !docker("ps", "-q", "--no-trunc")
+      .split("\n")
+      .filter(Boolean)
+      .some((id) => !before.includes(id) && appPaths.has(inspect(id).Path)),
+  );
+  await prepare();
+  return { before: progress, after: recovered.body };
+}
+
+test("restart_wrangler_during_query", () =>
+  restartDuring("restart-query", true));
+test("restart_wrangler_before_ready", () =>
+  restartDuring("restart-ready", false));
+
 test("template_duplicate_third_scan_and_credential_replacement", async () => {
   await control("scan-gate", "arm-scan");
   const body = (part, changes = {}) =>
@@ -678,9 +829,12 @@ test("template_duplicate_third_scan_and_credential_replacement", async () => {
       attempt: 0,
       ...changes,
     });
-  async function scan(text) {
-    const reply = await http("/scan-gate/_runner/scan", {
-      method: "POST",
+  async function scan(text, target, method = "POST") {
+    const path =
+      "/scan-gate/_runner/scan" +
+      (target ? "?target=" + encodeURIComponent(target) : "");
+    const reply = await http(path, {
+      method,
       headers: {
         "content-type": "application/json",
         "x-leaf-shared-secret": "untrusted-container-value",
@@ -688,6 +842,19 @@ test("template_duplicate_third_scan_and_credential_replacement", async () => {
       body: text,
     });
     return { status: reply.status, body: await reply.json() };
+  }
+  for (const [target, method] of [
+    ["http://other.internal/scan", "POST"],
+    ["http://axon-leaf.internal/other", "POST"],
+    ["http://axon-leaf.internal/scan", "GET"],
+  ]) {
+    assert.deepEqual(
+      await scan(method === "GET" ? undefined : body(0), target, method),
+      {
+        status: 403,
+        body: { error: "scan_route_refused" },
+      },
+    );
   }
   assert.deepEqual(await scan(body(0, { projection: [] })), {
     status: 403,
@@ -713,36 +880,94 @@ test("template_duplicate_third_scan_and_credential_replacement", async () => {
   return { scans: run.scans };
 });
 
-await until(
-  "Wrangler",
-  async () => {
-    try {
-      return (await http("/runner-health")).status === 204;
-    } catch {
-      return false;
-    }
-  },
-  120_000,
-);
-await fixture();
-await prepare();
-for (const [name, run] of tests) {
+const pidPath = join(scratch, "wrangler.pid");
+let processGroup;
+let exited;
+
+async function startWrangler() {
+  const log = openSync(join(scratch, "dev.log"), "a");
   try {
-    report({ test: name, result: "pass", ...(await run()) });
-  } catch (error) {
-    // Diagnostic output cannot echo a binding, even on a failing assertion.
-    const message = String(error.stack)
-      .replaceAll(credential, "[credential]")
-      .replaceAll(bindings.DOOR_SECRET, "[credential]");
-    report({ test: name, result: "fail", message: message.slice(0, 2000) });
-    process.exitCode = 1;
+    processGroup = spawn(
+      "node_modules/.bin/wrangler",
+      [
+        "dev",
+        "--local",
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        "18787",
+        ...["door", "leaf", "stop"].flatMap((name) => [
+          "--config",
+          join(scratch, name, "wrangler.json"),
+        ]),
+        "--persist-to",
+        join(scratch, "state"),
+      ],
+      { detached: true, stdio: ["ignore", log, log] },
+    );
+    exited = new Promise((resolve, reject) => {
+      processGroup.once("exit", resolve);
+      processGroup.once("error", reject);
+    });
+    void exited.catch(() => {});
+    await writeFile(pidPath, String(processGroup.pid) + "\n");
+  } finally {
+    closeSync(log);
   }
+  await until(
+    "Wrangler",
+    async () => {
+      try {
+        return (await http("/runner-health")).status === 204;
+      } catch {
+        return false;
+      }
+    },
+    120_000,
+  );
 }
 
-for (const id of list()) {
-  const container = inspect(id);
-  assert.ok(
-    !appPaths.has(container.Path) || !container.State.Running,
-    "app left running",
-  );
+async function stopWrangler() {
+  if (!processGroup) return;
+  try {
+    process.kill(-processGroup.pid, "SIGTERM");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+  await Promise.race([
+    exited,
+    sleep(10_000, undefined, { ref: false }).then(() => {
+      throw new Error("Wrangler shutdown timed out");
+    }),
+  ]);
+  processGroup = null;
+  await writeFile(pidPath, "");
+}
+
+try {
+  await startWrangler();
+  await fixture();
+  await prepare();
+  for (const [name, run] of tests) {
+    try {
+      report({ test: name, result: "pass", ...(await run()) });
+    } catch (error) {
+      // Diagnostic output cannot echo a binding, even on a failing assertion.
+      const message = String(error.stack)
+        .replaceAll(credential, "[credential]")
+        .replaceAll(bindings.DOOR_SECRET, "[credential]");
+      report({ test: name, result: "fail", message: message.slice(0, 2000) });
+      process.exitCode = 1;
+    }
+  }
+
+  for (const id of list()) {
+    const container = inspect(id);
+    assert.ok(
+      !appPaths.has(container.Path) || !container.State.Running,
+      "app left running",
+    );
+  }
+} finally {
+  await stopWrangler();
 }

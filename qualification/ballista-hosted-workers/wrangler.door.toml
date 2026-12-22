@@ -1,12 +1,15 @@
 # PLACEHOLDERS ONLY. Operator kit must render unique names, bindings and the image digest.
-name = "replace-me-ballista-door"
+name = "<operator-door-name>"
 main = "door.mjs"
 compatibility_date = "2026-11-08"
 workers_dev = false
 preview_urls = false
 
+[observability]
+enabled = true
+
 [vars]
-OUTPUT_URI_PREFIX = "r2://replace-me-ballista-output/qualification/"
+OUTPUT_URI_PREFIX = "r2://<operator-output-bucket>/qualification/"
 OBSERVE_BALLISTA_PORTS = "0"
 # Secret bindings supplied by the operator: DOOR_SECRET and LEAF_SHARED_SECRET.
 
@@ -26,9 +29,9 @@ max_instances = 1
 
 [[services]]
 binding = "LEAF"
-service = "replace-me-ballista-leaf"
+service = "<operator-leaf-name>"
 
 [[services]]
 binding = "STOP_STATUS"
-service = "replace-me-ballista-stop"
+service = "<operator-stop-name>"
 entrypoint = "StopStatus"

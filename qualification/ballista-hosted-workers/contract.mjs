@@ -19,11 +19,15 @@ export const MAX_SCAN = 72 * 1024;
 export const expectedAnswer = expected.output;
 
 export async function doorRequest(request, env) {
+  const host = request.headers.get("host")?.toLowerCase();
   if (
+    (host !== undefined &&
+      host !== "door.internal" &&
+      host !== "door.internal:443") ||
     request.url !== DOOR_ORIGIN + DOOR_PATH ||
     !["GET", "POST"].includes(request.method) ||
     [...request.headers].some(([name]) =>
-      /^(?:host|upgrade|forwarded|via|te|trailer|transfer-encoding|proxy-.*|x-forwarded.*|x-original.*|x-rewrite.*|x-real-ip|x-host|x-http-method-override)$/.test(
+      /^(?:upgrade|forwarded|via|te|trailer|transfer-encoding|proxy-.*|x-forwarded.*|x-original.*|x-rewrite.*|x-real-ip|x-host|x-http-method-override)$/.test(
         name,
       ),
     ) ||

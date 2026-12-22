@@ -67,6 +67,7 @@ jobs:
           npm test
           npm run format:check
           bash -n rehearsal/run.sh
+          bash rehearsal/check-placeholders.sh node_modules/.bin/wrangler "$RUNNER_TEMP/ballista-config-check"
 
       - name: Stage the verified Ballista image inputs
         run: |
@@ -103,12 +104,23 @@ jobs:
           export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
           export WASM_BINDGEN_BIN
           WASM_BINDGEN_BIN=$(command -v wasm-bindgen)
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/ballista-leaf-target"
+          export CONST_RANDOM_SEED=axon-ballista-hosted-workers-v1
           leaf="$GITHUB_WORKSPACE/qualification/ballista-hosted-workers/leaf-build"
-          worker-build --out-dir "$leaf" --profile release-worker --no-opt -- --locked
-          test -s "$leaf/index_bg.wasm"
-          grep -aFq STOP_STATUS "$leaf/index_bg.wasm"
-          sha256sum "$leaf"/{index.js,index_bg.wasm}
+          repeat="$RUNNER_TEMP/ballista-leaf-repeat"
+          for out in "$leaf" "$repeat"; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/ballista-leaf-target-${out##*/}"
+            worker-build --out-dir "$out" --profile release-worker --no-opt -- --locked
+            test -s "$out/index_bg.wasm"
+            grep -aFq STOP_STATUS "$out/index_bg.wasm"
+            sha256sum "$out"/{index.js,index_bg.wasm}
+          done
+          receipts="$RUNNER_TEMP/ballista-rehearsal/receipts"
+          mkdir -p "$receipts"
+          first=$(sha256sum "$leaf/index_bg.wasm" | cut -d' ' -f1)
+          second=$(sha256sum "$repeat/index_bg.wasm" | cut -d' ' -f1)
+          jq -nc --arg seed "$CONST_RANDOM_SEED" --arg first "$first" --arg second "$second" \
+            '{test:"seeded_scan_wasm_twice",seed:$seed,first:$first,second:$second,match:($first==$second)}' \
+            | tee "$receipts/wasm-build.json"
           "$ESBUILD_BIN" "$leaf/index.js" --format=esm --log-level=error \
             --outfile="$RUNNER_TEMP/ballista-leaf-syntax.mjs"
 

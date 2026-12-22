@@ -25,14 +25,14 @@ inventory container > "$work/containers.before"
 inventory image > "$work/images.before"
 volumes > "$work/volumes.before"
 [[ -z $(listeners) ]]
-pid=
 witness=0
 
 cleanup() {
-  local status=$? failed=0 id
+  local status=$? failed=0 id pid
   trap - EXIT
   set +e
-  if [[ -n $pid ]]; then
+  if [[ -s $work/wrangler.pid ]]; then
+    read -r pid < "$work/wrangler.pid"
     kill -TERM -- "-$pid" 2>/dev/null
     for _ in {1..40}; do
       kill -0 -- "-$pid" 2>/dev/null || break
@@ -42,7 +42,6 @@ cleanup() {
       kill -KILL -- "-$pid" 2>/dev/null
       failed=1
     fi
-    wait "$pid" 2>/dev/null
   fi
   inventory container > "$work/containers.after" || failed=1
   while read -r id; do
@@ -82,8 +81,4 @@ chmod 755 "$work/late/probe"
 # Outside Docker bridge IPAM. The endpoint exists only on this runner.
 sudo ip address add 198.18.0.1/32 dev lo
 witness=1
-setsid node_modules/.bin/wrangler dev --local --ip 127.0.0.1 --port 18787 \
-  --config "$work/door/wrangler.json" --config "$work/leaf/wrangler.json" --config "$work/stop/wrangler.json" \
-  --persist-to "$work/state" > "$work/dev.log" 2>&1 &
-pid=$!
 timeout 12m node rehearsal/run.mjs "$work" | tee "$work/receipts/suite.jsonl"

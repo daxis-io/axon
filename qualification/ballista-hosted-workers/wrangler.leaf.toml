@@ -1,5 +1,5 @@
 # PLACEHOLDERS ONLY. Operator kit must render unique names and supply pinned leaf-build/.
-name = "replace-me-ballista-leaf"
+name = "<operator-leaf-name>"
 main = "leaf.mjs"
 compatibility_date = "2026-11-08"
 workers_dev = false
@@ -8,7 +8,7 @@ preview_urls = false
 [vars]
 # The native request retains the pinned URI. Only its path is used in the temporary TABLES bucket.
 TABLE_URI_PREFIX = "r2://axon-dist-bench-fixtures/engine-smoke-20261210/paid-revenue/"
-OUTPUT_URI_PREFIX = "r2://replace-me-ballista-output/qualification/"
+OUTPUT_URI_PREFIX = "r2://<operator-output-bucket>/qualification/"
 MAX_CONCURRENT_SCANS = "2"
 MAX_BUFFERED_BYTES = "16777216"
 MAX_SCAN_LEASE_MS = "120000"
@@ -16,13 +16,13 @@ MAX_SCAN_LEASE_MS = "120000"
 
 [[r2_buckets]]
 binding = "TABLES"
-bucket_name = "replace-me-ballista-tables"
+bucket_name = "<operator-tables-bucket>"
 
 [[r2_buckets]]
 binding = "OUTPUT"
-bucket_name = "replace-me-ballista-output"
+bucket_name = "<operator-output-bucket>"
 
 [[services]]
 binding = "STOP_STATUS"
-service = "replace-me-ballista-stop"
+service = "<operator-stop-name>"
 entrypoint = "StopStatus"

@@ -1,7 +1,8 @@
 # Ballista hosted Workers qualification
 
-The checked-in configurations are placeholders. The pull request rehearsal
-uses local Wrangler on a disposable GitHub runner. The hosted run is a
+Wrangler rejects the checked-in Worker and bucket names as invalid placeholders.
+The pull request rehearsal renders disposable names and uses local Wrangler
+on a GitHub runner. The hosted run is a
 separate, owner-approved operation.
 
 ## Private door
@@ -10,22 +11,38 @@ A service-binding caller constructs a fresh request to
 `https://door.internal/v1/query` with `x-axon-door-secret` and
 `x-axon-execution-id`. Send an empty POST to attempt the query. GET reads the
 claim, progress, or saved answer for that ID. Both methods require the same
-authorization. The single Durable Object admits one execution ID, and a second
-request for the claimed ID only reads its state. Create fresh temporary
-resources for a future approved attempt.
+authorization. The incoming Host may be absent or match the fixed
+`door.internal` authority with its default HTTPS port. It never selects a
+Container destination. The single Durable Object admits one execution ID.
+Another request for that ID reads its state. A different POST ID receives
+`409 already_claimed`. Create fresh temporary resources for a future approved
+attempt.
 
 The atomic claim includes a five-minute alarm. The door checks STOP on admission,
-immediately before calling `start()`, and before saving. A STOP or unavailable
-STOP authority refuses the answer. STOP and Container APIs are separate systems.
-A STOP written between the last check and the start call can still race the
-start. The door uses port 8080 with fixed requests for `GET /healthz`, empty
-`POST /query`, and `GET /result`. Readiness is bounded by 60 seconds from start
-and the query by 40 seconds from submission. Result polls are scheduled 400 ms
-apart to leave room for runtime scheduling within the 500 ms budget. The door saves the first terminal answer or failure and records whether
-it asked for shutdown. It gives SIGTERM at least six seconds before forcing
-destruction. A zero exit code alone gives no query verdict. The image may report
-`shutdown` after child loss. Join the saved answer, the door's stop request,
-and the image's final exit event and exit code when reviewing the receipt.
+immediately before `start()`, after readiness before submitting the query,
+and before saving. An unavailable STOP authority refuses the answer. STOP and
+the Container start are separate operations, so a STOP written just after the
+last pre-start check can race the actual start. Once the query has been
+submitted, the door can keep the app running for the remainder of the 40-second
+query budget, up to one second for the final STOP read, and the six-second
+shutdown grace. The leaf checks STOP on scan admission during that interval.
+
+The door uses port 8080 with fixed requests for `GET /healthz`, empty
+`POST /query`, and `GET /result`. Readiness is bounded by 60 seconds from start.
+Result polls are scheduled 400 ms apart within the 500 ms budget. The first
+terminal answer or failure is saved once. A new DO generation fails an
+unfinished execution and handles any remaining shutdown. The durable claim
+continues to prevent another start.
+
+The door records whether it requested shutdown, then gives SIGTERM at least six
+seconds before forcing destruction. An alarm can stop the Container when a
+receipt write fails and rearms if teardown is in progress. Hosted
+`monitor()` can resolve cleanly after `destroy()`. The emulator can report
+137 for the same operation. Both are recorded as forced teardown without a
+process exit code. The image may report `shutdown` after child loss. Review
+the saved answer, whether the door asked for the stop, and the image's final
+exit event together. The door config enables Workers observability for hosted
+Container logs.
 
 The outbound interception accepts only canonical `POST /scan` bodies matching
 the two sealed templates. Ballista supplies the bounded job ID and initial
@@ -46,6 +63,7 @@ destination, request method, body, or header through to the Container. The
 Workers have no route, workers.dev address or preview URL. The application
 Container publishes no host port. The Docker runner checks direct TCP
 connections to 15000-15003 on host loopback and the application's bridge IP.
+Port 8080 at the same bridge address is the positive control.
 The emulator's sidecar publishes its own control-plane ingress to the runner.
 A caller with access to that ingress or the Docker daemon is within the
 emulator's trust boundary. The probe covers direct application-port exposure.
@@ -64,8 +82,10 @@ inputs. It builds the real scan Worker from Axon
 `1f49645f0b7f7d6f264b44a698271128a05b5ac1` using the retained build recipe,
 loads the hash-checked fixture into emulated R2, and uses a random synthetic
 binding in the local Workers. The job does not depend on the expiring Worker
-artifact. It checks that the normal Container uses the PR 1 image layers and
-entrypoint. The test-only derivative waits 65 seconds before starting that
+artifact. Two clean builds use the same `CONST_RANDOM_SEED` and record both WASM
+digests and their equality. The hosted bundle still needs its exact digest
+pinned. The job checks that the normal Container uses the PR 1 image layers
+and entrypoint. The test-only derivative waits 65 seconds before starting that
 entrypoint for the readiness and alarm cases. The slow case delays one actual
 R2 GET. For STOP-before-save, the runner puts STOP back after the last real
 leaf result and before returning it to the Container. The scan gate case
@@ -75,14 +95,18 @@ environment, images' runtime logs, and receipts. A reachable runner-local
 HTTP witness outside the Docker bridge subnet gives the blocked-egress case an
 independent positive control without contacting a public endpoint.
 
-The pinned emulator omits resource limits when it creates the Docker app.
-The runner applies 0.5 CPU and 4 GiB with Docker once it sees the app and records
-whether Docker accepted the settings. Its first moments of startup are outside
-that limit. The runner also disables Docker's automatic restart policy on the
-emulated app and checks that exits stay terminal. Hosted restart behavior still
-requires the hosted run. The test app and emulator are stopped before inventory
-comparison and removal of runner-local resources. Only bounded receipts are
-retained.
+Most rehearsal requests call the door application directly from a loopback
+wrapper that selects a test DO and removes the listener-generated Host.
+A separate Worker service-binding test carries the canonical Host and tests a
+caller override. Hosted requests use the private service binding and the fixed
+DO. The runner builds the image locally, disables Docker's automatic restart
+policy, and applies 0.5 CPU and 4 GiB after the app starts. The hosted config
+selects `standard-1` and receives an image pinned by digest. Restart cases stop
+Wrangler during readiness and during a scan, then reopen the same persisted
+state. Wrangler owns local Docker cleanup across those restarts. The unit
+test covers a new DO generation with a Container that is still running.
+The job stops the emulator and verifies runner inventories before retaining
+bounded receipts.
 
 Hosted startup and placement, performance at the actual hosted instance
 limits, outbound interception with internet disabled, private service-binding
