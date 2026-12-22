@@ -357,8 +357,6 @@ async function run() {
   const ba64 = await circuit("b", "a", "64", "b-a-64");
   await circuit("a", "b", "concurrent", "concurrent");
   await circuit("a", "b", "cancel", "cancel");
-  await circuit("a", "b", "kill", "kill");
-
   const disk = await statfs("/");
   const freeBytes = disk.bavail * disk.bsize;
   const elapsedMs = Math.round(performance.now() - start);
@@ -369,8 +367,6 @@ async function run() {
     Math.max(...deadlines) <= 240000 &&
     elapsedMs + deadlines[0] + deadlines[1] + 60000 < 18 * 60 * 1000
   ) {
-    await request("/b/start");
-    await waitFor(() => request("/b/ready"), "peer restart after kill", 45000);
     await circuit("a", "b", "1024", "a-b-1024", deadlines[0]);
     await circuit("b", "a", "1024", "b-a-1024", deadlines[1]);
   } else {
@@ -382,6 +378,7 @@ async function run() {
         projectedDeadlinesMs: deadlines,
       });
   }
+  await circuit("a", "b", "kill", "kill");
   assertComplete(receipts);
   receipt("suite", { status: "passed" });
 }

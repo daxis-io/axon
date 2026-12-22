@@ -14,7 +14,12 @@ function socketAt(endpoint, address) {
 
 async function bridge(left, right, bytes, prefix) {
   const abort = new AbortController();
-  const options = { signal: abort.signal };
+  const options = {
+    signal: abort.signal,
+    preventAbort: true,
+    preventCancel: true,
+    preventClose: true,
+  };
   const pipe = async (source, target, direction, remainder) => {
     const reader = source.readable.getReader();
     const readable = new ReadableStream(
@@ -31,7 +36,6 @@ async function bridge(left, right, bytes, prefix) {
             controller.enqueue(value);
           }
         },
-        cancel: (reason) => reader.cancel(reason),
       },
       { highWaterMark: 0 },
     );
@@ -49,7 +53,10 @@ async function bridge(left, right, bytes, prefix) {
     await Promise.race(pipes);
   } finally {
     abort.abort();
+    // Terminate both sockets together rather than waiting for a cascaded half-close.
+    const closing = Promise.allSettled([left.close(), right.close()]);
     await Promise.allSettled(pipes);
+    await closing;
   }
 }
 
