@@ -3,7 +3,7 @@
 // The production class and entrypoints are used unchanged. Faults are injected only by wrapping the
 // bucket binding and storage.sync() that this subclass hands to the production constructor.
 import { DurableObject } from "cloudflare:workers";
-import { CountControlAuthority as Production } from "../../src/count-control-authority.js";
+import { controlConfig, CountControlAuthority as Production } from "../../src/count-control-authority.js";
 export { CountControlCoordinator, CountControlOperator, CountControlStop } from "../../src/count-control-entry.js";
 
 let probe = null; // the live instance's probe, for the digest wrapper
@@ -40,7 +40,10 @@ class Probe {
 
   // Runs in the same turn as the production call, so `stopped` is the durable STOP at dispatch.
   record(op, key) {
-    const { stopped } = this.ctx.storage.sql.exec("SELECT stopped FROM lifecycle WHERE id = 1").one();
+    let stopped = null; // unreadable: a test broke the table on purpose
+    try {
+      stopped = this.ctx.storage.sql.exec("SELECT stopped FROM lifecycle WHERE id = 1").one().stopped;
+    } catch {}
     this.log.push({ op, key, stopped });
   }
 
@@ -109,6 +112,13 @@ export class CountControlAuthority extends Production {
   testRelease() { this.#probe.release(); }
   testPaused() { return this.#probe.paused; }
   testLog() { return this.#probe.log; }
+  // Every row of every table this object owns, read directly from SQLite.
+  testRows() {
+    const sql = this.ctx.storage.sql;
+    const tables = sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*' ORDER BY name").toArray();
+    return Object.fromEntries(tables.map(({ name }) => [name, sql.exec(`SELECT * FROM "${name}" ORDER BY rowid`).toArray()]));
+  }
+  testExec(query, ...args) { this.ctx.storage.sql.exec(query, ...args); }
   testAbort() { this.ctx.abort("injected restart"); }
 }
 
@@ -126,6 +136,7 @@ export class Network extends DurableObject {
 export default {
   async fetch(request, env) {
     const { target, method, args = [], name } = await request.json();
+    if (target === "config") return Response.json(controlConfig({ ...env, ...args[0] })); // the production parser
     if (target === "network") return Response.json((await env.NETWORK.getByName("network")[method](...args)) ?? null);
     const stub = env.COUNT_CONTROL_AUTHORITY.getByName(name ?? env.COUNT_CONTROL_SCOPE);
     try {

@@ -21,6 +21,7 @@ const distExec = fileURLToPath(new URL("../../../../", import.meta.url));
 const CONFIG = join(worker, "wrangler.count-control.toml");
 const HARNESS = "qualification/count-control-authority/harness.mjs";
 const SOURCES = ["src/count-control-entry.js", "src/count-control-authority.js", "src/count-lifecycle.js", "src/lib.js"];
+const AUTH = "src/count-control-authority.js";
 const AUTHORITY = "axon-count-control-authority";
 
 const hex = (value) => createHash("sha256").update(value).digest("hex");
@@ -80,6 +81,7 @@ async function session(t, options = {}) {
     status: () => caller({ target: "OPERATOR", method: "status" }),
     stop: (path = "/v1/status", init) => caller({ target: "STOP", method: "fetch", args: [`https://stop.internal${path}`], init }),
     direct: (method, args, name) => direct({ method, args, name }),
+    config: (vars) => direct({ target: "config", args: [vars] }),
     network: (method) => direct({ target: "network", method }),
     async restart(next = options) {
       await mf.dispose();
@@ -207,7 +209,6 @@ test("private bindings: one legitimate admission creates the exact slot and mark
 
 test("private bindings: the operator installs one durable STOP and its exact record", async (t) => {
   const s = await session(t);
-  assert.equal((await s.stop()).status, 204);
   const stop = await s.install();
   assert.deepEqual(stop, { ok: true, replayed: false, stop_epoch: 1, request_id: INSTALL.request_id, seq: 1,
     mirror: { state: "settled", reason: null }, unresolved: [] });
@@ -300,6 +301,85 @@ test("wrong scope, key, owner, execution, epoch, generation or shape is refused 
   assert.deepEqual(await s.puts(), []);
   // The refused generation left nothing behind: the exact request is still admitted.
   assert.equal((await s.admit()).admitted, true);
+});
+
+test("a refused STOP or admission leaves every SQLite row unchanged and makes no R2 call", async (t) => {
+  const s = await session(t, { harness: true });
+  const fresh = await s.direct("testRows");
+  assert.deepEqual([fresh.lifecycle[0].scope, fresh.lifecycle[0].stopped, fresh.control_effects, fresh.control_admission, fresh.operations],
+    [null, 0, [], [], []]);
+  for (const epoch of [2, 3, Number.MAX_SAFE_INTEGER]) {
+    assert.deepEqual(await s.install({ epoch }), { ok: false, error: "future_epoch", current_epoch: 1 });
+    assert.deepEqual(await s.direct("testRows"), fresh, `STOP epoch ${epoch}`);
+    assert.equal((await s.admit({ epoch })).error, "stale_epoch");
+    assert.deepEqual(await s.direct("testRows"), fresh, `admission epoch ${epoch}`);
+  }
+  for (const epoch of [0, -1, 1.5, "1", null]) assert.equal((await s.install({ epoch })).error, "invalid_request");
+  assert.deepEqual([await s.direct("testRows"), await s.direct("testLog"), await s.keys()], [fresh, [], []]);
+  // The refused generation reads the physical STOP, and also leaves SQLite as it was.
+  assert.equal((await s.admit({ generation: 2 })).error, "stale_generation");
+  assert.deepEqual([await s.direct("testRows"), await s.puts()], [fresh, []]);
+
+  // The same holds once STOP is installed, and across a restart.
+  assert.equal((await s.install()).ok, true);
+  await s.restart();
+  const [stopped, log] = [await s.direct("testRows"), await s.direct("testLog")];
+  assert.equal((await s.install({ epoch: 2, request_id: hex("stop-2") })).error, "future_epoch");
+  assert.equal((await s.install({ request_id: hex("stop-2") })).error, "stop_conflict");
+  assert.equal((await s.install({ reason: "another reason" })).error, "stop_conflict");
+  assert.deepEqual([await s.direct("testRows"), await s.direct("testLog")], [stopped, log]);
+});
+
+// A scope of exactly `length` characters, in path segments of at most 200.
+const BUCKET = "r2://axon-count-exchange/";
+function scopeOf(length) {
+  let scope = BUCKET;
+  while (length - scope.length > 201) scope += `${"a".repeat(200)}/`;
+  scope += `${"b".repeat(length - scope.length - 1)}/`;
+  assert.equal(scope.length, length);
+  return scope;
+}
+function pinned(scope) {
+  const prefix = scope.slice(BUCKET.length);
+  return { vars: { ...VARS, COUNT_CONTROL_SCOPE: scope }, stop: { scope },
+    admit: { scope, slot_key: `${prefix}_ops/owners/${EXEC}`, marker_key: `${prefix}_ops/running/${EXEC}~${OWNER}` } };
+}
+const MARKER_TAIL = `_ops/running/${EXEC}~${OWNER}`.length;
+
+test("key budget: the longest marker key the lifecycle accepts admits, one more character closes the authority", async (t) => {
+  const fits = pinned(scopeOf(1024 - MARKER_TAIL));
+  const s = await session(t, { vars: fits.vars });
+  assert.equal((await s.admit(fits.admit)).admitted, true);
+  assert.equal((await s.stop()).status, 204);
+  const over = pinned(scopeOf(1025 - MARKER_TAIL)); // the scope alone is far below its own limit
+  await s.restart({ vars: over.vars });
+  for (const reply of [await s.admit(over.admit), await s.install(over.stop), await s.status()]) {
+    assert.equal(reply.error, "count_control_disabled");
+  }
+  assert.equal((await s.stop()).status, 503);
+});
+
+test("scope limit: 1025 characters is closed everywhere, exactly as the lifecycle's own pin is", async (t) => {
+  const [max, over] = [pinned(scopeOf(1024)), pinned(scopeOf(1025))];
+  const s = await session(t, { vars: over.vars });
+  for (const reply of [await s.admit(over.admit), await s.install(over.stop), await s.status()]) {
+    assert.equal(reply.error, "count_control_disabled");
+  }
+  assert.equal((await s.stop()).status, 503);
+  assert.deepEqual(await s.keys(), []);
+  // The key budget also refuses both, so it is removed here to see each scope limit by itself.
+  const budget = [" || marker_operation_key.length > MAX_KEY_LENGTH", ""];
+  const limit = [" || scope.length > MAX_SCOPE_LENGTH", ""];
+  const without = (vars, ...edits) => ({ vars, harness: true, mutate: edits.map((edit) => ({ file: AUTH, edit })) });
+  await s.restart(without(max.vars, budget));
+  assert.equal((await s.install(max.stop)).ok, true, "the lifecycle accepts 1024");
+  assert.equal((await s.config(max.vars)).scope, max.stop.scope, "so does the authority");
+  assert.equal(await s.config(over.vars), null, "the authority's own limit refuses 1025");
+  // With that limit and the object-name check gone too, 1025 reaches the lifecycle, which refuses it.
+  const name = [" && this.ctx.id.name === config.scope", ""];
+  await s.restart(without(over.vars, budget, limit, name));
+  assert.equal((await s.config(over.vars)).scope, over.stop.scope);
+  assert.equal((await s.install(over.stop)).error, "allocation_closed", "the lifecycle refuses 1025");
 });
 
 test("a changed deployment pin cannot reuse or extend an existing admission", async (t) => {
@@ -474,6 +554,19 @@ test("a failed readback stays held until a later exact one, and does not admit",
   assert.deepEqual(await s.admit(), { ok: true, admitted: false, disposition: "tracked", granted: false });
 });
 
+test("a restart before the admission is durable consumes nothing: the exact request is still admitted once", async (t) => {
+  const s = await session(t, { harness: true });
+  const fresh = await s.direct("testRows");
+  for (const trap of [{ op: "head", key: "stop.json" }, { op: "digest" }]) {
+    const { result } = await s.pausedAt(trap, () => s.admit());
+    await s.direct("testAbort");
+    assert.ok((await result).threw);
+    assert.deepEqual(await s.direct("testRows"), fresh);
+  }
+  assert.equal((await s.admit()).admitted, true);
+  assert.deepEqual(await s.admit(), { ok: true, admitted: false, disposition: "tracked", granted: true });
+});
+
 for (const [kind, key, part] of [["slot", SLOT, "/owners/"], ["marker", MARKER, "/running/"]]) {
   test(`restart with a late ${kind} PUT: a 404 stays held, the late write cannot admit and nothing reruns`, async (t) => {
     const s = await session(t, { harness: true });
@@ -522,9 +615,11 @@ test("STOP with a lost or absent physical record stays authoritative across rest
 test("an R2 call that never answers is bounded: STOP is acknowledged and the write stays held", async (t) => {
   const s = await session(t, { harness: true });
   await s.direct("testFault", [{ kind: "in-network" }]);
-  const [stop, started] = [await s.install(), Date.now()];
+  const started = Date.now();
+  const stop = await s.install();
+  const elapsed = Date.now() - started;
   assert.deepEqual([stop.ok, stop.mirror], [true, { state: "held", reason: "acknowledgement_lost" }]);
-  assert.ok(Date.now() - started < 15_000);
+  assert.ok(elapsed >= 4_500 && elapsed < 15_000, `the 5 s bound took ${elapsed} ms`);
   assert.equal((await s.stop()).status, 423);
 });
 
@@ -532,6 +627,7 @@ test("an R2 call that never answers is bounded: STOP is acknowledged and the wri
 
 test("STOP reads keep the existing contract: 204 clear, 423 stopped, 503 unknown, 404 for anything else", async (t) => {
   const s = await session(t, { harness: true });
+  assert.equal((await s.admit()).admitted, true);
   assert.deepEqual(await s.stop(), { status: 204, root: SCOPE, cache: "no-store", body: "" });
   for (const [path, init] of [["/v1/status?x=1"], ["/v1/stop"], ["/"], ["/v1/status", { method: "POST", body: "x" }], ["/v1/status", { method: "DELETE" }]]) {
     assert.equal((await s.stop(path, init)).status, 404, path);
@@ -541,13 +637,67 @@ test("STOP reads keep the existing contract: 204 clear, 423 stopped, 503 unknown
     const reply = await s.stop();
     assert.deepEqual([reply.status, JSON.parse(reply.body), reply.root], [503, { error: "stop_unknown" }, null], kind);
   }
-  assert.equal((await s.admit()).error, "stop_unknown");
   await s.direct("testFault", [null]);
-  // A physical record the authority did not write still stops reads and admission.
+  assert.equal((await s.stop()).status, 204);
+  // A physical record the authority did not write still stops reads.
   await (await s.bucket()).put(STOP, "{}");
   assert.deepEqual(await s.stop(), { status: 423, root: SCOPE, cache: "no-store", body: "" });
+});
+
+test("admission refuses an unknown or present physical STOP and leaves SQLite unchanged", async (t) => {
+  const s = await session(t, { harness: true });
+  const fresh = await s.direct("testRows");
+  await s.direct("testFault", [{ kind: "head-fails" }]);
+  assert.equal((await s.admit()).error, "stop_unknown");
+  await s.direct("testFault", [null]);
+  await (await s.bucket()).put(STOP, "{}");
   assert.equal((await s.admit()).error, "stopped");
   assert.deepEqual(await s.puts(), []);
+  assert.deepEqual(await s.direct("testRows"), fresh);
+});
+
+test("an unbound authority reads unknown: only the first admission or STOP binds the scope", async (t) => {
+  const s = await session(t, { harness: true });
+  assert.equal((await s.direct("testRows")).lifecycle[0].scope, null);
+  assert.deepEqual([(await s.stop()).status, (await s.status()).scope_bound], [503, false]);
+  assert.equal((await s.direct("testRows")).lifecycle[0].scope, null, "reads never bind");
+  // A physical STOP is known without a bound scope.
+  await (await s.bucket()).put(STOP, "{}");
+  assert.equal((await s.stop()).status, 423);
+  await (await s.bucket()).delete(STOP);
+  assert.equal((await s.admit()).admitted, true);
+  assert.equal((await s.direct("testRows")).lifecycle[0].scope, SCOPE);
+  assert.deepEqual([(await s.stop()).status, (await s.status()).scope_bound], [204, true]);
+});
+
+test("a conflicting, missing or unreadable stored scope never reads clear, and a known STOP still wins", async (t) => {
+  const s = await session(t, { harness: true });
+  assert.equal((await s.admit()).admitted, true);
+  assert.equal((await s.stop()).status, 204);
+  const bucket = await s.bucket();
+  const store = (scope, stopped = 0) => s.direct("testExec", ["UPDATE lifecycle SET scope = ?, stopped = ? WHERE id = 1", scope, stopped]);
+  for (const scope of ["r2://axon-count-exchange/bench/other/", SCOPE.toUpperCase(), "", null]) {
+    await store(scope);
+    assert.equal((await s.stop()).status, 503, `scope ${scope}`);
+    await store(scope, 1);
+    assert.equal((await s.stop()).status, 423, `SQLite STOP, scope ${scope}`);
+    await store(scope);
+    await bucket.put(STOP, "{}");
+    assert.equal((await s.stop()).status, 423, `physical STOP, scope ${scope}`);
+    await bucket.delete(STOP);
+  }
+  await store("r2://axon-count-exchange/bench/other/");
+  const [rows, puts] = [await s.direct("testRows"), await s.puts()];
+  assert.equal((await s.admit()).error, "scope_mismatch");
+  assert.equal((await s.install()).error, "scope_mismatch");
+  assert.deepEqual([await s.direct("testRows"), await s.puts()], [rows, puts]);
+  await store(SCOPE);
+  assert.equal((await s.stop()).status, 204, "the compatible scope reads clear again");
+
+  await s.direct("testExec", ["ALTER TABLE lifecycle RENAME TO lifecycle_gone"]);
+  assert.equal((await s.stop()).status, 503);
+  await bucket.put(STOP, "{}");
+  assert.equal((await s.stop()).status, 423);
 });
 
 test("a STOP committed while a STOP read is in flight is not reported as clear", async (t) => {
@@ -563,7 +713,6 @@ test("a STOP committed while a STOP read is in flight is not reported as clear",
 
 // ---- Mutation sensitivity: each guard removed from the source makes its scenario fail ----
 
-const AUTH = "src/count-control-authority.js";
 const mutant = (from, to) => ({ harness: true, mutate: [{ file: AUTH, edit: [from, to] }] });
 
 test("mutant without the final STOP check dispatches after STOP", async (t) => {
@@ -605,4 +754,17 @@ test("mutant without the grant-time STOP check admits after STOP", async (t) => 
   await s.install();
   await s.direct("testRelease");
   assert.equal((await result).admitted, true);
+});
+
+test("mutant without the refusal rollback binds the scope on a refused STOP", async (t) => {
+  const s = await session(t, mutant("if (!reply.ok) throw refused;", ""));
+  assert.equal((await s.install({ epoch: 2 })).error, "future_epoch");
+  assert.equal((await s.direct("testRows")).lifecycle[0].scope, SCOPE);
+});
+
+test("mutant without the stored scope comparison reads clear over a foreign scope", async (t) => {
+  const s = await session(t, mutant('row.scope === config.scope ? "running" : "unknown"', '"running"'));
+  assert.equal((await s.admit()).admitted, true);
+  await s.direct("testExec", ["UPDATE lifecycle SET scope = 'r2://axon-count-exchange/bench/other/' WHERE id = 1"]);
+  assert.equal((await s.stop()).status, 204);
 });

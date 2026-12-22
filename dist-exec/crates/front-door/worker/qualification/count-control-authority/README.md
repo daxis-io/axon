@@ -34,13 +34,26 @@ Set `AXON_COUNT_RUNTIME_PACKAGE` to another `package.json` to use an existing co
 - **Held means held.** A 404, a lost acknowledgement, a collision, a mismatch or a restart holds the write.
   `status` re-reads held writes, and an exact match records what is stored. It never grants: only an
   admission that ran uninterrupted, with every write acknowledged and read back, is granted, and only once.
+- **Refusals write nothing.** A refused STOP or admission rolls back its whole transaction, including the
+  scope that `CountLifecycle` binds before it checks an epoch.
+- **Pins.** The scope is at most 1024 characters, as in the lifecycle. Separately, the marker's full URL
+  (`<scope>_ops/running/<execution>~<owner>`) is at most 1024, the lifecycle's key limit. Either excess closes
+  every entrypoint.
 - **Create-only.** `remove`, `compareAndSwap`, `clearStop`, `release` and `resume` return `create_only`
   before the Durable Object or bucket is reached.
-- **STOP reads.** The `stopStatus` contract of `src/lib.js`: 204 only when SQLite and R2 are both clear and
-  admission is enabled, 423 when either is stopped, otherwise 503.
+- **STOP reads.** The `stopStatus` contract of `src/lib.js`.
+  - 423 when SQLite or R2 holds a STOP, even if the stored scope is missing or foreign.
+  - 204 only when the pins are valid, admission is enabled, SQLite is clear and bound to exactly this scope,
+    and R2 confirms the record is absent.
+  - 503 otherwise. That includes a fresh authority: its scope is unbound until the first admission or STOP
+    commits, and a read never binds it. Callers must not expect 204 before the admission.
 
-A lost acknowledgement or a restart therefore ends the pilot's one admission. That is deliberate: recovering
-it needs the release slice.
+Only a reply with `admitted: true` is a new grant. A `tracked` reply always has `admitted: false`; its
+`granted` field reports history and authorizes nothing.
+
+Once the admission row is durable, a lost acknowledgement or a restart ends the pilot's one admission. That is
+deliberate: recovering it needs the release slice. A refusal or a restart before that row commits consumes
+nothing, and the same request can still be admitted.
 
 ## What the evidence covers
 

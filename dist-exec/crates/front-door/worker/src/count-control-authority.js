@@ -14,6 +14,9 @@ import { stopRecordAddress } from "./lib.js";
 // later readback resolves what is stored but never grants. There is no delete, CAS, clear or resume.
 
 const R2_WAIT_MS = 5_000;
+// CountLifecycle's own limits, in characters of printable ASCII: its scope pin, and an operation key.
+const MAX_SCOPE_LENGTH = 1024;
+const MAX_KEY_LENGTH = 1024;
 export const STOP_READ_WAIT_MS = 750; // the wait of the existing stopStatus contract in lib.js
 const ADMISSION_FIELDS = "epoch,execution_id,generation,marker_key,owner,scope,slot_key";
 const STOP_FIELDS = "epoch,reason,request_id,scope,stopped_by";
@@ -36,13 +39,17 @@ const stopText = (value, max) => typeof value === "string" && value.isWellFormed
 export function controlConfig(env) {
   const { COUNT_CONTROL_SCOPE: scope, COUNT_CONTROL_EXECUTION_ID: execution_id, COUNT_CONTROL_OWNER: owner } = env;
   if (env.COUNT_CONTROL_ENABLED !== "1") return null;
+  if (typeof scope !== "string" || scope.length > MAX_SCOPE_LENGTH) return null;
   // The scope spelling the lifecycle's marker check accepts. No percent-escapes, so keys equal the path.
-  if (typeof scope !== "string" || !/^r2:\/\/[a-z0-9][a-z0-9-]*\/(?:(?!\.{1,2}\/)[A-Za-z0-9._=-]+\/)+$/.test(scope)) return null;
+  if (!/^r2:\/\/[a-z0-9][a-z0-9-]*\/(?:(?!\.{1,2}\/)[A-Za-z0-9._=-]+\/)+$/.test(scope)) return null;
   const address = stopRecordAddress(scope);
   if (address === null || address.root !== scope) return null;
   if (!digest(execution_id) || typeof owner !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(owner)) return null;
+  // The lifecycle names the marker by its full URL. It is the longest key, so the R2 keys fit when it does.
+  const marker_operation_key = `${scope}_ops/running/${execution_id}~${owner}`;
+  if (address.key.length > MAX_KEY_LENGTH || marker_operation_key.length > MAX_KEY_LENGTH) return null;
   return {
-    scope, execution_id, owner, admission: env.COUNT_CONTROL_ADMISSION === "1", stop_key: address.key,
+    scope, execution_id, owner, marker_operation_key, admission: env.COUNT_CONTROL_ADMISSION === "1", stop_key: address.key,
     slot_key: `${address.prefix}_ops/owners/${execution_id}`,
     marker_key: `${address.prefix}_ops/running/${execution_id}~${owner}`,
   };
@@ -118,7 +125,7 @@ export class CountControlAuthority extends DurableObject {
     }
     const { scope, epoch, request_id, stopped_by, reason } = request;
     if (scope !== config.scope) return refuse("scope_mismatch");
-    const stop = this.ctx.storage.transactionSync(() => {
+    const stop = this.#atomic(() => {
       const installed = this.#lifecycle.installStop({ epoch, request_id });
       if (!installed.ok) return installed;
       if (installed.replayed) {
@@ -149,24 +156,27 @@ export class CountControlAuthority extends DurableObject {
       const seen = await this.#observe(kind);
       this.#resolve(kind, seen, "readback");
     }
-    const { epoch, stop, generation, operations } = this.#lifecycle.status();
+    const { epoch, scope_bound, stop, generation, operations } = this.#lifecycle.status();
     const admission = this.#admission();
     return {
-      ok: true, scope: config.scope, admission_enabled: config.admission, epoch, stop, generation: generation.active, operations,
+      ok: true, scope: config.scope, scope_bound, admission_enabled: config.admission, epoch, stop, generation: generation.active, operations,
       admission: admission && { epoch: admission.epoch, generation: admission.generation, granted: admission.granted === 1 },
       effects: this.#effects().map(({ kind, object_key, attempt_id, state, reason, observed, resolution, version, etag }) =>
         ({ kind, object_key, attempt_id, state, reason, observed, resolution, version, etag })),
     };
   }
 
-  // "stopped" if SQLite or R2 says so. "running" only when both are clear and admission is enabled.
+  // "stopped" if SQLite or R2 says so, whatever else is wrong. "running" only when admission is enabled,
+  // SQLite is readable, bound to exactly this scope and clear, and R2 confirms the record is absent. An
+  // unbound authority is "unknown": its first admission or STOP binds the scope, and a read never does.
   async readStop() {
     const config = this.#config();
     if (config === null) return "unknown";
-    if (this.#stopped()) return "stopped";
+    if (this.#durableStop(config) === "stopped") return "stopped";
     const physical = await this.#physicalStop(config);
-    if (this.#stopped() || physical === "stopped") return "stopped";
-    return config.admission ? physical : "unknown";
+    const durable = this.#durableStop(config);
+    if (durable === "stopped" || physical === "stopped") return "stopped";
+    return config.admission && durable === "running" && physical === "running" ? "running" : "unknown";
   }
 
   // ---- Admission ----
@@ -193,11 +203,11 @@ export class CountControlAuthority extends DurableObject {
     const markerBytes = encoder.encode(marker);
     const operation = {
       operation_id: randomHex(32), action: "marker_create", execution_id,
-      key: `${scope}_ops/running/${execution_id}~${owner}`, record_sha256: await sha256(markerBytes), bytes: markerBytes.byteLength,
+      key: config.marker_operation_key, record_sha256: await sha256(markerBytes), bytes: markerBytes.byteLength,
     };
 
     const opened = this.#openAdmission(config, request, operation);
-    if (opened) return opened;
+    if (!opened.opened) return opened;
     if (!await this.#create("slot")) return this.#notAdmitted("slot");
     // The marker's intent exists only once the slot is proven. STOP is checked in the same transaction.
     const marked = this.ctx.storage.transactionSync(() => {
@@ -220,42 +230,51 @@ export class CountControlAuthority extends DurableObject {
 
   // The answer durable state already gives, or null. An existing admission is tracked, never re-run.
   #decided(config, { epoch, generation }) {
-    const current = this.#lifecycle.status().epoch;
+    const stored = this.#storedLifecycle();
+    if (stored.scope !== null && stored.scope !== config.scope) return refuse("scope_mismatch");
+    const current = stored.epoch;
     if (epoch !== current) return refuse("stale_epoch", { current_epoch: current });
     const admission = this.#admission();
     if (admission) {
       if (admission.identity !== this.#identity(config)) return refuse("identity_conflict");
       if (admission.epoch !== epoch || admission.generation !== generation) return refuse("stale_generation");
     }
-    if (this.#stopped()) return refuse("stopped");
+    if (stored.stopped) return refuse("stopped");
     return admission && { ok: true, admitted: false, disposition: "tracked", granted: admission.granted === 1 };
   }
 
-  // One transaction: generation, lifecycle operation, admission and slot intent. A refusal rolls back all.
+  // One transaction: generation, lifecycle operation, admission and slot intent, or nothing.
   #openAdmission(config, request, operation) {
     const { epoch, generation } = request;
-    let refusal = null;
-    const rollback = (reply) => {
-      refusal = reply;
-      throw new Error("rollback");
-    };
+    return this.#atomic(() => {
+      const decided = this.#decided(config, request);
+      if (decided) return decided;
+      const acquired = this.#lifecycle.acquireGeneration({ epoch });
+      if (!acquired.ok) return acquired;
+      if (acquired.generation !== generation) return refuse("stale_generation");
+      const registered = this.#lifecycle.registerOperation({ epoch, generation, operation });
+      if (registered.disposition !== "dispatch") return refuse(registered.error ?? "operation_not_new");
+      this.ctx.storage.sql.exec("INSERT INTO control_admission (id, identity, epoch, generation, granted) VALUES (1, ?, ?, ?, 0)",
+        this.#identity(config), epoch, generation);
+      this.#intend("slot", config.slot_key, epoch, generation, config.owner);
+      return { ok: true, opened: true };
+    });
+  }
+
+  // Commits fn's writes only when its reply is ok. The lifecycle binds its scope before it checks an
+  // epoch or a generation, so a refusal must roll back, not merely return.
+  #atomic(fn) {
+    const refused = new Error("refused");
+    let reply;
     try {
       this.ctx.storage.transactionSync(() => {
-        const decided = this.#decided(config, request);
-        if (decided) rollback(decided);
-        const acquired = this.#lifecycle.acquireGeneration({ epoch });
-        if (!acquired.ok) rollback(acquired);
-        if (acquired.generation !== generation) rollback(refuse("stale_generation"));
-        const registered = this.#lifecycle.registerOperation({ epoch, generation, operation });
-        if (registered.disposition !== "dispatch") rollback(refuse(registered.error ?? "operation_not_new"));
-        this.ctx.storage.sql.exec("INSERT INTO control_admission (id, identity, epoch, generation, granted) VALUES (1, ?, ?, ?, 0)",
-          this.#identity(config), epoch, generation);
-        this.#intend("slot", config.slot_key, epoch, generation, config.owner);
+        reply = fn();
+        if (!reply.ok) throw refused;
       });
     } catch (error) {
-      if (refusal === null) throw error;
+      if (error !== refused) throw error;
     }
-    return refusal;
+    return reply;
   }
 
   #notAdmitted(kind) {
@@ -297,7 +316,8 @@ export class CountControlAuthority extends DurableObject {
 
   #mayDispatch(row) {
     if (row.state !== "pending" || this.#config() === null) return false;
-    const { epoch, stop, generation } = this.#lifecycle.status();
+    const { epoch, scope_bound, stop, generation } = this.#lifecycle.status();
+    if (!scope_bound) return false;
     if (row.kind === "stop") return stop.installed;
     return !stop.installed && row.epoch === epoch && row.generation === generation.active;
   }
@@ -359,6 +379,22 @@ export class CountControlAuthority extends DurableObject {
   #config() {
     const config = controlConfig(this.env);
     return config !== null && this.ctx.id.name === config.scope ? config : null;
+  }
+
+  #storedLifecycle() {
+    return this.ctx.storage.sql.exec("SELECT scope, epoch, stopped FROM lifecycle WHERE id = 1").one();
+  }
+
+  // SQLite's side of a STOP read. A stored STOP wins over a scope it cannot match; missing, foreign or
+  // unreadable state is unknown.
+  #durableStop(config) {
+    try {
+      const row = this.#storedLifecycle();
+      if (row.stopped !== 0) return "stopped";
+      return row.scope === config.scope ? "running" : "unknown";
+    } catch {
+      return "unknown";
+    }
   }
 
   #stopped() {
