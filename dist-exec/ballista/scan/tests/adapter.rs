@@ -583,7 +583,7 @@ async fn scheduler_refuses_raw_writes_and_unadmitted_scans() {
         ),
         ("SELECT id FROM listed".into(), false, false),
         (
-            "SELECT id FROM fact WHERE id IN (SELECT id FROM listed)".into(),
+            "SELECT id FROM fact WHERE id > (SELECT MIN(id) FROM listed)".into(),
             false,
             true,
         ),
