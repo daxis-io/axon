@@ -157,6 +157,28 @@ impl AdmissionRegistry {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn change_planned_root(&self, root: &str) {
+        for table in self.tables.lock().unwrap().values() {
+            for cell in table.plans.lock().unwrap().values_mut() {
+                let plan = cell.get().unwrap();
+                let mut tasks = plan.tasks.clone();
+                for task in &mut tasks {
+                    let table = match task {
+                        ScanTask::V1(task) => &mut task.table,
+                        ScanTask::V2(task) => &mut task.table,
+                    };
+                    table.root_uri = root.into();
+                }
+                *cell = Arc::new(OnceCell::new_with(Some(Arc::new(Planned {
+                    schema: plan.schema.clone(),
+                    tasks,
+                    requires_native: plan.requires_native,
+                }))));
+            }
+        }
+    }
+
     pub fn plans_built(&self) -> usize {
         self.plans_built.load(Ordering::Relaxed)
     }

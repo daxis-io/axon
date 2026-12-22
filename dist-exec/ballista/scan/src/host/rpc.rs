@@ -187,7 +187,7 @@ macro_rules! host_rpc {
                     mut request: Request<$input>,
                 ) -> Result<Response<$output>, Status> {
                     self.authenticate(&mut request)?;
-                    self.scheduler.$method(request).await
+                    SchedulerGrpc::$method(&self.scheduler, request).await
                 }
             )*
         }

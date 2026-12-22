@@ -1,4 +1,6 @@
 mod rpc;
+#[cfg(test)]
+mod tests;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -14,7 +16,7 @@ use ballista_core::config::{
     BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_CLIENT_PULL, BALLISTA_EXECUTION_MODE,
     BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, TaskSchedulingPolicy,
 };
-use ballista_core::execution_plans::distributed_query::DistributedQueryExec;
+use ballista_core::execution_plans::DistributedQueryExec;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
@@ -83,13 +85,13 @@ impl TrustedQuery {
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::launch(query, record_metrics, |_, _| {})
+        Self::launch(query, record_metrics, |_, _, _, _| {})
     }
 
     fn launch(
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
-        observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>) + Send + 'static,
+        observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
     ) -> Result<Self> {
         let (send_events, events) = mpsc::channel(1);
         let (complete, result) = oneshot::channel();
@@ -184,7 +186,7 @@ async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
 async fn run(
     query: HostQuery,
     record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
-    observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>),
+    observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str),
     output: mpsc::Sender<QueryEvent>,
     mut cancelled: oneshot::Receiver<()>,
     scratch: &str,
@@ -261,7 +263,7 @@ async fn run(
     let rpc = HostRpc::new(
         scheduler.clone(),
         ctx.session_id(),
-        submitter,
+        submitter.clone(),
         &config,
         executor_addr,
         flight_addr,
@@ -351,7 +353,12 @@ async fn run(
             .map_err(|_| host_error("host executor initialization failed"))
         }) => result.map_err(|_| host_error("query deadline expired"))??,
     };
-    observe([address, executor_addr, flight_addr], &registry);
+    observe(
+        [address, executor_addr, flight_addr],
+        &registry,
+        &ctx.session_id(),
+        &submitter,
+    );
     let distributed = DistributedQueryExec::<ReadOnlyLogicalPlan>::with_extension(
         scheduler_url,
         config.ballista_config(),
