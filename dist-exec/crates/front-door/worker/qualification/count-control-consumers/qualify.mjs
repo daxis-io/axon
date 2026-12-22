@@ -1,3 +1,4 @@
+// The hosted qualification invokes this file explicitly with its native and WASM artifacts.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -7,16 +8,16 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { test, after } from "node:test";
-import { startBoundedChild } from "../tools/bounded-child.mjs";
-import { startDispatchSpy } from "../tools/dispatch-spy.mjs";
+import { startBoundedChild } from "../../tools/bounded-child.mjs";
+import { startDispatchSpy } from "../../tools/dispatch-spy.mjs";
 
-const worker = fileURLToPath(new URL("..", import.meta.url));
+const worker = fileURLToPath(new URL("../..", import.meta.url));
 const leafBuild = process.env.COUNT_CONTROL_LEAF_BUILD;
 const receipts = process.env.COUNT_CONTROL_RECEIPTS;
 const bin = process.env.COUNT_CONTROL_NATIVE;
 const stock = process.env.COUNT_CONTROL_STOCK;
 assert.ok(leafBuild && receipts && bin && stock, "exact native/WASM artifacts and receipt directory are required");
-const require = createRequire(new URL("../../../scan-leaf-worker/package.json", import.meta.url));
+const require = createRequire(new URL("../../../../scan-leaf-worker/package.json", import.meta.url));
 const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
 const sha = value => createHash("sha256").update(value).digest("hex");
 const qualify = "qualification/count-control-consumers";
@@ -39,7 +40,7 @@ const stopped = [503, "stopped"];
 const unknown = [502, "outcome_unknown"];
 const observed = [503, "qualification_admission_settled"];
 
-const fixture = new URL("../../../scan-leaf/tests/data/table-without-dv-small/", import.meta.url);
+const fixture = new URL("../../../../scan-leaf/tests/data/table-without-dv-small/", import.meta.url);
 const part = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
 const log0 = "_delta_log/00000000000000000000.json";
 const log1 = "_delta_log/00000000000000000001.json";
@@ -69,7 +70,7 @@ const controlModules = [`${controlHarness}/harness.mjs`, "src/count-control-auth
 const leafModules = [
   module(join(leafBuild, "leaf.mjs"), await readFile(join(worker, qualify, "leaf.mjs"), "utf8")),
   module(join(leafBuild, "joined-tables.mjs"), await readFile(join(worker, "qualification/count-admission-authority/joined-tables.mjs"), "utf8")),
-  module(join(leafBuild, "private-count.js"), await readFile(new URL("../../../scan-leaf-worker/private-count.js", import.meta.url), "utf8")),
+  module(join(leafBuild, "private-count.js"), await readFile(new URL("../../../../scan-leaf-worker/private-count.js", import.meta.url), "utf8")),
   module(join(leafBuild, "build/index.js")),
   { type: "CompiledWasm", path: join(leafBuild, "build/index_bg.wasm") },
 ];

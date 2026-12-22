@@ -113,7 +113,7 @@ jobs:
           sha256sum -c "$receipts/dist-exec-source.sha256" --quiet
           sha256sum -c "$receipts/binaries.sha256"
           sudo --preserve-env=COUNT_CONTROL_RECEIPTS,COUNT_CONTROL_NATIVE,COUNT_CONTROL_STOCK,COUNT_CONTROL_LEAF_BUILD \
-            unshare --net bash -euc 'ip link set lo up; ip -brief link; test "$(ip -o link show | cut -d: -f2 | xargs)" = lo; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test crates/front-door/worker/test/count-control-consumers.test.mjs' \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; test "$(ip -o link show | cut -d: -f2 | xargs)" = lo; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test crates/front-door/worker/qualification/count-control-consumers/qualify.mjs' \
             bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$receipts/cases.tap"
           cases=(
             budget-one-byte-short wrong-request-identity unbound-clear-and-real-v0-leaf
