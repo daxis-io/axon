@@ -1,4 +1,3 @@
-import { WorkerEntrypoint } from "cloudflare:workers";
 import app, { Door, ScanOutbound } from "../door.mjs";
 import { DOOR_ORIGIN } from "../contract.mjs";
 import { stopRecordAddress } from "../../../dist-exec/crates/front-door/worker/src/lib.js";
@@ -42,14 +41,6 @@ export class RunnerDoor extends Door {
 }
 
 export class LateDoor extends RunnerDoor {}
-
-export class BoundDoor extends WorkerEntrypoint {
-  fetch(request) {
-    const { scenario } = this.ctx.props;
-    const stub = this.env.DOOR.getByName(scenario);
-    return app.fetch(request, { ...this.env, DOOR: { getByName: () => stub } });
-  }
-}
 
 export default {
   async fetch(request, env, ctx) {
@@ -105,7 +96,7 @@ export default {
           });
           if (url.searchParams.has("host"))
             headers.set("Host", url.searchParams.get("host"));
-          return ctx.exports.BoundDoor({ props: { scenario } }).fetch(
+          return env.BOUND_DOOR.fetch(
             new Request(DOOR_ORIGIN + "/v1/query", {
               method: request.method,
               headers,

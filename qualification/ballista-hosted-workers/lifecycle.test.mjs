@@ -19,13 +19,19 @@ const hooks = registerHooks({
 const { Door } = await import("./door.mjs");
 hooks.deregister();
 
-async function fixture({ run, failWrites = false, recovering = false } = {}) {
+async function fixture({
+  run,
+  failWrites = false,
+  failReads = false,
+  recovering = false,
+  running = true,
+} = {}) {
   let state = run;
   let alarmAt = Date.now() + 300_000;
   const calls = [];
   const monitored = Promise.withResolvers();
   const container = {
-    running: true,
+    running,
     signal(signal) {
       calls.push(["signal", signal]);
     },
@@ -44,7 +50,10 @@ async function fixture({ run, failWrites = false, recovering = false } = {}) {
   const ctx = {
     container,
     storage: {
-      get: async () => structuredClone(state),
+      get: async () => {
+        if (failReads) throw new Error("injected SQLite read failure");
+        return structuredClone(state);
+      },
       async transaction(fn) {
         const work = queued.then(() =>
           fn({
@@ -155,4 +164,56 @@ test("new DO generation retires an unfinished claim and a still-running containe
     reason: "execution_interrupted",
   });
   assert.equal((await f.door.begin("two")).status, 409);
+});
+
+test("restart after a missed alarm retires the expired claim", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const f = await fixture({
+    run: { id: "one", startAt: 10, hardStopAt: Date.now() - 1 },
+    recovering: true,
+  });
+  await grace(t);
+  await f.initialized;
+  assert.equal(f.container.running, false);
+  assert.deepEqual(f.calls, [
+    ["signal", 15],
+    ["destroy", false],
+  ]);
+  assert.deepEqual(f.state().answer, { ok: false, reason: "hard_stop" });
+});
+
+test("restart after durable force intent preserves forced exit without inventing a code", async () => {
+  const f = await fixture({
+    run: {
+      id: "one",
+      startAt: 10,
+      hardStopAt: Date.now() + 300_000,
+      shutdown: {
+        by: "door",
+        asked: true,
+        termAt: 20,
+        exitedBeforeDestroy: false,
+        forceIntentAt: 6020,
+      },
+    },
+    recovering: true,
+    running: false,
+  });
+  await f.initialized;
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.state().shutdown.exitedBeforeDestroy, false);
+  assert.equal(f.state().exit.forced, true);
+  assert.equal(f.state().exit.code, null);
+});
+
+test("recovery still stops a surviving container when storage reads fail", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const f = await fixture({ recovering: true, failReads: true });
+  await grace(t);
+  await f.initialized;
+  assert.equal(f.container.running, false);
+  assert.deepEqual(f.calls, [
+    ["signal", 15],
+    ["destroy", undefined],
+  ]);
 });

@@ -25,8 +25,13 @@ def render(lane):
 
 
 door, stop, leaf = (render(lane) for lane in ("door", "stop", "leaf"))
+bound = render("door")
+bound["name"] = "local-ballista-bound-door"
+del bound["containers"]
+door["services"].append({"binding": "BOUND_DOOR", "service": bound["name"]})
 assert all(not (c["workers_dev"] or c["preview_urls"] or c.get("routes")) for c in (door, stop, leaf))
 assert door["containers"][0]["max_instances"] == 1
+assert door["observability"]["enabled"] is True
 assert door["vars"]["OBSERVE_BALLISTA_PORTS"] == "0"
 assert door["vars"]["OUTPUT_URI_PREFIX"] == stop["vars"]["OUTPUT_URI_PREFIX"] == leaf["vars"]["OUTPUT_URI_PREFIX"]
 door["durable_objects"]["bindings"] = [
@@ -43,11 +48,11 @@ door["dev"] = {"ip": "127.0.0.1", "port": 18787, "enable_containers": True}
 door["r2_buckets"] = [*stop["r2_buckets"], leaf["r2_buckets"][0]]
 leaf["r2_buckets"] += stop["r2_buckets"]
 values = {"DOOR_SECRET": secrets.token_hex(32), "LEAF_SHARED_SECRET": secrets.token_hex(32)}
-for name, config in [("door", door), ("leaf", leaf), ("stop", stop)]:
+for name, config in [("door", door), ("leaf", leaf), ("stop", stop), ("bound", bound)]:
     path = scratch / name
     path.mkdir()
-    config["main"] = str(root / "rehearsal" / (name + ".mjs"))
+    config["main"] = str(root / "door.mjs" if name == "bound" else root / "rehearsal" / (name + ".mjs"))
     (path / "wrangler.json").write_text(json.dumps(config))
-    bindings = values if name == "door" else {"LEAF_SHARED_SECRET": values["LEAF_SHARED_SECRET"]} if name == "leaf" else {}
+    bindings = values if name in ("door", "bound") else {"LEAF_SHARED_SECRET": values["LEAF_SHARED_SECRET"]} if name == "leaf" else {}
     (path / ".dev.vars").write_text("".join(f"{key}={value}\n" for key, value in bindings.items()))
 (scratch / "synthetic-bindings.json").write_text(json.dumps(values))

@@ -485,7 +485,11 @@ test("service_binding_host_accepts_fixed_authority_and_refuses_override", async 
       assert.equal(response.status, status);
       assert.deepEqual(await response.json(), { error });
     }
-    assert.equal((await door(scenario, "GET")).status, 404);
+    const claim = await http(`/${scenario}/_runner/bound-door`, {
+      method: "GET",
+    });
+    assert.equal(claim.status, 404);
+    assert.deepEqual(await claim.json(), { error: "no_claim" });
     assert.deepEqual(list(), before);
   } finally {
     await prepare();
@@ -709,9 +713,12 @@ test("hung_container_ended_by_alarm", async () => {
   assert.equal(terminal.exit.forced, true);
   assert.equal(terminal.exit.code, null);
   assert.ok(
-    terminal.shutdown.asked && terminal.shutdown.termAt >= terminal.savedAt,
+    terminal.shutdown.asked && terminal.shutdown.termAt >= terminal.claimedAt,
   );
-  assert.ok(terminal.shutdown.finishedAt - terminal.shutdown.termAt >= 6_000);
+  assert.ok(terminal.shutdown.forceIntentAt >= terminal.savedAt);
+  assert.ok(
+    terminal.shutdown.forceIntentAt - terminal.shutdown.termAt >= 6_000,
+  );
   assert.equal(run.startAt, terminal.startAt);
   return { run: terminal };
 });
@@ -769,6 +776,7 @@ test("late_readiness_refuses_before_query", async () => {
 async function restartDuring(scenario, startedQuery) {
   await prepare(startedQuery ? "slow" : "");
   const before = list();
+  const since = new Date().toISOString();
   const pending = door(scenario).catch(() => null);
   const app = await opened(scenario, before);
   applyLimits(app);
@@ -810,8 +818,37 @@ async function restartDuring(scenario, startedQuery) {
       .filter(Boolean)
       .some((id) => !before.includes(id) && appPaths.has(inspect(id).Path)),
   );
+  // The Docker event buffer includes starts for containers that have already been removed.
+  const starts = docker(
+    "events",
+    "--since",
+    since,
+    "--until",
+    new Date().toISOString(),
+    "--filter",
+    "type=container",
+    "--filter",
+    "event=start",
+    "--format",
+    "{{json .}}",
+  )
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((event) => {
+      const name = event.Actor.Attributes.name;
+      return name.startsWith("workerd-") && !name.endsWith("-proxy");
+    });
+  assert.deepEqual(
+    starts.map((e) => e.Actor.ID),
+    [app.Id],
+  );
   await prepare();
-  return { before: progress, after: recovered.body };
+  return {
+    before: progress,
+    after: recovered.body,
+    dockerStarts: starts.length,
+  };
 }
 
 test("restart_wrangler_during_query", () =>
@@ -896,7 +933,7 @@ async function startWrangler() {
         "127.0.0.1",
         "--port",
         "18787",
-        ...["door", "leaf", "stop"].flatMap((name) => [
+        ...["door", "leaf", "stop", "bound"].flatMap((name) => [
           "--config",
           join(scratch, name, "wrangler.json"),
         ]),
@@ -940,6 +977,20 @@ async function stopWrangler() {
       throw new Error("Wrangler shutdown timed out");
     }),
   ]);
+  const pid = String(processGroup.pid);
+  await until(
+    "Wrangler process group stopped",
+    () => {
+      const processes = execFileSync("ps", ["-eo", "pgid=,stat="], {
+        encoding: "utf8",
+      });
+      return !processes.split("\n").some((line) => {
+        const [group, state] = line.trim().split(/\s+/);
+        return group === pid && !state.startsWith("Z");
+      });
+    },
+    10_000,
+  );
   processGroup = null;
   await writeFile(pidPath, "");
 }

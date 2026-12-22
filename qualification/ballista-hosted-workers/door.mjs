@@ -83,13 +83,19 @@ export class Door extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      const run = await ctx.storage.get(RUN);
-      if (
-        run &&
-        !run.shutdown?.finishedAt &&
-        (run.answer || Date.now() < run.hardStopAt)
-      ) {
-        await this.terminate("recovery", "execution_interrupted");
+      let run;
+      try {
+        run = await ctx.storage.get(RUN);
+      } catch {
+        // A failed startup read must not keep a surviving Container running.
+        if (ctx.container?.running)
+          await this.terminate("recovery", "execution_interrupted");
+        return;
+      }
+      if (run && !run.shutdown?.finishedAt) {
+        const reason =
+          Date.now() >= run.hardStopAt ? "hard_stop" : "execution_interrupted";
+        await this.terminate("recovery", reason);
       }
     });
   }
@@ -306,7 +312,7 @@ export class Door extends DurableObject {
 
   async remember(change) {
     try {
-      await this.update(change);
+      return await this.update(change);
     } catch {
       console.warn("ballista shutdown receipt unavailable");
     }
@@ -374,8 +380,9 @@ export class Door extends DurableObject {
       }
       const mark = (change) =>
         this.remember((run) => {
+          if (run.shutdown?.finishedAt && !container?.running) return;
           run.shutdown ??= { by, asked: false, at: Date.now() };
-          change(run.shutdown, run);
+          return change(run.shutdown, run);
         });
       if (termAt !== undefined) {
         await mark((stop) => {
@@ -386,18 +393,22 @@ export class Door extends DurableObject {
       }
 
       const exitedBeforeDestroy = !container?.running;
-      await mark((stop) => {
+      const resumedForce = await mark((stop) => {
+        if (stop.forceIntentAt !== undefined) return true;
         stop.exitedBeforeDestroy = exitedBeforeDestroy;
+        if (!exitedBeforeDestroy) stop.forceIntentAt = Date.now();
+        return false;
       });
-      if (container?.running) {
+      if (container?.running && !this.exited) {
         this.forcing = true;
         await container.destroy();
       }
       if (container?.running) throw new Error("container_still_running");
       await mark((stop, run) => {
-        stop.exitedBeforeDestroy = !this.forcing;
-        if (this.forcing)
+        if (this.forcing || resumedForce) {
           run.exit ??= { code: null, forced: true, at: Date.now() };
+        }
+        stop.exitedBeforeDestroy = !run.exit?.forced;
         stop.finishedAt = Date.now();
       });
       await this.ctx.storage.deleteAlarm();

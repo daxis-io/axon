@@ -22,10 +22,12 @@ The atomic claim includes a five-minute alarm. The door checks STOP on admission
 immediately before `start()`, after readiness before submitting the query,
 and before saving. An unavailable STOP authority refuses the answer. STOP and
 the Container start are separate operations, so a STOP written just after the
-last pre-start check can race the actual start. Once the query has been
-submitted, the door can keep the app running for the remainder of the 40-second
-query budget, up to one second for the final STOP read, and the six-second
-shutdown grace. The leaf checks STOP on scan admission during that interval.
+last pre-start check can race the actual start. Before submission, the remaining
+readiness budget is at most 60 seconds, followed by up to two one-second STOP
+checks and six seconds of shutdown grace before destruction. After submission,
+the remaining query budget is at most 40 seconds, followed by one STOP check
+and the same shutdown grace. The door does not poll STOP during those budgets.
+The leaf checks STOP on scan admission.
 
 The door uses port 8080 with fixed requests for `GET /healthz`, empty
 `POST /query`, and `GET /result`. Readiness is bounded by 60 seconds from start.
@@ -38,8 +40,9 @@ The door records whether it requested shutdown, then gives SIGTERM at least six
 seconds before forcing destruction. An alarm can stop the Container when a
 receipt write fails and rearms if teardown is in progress. Hosted
 `monitor()` can resolve cleanly after `destroy()`. The emulator can report
-137 for the same operation. Both are recorded as forced teardown without a
-process exit code. The image may report `shutdown` after child loss. Review
+137 for the same operation. The door records its force intent before destruction.
+Both monitor outcomes are recorded as forced teardown without a process exit
+code, including recovery when the DO restarts before observing the exit. The image may report `shutdown` after child loss. Review
 the saved answer, whether the door asked for the stop, and the image's final
 exit event together. The door config enables Workers observability for hosted
 Container logs.
