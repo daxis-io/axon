@@ -165,10 +165,10 @@ def verify_rows(worker, cases):
         print(f"row_protocol_{name}: {total} rows in {len(case['tasks'])} slices", flush=True)
     assert totals["dv"] == 105 and totals["before_dv"] == 110
     assert totals["generated"] == 8 and totals["empty"] == 0
-    assert totals["count"] == totals["partitioned"] > 0
+    assert totals["count"] == totals["partitioned"] == 6
 
 
-def admission(worker, task):
+def admission(worker, task, dv_task):
     valid = request(task)
     before = worker.metrics()["table_get"]
     for secret in [None, "wrong-secret"]:
@@ -181,13 +181,22 @@ def admission(worker, task):
     outside = copy.deepcopy(task)
     outside["table"]["root_uri"] = "s3://tables/outside-prefix-canary/"
     worker.refuses(request(outside), 400, "invalid_task")
+    outside = copy.deepcopy(dv_task)
+    dv = outside["files"][0]["deletion_vector"]
+    dv.update(storageType="p", pathOrInlineDv="s3://tables/fixtures/dv-location-canary/bad.bin")
+    worker.refuses(request(outside), 400, "invalid_task")
+    too_many = copy.deepcopy(task)
+    too_many["files"][0]["row_groups"] = [
+        dict(index=index, first_row_index=index, num_rows=1) for index in range(129)
+    ]
+    worker.refuses(request(too_many), 422, "limit_exceeded")
     worker.stop(True)
     try:
         worker.refuses(valid, 503, "stopped")
     finally:
         worker.stop(False)
     assert worker.metrics()["table_get"] == before
-    print("credential_scope_identity_stop_expiry: refused with zero table GETs", flush=True)
+    print("credential_scope_identity_slice_cap_stop_expiry: refused with zero table GETs", flush=True)
 
     connection, response = worker.submit(valid)
     with closing(connection), response:
@@ -216,9 +225,11 @@ def slow_stream(worker, task, small):
     full_reads = after["table_get"] - before["table_get"]
     assert rows == SLOW_ROWS and schema.names == ["payload"] and wire_bytes > 64 << 10
     assert after["wasm_memory_bytes"] < 48 << 20, after
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_bytes = rss if sys.platform == "darwin" else rss * 1024
     print(f"slow_reader: {rows} rows, {wire_bytes} wire bytes, {full_reads} GETs, "
           f"WASM high-water {after['wasm_memory_bytes']} bytes, "
-          f"Python peak RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss} KiB", flush=True)
+          f"Python peak RSS {rss_bytes} bytes", flush=True)
 
     connection, response = worker.submit(request(task))
     with closing(connection), response:
@@ -267,6 +278,6 @@ if __name__ == "__main__":
         worker = Worker(*map(int, sys.argv[2:]))
         cases = json.loads((root / "cases.json").read_text())
         verify_rows(worker, cases)
-        admission(worker, cases["generated"]["tasks"][0]["v2"])
+        admission(worker, cases["generated"]["tasks"][0]["v2"], cases["dv"]["tasks"][0]["v2"])
         slow_stream(worker, cases["slow"]["tasks"][0]["v2"],
                     cases["generated"]["tasks"][0]["v2"])
