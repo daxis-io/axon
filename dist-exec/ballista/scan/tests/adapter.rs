@@ -16,7 +16,9 @@ use ballista_core::serde::protobuf::{
     scheduler_grpc_client::SchedulerGrpcClient,
 };
 use ballista_core::version::insert_version_header;
+use ballista_scheduler::state::task_builder::restrict_plan_to_partitions;
 use datafusion::common::stats::Precision;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning, displayable};
 use datafusion::prelude::SessionContext;
@@ -259,6 +261,7 @@ async fn codecs_check_pin_schema_and_slice_identity() {
         ("snapshot_version", json!(0)),
         ("root_digest", bad_digest.clone()),
         ("schema_digest", bad_digest.clone()),
+        ("slices", json!([0])),
     ] {
         let bytes = with_changed_field(&provider_bytes, &[key], bad);
         assert!(
@@ -278,10 +281,10 @@ async fn codecs_check_pin_schema_and_slice_identity() {
     );
 
     let scan = decoded.scan(&state, Some(&[0]), &[], None).await.unwrap();
-    assert_eq!(
+    assert!(matches!(
         scan.output_partitioning(),
-        &Partitioning::UnknownPartitioning(5)
-    );
+        Partitioning::UnknownPartitioning(5)
+    ));
     assert!(scan.output_ordering().is_none());
     assert_eq!(
         StatisticsContext::new()
@@ -291,6 +294,15 @@ async fn codecs_check_pin_schema_and_slice_identity() {
         Precision::Absent
     );
     let resolver = ScanSliceResolver;
+    let collapse = Arc::new(CoalescePartitionsExec::new(scan.clone()));
+    let restricted = restrict_plan_to_partitions(collapse, &[0], Some(&resolver)).unwrap();
+    assert_eq!(
+        restricted.children()[0]
+            .output_partitioning()
+            .partition_count(),
+        5
+    );
+
     for (parts, display) in [(&[4, 0][..], "[4, 0]"), (&[2][..], "[2]"), (&[][..], "[]")] {
         let sliced = resolver
             .restrict_to_partitions(&scan, Vec::new(), parts)
