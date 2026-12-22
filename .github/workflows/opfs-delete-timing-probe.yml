@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 12
     defaults:
       run:
+        shell: bash
         working-directory: apps/axon-web
     steps:
       - uses: actions/checkout@v4
