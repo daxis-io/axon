@@ -31,6 +31,7 @@ pub(super) struct ScopedAdmission {
     executor: Option<axon_dist_harness::Executor>,
     dispatch_secret: Option<String>,
     exchange: bool,
+    writer: Option<(String, String)>,
 }
 
 impl ScopedAdmission {
@@ -74,6 +75,7 @@ impl ScopedAdmission {
             executor: None,
             dispatch_secret: None,
             exchange: false,
+            writer: None,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -122,6 +124,18 @@ impl ScopedAdmission {
             leaf_pool: Arc::new(leaf_pool),
             native_pool: Some(Arc::new(native_pool)),
         });
+        Ok(self)
+    }
+
+    pub(super) fn exchange_enabled(&self) -> bool {
+        self.exchange
+    }
+
+    pub(super) fn with_writer(mut self, token: String, boot_id: String) -> Result<Self> {
+        if !axon_object_commit::synthetic::digest(&token) {
+            return Err("invalid COUNT qualification writer token".into());
+        }
+        self.writer = Some((token, boot_id));
         Ok(self)
     }
 
@@ -211,6 +225,9 @@ impl ScopedAdmission {
                 Some(value) if value == json!({"status": "ready"}) => {}
                 Some(value) if value == json!({"status": "used"}) => {
                     return Err(Rejection::ExecutionUsed)
+                }
+                Some(value) if self.writer.is_some() && value == json!({"status": "stopped"}) => {
+                    return Err(Rejection::Stopped)
                 }
                 _ => return Err(Rejection::OutcomeUnknown),
             }
@@ -630,6 +647,11 @@ impl ScopedAdmission {
             .header("x-axon-count-execution", self.scope.execution_id())
             .header("x-axon-count-owner", &self.owner)
             .body(body);
+        if let Some((token, boot_id)) = &self.writer {
+            request = request
+                .header("x-axon-count-writer-token", token)
+                .header("x-axon-count-writer-boot", boot_id);
+        }
         if self.capture_enabled() {
             request = request
                 .header("x-axon-count-capture", "1")
