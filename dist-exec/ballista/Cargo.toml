@@ -1,0 +1,6 @@
+[workspace]
+members = ["scan"]
+resolver = "2"
+
+[patch.crates-io]
+delta_kernel = { path = "../vendor/delta_kernel" }

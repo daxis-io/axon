@@ -1,0 +1,15 @@
+[package]
+name = "axon-ballista-scan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+axon-scan-coordinator = { path = "../../crates/scan-coordinator" }
+ballista-core = { git = "https://github.com/apache/datafusion-ballista.git", rev = "40a6197aa10cc899f540b6160a6a8b46aff745a7" }
+
+[dev-dependencies]
+ballista-executor = { git = "https://github.com/apache/datafusion-ballista.git", rev = "40a6197aa10cc899f540b6160a6a8b46aff745a7" }
+ballista-scheduler = { git = "https://github.com/apache/datafusion-ballista.git", rev = "40a6197aa10cc899f540b6160a6a8b46aff745a7" }
