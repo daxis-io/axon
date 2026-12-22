@@ -27,10 +27,11 @@ comes preinstalled on the runner and its exact server version is recorded.
 Each test opens a reverse TCP connection from the origin DO into port 50052
 in its Container. The Container writes one byte (1) to acknowledge the
 connection. The origin DO opens the named destination DO with
-`stub.connect(test + ":50051")`. The destination DO opens its own Container
-port 50051 with `getTcpPort().connect()`. The origin DO sends one byte (2) to arm
+`stub.connect(test + ":50051")`. The origin sends a fixed 32-byte ASCII test ID padded with spaces because the
+local handler did not expose the logical socket address. The destination DO
+consumes this header and opens its own Container port 50051 with `getTcpPort().connect()`. The origin DO sends one byte (2) to arm
 the reverse relay. The next local client connection to `127.0.0.1:50053` uses
-that reverse socket. After those two control bytes, every hop pipes the raw
+that reverse socket. After the control bytes and header, every hop pipes the raw
 HTTP/2 bytes with backpressure. There is one TCP circuit per case and HTTP/2
 multiplexes the RPCs. The Worker HTTP listener provides loopback test control.
 Each gRPC client is created by its origin Container's process.

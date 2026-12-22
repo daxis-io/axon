@@ -4,6 +4,7 @@ const options = { allowHalfOpen: true, secureTransport: "off" };
 const controlPort = 8080;
 const reversePort = 50052;
 const grpcPort = 50051;
+const headerSize = 32;
 
 function socketAt(endpoint, address) {
   const socket = endpoint.connect(address, options);
@@ -38,39 +39,81 @@ async function expectByte(socket, byte) {
   }
 }
 
+async function write(socket, bytes, end = false) {
+  const writer = socket.writable.getWriter();
+  try {
+    await writer.write(bytes);
+    if (end) await writer.close();
+  } finally {
+    writer.releaseLock();
+  }
+}
+
+async function readHeader(reader) {
+  const header = new Uint8Array(headerSize);
+  let size = 0;
+  while (size < header.length) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("Truncated DO relay header");
+    const count = Math.min(value.length, header.length - size);
+    header.set(value.subarray(0, count), size);
+    size += count;
+    if (size === header.length) {
+      const test = new TextDecoder().decode(header).trimEnd();
+      if (!/^[a-z0-9-]+$/.test(test))
+        throw new Error("Invalid DO relay header");
+      return { test, remainder: value.subarray(count) };
+    }
+  }
+}
+
 export class Relay extends DurableObject {
   active = 0;
 
   async connect(incoming) {
     incoming.closed.catch(() => {});
-    const address = new URL(`tcp://${incoming.localAddress}`);
-    if (address.hostname === "probe") {
-      const writer = incoming.writable.getWriter();
-      try {
-        await writer.write(Uint8Array.of(42));
-        await writer.close();
-      } finally {
-        writer.releaseLock();
-      }
-      return;
-    }
-
+    const reader = incoming.readable.getReader();
+    let test;
     let peer;
-    let stage = "peer_container_connect";
+    let stage = "do_header";
     this.active++;
     try {
+      const header = await readHeader(reader);
+      test = header.test;
+      if (test === "probe") {
+        await write(incoming, Uint8Array.of(42), true);
+        return;
+      }
+
+      stage = "peer_container_connect";
       peer = this.port(grpcPort);
       await peer.opened;
-      this.log(address.hostname, "peer_container_open");
+      this.log(test, "peer_container_open");
+
+      // Keep bytes read alongside the header at the front of the HTTP/2 stream.
+      const readable = new ReadableStream({
+        start(controller) {
+          if (header.remainder.length) controller.enqueue(header.remainder);
+        },
+        async pull(controller) {
+          const { value, done } = await reader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+        cancel(reason) {
+          return reader.cancel(reason);
+        },
+      });
       stage = "peer_pipe";
-      await bridge(incoming, peer);
+      await bridge({ readable, writable: incoming.writable }, peer);
     } catch (error) {
-      this.log(address.hostname, stage, error);
+      this.log(test ?? "unidentified", stage, error);
       throw error;
     } finally {
+      reader.releaseLock();
       await Promise.allSettled([incoming.close(), peer?.close()]);
       this.active--;
-      this.log(address.hostname, "destination_closed");
+      this.log(test ?? "unidentified", "destination_closed");
     }
   }
 
@@ -131,6 +174,8 @@ export class Relay extends DurableObject {
         stage = "do_stub_connect";
         peer = socketAt(destination, "probe:50051");
         await peer.opened;
+        stage = "do_stub_write";
+        await write(peer, new TextEncoder().encode("probe".padEnd(headerSize)));
         stage = "do_stub_read";
         await expectByte(peer, 42);
         this.log(action, "do_stub_probe_ok");
@@ -146,13 +191,10 @@ export class Relay extends DurableObject {
           peer = socketAt(destination, `${test}:50051`);
           await peer.opened;
           this.log(test, "do_stub_open");
+          stage = "do_header_write";
+          await write(peer, new TextEncoder().encode(test.padEnd(headerSize)));
           stage = "origin_enable";
-          const writer = reverse.writable.getWriter();
-          try {
-            await writer.write(Uint8Array.of(2));
-          } finally {
-            writer.releaseLock();
-          }
+          await write(reverse, Uint8Array.of(2));
           stage = "origin_pipe";
           await bridge(reverse, peer);
         }
@@ -177,7 +219,7 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/") return new Response("local relay spike");
     if (
-      !/^\/(a|b)\/(start|kill|state|ready|stats|run|stub-probe|port-probe|relay\/[a-z0-9-]+)$/.test(
+      !/^\/(a|b)\/(start|kill|state|ready|stats|run|stub-probe|port-probe|relay\/[a-z0-9-]{1,32})$/.test(
         path,
       )
     ) {
