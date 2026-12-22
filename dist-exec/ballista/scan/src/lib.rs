@@ -1,13 +1,24 @@
 //! Plans admitted Delta snapshots for Ballista and runs scan slices through an injected runner.
+//!
+//! [`TrustedQuery`] runs one query in a single host, with one trusted submitter
+//! and a query-scoped admission registry. The scheduler, executor and Flight
+//! listeners bind to loopback. Keep the host isolated from untrusted local
+//! processes: Ballista's executor RPC accepts ready-made physical tasks.
+//! The host calls the guarded `create_scheduler` API. Ballista's `start_server`
+//! helper selects stock codecs for client plan ingress and bypasses those guards.
+//! The scheduler checks fixed session settings before creation, update and
+//! either submission RPC. Only the trusted host supplies the configured settings.
 
 mod admission;
 mod codec;
+mod host;
 mod http;
 mod ingress;
 mod scan;
 
 pub use admission::{AdmissionRegistry, TableSpec};
 pub use codec::{ScanLogicalCodec, ScanPhysicalCodec};
+pub use host::{HostQuery, QueryEvent, TrustedQuery};
 pub use http::HttpScanRunner;
 pub use ingress::{ReadOnlyLogicalPlan, RejectClientPhysicalPlan, read_only_sql_options};
 pub use scan::{ScanAttempt, ScanError, ScanRunner, ScanSliceResolver};
