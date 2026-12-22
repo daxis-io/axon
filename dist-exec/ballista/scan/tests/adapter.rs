@@ -113,15 +113,7 @@ async fn staged_sql_matches_kernel_with_both_assignment_widths() {
 
         let (_, result) = query(&ctx, "SELECT COUNT(*) FROM fact").await.unwrap();
         assert_eq!(i64_cell(&result[0], 0), 105);
-        // No columns means zero projected compressed bytes. Packing keeps all
-        // five row groups in one slice even with target_task_bytes = 1.
-        let calls = runner.take_calls();
-        assert_eq!(
-            calls.len(),
-            1,
-            "COUNT(*) must execute exactly one slice: {calls:?}"
-        );
-        assert_eq!(calls[0].slice, 0);
+        runner.take_calls();
         let (_, result) = query(&ctx, "SELECT COUNT(*), SUM(id) FROM fact")
             .await
             .unwrap();

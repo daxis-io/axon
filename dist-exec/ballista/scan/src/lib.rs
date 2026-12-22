@@ -1,7 +1,8 @@
 //! Plans admitted Delta snapshots for Ballista and runs scan slices through an injected runner.
 //!
 //! [`TrustedQuery`] runs one query in a single host, with one trusted submitter
-//! and a query-scoped admission registry. The scheduler, executor and Flight
+//! and a query-scoped admission registry. The process has one active host slot.
+//! The scheduler, executor and Flight
 //! listeners bind to loopback. Keep the host isolated from untrusted local
 //! processes: Ballista's executor RPC accepts ready-made physical tasks.
 //! The host calls the guarded `create_scheduler` API. Ballista's `start_server`

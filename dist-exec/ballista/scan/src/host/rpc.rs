@@ -66,6 +66,17 @@ impl HostRpc {
         }
     }
 
+    fn matches_executor(&self, metadata: Option<&ExecutorRegistration>) -> bool {
+        metadata.is_some_and(|metadata| {
+            metadata.id == super::EXECUTOR_ID
+                && metadata.host.as_deref() == Some("127.0.0.1")
+                && metadata.grpc_port == u32::from(self.executor.port())
+                && metadata.port == u32::from(self.flight.port())
+                && metadata.os_info.is_some()
+                && metadata.specification.is_some()
+        })
+    }
+
     fn validate_settings(&self, settings: &[KeyValuePair]) -> Result<(), Refusal> {
         let mut seen = HashSet::new();
         for entry in settings {
@@ -149,12 +160,7 @@ macro_rules! host_rpc {
                 &self,
                 request: Request<RegisterExecutorParams>,
             ) -> Result<Response<RegisterExecutorResult>, Status> {
-                if !request.get_ref().metadata.as_ref().is_some_and(|metadata| {
-                    metadata.id == super::EXECUTOR_ID
-                        && metadata.host.as_deref() == Some("127.0.0.1")
-                        && metadata.grpc_port == u32::from(self.executor.port())
-                        && metadata.port == u32::from(self.flight.port())
-                }) {
+                if !self.matches_executor(request.get_ref().metadata.as_ref()) {
                     return Err(Status::permission_denied("host executor is fixed"));
                 }
                 self.scheduler.register_executor(request).await
@@ -171,6 +177,9 @@ macro_rules! host_rpc {
                 &self,
                 request: Request<UpdateTaskStatusParams>,
             ) -> Result<Response<UpdateTaskStatusResult>, Status> {
+                if request.get_ref().executor_id != super::EXECUTOR_ID {
+                    return Err(Status::permission_denied("host executor is fixed"));
+                }
                 self.scheduler.update_task_status(request).await
             }
 
@@ -178,6 +187,11 @@ macro_rules! host_rpc {
                 &self,
                 request: Request<HeartBeatParams>,
             ) -> Result<Response<HeartBeatResult>, Status> {
+                if request.get_ref().executor_id != super::EXECUTOR_ID
+                    || !self.matches_executor(request.get_ref().metadata.as_ref())
+                {
+                    return Err(Status::permission_denied("host executor is fixed"));
+                }
                 self.scheduler.heart_beat_from_executor(request).await
             }
 

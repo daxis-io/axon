@@ -799,6 +799,7 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
     let logs = Logs::default();
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
         .with_ansi(false)
         .with_writer({
             let logs = logs.clone();
@@ -832,4 +833,36 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
             assert!(!material.contains(private));
         }
     }
+}
+
+#[tokio::test]
+async fn second_query_waits_for_the_single_host_slot() {
+    let stalled = Worker::start(Mode::Stall).await;
+    let (mut first, first_ready) = observe(options("SELECT COUNT(*) FROM fact", &stalled));
+    first_ready.await.unwrap();
+    timeout(Duration::from_secs(10), stalled.accepted.notified())
+        .await
+        .unwrap();
+
+    let serving = Worker::start(Mode::Normal).await;
+    let (second, mut second_ready) = observe(options("SELECT COUNT(*) FROM fact", &serving));
+    assert!(
+        timeout(Duration::from_millis(200), &mut second_ready)
+            .await
+            .is_err()
+    );
+    assert!(serving.calls.lock().unwrap().ids.is_empty());
+    first.cancel();
+    assert!(
+        first
+            .finish()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("query cancelled")
+    );
+
+    second_ready.await.unwrap();
+    let (_, rows) = collect(second).await.unwrap();
+    assert_eq!(int_rows(&rows), [105]);
 }

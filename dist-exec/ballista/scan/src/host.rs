@@ -20,8 +20,9 @@ use ballista_core::execution_plans::DistributedQueryExec;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
-    ExecutorRegistration, ExecutorResource, ExecutorSpecification, executor_resource::Resource,
-    scheduler_grpc_client::SchedulerGrpcClient, scheduler_grpc_server::SchedulerGrpcServer,
+    ExecutorOperatingSystemSpecification, ExecutorRegistration, ExecutorResource,
+    ExecutorSpecification, executor_resource::Resource, scheduler_grpc_client::SchedulerGrpcClient,
+    scheduler_grpc_server::SchedulerGrpcServer,
 };
 use ballista_core::shutdown::ShutdownNotifier;
 use ballista_core::utils::{GrpcServerConfig, create_grpc_server, tcp_incoming_from_listener};
@@ -40,7 +41,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use futures::TryStreamExt;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
@@ -54,6 +55,7 @@ use rpc::{HostRpc, SUBMITTER_HEADER};
 const EXECUTOR_ID: &str = "axon-host-executor";
 const VCORES: usize = 3;
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+static HOST_SLOT: Semaphore = Semaphore::const_new(1);
 
 /// Trusted admission and execution settings for one query.
 pub struct HostQuery {
@@ -78,6 +80,7 @@ pub struct TrustedQuery {
     events: mpsc::Receiver<QueryEvent>,
     result: oneshot::Receiver<Result<()>>,
     cancel: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TrustedQuery {
@@ -95,8 +98,8 @@ impl TrustedQuery {
     ) -> Result<Self> {
         let (send_events, events) = mpsc::channel(1);
         let (complete, result) = oneshot::channel();
-        let (cancel, cancelled) = oneshot::channel();
-        std::thread::Builder::new()
+        let (cancel, mut cancelled) = oneshot::channel();
+        let thread = std::thread::Builder::new()
             .name("axon-ballista-query".into())
             .spawn(move || {
                 let outcome = (|| {
@@ -110,6 +113,17 @@ impl TrustedQuery {
                         .enable_all()
                         .build()
                         .map_err(|_| host_error("host runtime failed"))?;
+                    let slot = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancelled => Err(host_error("query cancelled")),
+                            result = timeout_at(query.deadline, HOST_SLOT.acquire()) => {
+                                result
+                                    .map_err(|_| host_error("query deadline expired"))?
+                                    .map_err(|_| host_error("host query slot closed"))
+                            }
+                        }
+                    })?;
                     let result = runtime.block_on(run(
                         query,
                         record_metrics,
@@ -120,6 +134,7 @@ impl TrustedQuery {
                     ));
                     // The pinned scheduler has background tasks which outlive its gRPC server.
                     drop(runtime);
+                    drop(slot);
                     result
                 })();
                 let _ = complete.send(outcome);
@@ -129,6 +144,7 @@ impl TrustedQuery {
             events,
             result,
             cancel: Some(cancel),
+            thread: Some(thread),
         })
     }
 
@@ -145,9 +161,13 @@ impl TrustedQuery {
     /// Waits for shutdown and returns the final query outcome.
     pub async fn finish(mut self) -> Result<()> {
         while self.next_event().await.is_some() {}
-        (&mut self.result)
-            .await
-            .map_err(|_| host_error("host ended before reporting the outcome"))?
+        let outcome = (&mut self.result).await;
+        self.thread
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| host_error("host query thread failed"))?;
+        outcome.map_err(|_| host_error("host ended before reporting the outcome"))?
     }
 }
 
@@ -199,11 +219,12 @@ async fn run(
     );
     let config = host_config(query.adaptive, query.one_slice_per_task);
     let submitter = Uuid::new_v4().to_string();
-    let config =
-        config.with_ballista_grpc_metadata([(SUBMITTER_HEADER.into(), submitter.clone())].into());
+    let client_config = config
+        .clone()
+        .with_ballista_grpc_metadata([(SUBMITTER_HEADER.into(), submitter.clone())].into());
     let ctx = SessionContext::new_with_state(
         SessionStateBuilder::new()
-            .with_config(config.clone())
+            .with_config(client_config)
             .with_default_features()
             .build(),
     );
@@ -287,7 +308,11 @@ async fn run(
                 resource: Some(Resource::Vcores(VCORES as u32)),
             }],
         }),
-        os_info: None,
+        os_info: Some(ExecutorOperatingSystemSpecification {
+            system_name: std::env::consts::OS.into(),
+            physical_cores: VCORES as u32,
+            ..Default::default()
+        }),
         ballista_protocol_version: BALLISTA_PROTOCOL_VERSION,
     };
     let work_dir = scratch.to_owned();
@@ -381,13 +406,12 @@ async fn run(
     };
 
     scheduler.start_draining();
-    if outcome.is_err()
-        && let Some(job) = distributed.job_id()
-    {
-        let _ = scheduler.cancel_job(job).await;
-    }
+    let cancel_job = outcome.is_err().then(|| distributed.job_id()).flatten();
     drop((distributed, ctx, registry));
     let drained = timeout(SHUTDOWN_LIMIT, async {
+        if let Some(job) = cancel_job {
+            let _ = scheduler.cancel_job(job).await;
+        }
         TasksDrainedFuture(executor).await;
         let _ = shutdown.notify_shutdown.send(());
         drop(shutdown.shutdown_complete_tx);
