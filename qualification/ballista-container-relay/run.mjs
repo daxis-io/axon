@@ -25,6 +25,10 @@ export const mandatory = Object.freeze([
   "kill",
   "a-b-1024",
   "b-a-1024",
+  "a-b-counted-2",
+  "a-b-native-1",
+  "a-b-native-2",
+  "ab",
 ]);
 export function assertComplete(receipts) {
   const missing = mandatory.filter(
@@ -90,6 +94,17 @@ function checkStream(stream, peer, bytes, code = 0) {
   if (code === 0) assert.equal(stream.senderSha256, stream.expectedSha256);
 }
 
+async function hopEntries(test) {
+  const output = await readFile(log, "utf8");
+  const marker = "relay-hop ";
+  return output.split("\n").flatMap((line) => {
+    const offset = line.indexOf(marker);
+    if (offset < 0) return [];
+    const entry = JSON.parse(line.slice(offset + marker.length));
+    return entry.test === test ? [entry] : [];
+  });
+}
+
 async function checkHops(test, from, to, payloadBytes) {
   const stages = [
     [from, "origin_container_open"],
@@ -98,32 +113,43 @@ async function checkHops(test, from, to, payloadBytes) {
     [to, "destination_closed"],
     [from, "origin_closed"],
   ];
-  const hops = await waitFor(async () => {
-    const output = await readFile(log, "utf8");
-    const entries = output.split("\n").flatMap((line) => {
-      const marker = "relay-hop ";
-      const offset = line.indexOf(marker);
-      return offset < 0 ? [] : [JSON.parse(line.slice(offset + marker.length))];
-    });
-    const found = stages.map(([node, stage]) =>
-      entries.find(
-        (entry) =>
-          entry.test === test && entry.node === node && entry.stage === stage,
-      ),
+  const { hops, errors } = await waitFor(async () => {
+    const entries = await hopEntries(test);
+    const hops = stages.map(([node, stage]) =>
+      entries.find((entry) => entry.node === node && entry.stage === stage),
     );
-    return found.every(Boolean) && found;
+    return (
+      hops.every(Boolean) && {
+        hops,
+        errors: entries.filter((entry) => entry.error),
+      }
+    );
   }, `five hop receipts for ${test}`);
   for (const { node, bytes } of hops.slice(-2)) {
+    if (test.startsWith("a-b-native-")) {
+      assert.equal(bytes, undefined, `${test}: DO ${node} used counting`);
+    } else {
+      assert(
+        bytes?.towardClient >= payloadBytes,
+        `${test}: short response byte count at DO ${node}`,
+      );
+      assert(
+        bytes?.towardServer >= 24,
+        `${test}: missing HTTP/2 client preface at DO ${node}`,
+      );
+    }
+  }
+  for (const { node, stage, error } of errors) {
+    // The suite still requires the expected RPC result and drained DOs in this case.
     assert(
-      bytes?.towardClient >= payloadBytes,
-      `${test}: short response byte count at DO ${node}`,
-    );
-    assert(
-      bytes?.towardServer >= 24,
-      `${test}: missing HTTP/2 client preface at DO ${node}`,
+      node === to &&
+        stage === "peer_pipe" &&
+        error ===
+          "TypeError: Can't read from request stream because client disconnected.",
+      `${test}: unexpected socket error at DO ${node}/${stage}: ${error}`,
     );
   }
-  return hops;
+  return { hops, destinationDisconnects: errors.length };
 }
 
 async function circuit(from, to, mode, test, deadline = 120000) {
@@ -131,7 +157,11 @@ async function circuit(from, to, mode, test, deadline = 120000) {
   const beforePeer = await stats(to);
   const tunnel = pending(`/${from}/relay/${test}`, deadline + 15000);
   await waitFor(
-    async () => (await stats(from)).ready,
+    async () =>
+      (await stats(from)).ready &&
+      (await hopEntries(test)).some(
+        ({ node, stage }) => node === to && stage === "peer_container_open",
+      ),
     `${test} reverse socket armed`,
   );
   const traffic = pending(
@@ -209,7 +239,7 @@ async function circuit(from, to, mode, test, deadline = 120000) {
     return s.active === 0 && s;
   }, `${test} destination drained`);
   const payloadBytes = results.reduce((sum, stream) => sum + stream.size, 0);
-  const hops = await checkHops(test, from, to, payloadBytes);
+  const hopReceipt = await checkHops(test, from, to, payloadBytes);
   assert(origin.maxRssKiB < 512 * 1024);
   if (destination !== true) assert(destination.maxRssKiB < 512 * 1024);
 
@@ -221,7 +251,7 @@ async function circuit(from, to, mode, test, deadline = 120000) {
       "Peer loss did not propagate within five seconds",
     );
     receipt(test, {
-      hops,
+      ...hopReceipt,
       result: results[0],
       peerStopped: true,
       errorWithinMs: Math.round(endedAt - stoppedAt),
@@ -243,7 +273,7 @@ async function circuit(from, to, mode, test, deadline = 120000) {
   assert.equal(destination.cancelled - beforePeer.cancelled, cancelled);
   assert(destination.peak >= width);
   receipt(test, {
-    hops,
+    ...hopReceipt,
     results,
     expectedBytesPerCompletedStream: bytes,
     peakPeerStreams: destination.peak,
@@ -346,12 +376,24 @@ async function run() {
 
   const ip = bridgeAddress(identities[1]);
   const direct = await request(`/a/direct?ip=${ip}`);
+  const unused = await request(`/a/direct?ip=${ip}&unused=1`);
   assert.equal(direct.node, "a");
   assert.equal(direct.target, ip);
   assert.equal(direct.port, 50051);
-  assert.equal(typeof direct.connected, "boolean");
+  assert.equal(unused.node, "a");
+  assert.equal(unused.target, ip);
+  assert.equal(unused.port, 50054);
+  assert([4, 14].includes(unused.result.code));
+  checkStream(unused.result, undefined, 0, unused.result.code);
+  const reachedB = direct.result.code === 0;
+  if (reachedB) checkStream(direct.result, "b", 64 * 1024);
+  else {
+    assert([4, 14].includes(direct.result.code));
+    checkStream(direct.result, undefined, 0, direct.result.code);
+  }
+  assert.equal((await stats("b")).completed, Number(reachedB));
   assert.equal((await stats("a")).paired, 0);
-  receipt("direct", direct);
+  receipt("direct", { reachedB, service: direct, unused });
 
   const ab64 = await circuit("a", "b", "64", "a-b-64");
   const ba64 = await circuit("b", "a", "64", "b-a-64");
@@ -362,15 +404,26 @@ async function run() {
   const elapsedMs = Math.round(performance.now() - start);
   // Allow 50 percent above the measured 64 MiB rate, plus setup time.
   const deadlines = [ab64, ba64].map((ms) => Math.max(120000, ms * 24 + 15000));
+  const abOrder = ["a-b-1024", "a-b-native-1", "a-b-counted-2", "a-b-native-2"];
   if (
     freeBytes >= 12 * 1024 ** 3 &&
     Math.max(...deadlines) <= 240000 &&
-    elapsedMs + deadlines[0] + deadlines[1] + 60000 < 18 * 60 * 1000
+    elapsedMs + abOrder.length * deadlines[0] + deadlines[1] + 60000 <
+      18 * 60 * 1000
   ) {
-    await circuit("a", "b", "1024", "a-b-1024", deadlines[0]);
+    const samples = [];
+    for (const test of abOrder) {
+      await circuit("a", "b", "1024", test, deadlines[0]);
+      samples.push({
+        test,
+        transport: test.startsWith("a-b-native-") ? "native" : "counted",
+        emulatedCiMiBPerSecond: receipts.get(test).emulatedCiMiBPerSecond,
+      });
+    }
+    receipt("ab", { samples });
     await circuit("b", "a", "1024", "b-a-1024", deadlines[1]);
   } else {
-    for (const test of ["a-b-1024", "b-a-1024"])
+    for (const test of [...abOrder, "b-a-1024", "ab"])
       receipt(test, {
         status: "resource-gated",
         freeBytes,

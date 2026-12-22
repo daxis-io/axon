@@ -16,6 +16,11 @@ test(
     const client = openClient(origin.ports.local);
     let reverse;
     let server;
+    let closing = false;
+    const socketError = (error) => {
+      if (!closing || !["EPIPE", "ECONNRESET"].includes(error.code))
+        throw error;
+    };
     try {
       const disabled = await receive(
         client,
@@ -27,8 +32,10 @@ test(
       client.close();
 
       reverse = connect(origin.ports.reverse, "127.0.0.1");
+      reverse.on("error", socketError);
       assert.deepEqual((await once(reverse, "data"))[0], Buffer.from([1]));
       server = connect(peer.ports.grpc, "127.0.0.1");
+      server.on("error", socketError);
       await once(server, "connect");
       reverse.write(Buffer.from([2]));
       reverse.pipe(server).pipe(reverse);
@@ -57,6 +64,7 @@ test(
         assert.equal(origin.stats.paired, 1);
         assert.equal(peer.stats.peak, 2);
       } finally {
+        closing = true;
         relayed.close();
       }
       for (
@@ -73,6 +81,7 @@ test(
       );
       assert.equal(peer.stats.cancelled, 1);
     } finally {
+      closing = true;
       reverse?.destroy();
       server?.destroy();
       await Promise.all([origin.close(), peer.close()]);
@@ -84,6 +93,7 @@ test("suite rejects a missing or resource-gated 1 GiB transfer", () => {
   for (const [test, status] of [
     ["a-b-1024", "missing"],
     ["b-a-1024", "resource-gated"],
+    ["a-b-native-2", "missing"],
   ]) {
     const receipts = new Map(mandatory.map((name) => [name, {}]));
     assert.doesNotThrow(() => assertComplete(receipts));

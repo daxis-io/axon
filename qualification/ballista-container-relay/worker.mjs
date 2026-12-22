@@ -12,7 +12,16 @@ function socketAt(endpoint, address) {
   return socket;
 }
 
+function byteCounts(test) {
+  if (!test?.startsWith("a-b-native-")) {
+    return { towardServer: 0, towardClient: 0 };
+  }
+}
+
 async function bridge(left, right, bytes, prefix) {
+  if (!bytes && prefix?.length) {
+    throw new Error("Native socket test received HTTP/2 bytes before arming");
+  }
   const abort = new AbortController();
   const options = {
     signal: abort.signal,
@@ -21,6 +30,7 @@ async function bridge(left, right, bytes, prefix) {
     preventClose: true,
   };
   const pipe = async (source, target, direction, remainder) => {
+    if (!bytes) return source.readable.pipeTo(target.writable, options);
     const reader = source.readable.getReader();
     const readable = new ReadableStream(
       {
@@ -112,12 +122,13 @@ export class Relay extends DurableObject {
     incoming.closed.catch(() => {});
     let test;
     let peer;
-    const bytes = { towardServer: 0, towardClient: 0 };
+    let bytes;
     let stage = "do_header";
     this.active++;
     try {
       const header = await readHeader(incoming);
       test = header.test;
+      bytes = byteCounts(test);
       if (test === "probe") {
         await write(incoming, Uint8Array.of(42), true);
         return;
@@ -192,7 +203,7 @@ export class Relay extends DurableObject {
 
     let reverse;
     let peer;
-    const bytes = { towardServer: 0, towardClient: 0 };
+    const bytes = byteCounts(test);
     let stage = "start";
     this.active++;
     try {

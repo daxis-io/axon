@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer as httpServer } from "node:http";
-import { createConnection, createServer as tcpServer, isIPv4 } from "node:net";
+import { createServer as tcpServer, isIPv4 } from "node:net";
 import { hostname } from "node:os";
 import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -20,8 +20,8 @@ function chunk(seed, index) {
   return Buffer.alloc(chunkSize, word);
 }
 
-export function openClient(port) {
-  return new Shuffle(`127.0.0.1:${port}`, grpc.credentials.createInsecure(), {
+export function openClient(port, host = "127.0.0.1") {
+  return new Shuffle(`${host}:${port}`, grpc.credentials.createInsecure(), {
     "grpc.enable_retries": 0,
     "grpc-node.flow_control_window": 1024 * 1024,
   });
@@ -235,36 +235,17 @@ export async function startNode(node, ports, host = "0.0.0.0") {
       } else if (url.pathname === "/direct") {
         const target = url.searchParams.get("ip");
         assert(isIPv4(target), "Expected the Docker bridge IPv4 address");
-        const peer = createConnection({
-          host: target,
-          port: grpcPort,
-          signal: AbortSignal.timeout(2000),
-        });
+        const port = url.searchParams.get("unused") === "1" ? 50054 : grpcPort;
+        const client = openClient(port, target);
         try {
-          await once(peer, "connect");
-          value = { node, target, port: grpcPort, connected: true };
-        } catch (error) {
-          assert(
-            [
-              "ABORT_ERR",
-              "ECONNREFUSED",
-              "ETIMEDOUT",
-              "EHOSTUNREACH",
-              "ENETUNREACH",
-              "ECONNRESET",
-              "EACCES",
-            ].includes(error.code),
-            error.message,
+          const result = await receive(
+            client,
+            { chunks: 1, seed: 7 },
+            { timeout: 2000 },
           );
-          value = {
-            node,
-            target,
-            port: grpcPort,
-            connected: false,
-            code: error.code,
-          };
+          value = { node, target, port, result };
         } finally {
-          peer.destroy();
+          client.close();
         }
       } else if (url.pathname === "/run" && !running) {
         const mode = url.searchParams.get("mode");
