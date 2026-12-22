@@ -15,18 +15,24 @@ function socketAt(endpoint, address) {
 async function bridge(left, right, bytes) {
   const abort = new AbortController();
   const options = { signal: abort.signal };
-  const pipe = (source, target, direction) =>
-    source.readable
-      .pipeThrough(
-        new TransformStream({
-          transform(chunk, controller) {
+  const pipe = async (source, target, direction) => {
+    const writer = target.writable.getWriter();
+    try {
+      await source.readable.pipeTo(
+        new WritableStream({
+          async write(chunk) {
+            await writer.write(chunk);
             bytes[direction] += chunk.byteLength;
-            controller.enqueue(chunk);
           },
+          close: () => writer.close(),
+          abort: (reason) => writer.abort(reason),
         }),
         options,
-      )
-      .pipeTo(target.writable, options);
+      );
+    } finally {
+      writer.releaseLock();
+    }
+  };
   const pipes = [
     pipe(left, right, "towardServer"),
     pipe(right, left, "towardClient"),

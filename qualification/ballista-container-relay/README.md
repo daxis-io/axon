@@ -30,9 +30,6 @@ configuration used a 1 MiB gRPC receive window and disabled Nagle on the
 relay sockets. All mandatory cases ran before the large transfer, and the
 64 MiB measurements determined whether the 1 GiB trial fit the budget.
 
-The trial does not establish hosted behavior, hosted speed, public-beta
-stability, or compatibility with Ballista itself.
-
 ## Run
 
 Open a pull request with changes to this directory or
@@ -47,8 +44,8 @@ are never written to disk.
 Pins include Node 22.19.0, Wrangler 4.177.0, Miniflare 5.20261217.1, workerd
 1.20261217.1, grpc-js 1.14.7, proto-loader 0.8.1 and BuildKit 0.20.2. The
 Dockerfile contains the Node Alpine manifest digest. Wrangler's public
-egress helper image is pinned by digest in Wrangler 4.177.0. Docker Engine
-comes preinstalled on the runner and its exact server version is recorded.
+egress helper image is pinned by digest in Wrangler 4.177.0. The versions
+receipt reads the installed packages and runner tool versions at runtime.
 
 ## Byte path
 
@@ -64,18 +61,65 @@ HTTP/2 bytes with backpressure. There is one TCP circuit per case and HTTP/2
 multiplexes the RPCs. The Worker HTTP listener provides loopback test control.
 Each gRPC client is created by its origin Container's process.
 
-shortcut: one pre-armed socket per case, add an authenticated connection pool
-or a rendezvous protocol before supporting arbitrary parallel TCP dials.
+The relay handles one armed TCP connection per case. That is insufficient
+for Ballista. The stock revision leases pooled connections to live fetch
+streams, defaults to 64 concurrent requests per shuffle reader, requires
+Arrow Flight and gRPC ports per executor, and defaults to 64 MiB connection
+and 16 MiB stream HTTP/2 windows.
+[Reader and pool](https://github.com/apache/datafusion-ballista/blob/40a6197aa10cc899f540b6160a6a8b46aff745a7/ballista/core/src/execution_plans/shuffle_reader.rs#L908-L930) |
+[Default limits](https://github.com/apache/datafusion-ballista/blob/40a6197aa10cc899f540b6160a6a8b46aff745a7/ballista/core/src/config.rs#L321-L356) |
+[Executor ports](https://github.com/apache/datafusion-ballista/blob/40a6197aa10cc899f540b6160a6a8b46aff745a7/ballista/executor/src/config.rs#L87-L92)
 
-The harness checks both directions, 64 MiB first, plus a disabled-relay
-control, 16 simultaneous streams, cancellation and abrupt peer destruction.
-It attempts 1 GiB each way after the mandatory cases if it has at least
-12 GiB free and the measured 64 MiB rates fit the remaining time budget.
-The gRPC client uses a 1 MiB receive window and generates 64 KiB messages.
-It checks the entire byte count and SHA-256 incrementally using 64 KiB
-messages, checks the peer identity, and verifies both sides release resources.
-The missing-check assertion keeps a partial run red. Throughput figures are
-in MiB/s under emulation on a CI runner.
+shortcut: one pre-armed socket per case, add connection rendezvous before
+supporting arbitrary parallel TCP dials.
+
+Both 64 MiB and 1 GiB transfers in each direction are mandatory for a
+passing suite. The smaller transfers run first. If the 1 GiB transfers
+exceed the time or disk budget, the suite records why and exits non-zero.
+Every completed stream compares SHA-256 from three sources. The server
+hashes bytes as it writes them and sends the digest in a gRPC trailer. The
+client hashes what arrives and independently generates the expected digest.
+Both DOs count HTTP/2 bytes in each direction, excluding the relay control
+bytes. Each DO must count at least the delivered payload toward the client
+and at least the HTTP/2 preface length toward the server.
+
+For the cancellation check, the other 15 streams pause after their first
+chunk. The harness reads the destination's active, paused, cancelled and
+completed counts before releasing the surviving streams. The peer kill
+case uses a hard stop after the client receives the first chunk.
+
+## Untested hosted risks
+
+- `DurableObjectStub.connect()` is public beta. The spike exercised one
+  pinned emulator and provides no evidence of beta stability or hosted speed.
+  [Stub API](https://developers.cloudflare.com/durable-objects/api/stub/)
+- A Durable Object and its Container may be placed in different locations.
+  The CI throughput has no cross-location component.
+  [Container placement](https://developers.cloudflare.com/containers/concepts/placement/)
+- A long relay can consume its Durable Object CPU budget. The documented
+  default is 30 seconds of active CPU per invocation. Time waiting on I/O
+  is separate. The spike did not measure hosted CPU usage.
+  [Durable Object limits](https://developers.cloudflare.com/durable-objects/platform/limits/)
+- An open TCP socket prevents Durable Object eviction for at most 15 minutes
+  per operation. Runtime restarts can drop live connections. The spike
+  did not exercise eviction or recovery after a Durable Object restart.
+  [Durable Object lifecycle](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/) |
+  [TCP sockets](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/) |
+  [Runtime updates](https://developers.cloudflare.com/workers/platform/limits/#runtime-updates)
+- The documented outgoing connection limit is six per request. Workers count
+  connections in their initial establishment phase. How Container port sockets
+  and DO stub sockets are counted together in this relay remains unclear.
+  [Durable Object limits](https://developers.cloudflare.com/durable-objects/platform/limits/) |
+  [Workers connection accounting](https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections)
+- The Workers runtime documents 128 MB per isolate. The Container RSS
+  measurements do not cover Durable Object memory. Hosted backpressure under
+  this limit with slow readers and Ballista-sized windows is untested.
+  [Durable Object runtime](https://developers.cloudflare.com/durable-objects/concepts/what-are-durable-objects/) |
+  [Workers memory](https://developers.cloudflare.com/workers/platform/limits/#memory)
+- Silent peer loss without keepalive can leave an idle circuit appearing open
+  until a timeout or another I/O operation. The forced Container kill checked
+  explicit disconnect. Keepalive and silent network failure were untested.
+  [TCP connection behavior](https://developers.cloudflare.com/fundamentals/reference/tcp-connections/)
 
 ## Documentation and hosted follow-up
 
