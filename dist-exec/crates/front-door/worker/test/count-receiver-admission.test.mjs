@@ -926,7 +926,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   const beforeShort = await observe();
                   const short = await requestCount(caseCap - 1, successorDeadline, successorBinding, successorBearer, address);
                   assert.deepEqual(short, [413, { error: "read_limit_exceeded" }]);
-                  assert.deepEqual(await observe(), beforeShort);
+                  const afterShort = await observe();
+                  assert.deepEqual(afterShort, beforeShort);
                   await assert.rejects(readdir(successorProfile.source_directory), { code: "ENOENT" });
                   await mkdir(join(successorProfile.source_directory, "_delta_log"), { recursive: true });
                   const fixtureFiles = [...paths, log1, "new-data.parquet"];
@@ -965,7 +966,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   const oldNative = await fetch(new URL("/probe-native/v3/tasks", base), {
                     method: "POST", headers: { "x-leaf-shared-secret": taskSecret }, body: joinedWriter.nativeCalls[0].taskWire,
                   });
-                  assert.deepEqual([oldNative.status, await oldNative.json()], [403, { error: "native_grant" }]);
+                  const oldNativeReply = [oldNative.status, await oldNative.json()];
+                  assert.deepEqual(oldNativeReply, [403, { error: "native_grant" }]);
                   const afterReplay = await observe();
                   assert.deepEqual(afterReplay, { ...beforeReplay, relayCalls: beforeReplay.relayCalls + replayCalls.length });
                   const trace = stopTrace.slice(beforeShort.bucketCalls, beforeReplay.bucketCalls);
@@ -975,8 +977,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
                   assert.ok(exit && reducerExit.confirmed && !reducerExit.escalated);
                   const evidence = await (await forward(new URL("/receiver-evidence", base))).json();
                   const reservationKey = root + `_ops/count-admission-v1/${owner}/${successorExecution}`;
-                  return { full: { ...diagnostic, published, beforeShort, short, beforeReplay, afterReplay, replay,
-                    oldCAS, effects, exit, reducerExit, binding: successorBinding, markerOwner: successorMarkerOwner,
+                  return { full: { ...diagnostic, published, beforeShort, short, afterShort, beforeReplay, afterReplay, replay,
+                    oldCAS, oldNativeReply, effects, exit, reducerExit, binding: successorBinding, markerOwner: successorMarkerOwner,
                     slot: await read(`_ops/owners/${successorExecution}`),
                     marker: await read(`_ops/running/${successorExecution}~${successorMarkerOwner}`),
                     dispatches: successorRelay.calls.slice(0, beforeReplay.relayCalls)

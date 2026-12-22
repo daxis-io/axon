@@ -240,8 +240,10 @@ for (const mode of modes.slice(2)) {
 function verifySuccessor({ full: proof, writer, execution, reservationKey, evidence }) {
   const { beforeShort, beforeReplay, afterReplay, effects, journal, response, binding } = proof;
   assert.deepEqual(proof.short, [413, { error: "read_limit_exceeded" }]);
+  assert.deepEqual(proof.afterShort, beforeShort);
   assert.deepEqual(proof.replay, [409, { error: "execution_used" }]);
   assert.deepEqual(proof.oldCAS, { status: "rejected", reason: "execution_grant" });
+  assert.deepEqual(proof.oldNativeReply, [403, { error: "native_grant" }]);
   assert.deepEqual(afterReplay, { ...beforeReplay, relayCalls: beforeReplay.relayCalls + 1 });
   assert.equal(proof.status, 200);
   assert.equal(journal.capture.state, "closed");

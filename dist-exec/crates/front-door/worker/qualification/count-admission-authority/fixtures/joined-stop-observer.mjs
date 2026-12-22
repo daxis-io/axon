@@ -185,7 +185,7 @@ export class ObservedStopLifecycle extends MarkerAdmissionLifecycle {
       storage: { sql: successorSql, sync: () => ctx.storage.sync(),
         transactionSync: callback => ctx.storage.transactionSync(callback) },
     };
-    this.#successorLane = new MarkerAdmissionLifecycle(laneCtx, laneEnv, true);
+    this.#successorLane = new MarkerAdmissionLifecycle(ctx, laneEnv, laneCtx);
   }
 }
 
