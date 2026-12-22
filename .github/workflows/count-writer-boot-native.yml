@@ -59,6 +59,9 @@ jobs:
             '{candidate:$head, parent:$parent, candidateTree:$tree, qualification:"joined-writer-boot-native"}' > "$receipts/provenance.json"
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
+      - name: Check the joined STOP adapter under Workerd
+        working-directory: dist-exec/crates/front-door/worker
+        run: node --test test/count-stop-ack-adapter.test.mjs
       - name: Build the native receiver and reducer from the candidate
         run: |
           set -euo pipefail

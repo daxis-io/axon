@@ -18,7 +18,7 @@ const worker = fileURLToPath(new URL("..", import.meta.url));
 const qual = "qualification/count-admission-authority";
 const modules = await Promise.all([`${qual}/fixtures/seeded-stop-lifecycle.mjs`,
   ...["marker-lifecycle.mjs", "execution-probe.mjs", "harness.mjs", "gate.js", "joined-dispatch.mjs", "joined-exchange.mjs",
-    "joined-stop.mjs", ...["count-store.js", "lib.js", "count-store-entry.js"].map(name => `fixtures/count-store-239e5833/${name}`),
+    "joined-stop.mjs", "joined-writer.mjs", ...["count-store.js", "lib.js", "count-store-entry.js"].map(name => `fixtures/count-store-239e5833/${name}`),
   ].map(name => `${qual}/${name}`), "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js",
 ].map(async rel => ({ type: "ESModule", path: join(worker, rel), contents: await readFile(join(worker, rel)) })));
 
