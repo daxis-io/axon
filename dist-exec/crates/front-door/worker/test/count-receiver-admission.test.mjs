@@ -256,7 +256,8 @@ test("native authorized COUNT uses one scoped reservation and an opt-in capture 
     [`${qual}/fixtures/joined-stop-observer.mjs`]: sha(stopObserverModule.contents),
     ...Object.fromEntries(await Promise.all([
       "test/count-receiver-admission.test.mjs", "tools/count-stop-release-case.mjs",
-      "tools/count-writer-case.mjs", "tools/count-writer-owner.mjs",
+      "tools/count-writer-case.mjs", "tools/count-writer-owner.mjs", "tools/dispatch-spy.mjs",
+      "tools/bounded-child.mjs", "src/count-receiver-readiness.js",
     ].map(async file => [file, sha(await readFile(join(worker, file)))]))),
   };
   const priorModules = (commit, names) => modules.map((module, index) => {

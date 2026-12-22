@@ -28,6 +28,7 @@ assert.deepEqual(sources, [
     .map(file => `${qual}/${file}`),
   "src/count-lifecycle.js", "src/count-dispatch.js", "src/lib.js", "test/count-receiver-admission.test.mjs",
   "tools/count-stop-release-case.mjs", "tools/count-writer-case.mjs", "tools/count-writer-owner.mjs",
+  "tools/bounded-child.mjs", "tools/dispatch-spy.mjs", "src/count-receiver-readiness.js",
 ].sort());
 for (const path of sources) assert.equal(input.runtimeSources[path], fileHash(path), path);
 for (const [name, hashFile] of [["joined-leaf.mjs", `${qual}/joined-leaf.mjs`],
@@ -71,6 +72,10 @@ for (const mode of modes.slice(2)) {
   assert.deepEqual(nativeCalls[0].task.identity, nativeCalls[0].result.identity);
   assert.equal(nativeCalls[0].status, 200);
   assert.equal(atStop.execution[15].state, "dispatched");
+  const store = result.nativeStoreCalls;
+  assert.ok(store.every(call => call.complete && call.http === 200 && call.task === proof.native.task));
+  const partWrite = store.find(call => call.op === "create" && atStop.execution[15].key.endsWith(call.key));
+  assert.equal(partWrite?.status, "unknown");
   assert.deepEqual(proof.stopAck, {
     owner: proof.capture.owner, scope: proof.capture.scope, epoch: 1, stop_request_id: result.stop.request_id,
     stop_seq: result.installed.seq, generation: 1, task: proof.native.task,
@@ -85,7 +90,7 @@ for (const mode of modes.slice(2)) {
   assert.deepEqual(result.genericCleanup, { status: "rejected", reason: "capture_release_unsettled" });
   assert.deepEqual(result.beforeReplay, result.afterReplay);
   const lost = mode.endsWith("-delete-lost");
-  assert.deepEqual(Object.keys(release.cases), [...commonCases, ...(lost ? ["lost DELETE acknowledgement"] :
+  assert.deepEqual(Object.keys(release.cases), [...commonCases, ...(lost ? ["lost DELETE acknowledgement", "physical STOP remains installed"] :
     ["stale slot ETag after CAS", "exact release replay", "stale release after successor"])]);
   for (const record of Object.values(release.cases)) {
     assert.deepEqual(record.before, record.after);
@@ -104,6 +109,7 @@ for (const mode of modes.slice(2)) {
   assert.match(release.effects[0].key, /\/_ops\/running\//);
   if (lost) {
     assert.deepEqual(release.cases["lost DELETE acknowledgement"].result, { status: "rejected", reason: "release_delete_pending" });
+    assert.equal(release.cases["physical STOP remains installed"].result.reason, "release_store_stop");
     assert.equal(release.state.generation.active, 1);
     assert.equal(release.effects.length, 1);
     continue;

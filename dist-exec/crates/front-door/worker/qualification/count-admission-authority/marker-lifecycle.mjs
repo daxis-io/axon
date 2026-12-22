@@ -415,7 +415,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         "SELECT identity, witness FROM stop_ack WHERE epoch = ? AND stop_request_id = ? AND stop_seq = ? AND generation = ?",
         epoch, args.request_id, stop.seq, generation).toArray()[0];
       if (stored) {
-        if (releaseEnabled(env) && !(await this.verifiedJoinedStopAck()).trusted) return rejected("stop_ack_drift");
+        if (releaseEnabled(env) && (!(await this.verifiedJoinedStopAck()).trusted || !current())) {
+          return rejected("stop_ack_drift");
+        }
         if (writerEnabled(env) && !this.#joinedWriterProof().trusted) return rejected("writer_proof_drift");
         return this.#replayStop(stored, scope, stop, args.request_id);
       }
@@ -560,6 +562,8 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       const { proof, rows, marker, slot, markerOp } = evidence;
       const scope = markerScope(this.env);
       const bucket = this.env.CONTROL;
+      const storeStopped = async () => await bucket.head(scope.prefix + stopKey) !== null;
+      if (await storeStopped()) return rejected("release_store_stop");
       const snapshot = JSON.stringify(evidence);
       const current = () => JSON.stringify(this.#releaseEvidence(args)) === snapshot;
       const id = await sha256Hex(encoder.encode(snapshot));
@@ -590,7 +594,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         await this.ctx.storage.sync();
         const unchanged = await markerNow();
         if (!unchanged || unchanged.etag !== marker.etag || hex(unchanged.bytes) !== marker.observed_hex ||
-            !held(await slotNow()) || !current()) return rejected("release_marker_changed");
+            !held(await slotNow()) || await storeStopped() || !current()) return rejected("release_marker_changed");
         await bucket.delete(marker.key);
         if (await markerNow() || !current()) return unknown;
         sql.exec("UPDATE joined_stop_release SET delete_acked = 1 WHERE epoch = ? AND identity = ?", epoch, id);
@@ -604,7 +608,9 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
         if (!held(await slotNow()) || !current()) return rejected("release_slot_changed");
         sql.exec("UPDATE joined_stop_release SET slot_attempted = 1 WHERE epoch = ? AND identity = ?", epoch, id);
         await this.ctx.storage.sync();
-        if (await markerNow() || !held(await slotNow()) || !current()) return rejected("release_slot_changed");
+        if (await markerNow() || !held(await slotNow()) || await storeStopped() || !current()) {
+          return rejected("release_slot_changed");
+        }
         const landed = await bucket.put(slot.key, released, {
           onlyIf: { etagMatches: slot.etag }, customMetadata: { operation: id },
         });
@@ -615,7 +621,7 @@ export class MarkerAdmissionLifecycle extends AdmissionLifecycle {
       }
       const observed = await slotNow();
       if (!exactSlot(observed) || ackedETag !== observed.etag || await markerNow() ||
-          !await exactSnapshot(this.env, scope, rows)) return rejected("release_cleanup_unverified");
+          !await exactSnapshot(this.env, scope, rows) || await storeStopped()) return rejected("release_cleanup_unverified");
 
       const receipt = { ...proof.stopAck, execution: scope.execution,
         reservation: proof.reservation.operation_id, writer_id: proof.writer.writer_id,

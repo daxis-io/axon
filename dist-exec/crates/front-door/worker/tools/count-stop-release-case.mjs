@@ -69,6 +69,9 @@ export async function runJoinedStopRelease({
     assert.deepEqual(await object(marker), { observed: "absent" });
     await restart();
     await readOnly("lost DELETE acknowledgement", release, rejected("release_delete_pending"));
+    await mutate(stopKey, "a physical STOP stays installed");
+    await readOnly("physical STOP remains installed", release, rejected("release_store_stop"));
+    assert.equal((await object(stopKey)).text, "a physical STOP stays installed");
     assert.deepEqual(dispatches(), beforeDispatch);
     assert.equal((await lc("status")).generation.active, 1);
     assert.deepEqual(countEffects(start), [{ target: "CONTROL", op: "delete", key: marker,

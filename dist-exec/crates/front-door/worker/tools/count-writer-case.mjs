@@ -107,6 +107,11 @@ export async function runJoinedWriter({
   assert.equal(nativeCalls[0].status, 200);
   assert.deepEqual(nativeCalls[0].result.identity, nativeCalls[0].task.identity);
   assert.ok(nativeCalls[0].result.outcome.Err);
+  if (releaseCase) {
+    assert.ok(nativeStoreCalls.every(call => call.complete && call.http === 200 && call.task === nativeCalls[0].bodySha256));
+    const forwarded = nativeStoreCalls.find(call => call.op === "create" && atStop.execution[15].key.endsWith(call.key));
+    assert.equal(forwarded?.status, "unknown");
+  }
 
   const heldState = await lc("status");
   const heldFiles = await snapshot();
@@ -202,6 +207,6 @@ export async function runJoinedWriter({
   await lc("driftForTest", { kind: "live-witness", value: drift.old });
   assert.deepEqual(await read(), joined);
   return { writer, copied, replacementBoot, replacementQuery, deniedEffects, deniedDispatches, writes, deniedWrites,
-    wrongBearer: readiness.status, laneReplies: laneReplies(), stop, installed, atStop, beforeTerminal, query, nativeCalls, beforeExit, driftedExit, wrongStop, admission,
+    wrongBearer: readiness.status, laneReplies: laneReplies(), stop, installed, atStop, beforeTerminal, query, nativeCalls, ...(releaseCase && { nativeStoreCalls }), beforeExit, driftedExit, wrongStop, admission,
     releasePendingTask, releaseLiveWriter, releaseReplacementExit, genericCleanup, exit, fenced, fenceTrace, joined, joinedAfterRestart, settled, physical, status, releaseDenied, replay, beforeReplay, afterReplay, driftedReplay };
 }
