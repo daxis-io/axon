@@ -1,8 +1,15 @@
+import json
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 import unittest
 
-from noble_profile import ELF, identities, native_args
+from noble_profile import CA_SHA256, ELF, identities, native_args, native_error_codes, verify_ca, verify_self_check
+
+
+HERE = Path(__file__).resolve().parent
 
 
 class TestProfile(unittest.TestCase):
@@ -16,7 +23,29 @@ class TestProfile(unittest.TestCase):
         with self.assertRaises(AssertionError):
             native_args(Path("/image"), ["arbitrary"])
 
-    def test_all_roles_must_attest_the_same_actual_root(self):
+    def test_ca_pin_rejects_changed_bytes(self):
+        pem = HERE / "ca.pem"
+        self.assertEqual(verify_ca(pem), CA_SHA256)
+        with TemporaryDirectory() as tmp:
+            changed = Path(tmp) / "ca.pem"
+            changed.write_bytes(pem.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "^CA_PIN_MISMATCH$"):
+                verify_ca(changed)
+
+    def test_native_write_checks_fail_independently(self):
+        command = native_args(Path("/image"), ["self-check"])
+        body = command[command.index("-euc") + 1]
+        checks = body[body.index("if test -w /"):body.index('test "$2" != executor')]
+        mock_test = 'test() { [[ "$2" == "$WRITABLE" || ( "$2" == /tmp && "$WRITABLE" != missing_tmp ) ]]; }\n'
+        for writable in ("none", "/", "/mnt/bindings.json", "/mnt/ca.pem", "missing_tmp"):
+            with self.subTest(writable=writable):
+                run = subprocess.run(
+                    ["bash", "-euc", mock_test + checks],
+                    env=dict(os.environ, WRITABLE=writable), check=False,
+                )
+                self.assertEqual(run.returncode, int(writable != "none"))
+
+    def test_all_roles_must_attest_the_root_from_the_image_receipt(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             st = root.stat()
@@ -24,10 +53,83 @@ class TestProfile(unittest.TestCase):
             for file, role in (("self_check", "self-check"), ("scheduler", "scheduler"),
                                ("executor", "executor"), ("query", "client")):
                 (root / (file + ".log")).write_text(f"noble_native {key} {role}\n")
-            self.assertEqual(len(identities(root, root)), 4)
+            self.assertEqual(len(identities(key, root)), 4)
+            with self.assertRaises(AssertionError):
+                identities("0:0", root)
             (root / "query.log").write_text("noble_native 0:0 client\n")
             with self.assertRaises(AssertionError):
-                identities(root, root)
+                identities(key, root)
+
+    def test_self_check_requires_the_pinned_output(self):
+        pinned = HERE.parent / "ballista-noble-loader/self-check.json"
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "self_check.log"
+            log.write_text("noble_native 0:1 self-check\n" + pinned.read_text())
+            verify_self_check(log)
+            log.write_text("noble_native 0:1 self-check\n{}\n")
+            with self.assertRaisesRegex(AssertionError, "SELF_CHECK_MISMATCH"):
+                verify_self_check(log)
+
+    def test_native_diagnostics_export_only_allowlisted_codes(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "executor.log").write_text("No CA certificates were loaded from the system\nsecret\n")
+            (work / "scheduler.log").write_text("unknown error\n")
+            self.assertEqual(native_error_codes(work), {"executor": ["NO_SYSTEM_CA_ROOTS"]})
+
+    def test_listener_probe_failure_is_not_an_empty_listener_list(self):
+        script = (HERE / "namespace.sh").read_text()
+        tail = script[script.index("if ! listeners="):].replace("/usr/bin/ss", "mock_ss")
+        for ss, code, marker in (
+            ("return 0", 0, "no_remaining_tcp_or_udp_listeners"),
+            ("return 42", 1, "listener_probe_failed"),
+            ("echo private-listener", 1, "listeners_remain"),
+        ):
+            with self.subTest(ss=ss):
+                run = subprocess.run(["bash", "-euc", f"mock_ss() {{ {ss}; }}\nrc=0\n{tail}"],
+                                     capture_output=True, text=True, check=False)
+                self.assertEqual((run.returncode, run.stdout.strip()), (code, marker))
+
+    def test_verdict_follows_the_job_even_after_query_gates_pass(self):
+        workflow = (HERE.parents[1] / ".github/workflows/ballista-noble-joined.yml").read_text()
+        step = workflow.split("- name: Write the authoritative verdict", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("GATE_STATUS: ${{ job.status }}", step)
+        code = dedent(step.split("run: |\n", 1)[1])
+        for gates, result in (("success", "pass"), ("failure", "fail"), ("cancelled", "fail")):
+            with self.subTest(gates=gates), TemporaryDirectory() as tmp:
+                report = Path(tmp) / "ballista-noble-joined/report"
+                report.mkdir(parents=True)
+                (report / "joined.json").write_text('{"query_gates_passed": true}')
+                subprocess.run(["bash", "-c", code], check=True,
+                               env=dict(os.environ, RUNNER_TEMP=tmp, GATE_STATUS=gates))
+                self.assertEqual(json.loads((report / "verdict.json").read_text()), {"status": result})
+
+    def test_finish_fails_if_resources_or_teardown_are_missing(self):
+        script = (HERE / "run.sh").read_text()
+        finish = script[script.index("finish() {"):script.index('\nsudo -n /usr/bin/install -d')]
+        mock = """
+            stage=$1 scratch=$2 owned=true entered=true safe=false unit=test.service
+            sudo() {
+                shift
+                case "$1" in
+                    /usr/bin/env) [[ "$TEARDOWN" == ok ]] ;;
+                    /usr/bin/rm) rm -r -- "$stage" ;;
+                    /usr/bin/test) shift; test "$@" ;;
+                    /usr/bin/cat) shift; cat "$@" ;;
+                    *) return 1 ;;
+                esac
+            }
+        """
+        for missing, teardown, code in ((True, "ok", 1), (False, "failed", 1), (False, "ok", 0)):
+            with self.subTest(missing=missing, teardown=teardown), TemporaryDirectory() as tmp:
+                stage, scratch = Path(tmp) / "stage", Path(tmp) / "scratch"
+                (stage / "report").mkdir(parents=True)
+                (scratch / "report").mkdir(parents=True)
+                for name in ("native-root", "joined", *(() if missing else ("resources",))):
+                    (stage / "report" / f"{name}.json").write_text("{}")
+                run = subprocess.run(["bash", "-euc", mock + finish, "test", stage, scratch],
+                                     env=dict(os.environ, TEARDOWN=teardown), check=False)
+                self.assertEqual(run.returncode, code)
 
 
 if __name__ == "__main__":

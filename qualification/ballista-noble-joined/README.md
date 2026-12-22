@@ -12,6 +12,10 @@ They use the exact read-only root and bindings and a separate 64 MiB private tmp
 relay and Workerd run unprivileged beside them in the same Linux network namespace and share
 the clock. Only loopback is present. No host libraries, additional binaries or credentials
 enter the native root. Artifact and locked tool preparation finish before the runtime starts.
+The packaged image alone cannot start this executor because it contains no CA roots.
+The job verifies and mounts a synthetic public CA certificate from outside the image as
+read-only `/mnt/ca.pem` and sets `SSL_CERT_FILE` for the native roles. The query uses
+plain HTTP on loopback.
 
 Require both actual scan partitions on the single registered executor, stock scheduler assignment
 and relay timing, the retained IPC digests and current native writer acceptance, terminal typed
@@ -19,7 +23,11 @@ results including NULLs and both counts, and the Worker close and listener/unit 
 Measure unit memory peak and CPU, elapsed time, and sampled scratch usage with explicit tmpfs caps.
 These are synthetic observations, not a capacity or remote interruption claim.
 
-The workflow is held on this draft. After review, merge and separate approval for one run,
+The authoritative job result is `verdict.json`, written after all gates and teardown.
+`native-root.json` links the root identity attested by the native roles to the verified
+image manifest, ELF and external CA digests.
+
+After review, merge and separate approval for one run,
 use the exact landed main SHA as `reviewed_sha` and verify no previous dedicated attempt and
 both retained artifacts are available. No reruns or substitution after failure or expiry.
 The retained ELF expires on 2026-12-27 at 00:25:35 UTC.
