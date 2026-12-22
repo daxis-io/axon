@@ -1144,6 +1144,7 @@ class Operator:
                        "WRANGLER_WRITE_LOGS": "false", "WRANGLER_LOG_SANITIZE": "true"}
         self.bridge = None
         self.forward = None
+        self.forward_ready = threading.Event()
         self.may_activate = False
         self.may_submit = False
         self.seeded = False
@@ -1295,14 +1296,23 @@ class Operator:
             require(self.serves(worker, pin["id"]), "serving Worker version drift")
         return pin["id"]
 
+    def require_activation_budget(self):
+        deadline_window(self.cfg, True)
+        require(remaining(self.deadline, self.end) >= WORK + TAIL + self.cfg["handoff_seconds"],
+                "monotonic handoff budget exhausted")
+
     def deploy(self, role):
         worker = self.cfg["door"]
         version = self.cfg["versions"][role]["id"]
         # CLI deployment output is informational. Independently verify serving state afterwards.
-        run_command([self.cfg["wrangler"], "versions", "deploy", version + "@100%", "--yes",
-                     "--durable-objects-code-update-mode", "immediate",
-                     "--name", worker, "--config", str(self.dir / "bridge.json")],
-                    self.cf_env, self.operation_timeout(25), capture=False)
+        args = [self.cfg["wrangler"], "versions", "deploy", version + "@100%", "--yes",
+                "--durable-objects-code-update-mode", "immediate",
+                "--name", worker, "--config", str(self.dir / "bridge.json")]
+        timeout = self.operation_timeout(25)
+        if role == "active":
+            self.require_activation_budget()
+            self.may_activate = True
+        run_command(args, self.cf_env, timeout, capture=False)
 
     def serving_active(self):
         worker = self.cfg["door"]
@@ -1510,10 +1520,26 @@ class Operator:
 
     def start_guest_forward(self):
         if self.cfg.get("guest"):
+            endpoint = f"127.0.0.1:{self.port}"
+            # Route OpenSSH's protocol diagnostics to a private pipe, separate from stderr and banners.
             self.forward = subprocess.Popen([
-                *self.ssh(), "-N", "-R", f"127.0.0.1:{self.port}:127.0.0.1:{self.port}",
+                *self.ssh(), "-N", "-o", "ForkAfterAuthentication=no", "-o", "PermitLocalCommand=no",
+                "-o", "LogLevel=DEBUG1", "-E", "/dev/fd/1", "-R", f"{endpoint}:{endpoint}",
                 self.cfg["guest"]["host"]], env=self.base_env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+            log = self.forward.stdout
+            require(log is not None, "guest forward confirmation pipe missing")
+            threading.Thread(target=self.observe_guest_forward, args=(log, endpoint), daemon=True).start()
+
+    def observe_guest_forward(self, log, endpoint):
+        # Match only the remote-forward success callback for this exact OpenSSH process and endpoint pair.
+        ack = f"debug1: remote forward success for: listen {endpoint}, connect {endpoint}".encode("ascii")
+        with log, contextlib.suppress(OSError):
+            line_start = True
+            while line := log.readline(4096):
+                if line_start and line in (ack + b"\n", ack + b"\r\n"):
+                    self.forward_ready.set()
+                line_start = line.endswith(b"\n")
 
     def verify_guest_listener(self, present, timeout=8):
         if not self.cfg.get("guest"):
@@ -1570,9 +1596,17 @@ class Operator:
             self.bridge_start()
             require(self.bridge is not None, "private bridge not started")
             if guest:
-                failure["step"] = "guest-forward"
+                check_processes()
+                failure.update(step="guest-vacancy", category="unverified")
+                self.verify_guest_listener(False, timeout=self.operation_timeout(5))
+                self.operation_timeout(margin)
+                failure.update(step="guest-forward", category="start-failed")
                 self.start_guest_forward()
                 require(self.forward is not None, "guest forward not started")
+                failure["category"] = "confirmation-missing"
+                while not self.forward_ready.is_set():
+                    check_processes()
+                    time.sleep(self.operation_timeout(0.25))
             while True:
                 check_processes()
                 failure.update(step="guest-listener" if guest else "door-health", category="listener-stalled")
@@ -1907,13 +1941,11 @@ class Operator:
             etag = self.seed_stop()
             phase = "bridge-readiness"
             self.wait_bridge_ready()
-            deadline_window(cfg, True)
-            require(remaining(self.deadline, self.end) >= WORK + TAIL + cfg["handoff_seconds"],
-                    "monotonic handoff budget exhausted")
+            self.require_activation_budget()
             phase = "activate"
             self.retain("activation-intent", {"execution_id": cfg["id"], "deadline_ms": self.deadline})
             write_receipt(self.interlock, encode({"execution_id": cfg["id"], "evidence": str(self.dir)}))
-            self.may_activate = True
+            self.require_activation_budget()
             self.deploy("active")
             self.retain("active-serving", self.serving_active())
             self.retain("fresh-profile", self.wait_fresh())
