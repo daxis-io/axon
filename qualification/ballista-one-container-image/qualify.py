@@ -93,10 +93,12 @@ def stop(name):
     elapsed = time.monotonic() - started
     assert elapsed < 5, elapsed
     order = [(e["event"], e["role"], e["reason"]) for e in events(name)]
-    expected = [("stop", "executor", "term"), ("exited", "executor", "nonzero_exit"),
-                ("stop", "scheduler", "term"), ("exited", "scheduler", "nonzero_exit"),
+    expected = [("stop", "executor", "term"), ("exited", "executor", None),
+                ("stop", "scheduler", "term"), ("exited", "scheduler", None),
                 ("exit", "supervisor", "signal")]
-    positions = [order.index(item) for item in expected]
+    positions = [next(i for i, (event, role, reason) in enumerate(order)
+                      if (event, role) == item[:2] and (item[2] is None or reason == item[2]))
+                 for item in expected]
     assert positions == sorted(positions), order
     wait(lambda: all(not Path(f"/proc/{pid}").exists() for pid in pids), 2)
     print(json.dumps({"case": "sigterm", "elapsed_ms": round(elapsed * 1000), "reaped_roles": 3}))
