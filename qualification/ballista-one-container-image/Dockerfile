@@ -2,7 +2,7 @@ FROM golang:1.26.4-bookworm@sha256:5a94593d87a066df5abb02969be911524963f53908292
 WORKDIR /src
 ENV GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 GOTOOLCHAIN=local
 COPY main.go main_test.go ca.pem bindings.json ./
-RUN test -z "$(gofmt -l .)" && go vet main.go main_test.go && go test -v main.go main_test.go && \
+RUN test -z "$(gofmt -l .)" && go vet main.go main_test.go && CGO_ENABLED=1 go test -race -v main.go main_test.go && \
     mkdir -p /overlay/bin && \
     go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /overlay/bin/supervisor main.go && \
     chmod 0555 /overlay/bin/supervisor && install -m 0444 ca.pem bindings.json /overlay/ && \

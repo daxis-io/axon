@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -65,33 +68,6 @@ func TestRelay(t *testing.T) {
 	}
 }
 
-func TestRelayIgnoresProxy(t *testing.T) {
-	t.Setenv("HTTP_PROXY", "http://proxy.invalid:80")
-	t.Setenv("NO_PROXY", "")
-	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "direct")
-	}))
-	defer peer.Close()
-	client := outbound()
-	dial := &net.Dialer{}
-	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if address != "axon-leaf.internal:80" {
-			t.Errorf("dial went to %q", address)
-		}
-		return dial.DialContext(ctx, network, peer.Listener.Addr().String())
-	}
-	ctx, cancel := context.WithCancelCause(context.Background())
-	defer cancel(nil)
-	s := &service{query: ctx, failQuery: cancel, upstream: scanURL, http: client}
-	req := httptest.NewRequest("POST", "/scan", strings.NewReader("{}"))
-	req.Header.Set("Content-Type", "application/json")
-	res := httptest.NewRecorder()
-	s.scan(res, req)
-	if res.Code != 200 || res.Body.String() != "direct" {
-		t.Fatalf("unexpected direct reply: %d", res.Code)
-	}
-}
-
 func TestRelayUpstreamTimeout(t *testing.T) {
 	release := make(chan struct{})
 	peer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -140,6 +116,86 @@ func TestChildDiagnostics(t *testing.T) {
 			}
 			if exit != tc.exit || reason != tc.reason || code != wantCode {
 				t.Fatalf("exit=%s result=%d %s", exit, code, reason)
+			}
+		})
+	}
+}
+
+func TestConcurrentFirstStarts(t *testing.T) {
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	// A missing child executable exercises admission without launching Ballista.
+	s := &service{
+		ctx:   context.Background(),
+		ready: true,
+		procs: &children{live: make(map[int]*child), null: null, program: filepath.Join(t.TempDir(), "missing")},
+	}
+	const callers = 64
+	start := make(chan struct{})
+	results := make(chan int, callers)
+	var ready sync.WaitGroup
+	ready.Add(callers)
+	for range callers {
+		go func() {
+			req := httptest.NewRequest("POST", "/query", nil)
+			res := httptest.NewRecorder()
+			ready.Done()
+			<-start
+			s.api(res, req)
+			results <- res.Code
+		}()
+	}
+	ready.Wait()
+	close(start)
+	accepted := 0
+	for range callers {
+		switch code := <-results; code {
+		case 202:
+			accepted++
+		case 409:
+		default:
+			t.Errorf("unexpected start status %d", code)
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("got %d accepted starts, want one", accepted)
+	}
+}
+
+func TestCollectShutdownWithLiveClient(t *testing.T) {
+	lifetime, shutdown := context.WithCancelCause(context.Background())
+	query, cancelQuery := context.WithCancelCause(lifetime)
+	s := &service{ctx: lifetime, query: query, failQuery: cancelQuery, client: &child{done: make(chan struct{})}}
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer write.Close()
+	shutdown(errors.New("signal shutdown"))
+	s.collect(read, func() {})
+	if s.status != 503 || s.result != `{"reason":"shutdown"}` {
+		t.Fatalf("status=%d result=%s", s.status, s.result)
+	}
+}
+
+func TestRegistered(t *testing.T) {
+	const executor = `{"id":"ax-e1","specification":{"vcores":1}}`
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"registered", "[" + executor + "]", true},
+		{"no executor", "[]", false},
+		{"wrong ID", `[{"id":"ax-e2","specification":{"vcores":1}}]`, false},
+		{"two executors", "[" + executor + "," + executor + "]", false},
+		{"wrong vcores", `[{"id":"ax-e1","specification":{"vcores":2}}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := registered([]byte(tc.body)); got != tc.want {
+				t.Fatalf("registered=%v, want %v", got, tc.want)
 			}
 		})
 	}

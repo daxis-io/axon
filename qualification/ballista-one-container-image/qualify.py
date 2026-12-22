@@ -112,7 +112,7 @@ def gone(pids):
     wait(lambda: all(not Path(f"/proc/{pid}").exists() for pid in pids), 2)
 
 
-def stop(name, case, roles=("executor", "scheduler"), frozen=None):
+def stop(name, case, roles=("executor", "scheduler"), frozen=None, max_elapsed_ms=5000):
     pids = processes(name)
     for role in roles:
         role_pid(pids, role)
@@ -122,7 +122,7 @@ def stop(name, case, roles=("executor", "scheduler"), frozen=None):
     docker("kill", "--signal=TERM", name)
     assert docker("wait", name, timeout=6) == "0"
     elapsed = milliseconds(started)
-    assert elapsed < 5000, elapsed
+    assert elapsed < max_elapsed_ms, elapsed
     lines = events(name)
     ordered = []
     exits = {}
@@ -202,6 +202,21 @@ def cgroup_value(pid, file):
                                    text=True, timeout=2).strip()
 
 
+def query_memory(name, pid):
+    charges = dict(line.split() for line in cgroup_value(pid, "memory.stat").splitlines())
+    pids = processes(name)
+    members = {"supervisor": pid, **{role: role_pid(pids, role)
+                                    for role in ("scheduler", "executor", "client")}}
+    pss = {}
+    for role, member in members.items():
+        result = subprocess.run(["sudo", "-n", "cat", f"/proc/{member}/smaps_rollup"],
+                                capture_output=True, text=True, timeout=2)
+        pss[role] = next((int(line.split()[1]) for line in result.stdout.splitlines()
+                          if line.startswith("Pss:")), None) if result.returncode == 0 else None
+    return {"warm_cache_cgroup_memory_stat_bytes": {key: int(charges[key]) for key in ("anon", "file")},
+            "during_scan_pss_kib": pss}
+
+
 def isolation(name, host):
     config = inspect(name)
     assert config["Path"] == "/opt/axon/bin/supervisor" and config["Args"] == []
@@ -245,15 +260,21 @@ def terminal(api):
     return (status, result) if status != 202 else None
 
 
-def lose_owner(name, role, api, cached=None):
+def lose_owner(name, role, api, cached=None, interrupt=False):
     pids = processes(name)
     started = time.monotonic()
     send_signal(role_pid(pids, role), "KILL")
     if cached:
-        wait(lambda: marker(name, "degraded", role, "result_retained"), 2)
+        retained = wait(lambda: marker(name, "degraded", role, "result_retained"), 2)
         assert api("/healthz")[0] == 503
         assert api("/query", "POST")[0] == 409
         assert api("/result") == cached
+        if interrupt:
+            stop(name, "term_during_result_window", roles=("executor",), max_elapsed_ms=1500)
+            exited = marker(name, "exit", "supervisor", "signal")
+            assert exited["elapsed_ms"] - retained["elapsed_ms"] < 1800
+            gone(pids)
+            return
         time.sleep(0.5)
         assert api("/result") == cached
     assert docker("wait", name, timeout=5) == "1"
@@ -267,8 +288,9 @@ def lose_owner(name, role, api, cached=None):
 
 
 def qualify_case(mode, scratch, fifo):
-    stub_mode = {"slow": "slow", "query_deadline": "slow", "hang": "hang",
-                 "executor_during_query": "hang", "term_during_query": "hang", "fail": "fail"}.get(mode, "success")
+    stub_mode = {"slow": "slow", "query_deadline": "slow", "hang": "hang", "fail": "fail",
+                 "executor_during_query": "hang", "scheduler_during_query": "hang",
+                 "term_during_query": "hang"}.get(mode, "success")
     with container("ballista-stub", STUB, options=(
         "--network-alias", "axon-leaf.internal", "--user", "65532:65532",
         *bind(HERE / "stub.py", "/stub.py"), *bind(scratch / "ipc.json", "/ipc.json"),
@@ -281,7 +303,8 @@ def qualify_case(mode, scratch, fifo):
         if mode in ("early", "term_during_startup"):
             options += bind(fifo, "/opt/axon/bindings.json")
         if mode == "slow":
-            options += ("--env", "AXON_SCAN_URL=http://unused.invalid/scan")
+            options += ("--env", "AXON_SCAN_URL=http://unused.invalid/scan",
+                        "--env", "HTTP_PROXY=http://proxy.invalid:80", "--env", "NO_PROXY=")
         with container("ballista-runtime", IMAGE, options=options) as name:
             host = ip(name)
             api = lambda path, method="GET": request(host, 8080, path, method)
@@ -316,18 +339,26 @@ def qualify_case(mode, scratch, fifo):
             started = time.monotonic()
             if mode == "slow":
                 statuses = race_first_starts(host)
+                wait(lambda: 0 in state()["partitions"], 8)
+                assert api("/result")[0] == 202
+                memory = query_memory(name, pid)
+                assert api("/result")[0] == 202
             else:
                 assert api("/query", "POST")[0] == 202
 
-            if mode in ("query_deadline", "executor_during_query", "term_during_query"):
+            if mode in ("query_deadline", "executor_during_query", "scheduler_during_query", "term_during_query"):
                 wait(lambda: state()["partitions"], 8)
                 assert api("/result")[0] == 202
-                if mode == "executor_during_query":
+                if mode in ("executor_during_query", "scheduler_during_query"):
                     report(mode, scans_before_kill=len(state()["partitions"]), in_progress_status=202)
-                    lose_owner(name, "executor", api)
+                    lose_owner(name, mode.removesuffix("_during_query"), api)
                     return
                 if mode == "term_during_query":
                     stop(name, mode, roles=("client", "executor", "scheduler"))
+                    reasons = [e["reason"] for e in events(name)
+                               if (e["event"], e["role"]) == ("result", "client")]
+                    assert reasons == ["shutdown"], reasons
+                    report("query_shutdown_result", reasons=reasons)
                     return
                 send_signal(role_pid(processes(name), "client"), "STOP")
 
@@ -338,22 +369,23 @@ def qualify_case(mode, scratch, fifo):
             assert api("/result") == (status, result)
             assert api("/query", "POST")[0] == 409
             assert state() == scans
-            if mode == "slow":
+            if mode in ("slow", "term_during_result_window"):
                 expected = json.loads((FIXTURE / "Expected.json").read_bytes())["output"]
                 assert status == 200 and json.dumps(result, sort_keys=True) == json.dumps(expected, sort_keys=True)
                 assert sorted(scans["partitions"]) == [0, 1], scans
+                if mode == "term_during_result_window":
+                    lose_owner(name, "scheduler", api, (status, result), interrupt=True)
+                    return
                 assert 5500 <= elapsed_ms < 11000, elapsed_ms
                 assert sum((e["event"], e["role"]) == ("started", "client") for e in events(name)) == 1
                 assert marker(name, "exited", "client", "ok")
                 quota, period = map(int, cgroup_value(pid, "cpu.max").split())
                 memory_limit = int(cgroup_value(pid, "memory.max"))
                 assert quota * 2 == period and memory_limit == 4 * 1024**3
-                peak = int(cgroup_value(pid, "memory.peak"))
-                assert 0 < peak <= memory_limit
-                report("slow_fixture_concurrent_starts", result=result, ready_ms=ready, query_ms=elapsed_ms,
-                       peak_memory_bytes=peak, memory_limit_bytes=memory_limit, cpus=quota / period,
+                report("slow_fixture_concurrent_starts", result=result, warm_cache_ready_ms=ready,
+                       query_ms=elapsed_ms, **memory, memory_limit_bytes=memory_limit, cpus=quota / period,
                        start_statuses=statuses, clients_started=1, scans=scans["partitions"],
-                       reread_scans=0, secret_seen=False, scan_url_override_ignored=True)
+                       reread_scans=0, secret_seen=False, scan_url_override_ignored=True, proxy_ignored=True)
                 lose_owner(name, "scheduler", api, (status, result))
                 return
 
@@ -391,7 +423,8 @@ def main(scratch):
         os.mkfifo(fifo)
         fifo.chmod(0o666)
         for mode in ("early", "slow", "fail", "hang", "query_deadline", "term_during_startup",
-                     "term_during_query", "executor_idle", "executor_during_query"):
+                     "term_during_query", "term_during_result_window", "executor_idle",
+                     "executor_during_query", "scheduler_during_query"):
             qualify_case(mode, scratch, fifo)
     finally:
         docker("network", "rm", NETWORK)

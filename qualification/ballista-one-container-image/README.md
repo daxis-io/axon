@@ -22,7 +22,8 @@ writable `/tmp` for Ballista scratch.
   scheduler in order. Each live role gets one second before SIGKILL and up to
   250 ms for reaping. An unexpected owner exit closes admission and ends the
   instance with status 1. A result that already succeeded remains readable
-  for two seconds after owner loss. SIGTERM interrupts this grace period.
+  for up to two seconds after owner loss. Save the first final answer and
+  never rely on this window. SIGTERM interrupts the grace period.
 - Failure codes distinguish client exit status, an unexpected signal, and
   invalid output. Child stderr is discarded.
 
@@ -61,8 +62,13 @@ wheels. It echoes the native scan identity and lets the unchanged Ballista
 client validate the typed final result. The peer and deployed image share one
 internal Docker bridge with no published ports or default external route.
 The runner uses the shipped deadlines and limits the runtime to 0.5 CPU and
-4 GiB. The summary reports the Docker image size, cgroup v2 memory peak,
-supervisor registration time, and query time.
+4 GiB. The summary reports the Docker image size, warm-cache registration
+time, and query time. It samples cgroup v2 `memory.stat` (`anon` and `file`)
+and per-process `Pss` from `smaps_rollup` during the slow scan, when readable.
+The cgroup counters show memory charged to that cgroup. The executable's
+cached pages can be charged elsewhere. Use these observations as warm-cache
+test evidence only. They do not establish total resident memory, cold-start
+memory, or a sizing figure.
 
 The synthetic peer exercises HTTP forwarding and Ballista's width-one query.
 Hosted outbound interception, leaf authorization and real scan execution,

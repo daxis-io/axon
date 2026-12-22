@@ -60,15 +60,16 @@ type child struct {
 // One waiter owns all wait4 calls so PID 1 also reaps adopted descendants.
 // Start and wait share the lock so even a child that exits immediately is owned.
 type children struct {
-	mu   sync.Mutex
-	live map[int]*child
-	null *os.File
+	mu      sync.Mutex
+	live    map[int]*child
+	null    *os.File
+	program string
 }
 
 func (p *children) start(out *os.File, role string, args ...string) (*child, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	proc, err := os.StartProcess(program, append([]string{program, role}, args...), &os.ProcAttr{
+	proc, err := os.StartProcess(p.program, append([]string{p.program, role}, args...), &os.ProcAttr{
 		Dir:   "/",
 		Env:   []string{"HOME=/", "TMPDIR=/tmp", "SSL_CERT_FILE=/opt/axon/ca.pem", "RUST_LOG=off"},
 		Files: []*os.File{p.null, out, p.null},
@@ -276,9 +277,13 @@ func (s *service) collect(read *os.File, cancel context.CancelFunc) {
 		s.finish(504, "scan_deadline")
 	case context.DeadlineExceeded:
 		s.finish(504, "query_deadline")
-	case context.Canceled:
-		s.finish(503, "shutdown")
 	default:
+		if s.query.Err() != nil {
+			s.finish(503, "shutdown")
+			return
+		}
+		// A live query can only reach here after the first select observed the exit.
+		<-s.client.done
 		s.finish(clientOutcome(s.client.exit, body))
 	}
 }
@@ -441,7 +446,7 @@ func run(ctx context.Context) (string, string) {
 		return "supervisor", "dev_null"
 	}
 	defer null.Close()
-	procs := &children{live: make(map[int]*child), null: null}
+	procs := &children{live: make(map[int]*child), null: null, program: program}
 	go procs.reap()
 	lifetime, cancel := context.WithCancel(ctx)
 	s := &service{procs: procs, ctx: lifetime, upstream: scanURL, http: outbound()}
