@@ -1,0 +1,34 @@
+# PLACEHOLDERS ONLY. Operator kit must render unique names, bindings and the image digest.
+name = "replace-me-ballista-door"
+main = "door.mjs"
+compatibility_date = "2026-11-08"
+workers_dev = false
+preview_urls = false
+
+[vars]
+OUTPUT_URI_PREFIX = "r2://replace-me-ballista-output/qualification/"
+OBSERVE_BALLISTA_PORTS = "0"
+# Secret bindings supplied by the operator: DOOR_SECRET and LEAF_SHARED_SECRET.
+
+[[durable_objects.bindings]]
+name = "DOOR"
+class_name = "Door"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Door"]
+
+[[containers]]
+class_name = "Door"
+image = "<operator-image-by-digest>"
+instance_type = "standard-1"
+max_instances = 1
+
+[[services]]
+binding = "LEAF"
+service = "replace-me-ballista-leaf"
+
+[[services]]
+binding = "STOP_STATUS"
+service = "replace-me-ballista-stop"
+entrypoint = "StopStatus"

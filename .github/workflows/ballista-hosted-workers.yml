@@ -1,0 +1,136 @@
+name: Ballista hosted Workers rehearsal
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ballista-hosted-workers.yml
+      - qualification/ballista-hosted-workers/**
+      - qualification/ballista-one-container-image/**
+      - qualification/ballista-noble-loader/**
+      - qualification/ballista-noble-joined/ca.pem
+      - qualification/ballista-width-one-bridge/setup/**
+      - qualification/offline-width-one-worker-bridge/wire.mjs
+      - dist-exec/crates/front-door/worker/src/lib.js
+      - dist-exec/crates/front-door/worker/src/private-core.js
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ballista-hosted-workers-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  LEAF_SOURCE: 1f49645f0b7f7d6f264b44a698271128a05b5ac1
+  RUSTUP_TOOLCHAIN: "1.95.0"
+
+jobs:
+  emulated-query:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Check runner platform and disk
+        run: |
+          test "$(uname -sm)" = "Linux x86_64"
+          df -h "$RUNNER_TEMP" /var/lib/docker
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 12582912
+          if compgen -e | awk '/^(CLOUDFLARE_|AWS_)/ { found=1 } END { exit !found }'; then
+            echo "Cloud credential environment variable prefix present"
+            exit 1
+          fi
+          docker --host unix:///var/run/docker.sock info --format '{{.ServerVersion}}'
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: daxis-io/axon
+          ref: ${{ env.LEAF_SOURCE }}
+          path: .rehearsal-leaf-source
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.19.0
+
+      - name: Check the Worker and rehearsal scripts
+        working-directory: qualification/ballista-hosted-workers
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm test
+          npm run format:check
+          bash -n rehearsal/run.sh
+
+      - name: Stage the verified Ballista image inputs
+        run: |
+          q=qualification/ballista-one-container-image
+          scratch="$RUNNER_TEMP/ballista-image"
+          mkdir -p "$scratch/download"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-filesize 83085198 --max-time 45 --retry 2 --retry-max-time 90 -H 'Accept: application/octet-stream' \
+            -o "$scratch/download/elf.zip" \
+            "https://api.github.com/repos/daxis-io/axon/releases/assets/923139925?download=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          timeout 180s /usr/bin/python3 -B "$q/stage.py" "$scratch/context" "$scratch/download"
+
+      - name: Build the local PR 1 image
+        run: |
+          scratch="$RUNNER_TEMP/ballista-image"
+          builder=ballista-hosted-workers-ci
+          docker buildx create --name "$builder" --driver docker-container \
+            --driver-opt image=moby/buildkit:v0.27.1@sha256:f5bf1331bda8069997e7d7d4f8977d6c0e5e6f12f770ec06015a34f8bc0f5428
+          trap 'docker buildx rm "$builder"' EXIT
+          docker buildx build --builder "$builder" --platform linux/amd64 --network none --provenance=false \
+            --output "type=docker,dest=$scratch/image.tar,rewrite-timestamp=true" \
+            --build-context "sealed-noble=oci-layout://$scratch/noble@sha256:2140be0697550cece940bb3679675ceee34f44b5d750a6caee35f8ef904d31d1" \
+            --build-arg SOURCE_DATE_EPOCH=0 --progress plain --tag ballista-one-container:ci "$scratch/context"
+
+      - name: Build the real scan Worker from pinned source
+        working-directory: .rehearsal-leaf-source/dist-exec/crates/scan-leaf-worker
+        run: |
+          test "$(git rev-parse HEAD)" = "$LEAF_SOURCE"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          command -v clang
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          npm ci --ignore-scripts --no-audit --no-fund
+          export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
+          export WASM_BINDGEN_BIN
+          WASM_BINDGEN_BIN=$(command -v wasm-bindgen)
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ballista-leaf-target"
+          leaf="$GITHUB_WORKSPACE/qualification/ballista-hosted-workers/leaf-build"
+          worker-build --out-dir "$leaf" --profile release-worker --no-opt -- --locked
+          test -s "$leaf/index_bg.wasm"
+          grep -aFq STOP_STATUS "$leaf/index_bg.wasm"
+          sha256sum "$leaf"/{index.js,index_bg.wasm}
+          node --input-type=module --check < "$leaf/index.js"
+
+      - name: Run the emulated query and fault cases
+        working-directory: qualification/ballista-hosted-workers
+        run: bash rehearsal/run.sh
+
+      - name: Summarize bounded receipts
+        if: always()
+        run: |
+          receipt="$RUNNER_TEMP/ballista-rehearsal/receipts/suite.jsonl"
+          if [[ -f "$receipt" ]]; then
+            {
+              echo '### Ballista hosted Workers rehearsal'
+              echo
+              jq -r '"- `" + .test + "` " + .result' "$receipt"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ballista-hosted-workers-receipts
+          path: ${{ runner.temp }}/ballista-rehearsal/receipts/
+          if-no-files-found: ignore
+          retention-days: 3

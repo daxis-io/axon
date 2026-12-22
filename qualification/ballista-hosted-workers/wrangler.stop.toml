@@ -1,0 +1,13 @@
+# PLACEHOLDERS ONLY. Operator kit must render unique names and the matching output root.
+name = "replace-me-ballista-stop"
+main = "stop.mjs"
+compatibility_date = "2026-11-08"
+workers_dev = false
+preview_urls = false
+
+[vars]
+OUTPUT_URI_PREFIX = "r2://replace-me-ballista-output/qualification/"
+
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "replace-me-ballista-control"
