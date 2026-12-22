@@ -97,7 +97,7 @@ jobs:
           mkdir -p "$report"
           status=fail
           if [[ "$GATE_STATUS" == success ]]; then status=pass; fi
-          printf '{"status":"%s"}\n' "$status" > "$report/verdict.json"
+          printf '{"status":"%s","head":"%s","run_id":"%s"}\n' "$status" "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$report/verdict.json"
       - name: Retain only bounded qualification evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

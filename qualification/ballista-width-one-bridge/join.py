@@ -17,8 +17,12 @@ from operator_relay import clock
 from verify import one, verify
 
 
-def rows(path):
-    return [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
+def rows(path, *, complete_lines_only=False):
+    log = path.read_text()
+    if complete_lines_only:
+        # A terminated relay can leave a partial final write.
+        log = log[:log.rfind("\n") + 1]
+    return [json.loads(line) for line in log.splitlines() if line.startswith("{")]
 
 
 def wait_for(fn, timeout=8):
@@ -204,8 +208,13 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
             receipt["status"] = "fail" if fail else "pass"
         receipt["failures"] = fail
         if noble_root is None or not fail:
-            receipt.update(result=result, worker_events=worker_rows, relay_events=rows(work / "relay.log")
-                           if (work / "relay.log").is_file() else [])
+            receipt["result"] = result
+        relay_path = work / "relay.log"
+        receipt["worker_events"] = worker_rows
+        receipt["relay_events"] = (
+            rows(relay_path, complete_lines_only=noble_root is not None and bool(fail))
+            if relay_path.is_file() else []
+        )
         receipt["exits"] = {n: p.returncode for n, p in processes.items()}
         (report / "joined.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return bool(fail)

@@ -2,9 +2,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from textwrap import dedent
 import unittest
+from unittest.mock import Mock, patch
 
 from noble_profile import CA_SHA256, ELF, identities, native_args, native_error_codes, verify_ca, verify_self_check
 
@@ -77,6 +79,33 @@ class TestProfile(unittest.TestCase):
             (work / "scheduler.log").write_text("unknown error\n")
             self.assertEqual(native_error_codes(work), {"executor": ["NO_SYSTEM_CA_ROOTS"]})
 
+    def test_failed_noble_join_retains_worker_events_and_relay_refusal(self):
+        with patch.object(sys, "path", [str(HERE.parent / "ballista-width-one-bridge"), *sys.path]):
+            import join
+
+        worker_event = {"event": "closed"}
+        refusal = {"event": "refused", "code": "hold_timeout"}
+        stopped = Mock(returncode=0, stdout=[json.dumps(worker_event)])
+        stopped.poll.return_value = 0
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+
+            def fail_wait(_):
+                (work / "relay.log").write_text(json.dumps(refusal) + '\n{"event":')
+                raise TimeoutError
+
+            with (patch.object(join.os, "chown"), patch.object(join.resource, "setrlimit"),
+                  patch.object(join.signal, "signal"), patch.object(join.subprocess, "Popen", return_value=stopped),
+                  patch("noble_profile.verify_self_check"), patch.object(join, "wait_for", side_effect=fail_wait)):
+                self.assertTrue(join.main(work, work, "head", noble_root=work, sidecar_uid=1, sidecar_gid=1))
+
+            receipt = json.loads((work / "joined.json").read_text())
+            self.assertFalse(receipt["query_gates_passed"])
+            self.assertNotIn("result", receipt)
+            self.assertEqual([event["event"] for event in receipt["worker_events"]], ["closed"])
+            self.assertEqual(receipt["relay_events"], [refusal])
+
     def test_listener_probe_failure_is_not_an_empty_listener_list(self):
         script = (HERE / "namespace.sh").read_text()
         tail = script[script.index("if ! listeners="):].replace("/usr/bin/ss", "mock_ss")
@@ -95,14 +124,17 @@ class TestProfile(unittest.TestCase):
         step = workflow.split("- name: Write the authoritative verdict", 1)[1].split("      - name:", 1)[0]
         self.assertIn("GATE_STATUS: ${{ job.status }}", step)
         code = dedent(step.split("run: |\n", 1)[1])
+        head, run_id = "a" * 40, "123456"
         for gates, result in (("success", "pass"), ("failure", "fail"), ("cancelled", "fail")):
             with self.subTest(gates=gates), TemporaryDirectory() as tmp:
                 report = Path(tmp) / "ballista-noble-joined/report"
                 report.mkdir(parents=True)
                 (report / "joined.json").write_text('{"query_gates_passed": true}')
                 subprocess.run(["bash", "-c", code], check=True,
-                               env=dict(os.environ, RUNNER_TEMP=tmp, GATE_STATUS=gates))
-                self.assertEqual(json.loads((report / "verdict.json").read_text()), {"status": result})
+                               env=dict(os.environ, RUNNER_TEMP=tmp, GATE_STATUS=gates,
+                                        GITHUB_SHA=head, GITHUB_RUN_ID=run_id))
+                self.assertEqual(json.loads((report / "verdict.json").read_text()),
+                                 {"status": result, "head": head, "run_id": run_id})
 
     def test_finish_fails_if_resources_or_teardown_are_missing(self):
         script = (HERE / "run.sh").read_text()

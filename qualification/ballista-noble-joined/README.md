@@ -23,11 +23,11 @@ results including NULLs and both counts, and the Worker close and listener/unit 
 Measure unit memory peak and CPU, elapsed time, and sampled scratch usage with explicit tmpfs caps.
 These are synthetic observations, not a capacity or remote interruption claim.
 
-The authoritative job result is `verdict.json`, written after all gates and teardown.
+A pass requires a green job and a `verdict.json` with `"status": "pass"` for that head and run.
 `native-root.json` links the root identity attested by the native roles to the verified
 image manifest, ELF and external CA digests.
 
-After review, merge and separate approval for one run,
-use the exact landed main SHA as `reviewed_sha` and verify no previous dedicated attempt and
-both retained artifacts are available. No reruns or substitution after failure or expiry.
+[Run 50983076750](https://github.com/daxis-io/axon/actions/runs/50983076750) failed on the original code.
+After review and merge, one new manual dispatch is allowed with separate owner approval.
+Use the exact landed main SHA as `reviewed_sha` and verify both pinned artifacts are available.
 The retained ELF expires on 2026-12-27 at 00:25:35 UTC.
