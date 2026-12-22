@@ -50,6 +50,9 @@ fn control_grant(reply: &[u8]) -> std::result::Result<(), Rejection> {
             granted: _granted,
         }) => Err(Rejection::ExecutionUsed),
         _ => match serde_json::from_slice::<serde_json::Value>(reply) {
+            Ok(value) if value == json!({"ok": false, "admitted": false, "error": "deadline"}) => {
+                Err(Rejection::DeadlineExceeded)
+            }
             Ok(value) if value == json!({"ok": false, "admitted": false, "error": "stopped"}) => {
                 Err(Rejection::Stopped)
             }
@@ -58,6 +61,7 @@ fn control_grant(reply: &[u8]) -> std::result::Result<(), Rejection> {
                     "count_control_disabled",
                     "admission_disabled",
                     "invalid_request",
+                    "invalid_budget",
                     "scope_mismatch",
                     "execution_mismatch",
                     "owner_mismatch",
@@ -81,6 +85,7 @@ pub(super) struct ScopedAdmission {
     planning_cap: u64,
     capture_prefix: Option<String>,
     control_prefix: Option<String>,
+    budget_dispatch: Option<Arc<axon_leaf_client::LeafClient>>,
     manifest_sha256: String,
     endpoint: LoopbackEndpoint,
     scope: ScopeBinding,
@@ -134,6 +139,7 @@ impl ScopedAdmission {
             bytes,
             capture_prefix: capture.then(|| prefix.clone()),
             control_prefix: control.then_some(prefix),
+            budget_dispatch: None,
             manifest_sha256: profile.binding.manifest_sha256.clone(),
             planning_cap: hosted.planning_read_bytes,
             endpoint: LoopbackEndpoint::parse(endpoint)?,
@@ -156,6 +162,24 @@ impl ScopedAdmission {
                 .retry(reqwest::retry::never())
                 .build()?,
         })
+    }
+
+    pub(super) fn with_budget_dispatch(
+        mut self,
+        deployment: axon_front_door::deploy::Lookup<'_>,
+        profile_sha: &str,
+    ) -> Result<Self> {
+        let key = deployment("COUNT_DISPATCH_HMAC_KEY").ok_or("missing COUNT dispatch key")?;
+        let secret = deployment("LEAF_SHARED_SECRET").ok_or("missing task secret")?;
+        self.budget_dispatch = Some(Arc::new(axon_leaf_client::LeafClient::count(
+            format!("http://{}", self.endpoint.addr()),
+            secret,
+            CONTROL_LEAF_CAP,
+            &key,
+            self.owner.clone(),
+            profile_sha,
+        )?));
+        Ok(self)
     }
 
     pub(super) fn with_execution(
@@ -229,17 +253,27 @@ impl ScopedAdmission {
             .ok_or(Rejection::ScopedAdmissionRefused)?;
         let execution = self.scope.execution_id();
         let key_root = self.root.object_prefix();
-        let admit = json!({
+        let mut admit = json!({
             "scope": self.root.url(), "execution_id": execution, "owner": CONTROL_OWNER,
             "epoch": 1, "generation": 1,
             "slot_key": format!("{key_root}_ops/owners/{execution}"),
             "marker_key": format!("{key_root}_ops/running/{execution}~{CONTROL_OWNER}"),
         });
+        if self.budget_dispatch.is_some() {
+            admit["budget"] = json!({
+                "profile_sha256": ingress.profile_sha, "owner_sha256": self.owner,
+                "deadline_at_ms": deadline_at_ms, "reserved_table_read_bytes": self.bytes,
+                "planning_read_bytes": self.planning_cap, "leaf_read_bytes": CONTROL_LEAF_CAP,
+            });
+        }
         // The receiver has already checked the combined cap. A fresh authority binds on admit.
         let reply = self
             .control_call("admit", admit.to_string().into_bytes(), deadline, None)
             .await?;
         control_grant(&reply)?;
+        if now_ms() >= deadline_at_ms || tokio::time::Instant::now() >= deadline {
+            return Err(Rejection::DeadlineExceeded);
+        }
 
         let profile = &ingress.profile;
         let ops = Arc::new(TableOps::default());
@@ -295,14 +329,39 @@ impl ScopedAdmission {
                 }
                 let task = plan.partial_envelope(0, 1, "f1-i1", deadline_at_ms)
                     .map_err(|_| Rejection::ExecutionFailed)?;
-                serde_json::to_vec(&task).map_err(|_| Rejection::ExecutionFailed)
+                let body = serde_json::to_vec(&task).map_err(|_| Rejection::ExecutionFailed)?;
+                Ok((task.identity, body))
             })).await.map_err(|_| Rejection::ExecutionFailed)?
         };
-        let task = tokio::time::timeout_at(deadline, planned)
+        let (identity, task) = tokio::time::timeout_at(deadline, planned)
             .await
             .map_err(|_| Rejection::DeadlineExceeded)??;
+        let route = if self.budget_dispatch.is_some() {
+            let bind = json!({
+                "scope": self.root.url(), "epoch": 1, "generation": 1,
+                "owner_sha256": self.owner, "profile_sha256": ingress.profile_sha,
+                "deadline_at_ms": deadline_at_ms, "leaf_read_bytes": CONTROL_LEAF_CAP,
+                "task_sha256": sha256_hex(&task), "task_bytes": task.len(), "identity": identity,
+            });
+            let reply = self
+                .control_call("bind", bind.to_string().into_bytes(), deadline, None)
+                .await?;
+            match serde_json::from_slice::<serde_json::Value>(&reply) {
+                Ok(value) if value == json!({"ok":true,"bound":true}) => {}
+                Ok(value) if value == json!({"ok":false,"error":"stopped"}) => {
+                    return Err(Rejection::Stopped);
+                }
+                Ok(value) if value == json!({"ok":false,"error":"deadline"}) => {
+                    return Err(Rejection::DeadlineExceeded);
+                }
+                _ => return Err(Rejection::OutcomeUnknown),
+            }
+            "dispatch"
+        } else {
+            "leaf"
+        };
         let reply = self
-            .control_call("leaf", task, deadline, Some(ops.snapshot().bytes_read))
+            .control_call(route, task, deadline, Some(ops.snapshot().bytes_read))
             .await?;
         match reply.as_slice() {
             b"observed" => Err(Rejection::QualificationAdmissionSettled),
@@ -333,8 +392,22 @@ impl ScopedAdmission {
             if let Some(bytes) = planning_bytes {
                 request = request.header("x-axon-qualification-planning-bytes", bytes.to_string());
             }
-            let reply = request
-                .send()
+            if route == "dispatch" {
+                request = request
+                    .header("x-axon-count-epoch", "1")
+                    .header("x-axon-count-generation", "1");
+            }
+            let mut request = request.build().map_err(|_| Rejection::OutcomeUnknown)?;
+            if route == "dispatch" {
+                self.budget_dispatch
+                    .as_ref()
+                    .ok_or(Rejection::ScopedAdmissionRefused)?
+                    .sign_count_request(&mut request)
+                    .map_err(|_| Rejection::ScopedAdmissionRefused)?;
+            }
+            let reply = self
+                .client
+                .execute(request)
                 .await
                 .map_err(|_| Rejection::OutcomeUnknown)?;
             read_reply(reply, 1024)

@@ -7,6 +7,8 @@ const MAX_RECEIPT = 1024;
 const encoder = new TextEncoder();
 const digest = (value) => typeof value === "string" && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
+const hashTask = async (body) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", body)),
+  byte => byte.toString(16).padStart(2, "0")).join("");
 
 function decodeDigest(value) {
   if (!digest(value)) return null;
@@ -45,8 +47,12 @@ export class CountDispatch extends WorkerEntrypoint {
     const owner = env.COUNT_OWNER_SHA256;
     const signingKey = decodeDigest(env.COUNT_DISPATCH_HMAC_KEY);
     const address = stopRecordAddress(env.OUTPUT_URI_PREFIX);
+    const route = env.COUNT_DISPATCH_MODE;
+    const budget = route === "authority-budget";
     if (!digest(owner) || !signingKey || !address || address.root !== env.OUTPUT_URI_PREFIX ||
-        !env.CONTROL || !env.COUNT_LEAF) {
+        !env.COUNT_LEAF || (budget
+          ? env.CONTROL || !env.COUNT_DISPATCH_AUTHORITY || !env.STOP_STATUS
+          : route !== undefined || !env.CONTROL)) {
       return refuse(503, "count_dispatch_not_configured");
     }
     const signature = decodeDigest(request.headers.get("x-axon-count-signature-v1"));
@@ -88,6 +94,23 @@ export class CountDispatch extends WorkerEntrypoint {
     }
     if (Date.now() >= deadline) return refuse(408, "count_expired");
 
+    if (budget) {
+      const epoch = request.headers.get("x-axon-count-epoch");
+      const generation = request.headers.get("x-axon-count-generation");
+      if (![epoch, generation].every(value => positive(Number(value)) && String(Number(value)) === value)) {
+        return refuse(400, "invalid_count_dispatch");
+      }
+      const taskHash = await hashTask(body);
+      const refusal = await this.#authorize({
+        scope: address.root, epoch: Number(epoch), generation: Number(generation),
+        owner_sha256: owner, profile_sha256: profile, leaf_read_bytes: allowance, deadline_at_ms: deadline,
+        task_sha256: taskHash, task_bytes: body.byteLength, identity: task.identity,
+      });
+      if (refusal) return refusal;
+      if (Date.now() >= deadline) return refuse(408, "count_expired");
+      return env.COUNT_LEAF.runCount(body, `${taskHash}:${allowance}`);
+    }
+
     const receiptKey = `${address.prefix}_ops/count-admission-v1/${owner}/${execution}`;
     if (encoder.encode(receiptKey).byteLength > 1024) return refuse(503, "count_dispatch_not_configured");
     let receipt;
@@ -111,10 +134,41 @@ export class CountDispatch extends WorkerEntrypoint {
 
     const stopped = await stopRefusal(env);
     if (stopped) return stopped;
-    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
-    const hashHex = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+    const hashHex = await hashTask(body);
     if (Date.now() >= deadline) return refuse(408, "count_expired");
     return env.COUNT_LEAF.runCount(body, `${hashHex}:${leafBytes}`);
+  }
+
+  async #authorize(proof) {
+    const remaining = proof.deadline_at_ms - Date.now();
+    if (remaining <= 0) return refuse(408, "count_expired");
+    const unknown = refuse(503, "count_dispatch_unknown");
+    const until = Date.now() + Math.min(750, remaining);
+    let timer;
+    try {
+      return await Promise.race([
+        new Promise(resolve => { timer = setTimeout(() => resolve(unknown), Math.min(750, remaining)); }),
+        (async () => {
+          const ack = await this.env.COUNT_DISPATCH_AUTHORITY.spendDispatch(proof);
+          if (Date.now() >= until) return unknown;
+          if (ack?.ok !== true || ack.spent !== true || Object.keys(ack).length !== 2) {
+            if (ack?.ok === false && ack.error === "stopped") return refuse(503, "stopped");
+            if (ack?.ok === false && ack.error === "deadline") return refuse(408, "count_expired");
+            return refuse(403, "count_dispatch_refused");
+          }
+          const stop = await this.env.STOP_STATUS.fetch("https://stop.internal/v1/status");
+          if (Date.now() >= until || stop.headers.get("x-axon-stop-root-v1") !== proof.scope) {
+            return refuse(503, "stop_unknown");
+          }
+          if (stop.status === 204) return null;
+          return refuse(503, stop.status === 423 ? "stopped" : "stop_unknown");
+        })(),
+      ]);
+    } catch {
+      return unknown;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 
