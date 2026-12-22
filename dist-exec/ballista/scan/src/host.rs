@@ -113,6 +113,7 @@ impl TrustedQuery {
                         .ok_or_else(|| host_error("host work directory must be UTF-8"))?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
+                        .on_thread_start(quiet_blocking_worker)
                         .build()
                         .map_err(|_| host_error("host runtime failed"))?;
                     let slot = runtime.block_on(async {
@@ -177,6 +178,16 @@ impl Drop for TrustedQuery {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+fn quiet_blocking_worker() {
+    // The coordinator resolves snapshots in a nested spawn_blocking. Keep
+    // its worker dispatch quiet for the lifetime of this runtime thread.
+    thread_local! {
+        static DISPATCH: tracing::dispatcher::DefaultGuard =
+            tracing::dispatcher::set_default(&tracing::Dispatch::none());
+    }
+    DISPATCH.with(|_| {});
 }
 
 fn host_error(message: &'static str) -> DataFusionError {

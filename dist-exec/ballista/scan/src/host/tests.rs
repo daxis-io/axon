@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
 
@@ -170,7 +170,11 @@ async fn serve(
     disconnected: Arc<Notify>,
 ) {
     while let Ok((mut socket, _)) = listener.accept().await {
-        let request = read_request(&mut socket).await;
+        let request = match read_request(&mut socket).await {
+            Ok(request) => request,
+            Err(error) if disconnected_early(&error) => continue,
+            Err(error) => panic!("fake Worker request read failed: {error}"),
+        };
         let (busy, fail) = {
             let mut calls = calls.lock().unwrap();
             let busy = matches!(mode, Mode::BusyFive) && calls.ids.len() < 5;
@@ -194,23 +198,46 @@ async fn serve(
         if matches!(mode, Mode::Stall) {
             assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
             disconnected.notify_one();
-        } else if busy {
-            socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}").await.unwrap();
-        } else {
-            let body = frames(request, fail).await;
-            socket.write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            ).as_bytes()).await.unwrap();
-            socket.write_all(&body).await.unwrap();
+        } else if let Err(error) = write_reply(&mut socket, request, busy, fail).await {
+            assert!(
+                disconnected_early(&error),
+                "fake Worker reply failed: {error}"
+            );
         }
     }
 }
 
-async fn read_request(socket: &mut TcpStream) -> Request {
+fn disconnected_early(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+async fn write_reply(
+    socket: &mut TcpStream,
+    request: Request,
+    busy: bool,
+    fail: bool,
+) -> io::Result<()> {
+    if busy {
+        return socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}").await;
+    }
+    let body = frames(request, fail).await;
+    socket.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ).as_bytes()).await?;
+    socket.write_all(&body).await
+}
+
+async fn read_request(socket: &mut TcpStream) -> io::Result<Request> {
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
-        headers.push(socket.read_u8().await.unwrap());
+        headers.push(socket.read_u8().await?);
         assert!(headers.len() < 16 << 10);
     }
     let headers = String::from_utf8(headers).unwrap();
@@ -227,9 +254,9 @@ async fn read_request(socket: &mut TcpStream) -> Request {
         .parse()
         .unwrap();
     let mut body = vec![0; length];
-    socket.read_exact(&mut body).await.unwrap();
+    socket.read_exact(&mut body).await?;
     assert!(!String::from_utf8_lossy(&body).contains(SECRET));
-    serde_json::from_slice(&body).unwrap()
+    Ok(serde_json::from_slice(&body).unwrap())
 }
 
 fn append_frame(bytes: &mut Vec<u8>, tag: u8, payload: &[u8]) {
