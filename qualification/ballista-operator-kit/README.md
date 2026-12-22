@@ -131,11 +131,15 @@ deadline passed while asleep. Other resources remain recoverable with
 `teardown`. A 404 from an absent app's instance endpoint establishes
 control-plane absence. The hosted run still needs placement evidence.
 
-The kit saves `door-record.json` before reading secondary evidence. Each
-optional read gets up to two seconds. Missing or malformed replies are
-listed with fixed reasons in `before-delete.json` and the verdict. A
-correct query with incomplete required evidence does not pass. Cleanup
-still proceeds.
+The kit saves `door-record.json` before reading secondary evidence. If the
+record has not been saved, it makes one bounded read before deleting the
+door. Optional reads get up to 15 seconds each, with an overall read budget
+of 78 seconds including door recovery and later telemetry. The watchdog
+continues independently. The kit reports missing placement, usage,
+pre-delete inventory, and telemetry. These items can be missing on a passing
+run. A pass requires the answer, both scan receipts, run timing, exit and
+shutdown details, a door record saved in either evidence file, and verified
+teardown. The later telemetry read is labeled in `after-teardown.json`.
 
 ## Provider contract and checks
 

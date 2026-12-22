@@ -99,6 +99,8 @@ def account_api(state, config, method, path, body, headers):
         assert method == "POST" and json.loads(body)["dry"] is True
         if config["mode"] == "telemetry":
             return reply({"events": None})
+        if config["mode"] == "empty-telemetry":
+            return reply({"events": {"events": []}})
         event = encode({"event": "exit", "role": "supervisor", "reason": "signal", "elapsed_ms": 10}).decode()
         return reply({"events": {"events": [{"source": {"message": event}}]}})
     if route.startswith("/r2/buckets"):
@@ -183,7 +185,8 @@ def account_api(state, config, method, path, body, headers):
         return present(state["app"])
     if route == "/containers/applications/synthetic-app-id/instances-v2":
         if state["app"] is not None:
-            return reply([{"id": "synthetic-instance", "status": {"state": "stopped"}}] if state["answer"] else [])
+            return reply([{"id": "synthetic-instance", "status": {"state": "stopped"},
+                           "location": {"region": "fixture"}}] if state["answer"] else [])
         if state.pop("instance_stopping", False):
             return reply([{"id": "synthetic-instance", "status": {"state": "stopping"}}])
         return raw(404)
@@ -238,7 +241,7 @@ class Connection:
     def request(self, method, path, body=None, headers=None):
         config = json.loads((self.root / "fixture.json").read_bytes())
         path = urlsplit(path).path
-        paused = False
+        paused = interrupted = False
         with provider(self.root) as state:
             state["calls"].append([self.host, method, path])
             if self.host == "api.cloudflare.com":
@@ -253,6 +256,9 @@ class Connection:
             else:
                 assert self.host == "127.0.0.1"
                 self.response = bridge_api(state, config, method, path, headers)
+                interrupted = config["mode"] == "interrupt" and method == "POST" and self.response.status == 200
+        if interrupted:
+            os.kill(os.getpid(), signal.SIGINT)
         if paused:
             (self.root / "paused-after-query").touch()
             time.sleep(30)
@@ -313,8 +319,12 @@ def run_kit(root, command, args):
     def popen(argv, *positional, **options):
         if argv[0] == "/usr/bin/caffeinate":
             argv = [str(root / "caffeinate")]
-        elif len(argv) >= 4 and argv[:3] == [sys.executable, "-B", str(script)] and argv[3] == "_cutoff":
-            argv = [sys.executable, "-B", __file__, str(root), "_cutoff", *argv[4:]]
+        elif "_cutoff" in argv:
+            # Never let an unmatched watchdog launch escape the fixture, even on a failed test.
+            if (len(argv) < 4 or argv[0] != sys.executable or argv[1] != "-B"
+                    or Path(argv[2]).resolve() != script.resolve() or argv[3] != "_cutoff"):
+                raise AssertionError("unexpected fixture watchdog command")
+            argv = [sys.executable, "-B", str(Path(__file__).resolve()), str(root), "_cutoff", *argv[4:]]
         return original_popen(argv, *positional, **options)
     subprocess.Popen = popen
     isfile = os.path.isfile

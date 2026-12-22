@@ -33,10 +33,19 @@ class CliConnectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def prepare(self, mode):
-        tmp = tempfile.TemporaryDirectory()
+    def prepare(self, mode, *, through_link=False):
+        parent = None
+        if through_link:
+            real = tempfile.TemporaryDirectory()
+            self.addCleanup(real.cleanup)
+            real_dir = Path(real.name)
+            target = real_dir / "actual"
+            target.mkdir()
+            parent = real_dir / "linked"
+            parent.symlink_to(target.resolve(), target_is_directory=True)
+        tmp = tempfile.TemporaryDirectory(dir=parent)
         self.addCleanup(tmp.cleanup)
-        self.root = root = Path(tmp.name)
+        self.root = root = Path(tmp.name).resolve()
         self.addCleanup(self.stop_test_children)
         repo = root / "repo"
         for source, suffixes in ((HERE, {".py", ".mjs"}), (WORKERS, {".mjs", ".toml"})):
@@ -183,7 +192,7 @@ class CliConnectionTests(unittest.TestCase):
             self.assertFalse((self.root / path).exists(), path)
 
     def test_real_cli_normal_run(self):
-        self.prepare("normal")
+        self.prepare("normal", through_link=True)
         self.assertEqual(self.cli("preflight"), (0, {"app": {}, "bucket": {}, "image": {}, "worker": {}}))
         code, result = self.cli("run")
         self.assertEqual(code, 0, result)
@@ -205,15 +214,44 @@ class CliConnectionTests(unittest.TestCase):
         self.assertTrue(verified["verified"])
         self.assert_no_resource_left()
 
+    def test_real_cli_ctrl_c_recovers_door_answer_before_deleting_worker(self):
+        self.prepare("interrupt")
+        code, result = self.cli("run")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["query"], "passed")
+        self.assertEqual(result["teardown"], "verified")
+        self.assertIn("operator interrupted the run", result["errors"])
+        self.assertTrue(json.loads((self.root / "state/door-record.json").read_bytes())["answer"]["ok"])
+        calls = self.provider_state()["calls"]
+        query = max(i for i, call in enumerate(calls) if call == ["127.0.0.1", "POST", "/v1/query"])
+        app_delete = next(i for i, (_, method, path) in enumerate(calls)
+                          if method == "DELETE" and "/containers/applications/" in path)
+        door_delete = next(i for i, (_, method, path) in enumerate(calls)
+                           if method == "DELETE" and path.endswith("-door-id"))
+        recovery, = [i for i in range(query + 1, door_delete) if calls[i] == ["127.0.0.1", "GET", "/v1/query"]]
+        self.assertLess(app_delete, recovery)
+        self.assertLess(recovery, door_delete)
+        self.assert_no_resource_left()
+
     def test_real_cli_null_telemetry_retains_evidence_and_cleans_up(self):
         self.prepare("telemetry")
         code, result = self.cli("run")
-        self.assertEqual(code, 1)
-        self.assertFalse(result["pass"])
+        self.assertEqual(code, 0)
+        self.assertTrue(result["pass"])
         self.assertEqual(result["outcome"], "query correct, evidence incomplete")
         self.assertEqual(result["teardown"], "verified")
-        self.assertEqual(result["missing"], ["process_events"])
+        self.assertEqual(result["missing"], ["process_events", "process_events_after_teardown"])
         snapshot = json.loads((self.root / "state/before-delete.json").read_bytes())
         self.assertTrue(snapshot["door"]["answer"]["ok"])
         self.assertEqual(json.loads((self.root / "state/door-record.json").read_bytes()), snapshot["door"])
+        self.assert_no_resource_left()
+
+    def test_real_cli_empty_telemetry_is_reported_but_still_passes(self):
+        self.prepare("empty-telemetry")
+        code, result = self.cli("run")
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["pass"])
+        self.assertEqual(result["missing"], ["process_events", "process_events_after_teardown"])
+        late = json.loads((self.root / "state/after-teardown.json").read_bytes())
+        self.assertEqual(late["phase"], "after_teardown")
         self.assert_no_resource_left()

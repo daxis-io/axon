@@ -79,9 +79,13 @@ decisions and actions the owner must do personally.
     query and tears down. Another run requires a new approval and run ID.
 15. **Owner personally types the exact confirmation.** Wait for the STOP
     proof to pass. Typing the phrase releases STOP and authorizes the query.
-16. **Owner watches the result and alerts.** Stay at the Mac. STOP can take
-    about 47 seconds during a query or 68 seconds during startup to reach
-    forced teardown. A hung `destroy()` can add 10 seconds per call plus
+16. **Owner watches the result and alerts.** Keep the terminal open and do not
+    press Ctrl-C while the query runs. Use the dashboard for an emergency stop.
+    Exit 1 alone is no reason to start a second run. Check `query`, `shutdown`,
+    `teardown`, `errors`, and `missing` first. If telemetry is missing, look
+    up the door's logs in the dashboard before revoking access. Stay at the Mac.
+    STOP can take about 47 seconds during a query or 68 seconds during startup
+    to reach forced teardown. A hung `destroy()` can add 10 seconds per call plus
     retries. For immediate shutdown, go to Workers & Pages > Containers in
     the Cloudflare dashboard, delete only the recorded app by exact ID, and
     confirm no instance is running. Then delete the exact door. The watchdog

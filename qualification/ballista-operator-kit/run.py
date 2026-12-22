@@ -158,7 +158,7 @@ class Attempt:
             self.sleep(1)
             try:
                 _, reply = self.cloud.bridge("GET", execution_id, door_secret)
-                if reply.get("id") == execution_id:
+                if isinstance(reply, dict) and reply.get("id") == execution_id:
                     result = reply
             except Refused:
                 pass
@@ -221,7 +221,7 @@ class Attempt:
         # remove() records the app as deleted only after its instances are clear.
         return all(row.get("identity") and row["state"] == "deleted" for row in (app, door))
 
-    def cleanup(self, cutoff=False):
+    def cleanup(self, cutoff=False, *, before_door=None):
         errors = []
         rejected = False
 
@@ -248,6 +248,8 @@ class Attempt:
             step("Restore STOP", self.restore_stop)
         door_deleted = False
         if app_deleted:
+            if before_door is not None:
+                step("Recover door evidence", before_door)
             door_deleted = step("Delete door Worker", lambda: self.remove("worker", door_name))
         else:
             errors.append(f"Door {door_name} retained to preserve its alarm until app and instances are gone")
@@ -335,17 +337,24 @@ def classify(record, verified):
             "pass": bool(query_pass and clean and verified)}
 
 
+EVIDENCE_READ_SECONDS = 15
+DOOR_RECOVERY_SECONDS = 3
+EVIDENCE_TOTAL_SECONDS = 5 * EVIDENCE_READ_SECONDS + DOOR_RECOVERY_SECONDS
+
+
 class EvidenceReadExpired(Exception):
     pass
 
 
-def read_evidence(getter):
+def read_evidence(getter, seconds=EVIDENCE_READ_SECONDS):
     # Optional network reads must not hold up teardown through provider timeouts or paging.
     def expired(*_):
         raise EvidenceReadExpired()
 
+    if seconds <= 0:
+        raise EvidenceReadExpired()
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, 2)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         return getter()
     finally:
@@ -369,7 +378,23 @@ def valid_evidence(name, value):
         and set(row) == {"event", "role", "reason", "elapsed_ms"} for row in value)
 
 
-def collect_evidence(attempt, record, started, missing):
+def optional_evidence(attempt, name, getter, missing, deadline):
+    try:
+        value = read_evidence(getter, min(EVIDENCE_READ_SECONDS, deadline - time.monotonic()))
+        if not valid_evidence(name, value):
+            missing[name] = "reply missing or malformed"
+        elif contains_secret(canonical(value), attempt.secrets):
+            missing[name] = "secret-pattern match"
+        else:
+            return value
+    except (EvidenceReadExpired, TimeoutError):
+        missing[name] = "read timed out"
+    except Exception:
+        missing[name] = "read failed"
+    return None
+
+
+def collect_evidence(attempt, started, missing, deadline):
     def instances():
         app = attempt.journal.entry("app", attempt.plan.names["app"])
         return attempt.cloud.instances(app["identity"]) if app and app.get("identity") else None
@@ -381,29 +406,15 @@ def collect_evidence(attempt, record, started, missing):
         ("inventory", attempt.cloud.inventory),
         ("process_events", lambda: attempt.cloud.process_events(started, attempt.now())),
     ):
-        try:
-            value = read_evidence(getter)
-            if not valid_evidence(name, value):
-                missing[name] = "reply missing or malformed"
-            elif contains_secret(canonical(value), attempt.secrets):
-                missing[name] = "secret-pattern match"
-            else:
-                values[name] = value
-        except (EvidenceReadExpired, TimeoutError):
-            missing[name] = "read timed out"
-        except Exception:
-            missing[name] = "read failed"
+        value = optional_evidence(attempt, name, getter, missing, deadline)
+        if value is not None:
+            values[name] = value
+            if name == "instances" and not any(row.get("location") for row in value):
+                missing["placement"] = "no instance location reported"
+    return values
 
-    if not record or not isinstance(record.get("answer"), dict):
-        missing["saved_answer"] = "door answer unavailable"
-    scans = record.get("scans") if record else None
-    if not isinstance(scans, list) or len([scan for scan in scans
-                                           if isinstance(scan, dict) and scan.get("receipt")]) != 2:
-        missing["scan_receipts"] = "two scan receipts unavailable"
-    if not record or not isinstance(record.get("exit"), dict):
-        missing["process_exit"] = "door exit receipt unavailable"
 
-    # The snapshot can still preserve the door record if its first disk write failed.
+def save_snapshot(attempt, record, values, missing, *, recovered=False):
     snapshot_record = record
     try:
         if contains_secret(canonical(record), attempt.secrets):
@@ -411,10 +422,45 @@ def collect_evidence(attempt, record, started, missing):
     except (TypeError, ValueError):
         snapshot_record = None
     try:
-        attempt.evidence("before-delete", {"run": attempt.journal.read(), "door": snapshot_record, "evidence": values,
-                                           "missing": list(missing), "missing_reasons": missing})
+        bundle = {"run": attempt.journal.read(), "door": snapshot_record, "evidence": values,
+                  "missing": list(missing), "missing_reasons": missing}
+        if recovered:
+            bundle["door_read"] = "before_door_deletion"
+        attempt.evidence("before-delete", bundle)
+        return snapshot_record is not None
     except Exception:
         missing["before-delete.json"] = "snapshot could not be saved"
+        return False
+
+
+def required_evidence(record, record_saved, missing):
+    record = record or {}
+    required = {}
+    if not record_saved:
+        required["door_record"] = "door record saved in neither evidence file"
+    answer = record.get("answer")
+    if not isinstance(answer, dict) or "ok" not in answer or (answer["ok"] is True and "output" not in answer):
+        required["saved_answer"] = "door answer unavailable"
+    scans = record.get("scans")
+    receipt_fields = {"ok", "status", "r2Gets", "leafMs", "handlerMs"}
+    if not isinstance(scans, list) or len(scans) != 2 or not all(
+        isinstance(scan, dict) and isinstance(scan.get("receipt"), dict)
+        and all(scan["receipt"].get(field) is not None for field in receipt_fields) for scan in scans
+    ):
+        required["scan_receipts"] = "two complete scan receipts unavailable"
+    if not all(type(record.get(key)) is int for key in ("claimedAt", "startAt", "queryAt", "savedAt")):
+        required["start_time"] = "door start or query timing unavailable"
+    exit_info = record.get("exit")
+    if not isinstance(exit_info, dict) or type(exit_info.get("code")) is not int or type(exit_info.get("forced")) is not bool:
+        required["process_exit"] = "door exit receipt unavailable"
+    shutdown = record.get("shutdown")
+    if (not isinstance(shutdown, dict) or not isinstance(shutdown.get("by"), str)
+            or type(shutdown.get("asked")) is not bool or type(shutdown.get("finishedAt")) is not int):
+        required["shutdown"] = "door shutdown receipt unavailable"
+    if "verification" in missing:
+        required["verification"] = missing["verification"]
+    missing.update(required)
+    return list(required)
 
 
 def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, protect_cleanup=nullcontext):
@@ -424,9 +470,31 @@ def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, prote
         require("baseline" not in run, "a run has already started in this directory")
         run["baseline"] = baseline
     record = None
+    record_saved = False
+    bridge_closed = False
     missing = {}
     errors = []
     execution_id = "attempt-" + attempt.plan.data["run_id"]
+
+    def save_door():
+        try:
+            attempt.evidence("door-record", record)
+            missing.pop("door-record.json", None)
+            return True
+        except Exception:
+            missing["door-record.json"] = "door record could not be saved"
+            return False
+
+    def close_bridge():
+        nonlocal bridge_closed
+        if bridge_closed:
+            return
+        bridge_closed = True
+        try:
+            attempt.cloud.close_bridge()
+        except Exception:
+            errors.append("private bridge cleanup failed; inspect its local process")
+
     try:
         attempt.prepare(files, door_secret, leaf_secret)
         attempt.stop_proof(execution_id, door_secret)
@@ -440,38 +508,72 @@ def execute(attempt, files, owner, door_secret, leaf_secret, confirm, arm, prote
     finally:
         with protect_cleanup():
             if record is not None:
+                record_saved = save_door()
+            evidence_started = time.monotonic()
+            deadline = evidence_started + EVIDENCE_TOTAL_SECONDS - EVIDENCE_READ_SECONDS - DOOR_RECOVERY_SECONDS
+            values = collect_evidence(attempt, started, missing, deadline)
+            record_saved = save_snapshot(attempt, record, values, missing) or record_saved
+            try:
+                query_sent = "query_posting" in attempt.journal.read()["events"]
+            except Exception:
+                query_sent = record is not None
+
+            def recover_door():
+                nonlocal record, record_saved
                 try:
-                    attempt.evidence("door-record", record)
+                    _, reply = read_evidence(lambda: attempt.cloud.bridge("GET", execution_id, door_secret),
+                                             DOOR_RECOVERY_SECONDS)
+                    if isinstance(reply, dict) and reply.get("id") == execution_id:
+                        record = reply
+                        record_saved = save_door()
+                        if not record_saved:
+                            record_saved = save_snapshot(attempt, record, values, missing, recovered=True)
+                    else:
+                        missing["door_recovery"] = "matching door reply unavailable"
                 except Exception:
-                    missing["door-record.json"] = "door record could not be saved"
+                    missing["door_recovery"] = "final door read failed"
+                finally:
+                    close_bridge()
+
+            recover = not record_saved and query_sent
+            if not recover:
+                close_bridge()
             try:
-                collect_evidence(attempt, record, started, missing)
-            except Exception:
-                missing["before-delete.json"] = "snapshot could not be saved"
-            try:
-                attempt.cloud.close_bridge()
-            except Exception:
-                errors.append("private bridge cleanup failed; inspect its local process")
-            try:
-                teardown = attempt.cleanup()
+                teardown = attempt.cleanup(before_door=recover_door if recover else None)
             except Exception:
                 teardown = attempt.leftovers(["cleanup interrupted; inspect exact journal identities"])
+            finally:
+                if recover:
+                    close_bridge()
             try:
                 check = attempt.verify()
             except Exception:
                 missing["verification"] = "read or save failed"
                 check = {"verified": False, "manual": teardown["manual"]}
+            if query_sent:
+                # Reserve a separate slot in the evidence budget for logs that arrive during teardown.
+                late_deadline = time.monotonic() + EVIDENCE_READ_SECONDS
+                later_events = optional_evidence(attempt, "process_events_after_teardown",
+                                                 lambda: attempt.cloud.process_events(started, attempt.now()),
+                                                 missing, late_deadline)
+                try:
+                    attempt.evidence("after-teardown", {"phase": "after_teardown", "process_events": later_events,
+                                                        "missing_reason": missing.get("process_events_after_teardown")})
+                except Exception:
+                    missing["after-teardown.json"] = "later telemetry snapshot could not be saved"
+            required = required_evidence(record, record_saved, missing)
             try:
                 result = classify(record, check["verified"] and not teardown["errors"])
             except (AttributeError, KeyError, TypeError, ValueError):
                 missing["door_record"] = "reply malformed"
+                required.append("door_record")
                 result = classify(None, check["verified"] and not teardown["errors"])
             result.update(errors=errors + teardown["errors"], missing=list(missing), missing_reasons=missing,
-                          evidence="incomplete" if missing else "complete",
+                          required_missing=required, evidence="incomplete" if missing else "complete",
                           manual=list(dict.fromkeys(teardown["manual"] + check["manual"])))
             if missing and result["query"] == "passed":
                 result["outcome"] = "query correct, evidence incomplete"
-            if missing or result["errors"]:
+            if required or result["errors"]:
                 result["pass"] = False
             attempt.evidence("verdict", result)
     return result

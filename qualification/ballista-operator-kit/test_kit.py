@@ -25,7 +25,7 @@ from model import (
     Journal, Plan, Refused, approval, canonical,
     consume_run, digest, write_private,
 )
-from run import Attempt, classify, execute
+from run import Attempt, EvidenceReadExpired, classify, execute, read_evidence
 from stage import stage, verify_workers
 from watch import mac_alert, read_pipe, retry_cutoff, show_dialog, wait_until
 
@@ -125,6 +125,8 @@ class Stub:
 
     def instances(self, app):
         self.event("instances")
+        if self.posts and ("app", self.plan.names["app"]) in self.live:
+            return [{"id": "fixture-instance", "status": {"state": "stopped"}, "location": {"region": "fixture"}}]
         return []
 
     def start_bridge(self):
@@ -1057,7 +1059,7 @@ class KitTests(unittest.TestCase):
                     self.assertTrue(injected)
                     self.assertEqual(result["outcome"], "query correct, evidence incomplete")
                     self.assertEqual(result["query"], "passed")
-                    self.assertFalse(result["pass"])
+                    self.assertEqual(result["pass"], name != "verification")
                     self.assertEqual(result["teardown"], "not verified" if name == "verification" else "verified")
                     self.assertEqual(result["missing"], [name])
                     self.assertEqual(stub.posts, 1)
@@ -1088,6 +1090,7 @@ class KitTests(unittest.TestCase):
             result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
                              lambda x: x, lambda _: None)
         self.assertEqual(result["outcome"], "query correct, evidence incomplete")
+        self.assertTrue(result["pass"])
         self.assertEqual(result["missing"], ["door-record.json"])
         self.assertEqual(result["teardown"], "verified")
         self.assertEqual(json.loads((attempt.journal.dir / "before-delete.json").read_text())["door"], stub.door)
@@ -1099,13 +1102,98 @@ class KitTests(unittest.TestCase):
             time.sleep(30)
 
         started = time.monotonic()
-        with patch.object(stub, "process_events", side_effect=stalled):
+        with patch.object(stub, "process_events", side_effect=stalled), patch("run.EVIDENCE_READ_SECONDS", 0.05):
             result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
                              lambda x: x, lambda _: None)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual(result["missing_reasons"], {"process_events": "read timed out"})
+        self.assertEqual(result["missing_reasons"], {"process_events": "read timed out",
+                                                     "process_events_after_teardown": "read timed out"})
+        self.assertTrue(result["pass"])
         self.assertEqual(result["teardown"], "verified")
         self.assertFalse(stub.live)
+
+    def test_slow_evidence_read_can_finish_near_fifteen_seconds(self):
+        def slow_inventory():
+            for _ in range(4):
+                time.sleep(0.65)
+            return "inventory"
+
+        self.assertEqual(read_evidence(slow_inventory), "inventory")
+        self.assertEqual(read_evidence(lambda: (time.sleep(14), "late reply")[1]), "late reply")
+        with self.assertRaises(EvidenceReadExpired):
+            read_evidence(lambda: time.sleep(1), 0.05)
+
+    def test_empty_or_unlocated_instances_are_missing_placement(self):
+        for instances in ([], [{"id": "unlocated", "status": {"state": "stopped"}}]):
+            with self.subTest(instances=instances):
+                stub, attempt = self.fixture()
+                original = stub.instances
+
+                def read(app_id):
+                    if stub.posts and ("app", self.plan.names["app"]) in stub.live:
+                        return instances
+                    return original(app_id)
+
+                with patch.object(stub, "instances", side_effect=read):
+                    result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                                     lambda x: x, lambda _: None)
+                self.assertTrue(result["pass"])
+                self.assertEqual(result["missing"], ["placement"])
+
+    def test_telemetry_that_arrives_after_teardown_has_a_separate_record(self):
+        stub, attempt = self.fixture()
+        original = stub.process_events
+
+        def delayed(*args):
+            return [] if stub.live else original(*args)
+
+        with patch.object(stub, "process_events", side_effect=delayed):
+            result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                             lambda x: x, lambda _: None)
+        self.assertTrue(result["pass"])
+        self.assertEqual(result["missing"], ["process_events"])
+        late = json.loads((attempt.journal.dir / "after-teardown.json").read_text())
+        self.assertEqual(late["phase"], "after_teardown")
+        self.assertEqual(late["process_events"][0]["event"], "exit")
+        self.assertIsNone(late["missing_reason"])
+
+    def test_each_required_door_field_missing_fails(self):
+        for field, missing in (("answer", "saved_answer"), ("one_receipt", "scan_receipts"),
+                               ("startAt", "start_time"), ("exit", "process_exit"), ("shutdown", "shutdown")):
+            with self.subTest(field=field):
+                stub, attempt = self.fixture()
+                original = attempt.query
+
+                def partial(*args):
+                    record = original(*args)
+                    if field == "one_receipt":
+                        del record["scans"][0]["receipt"]
+                        return record
+                    return {key: value for key, value in record.items() if key != field}
+
+                with patch.object(attempt, "query", side_effect=partial):
+                    result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                                     lambda x: x, lambda _: None)
+                self.assertFalse(result["pass"])
+                self.assertEqual(result["teardown"], "verified")
+                self.assertEqual(result["required_missing"], [missing])
+
+    def test_run_fails_when_neither_file_can_save_the_door_record(self):
+        stub, attempt = self.fixture()
+        original = attempt.evidence
+
+        def fail_door_writes(name, value):
+            if name in ("door-record", "before-delete"):
+                raise OSError("fixture cannot save door record")
+            original(name, value)
+
+        with patch.object(attempt, "evidence", side_effect=fail_door_writes):
+            result = execute(attempt, self.files, self.owner, "secret-runtime-value", "secret-leaf-value",
+                             lambda x: x, lambda _: None)
+        self.assertEqual(result["query"], "passed")
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["required_missing"], ["door_record"])
+        self.assertEqual(result["teardown"], "verified")
 
     def test_teardown_waits_for_stopping_instance_before_removing_other_items(self):
         stub, attempt = self.fixture()
