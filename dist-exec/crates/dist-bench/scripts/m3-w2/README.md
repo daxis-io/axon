@@ -31,8 +31,8 @@ a bootstrap that hashes the guest script and executes the verified bytes from
 memory. The worker binary digest is checked again inside the guest before
 execution. The guest
 uses `ss`, an IPv4 loopback-only reverse forward, and a process timeout. The
-launcher checks the port before it starts the forward and verifies the listener
-again at teardown. Keep the working directory clear of ambient Wrangler
+launcher checks the port before starting the forward, requires the exact IPv4
+loopback listener before activation, and checks that it is gone at teardown. Keep the working directory clear of ambient Wrangler
 configuration and use a private, pinned SSH config with known host keys.
 
 Supply two owned 0600 JSON files outside the checkout. Keep both files, binaries,
@@ -185,9 +185,18 @@ instance before writing the STOP seed, and keeps the lock through drain. This
 guarantee covers cooperating campaign launchers. Manual and external AWS
 starts are outside its scope.
 
-The detached owner records activation and resume intent, seeds STOP once with
-`If-None-Match: *`, and compares the bytes before opening the fresh root. It
-invokes the single-shot benchmark once. The scorecard and submission receipt
+The detached owner seeds STOP once with `If-None-Match: *` and compares the
+bytes before opening the fresh root. Before recording activation intent, it
+requires HTTP 200 with the exact `ok` body from the pinned Door binding's
+unauthenticated `GET /healthz`. With SSH, the probe goes through the verified
+guest reverse listener. A serving-version readback confirms the closed pin
+before deployment. Readiness uses at most the configured handoff margin and
+only time in excess of the activation handoff, work window, and STOP reserve.
+A readiness failure leaves the seed in place and records only the step,
+category, elapsed milliseconds, and a process exit code or HTTP status when
+available in `bridge-readiness-failure.json`. After activation, the authenticated
+fresh-profile check must pass before the launcher records resume intent or
+removes STOP. It invokes the single-shot benchmark once. The scorecard and submission receipt
 use real paths in the private evidence directory. The Worker cutoff and the
 local monotonic timeout leave the separate STOP reserve intact. The controller
 makes one authenticated profile STOP delivery and checks the durable receipt,

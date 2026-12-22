@@ -989,8 +989,8 @@ def stop_process(proc):
     proc.wait(timeout=2)
 
 
-def http_json(host, path, headers, *, port=None, method="GET", data=None,
-              timeout: float = 8, header=None, keep_status=False) -> Any:
+@contextlib.contextmanager
+def http_response(host, path, headers, *, port, method, data, timeout):
     require(timeout > 0, "HTTP deadline exhausted")
     conn = (http.client.HTTPConnection(host, port, timeout=timeout) if port
             else http.client.HTTPSConnection(host, timeout=timeout))
@@ -1010,23 +1010,47 @@ def http_json(host, path, headers, *, port=None, method="GET", data=None,
         timer.start()
         conn.request(method, path, body=encode(data) if data is not None else None,
                      headers={**headers, "Content-Type": "application/json", "Connection": "close"})
-        response = conn.getresponse()
+        with conn.getresponse() as response:
+            yield response, started + timeout
+    finally:
+        if timer is not None:
+            timer.cancel()
+        conn.close()
+
+
+def http_json(host, path, headers, *, port=None, method="GET", data=None,
+              timeout: float = 8, header=None, keep_status=False) -> Any:
+    with http_response(host, path, headers, port=port, method=method, data=data, timeout=timeout) as (response, end):
         require(response.status == 200 or (keep_status and response.status == 503), "unexpected HTTP status")
         if header is not None:
             return response.getheader(header)
         chunks = bytearray()
         while len(chunks) <= MAX_JSON:
-            require(time.monotonic() - started < timeout, "HTTP body deadline")
+            require(time.monotonic() < end, "HTTP body deadline")
             chunk = response.read1(min(65536, MAX_JSON + 1 - len(chunks)))
             if not chunk:
                 break
             chunks.extend(chunk)
         doc = decode(bytes(chunks)) if chunks else None
         return {"status": response.status, "body": doc} if keep_status else doc
-    finally:
-        if timer is not None:
-            timer.cancel()
-        conn.close()
+
+
+def bridge_health(port, timeout):
+    probe_end = time.monotonic() + timeout
+    try:
+        with http_response("127.0.0.1", "/healthz", {}, port=port, method="GET", data=None,
+                           timeout=timeout) as (response, end):
+            status = response.status
+            ready = status == 200 and response.read(3) == b"ok" and response.length in (0, None)
+            if time.monotonic() >= end:
+                raise TimeoutError
+            return [status, ready]
+    except http.client.RemoteDisconnected:
+        raise
+    except http.client.HTTPException:
+        if time.monotonic() >= probe_end:
+            raise TimeoutError from None
+        return [None, False]
 
 
 def profile_identity(doc, cfg):
@@ -1491,10 +1515,12 @@ class Operator:
                 self.cfg["guest"]["host"]], env=self.base_env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
-    def verify_guest_listener(self, present):
+    def verify_guest_listener(self, present, timeout=8):
         if not self.cfg.get("guest"):
             return
-        result = run_command(self.guest_command("--guest-listeners"), self.base_env, 8)
+        result = run_command(self.guest_command("--guest-listeners"), self.base_env, timeout)
+        require(isinstance(result, list) and all(isinstance(x, str) for x in result),
+                "invalid guest listener reply")
         listeners = [x for x in result if x.endswith(f":{self.port}")]
         require(listeners == ([f"127.0.0.1:{self.port}"] if present else []),
                 "guest forwarding listener drift")
@@ -1518,6 +1544,78 @@ class Operator:
                 request["execution_id"] = self.cfg["id"]
         return run_command(self.guest_command("--guest-exec"), self.base_env, timeout,
                            capture=capture, payload=encode(request))
+
+    def wait_bridge_ready(self):
+        started = time.monotonic()
+        margin = self.cfg["handoff_seconds"]
+        # Keep the entire activation handoff, work window, and STOP tail available.
+        spare = remaining(self.deadline, self.end) - WORK - TAIL - margin
+        phase_end = self.phase_end
+        self.phase_end = min(phase_end, started + max(0, min(margin, spare)))
+        failure: dict[str, str | int] = {"step": "bridge-start", "category": "deadline"}
+        guest = self.cfg.get("guest")
+
+        def check_processes():
+            for step, proc in (("bridge-start", self.bridge), ("guest-forward", self.forward)):
+                if proc is None:
+                    continue
+                code = proc.poll()
+                if code is not None:
+                    failure.update(step=step, category="process-exit", exit_code=code)
+                    raise Refused("readiness process exited")
+
+        try:
+            self.operation_timeout(margin)
+            failure["category"] = "start-failed"
+            self.bridge_start()
+            require(self.bridge is not None, "private bridge not started")
+            if guest:
+                failure["step"] = "guest-forward"
+                self.start_guest_forward()
+                require(self.forward is not None, "guest forward not started")
+            while True:
+                check_processes()
+                failure.update(step="guest-listener" if guest else "door-health", category="listener-stalled")
+                try:
+                    if guest:
+                        self.verify_guest_listener(True, timeout=self.operation_timeout(5))
+                        failure["step"] = "door-health"
+                        # Use the same pinned SSH route and loopback port as the benchmark.
+                        timeout = self.operation_timeout(5)
+                        reply = run_command(self.guest_command("--guest-bridge-health"), self.base_env, timeout,
+                                            payload=encode({"port": self.port, "timeout": min(2, timeout)}))
+                    else:
+                        reply = bridge_health(self.port, self.operation_timeout(2))
+                except ValueError:
+                    reply = None
+                except (OSError, Refused, subprocess.TimeoutExpired):
+                    left = self.phase_end - time.monotonic()
+                    if left <= 0:
+                        check_processes()
+                        raise
+                    time.sleep(min(0.25, left))
+                    continue
+                check_processes()
+                self.operation_timeout(margin)
+                if isinstance(reply, list) and len(reply) == 2 and type(reply[0]) is int:
+                    status, ready = reply
+                    if status == 200 and ready is True:
+                        break
+                    if 100 <= status <= 599:
+                        failure["http_status"] = status
+                failure["category"] = "invalid-reply"
+                raise Refused("invalid readiness reply")
+            failure.update(step="closed-serving", category="unverified")
+            require(self.serves(self.cfg["door"], self.cfg["versions"]["closed"]["id"]),
+                    "pinned closed Door is not serving")
+            self.operation_timeout(margin)
+            check_processes()
+        except Exception:
+            failure["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+            self.retain("bridge-readiness-failure", failure)
+            raise
+        finally:
+            self.phase_end = phase_end
 
     def wait_fresh(self):
         require(self.bridge is not None, "private bridge not started")
@@ -1801,14 +1899,14 @@ class Operator:
                 preflight = self.guest_prepare()
                 self.retain("guest-preflight", preflight)
                 self.anchor = preflight["anchor"]
-            self.bridge_start()
-            self.start_guest_forward()
             deadline_window(cfg, True)
             phase = "aws-exclusion"
             self.retain("aws-exclusion", self.aws_exclusion())
             deadline_window(cfg, True)
             phase = "seed"
             etag = self.seed_stop()
+            phase = "bridge-readiness"
+            self.wait_bridge_ready()
             deadline_window(cfg, True)
             require(remaining(self.deadline, self.end) >= WORK + TAIL + cfg["handoff_seconds"],
                     "monotonic handoff budget exhausted")
@@ -1931,6 +2029,13 @@ def guest_mode(mode):
         output = subprocess.run(["ss", "-H", "-ltn"], env={"PATH": os.defpath},
                                 timeout=4, check=True, capture_output=True, text=True)
         print(json.dumps([row.split()[3] for row in output.stdout.splitlines()]))
+        return 0
+    if mode == "--guest-bridge-health":
+        request = decode(sys.stdin.buffer.read(256))
+        port, timeout = request["port"], request["timeout"]
+        require(type(port) is int and 1024 <= port <= 65535 and type(timeout) in (float, int)
+                and 0 < timeout <= 2, "invalid bridge health probe")
+        print(encode(bridge_health(port, timeout)).decode())
         return 0
     if mode == "--guest-exec":
         request = decode(sys.stdin.buffer.read(MAX_JSON + 1))
