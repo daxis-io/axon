@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -116,6 +117,96 @@ class TestProfile(unittest.TestCase):
             self.assertNotIn("result", receipt)
             self.assertEqual([event["event"] for event in receipt["worker_events"]], ["closed"])
             self.assertEqual(receipt["relay_events"], [refusal])
+
+    def test_width_two_timeout_stops_both_generations_and_retains_red_receipt(self):
+        with patch.object(sys, "path", [str(HERE.parent / "ballista-width-one-bridge"), *sys.path]):
+            import join
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            roles = {}
+            checkpoint = {"wall_ns": 1, "before_ns": 1, "after_ns": 1}
+            ready = [{"event": "ready", "url": f"http://127.0.0.1:31{i}/scan"} for i in (1, 2)]
+            relay = [{"event": "relay_ready", "port": 410 + i, "checkpoint": checkpoint,
+                      "uncertainty_ms": 5} for i in (1, 2)]
+
+            def popen(args, *, stdout, **kwargs):
+                if stdout == subprocess.PIPE:
+                    name = args[-1].name.replace("generation", "worker")
+                    idx = int(name[-1]) - 1
+                    events = [ready[idx]] + ([{"event": "closed"}] if idx == 0 else [])
+                    proc = Mock(returncode=None, stdout=[json.dumps(e) for e in events])
+                else:
+                    name = Path(stdout.name).stem
+                    proc = Mock(returncode=0 if name == "self_check" else None)
+                proc.poll.side_effect = lambda: proc.returncode
+                proc.wait.return_value = 0
+
+                def stop(sig):
+                    if name.startswith("worker"):
+                        self.assertEqual(sig, signal.SIGUSR2)
+                        self.assertTrue(all((work / f"generation-ax-e{i}/STOP").is_file() for i in (1, 2)))
+                    proc.returncode = 0
+
+                proc.send_signal.side_effect = stop
+                roles[name] = proc
+                return proc
+
+            waits = iter([*ready, True, *relay, True])
+
+            def wait_for(_, timeout=8):
+                if timeout == 4:
+                    raise TimeoutError
+                return next(waits)
+
+            readlink = os.readlink
+            with (patch.object(join.os, "chown"), patch.object(join.os, "fchown"),
+                  patch.object(join.os, "readlink", side_effect=lambda path, **kw:
+                               "namespace" if str(path).startswith("/proc/") else readlink(path, **kw)),
+                  patch.object(join.resource, "setrlimit"), patch.object(join.signal, "signal"),
+                  patch.object(join.subprocess, "Popen", side_effect=popen),
+                  patch("noble_profile.verify_self_check"), patch.object(join, "wait_for", side_effect=wait_for),
+                  patch.object(join, "ports", side_effect=[[1], [2, 3, 4, 5]]),
+                  patch.object(join, "api", return_value=[])):
+                self.assertTrue(join.main(work, work, "head", noble_root=work, sidecar_uid=1,
+                                          sidecar_gid=1, width=2))
+
+            receipt = json.loads((work / "joined.json").read_text())
+            self.assertEqual(receipt["width"], 2)
+            self.assertFalse(receipt["query_gates_passed"])
+            self.assertNotIn("result", receipt)
+            self.assertEqual(receipt["failures"], [
+                {"phase": "query", "kind": "TimeoutError"},
+                {"phase": "drain", "kind": "worker_close_missing"},
+            ])
+            for name in ("query", "worker-ax-e1", "worker-ax-e2", "executor-ax-e1", "executor-ax-e2"):
+                roles[name].send_signal.assert_called_once()
+            self.assertEqual([e["executor"] for e in receipt["worker_events"] if e["event"] == "closed"],
+                             ["ax-e1"])
+
+    def test_width_two_drain_uses_shared_deadlines_and_returns_after_failed_reap(self):
+        with patch.object(sys, "path", [str(HERE.parent / "ballista-width-one-bridge"), *sys.path]):
+            import join
+
+        elapsed = 0
+
+        def wait(timeout):
+            nonlocal elapsed
+            elapsed += timeout
+            raise subprocess.TimeoutExpired("stuck", timeout)
+
+        processes = {f"lane-{i}": Mock() for i in range(8)}
+        for proc in processes.values():
+            proc.poll.return_value = None
+            proc.wait.side_effect = wait
+        failures = []
+        with patch.object(join.time, "monotonic", side_effect=lambda: elapsed):
+            join.drain_parallel(processes, failures)
+        self.assertEqual(elapsed, 6)
+        self.assertEqual(len(failures), 16)
+        for proc in processes.values():
+            proc.send_signal.assert_called_once()
+            proc.kill.assert_called_once()
 
     def test_listener_probe_failure_is_not_an_empty_listener_list(self):
         script = (HERE / "namespace.sh").read_text()

@@ -15,6 +15,18 @@ WORKER_ARTIFACT = 16602725559
 WORKER_RUN = 48935764421
 WORKER_HEAD = "09245cacb8225a9fbf7aa3e9c9a0ed9904f81ae6"
 INPUTS = "2afa1999be2f560a0442f30da4a813fb38cb02273158b4d81c029182f8857cc5"
+ELF_RELEASE_ASSET = 923139925
+ELF_RELEASE_URL = (f"https://github.com/{pins.REPO}/releases/download/"
+                   f"qualification/ballista-elf-50558697070-1/{pins.ARTIFACT_NAME}.zip")
+
+
+def release_elf(root):
+    info = retained.small_json(f"{retained.GITHUB}/releases/assets/{ELF_RELEASE_ASSET}")
+    retained.require(info["id"] == ELF_RELEASE_ASSET and info["size"] == pins.ZIP[0]
+                     and info["digest"] == "sha256:" + pins.ZIP[1]
+                     and info["browser_download_url"] == ELF_RELEASE_URL, "ELF_RELEASE_PIN")
+    with retained.request(ELF_RELEASE_URL, redirect_hosts=lambda host: host == "release-assets.githubusercontent.com") as src:
+        retained.stream(src, root / "elf.zip", pins.ZIP[0], pins.ZIP[0], pins.ZIP[1])
 
 
 def tools(root):
@@ -33,7 +45,12 @@ def main(root, report, exact_image=False):
     token = os.environ.pop("PREP_ACTIONS_TOKEN")
     stage = "elf"
     try:
-        elf_expires = retained.artifact(root, token)
+        if exact_image:
+            release_elf(root)
+            elf_source = {"elf_release_asset": ELF_RELEASE_ASSET, "elf_zip": pins.ZIP[1],
+                          "elf_source_run": pins.SOURCE_RUN, "elf_source_artifact": pins.ARTIFACT_ID}
+        else:
+            elf_source = {"elf_expires": retained.artifact(root, token)}
         retained.unpack_artifact(root, keep_archive=exact_image)
         if exact_image:
             stage = "noble"
@@ -59,7 +76,7 @@ def main(root, report, exact_image=False):
         with retained.request(url + "/zip", headers, retained.git_host) as src:
             retained.stream(src, root / "worker.zip", WORKER[0], WORKER[0], WORKER[1])
         tools(root)
-        retained.record(report, status="pass", elf=pins.ELF[1], elf_expires=elf_expires,
+        retained.record(report, status="pass", elf=pins.ELF[1], **elf_source,
                         worker_zip=WORKER[1], worker_expires=info["expires_at"], **(
                             {"noble_manifest": pins.MANIFEST[1]} if exact_image else {}))
     except Exception:

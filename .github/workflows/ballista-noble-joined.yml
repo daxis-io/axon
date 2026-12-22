@@ -72,7 +72,7 @@ jobs:
           (cd qualification/ballista-width-one-bridge && python3 -B -m unittest -v)
           node --test qualification/offline-width-one-worker-bridge/deadline.test.mjs
           python3 -B qualification/ballista-noble-joined/test_profile.py
-      - name: Read the two existing artifacts
+      - name: Read the pinned release ELF and Worker artifact
         env:
           PREP_ACTIONS_TOKEN: ${{ github.token }}
         run: |

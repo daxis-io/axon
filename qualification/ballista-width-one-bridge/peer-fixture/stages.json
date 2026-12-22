@@ -1,0 +1,84 @@
+{
+  "stages": [
+    {
+      "stage_id": "1",
+      "stage_status": "Successful",
+      "input_rows": 0,
+      "output_rows": 4,
+      "elapsed_compute": "26.00ms",
+      "stage_plan": "SortShuffleWriterExec: partitioning=Hash([region@0], 2)\n  AggregateExec: mode=Partial, gby=[region@0 as region], aggr=[sum(pinned_paid_rows.amount_cents), count(Int64(1)), count(pinned_paid_rows.amount_cents)]\n    AxonWasmScan [0, 1]\n",
+      "task_duration_percentiles": {
+        "min": 24,
+        "p25": 24,
+        "median": 26,
+        "p75": 26,
+        "max": 26
+      },
+      "task_input_percentiles": {
+        "min": 0,
+        "p25": 0,
+        "median": 0,
+        "p75": 0,
+        "max": 0
+      },
+      "tasks": [
+        {
+          "id": 0,
+          "status": "Successful",
+          "partition_id": [
+            0
+          ],
+          "output_rows": 2
+        },
+        {
+          "id": 1,
+          "status": "Successful",
+          "partition_id": [
+            1
+          ],
+          "output_rows": 2
+        }
+      ]
+    },
+    {
+      "stage_id": "2",
+      "stage_status": "Successful",
+      "input_rows": 4,
+      "output_rows": 3,
+      "elapsed_compute": "6.00ms",
+      "stage_plan": "ShuffleWriterExec: partitioning: Hash([region@0], 2)\n  ProjectionExec: expr=[region@0 as region, sum(pinned_paid_rows.amount_cents)@1 as revenue_cents, count(Int64(1))@2 as row_count, count(pinned_paid_rows.amount_cents)@3 as amount_count]\n    SortExec: expr=[region@0 ASC], preserve_partitioning=[true]\n      AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[sum(pinned_paid_rows.amount_cents), count(Int64(1)), count(pinned_paid_rows.amount_cents)]\n        ShuffleReaderExec: upstream_stage: 1, partitioning: Hash([region@0], 2)\n",
+      "task_duration_percentiles": {
+        "min": 6,
+        "p25": 6,
+        "median": 6,
+        "p75": 6,
+        "max": 6
+      },
+      "task_input_percentiles": {
+        "min": 1,
+        "p25": 1,
+        "median": 3,
+        "p75": 3,
+        "max": 3
+      },
+      "tasks": [
+        {
+          "id": 0,
+          "status": "Successful",
+          "partition_id": [
+            0
+          ],
+          "output_rows": 2
+        },
+        {
+          "id": 1,
+          "status": "Successful",
+          "partition_id": [
+            1
+          ],
+          "output_rows": 1
+        }
+      ]
+    }
+  ]
+}

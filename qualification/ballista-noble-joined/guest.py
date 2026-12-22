@@ -8,6 +8,7 @@ from threading import Event, Thread
 
 stage, assets, report = map(Path, sys.argv[1:4])
 head, uid, gid, unit, width = sys.argv[4:]
+width = int(width)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ballista-width-one-bridge"))
 from join import main
 
@@ -41,7 +42,7 @@ watch = Thread(target=monitor, daemon=True)
 watch.start()
 try:
     rc = main(stage / "work", report, head, noble_root=stage / "root",
-              sidecar_uid=int(uid), sidecar_gid=int(gid), assets=assets, width=int(width))
+              sidecar_uid=int(uid), sidecar_gid=int(gid), assets=assets, width=width)
 finally:
     stop.set()
     watch.join()
@@ -49,7 +50,7 @@ finally:
 if sample_errors:
     raise sample_errors[0]
 cpu = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
-(report / "resources.json").write_text(json.dumps({
+resources = {
     "scope": "joined unit including native and Worker",
     "elapsed_ms": round((time.monotonic() - begin) * 1000),
     "memory_peak_bytes": int((cg / "memory.peak").read_text()),
@@ -58,6 +59,12 @@ cpu = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
     "scratch_samples": samples,
     "native_tmpfs_limit_bytes": 64 * 1024 * 1024,
     "sidecar_tmpfs_limit_bytes": 64 * 1024 * 1024,
-}, sort_keys=True) + "\n")
+}
+if width == 2:
+    limit = int((cg / "pids.max").read_text())
+    peak = int((cg / "pids.peak").read_text())
+    assert limit == 256 and 0 < peak <= limit
+    resources.update(pids_max=limit, pids_peak=peak)
+(report / "resources.json").write_text(json.dumps(resources, sort_keys=True) + "\n")
 print("resources_collected", flush=True)
 sys.exit(rc)

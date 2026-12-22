@@ -15,6 +15,7 @@ import time
 from urllib.parse import urlsplit
 
 from operator_relay import clock
+from relay_gate import Denied
 from verify import one, verify
 
 
@@ -72,6 +73,28 @@ def held_requests(events):
     holds = {e["executor"]: e["request_sha256"] for e in held}
     assert len(set(holds.values())) == 2 and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in holds.values())
     return holds
+
+
+def drain_parallel(processes, fail):
+    """Use one grace period and one reap period for all width-two processes."""
+    for name, proc in processes.items():
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGUSR2 if name.startswith("worker") else signal.SIGTERM)
+    deadline = time.monotonic() + 4
+    for name, proc in processes.items():
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            fail.append({"phase": "drain", "kind": name})
+    pending = {name: proc for name, proc in processes.items() if proc.poll() is None}
+    for proc in pending.values():
+        proc.kill()
+    deadline = time.monotonic() + 2
+    for name, proc in pending.items():
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            fail.append({"phase": "drain", "kind": f"{name}_unreaped"})
 
 
 def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=None, assets=None, width=1):
@@ -251,22 +274,27 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
             failure_exits = {name: proc.poll() for name, proc in processes.items()}
             if phase == "launch":
                 phase = stage
-        fail.append({"phase": phase, "kind": type(error).__name__})
+        fail.append({"phase": phase, "kind": str(error) if type(error) is Denied else type(error).__name__})
     finally:
         for gen in gens.values():
             (gen / "STOP").touch()
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        for name, proc in reversed(list(processes.items())):
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGUSR2 if name.startswith("worker") else signal.SIGTERM)
-            try:
-                proc.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                fail.append({"phase": "drain", "kind": name})
-                proc.kill()
-                proc.wait(timeout=2)
+        ordered = dict(reversed(list(processes.items())))
+        if wide:
+            drain_parallel(ordered, fail)
+        else:
+            for name, proc in ordered.items():
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGUSR2 if name.startswith("worker") else signal.SIGTERM)
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    fail.append({"phase": "drain", "kind": name})
+                    proc.kill()
+                    proc.wait(timeout=2)
+        deadline = time.monotonic() + 2
         for executor, thread in worker_threads.items():
-            thread.join(timeout=2)
+            thread.join(timeout=max(0, deadline - time.monotonic()) if wide else 2)
             if thread.is_alive() or not any(e["event"] == "closed" and e.get("executor", executor) == executor
                                             for e in worker_rows):
                 fail.append({"phase": "drain", "kind": "worker_close_missing"})

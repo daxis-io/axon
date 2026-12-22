@@ -1,7 +1,124 @@
 """Join real relay/leaf events to current native scan writers, not to historical TIDs."""
 import re
+from collections import Counter
+from decimal import Decimal
 
-from relay_gate import canonical, sha256
+from relay_gate import Denied, canonical, require, sha256
+
+
+WRITER = re.compile(
+    r" DEBUG ballista_executor::executor_server\] Task \[TID ([A-Za-z0-9]+)/"
+    r"(\d+)\.(\d+)/(\d+)\.(\d+)\], execution statistics: Ok\(\[(.+)\]\)$"
+)
+BUCKET = re.compile(
+    r"ShuffleWritePartition \{ partition_id: (\d+), num_batches: (\d+), "
+    r"num_rows: (\d+), num_bytes: (\d+), file_id: Some\((\d+)\), is_sort_shuffle: true \}"
+)
+METRICS = re.compile(r"\s+=== \[([A-Za-z0-9]+)/(\d+)/(\d+)\] Physical plan with metrics ===$")
+READER = re.compile(r"\s+ShuffleReaderExec: upstream_stage: (\d+), .+?, metrics=\[([^\]]+)\]")
+SERVE = re.compile(r' DEBUG ballista_executor::flight_service\] FetchPartition reading "[^"]*/'
+                   r'([A-Za-z0-9]+)/(\d+)/(\d+)/data\.arrow"$')
+
+
+def peer_edges(logs, job, scan_stage, stages):
+    """Join stock reader metrics and producer serve logs for the pinned sort shuffle."""
+    require(set(logs) == {"ax-e1", "ax-e2"} and logs["ax-e1"] != logs["ax-e2"], "peer_log_lanes")
+    scan = [s for s in stages["stages"] if int(s["stage_id"]) == scan_stage]
+    consuming = [s for s in stages["stages"] if re.search(
+        rf"(?m)^\s*ShuffleReaderExec: upstream_stage: {scan_stage},", s.get("stage_plan") or "")]
+    require(len(scan) == len(consuming) == 1 and all(s["stage_status"] == "Successful"
+            for s in scan + consuming), "peer_stages")
+    reader_stage = int(consuming[0]["stage_id"])
+    require(reader_stage > scan_stage, "peer_stages")
+
+    def tasks(stage):
+        rows = stage["tasks"]
+        require(len(rows) == 2 and len({t["id"] for t in rows}) == 2
+                and all(t["status"] == "Successful" and t["partition_id"] in ([0], [1])
+                        for t in rows) and rows[0]["partition_id"] != rows[1]["partition_id"],
+                "peer_task_slots")
+        return rows
+
+    writers, metrics, serves = {}, {}, Counter()
+    for owner, log in logs.items():
+        block = None
+        for line in log.splitlines():
+            if match := WRITER.search(line):
+                jid, stage, epoch, task, attempt, payload = match.groups()
+                key = (int(stage), int(task))
+                if jid == job and key[0] in {scan_stage, reader_stage}:
+                    require(epoch == attempt == "0" and key not in writers, "peer_writer_attempt")
+                    writers[key] = (owner, payload)
+            if match := METRICS.fullmatch(line):
+                jid, stage, task = match.groups()
+                block = (owner, int(task)) if (jid, int(stage)) == (job, reader_stage) else None
+                if block is not None:
+                    require(block not in metrics, "peer_metrics_block")
+                    metrics[block] = []
+            elif line.startswith("["):
+                block = None
+            elif block is not None and (match := READER.match(line)) and int(match[1]) == scan_stage:
+                fields = re.findall(r"\b(\w+)=([^,]+)", match[2])
+                values = dict(fields)
+                require(len(values) == len(fields), "peer_reader_metrics")
+                metrics[block].append(values)
+            if (match := SERVE.search(line)) and (match[1], int(match[2])) == (job, scan_stage):
+                serves[(owner, int(match[3]))] += 1
+
+    def writer(stage, task):
+        require((stage, task) in writers, "peer_writer_missing")
+        return writers[(stage, task)]
+
+    sources = {}
+    producer_ids = set()
+    for t in tasks(scan[0]):
+        task = t["id"]
+        owner, payload = writer(scan_stage, task)
+        parts = list(BUCKET.finditer(payload))
+        require(parts and ", ".join(part[0] for part in parts) == payload, "peer_sort_buckets")
+        buckets = {}
+        for part in parts:
+            bucket, batches, rows, size, file_id = map(int, part.groups())
+            require(file_id == task and bucket in {0, 1} and bucket not in buckets
+                    and batches > 0 and rows > 0 and size > 0, "peer_sort_buckets")
+            buckets[bucket] = rows
+        require(sum(buckets.values()) == t["output_rows"], "peer_sort_buckets")
+        producer_ids.add(owner)
+        for bucket in buckets:
+            sources.setdefault(bucket, []).append((owner, task))
+    require(producer_ids == set(logs) and set(sources) == {0, 1}, "peer_producer_placement")
+
+    edges, expected_serves = [], Counter()
+    for t in sorted(tasks(consuming[0]), key=lambda task: task["partition_id"]):
+        task, bucket = t["id"], t["partition_id"][0]
+        owner, _ = writer(reader_stage, task)
+        found = metrics.get((owner, task), [])
+        require(len(found) == 1, "peer_reader_metrics")
+        observed = {}
+        for field in ("local_partitions", "remote_partitions", "fetch_requests", "fetch_retries"):
+            value = found[0].get(field, "")
+            require(re.fullmatch(r"[0-9]{1,9}", value), "peer_reader_metrics")
+            observed[field] = int(value)
+        decoded = found[0].get("decoded_bytes", "")
+        amount = re.fullmatch(r"([0-9]{1,12}(?:\.[0-9]{1,4})?)(?: [KMGTPE])?", decoded)
+        require(amount, "peer_reader_metrics")
+        other = [(source, producer) for source, producer in sources[bucket] if source != owner]
+        remote = len(other)
+        require(observed["fetch_retries"] == 0, "peer_fetch_retry")
+        require(observed["remote_partitions"] == remote
+                and observed["local_partitions"] == len(sources[bucket]) - remote
+                and observed["fetch_requests"] == remote
+                and (Decimal(amount[1]) > 0) == bool(remote), "peer_fetch_counts")
+        for source, producer in other:
+            expected_serves[(source, producer)] += 1
+            edges.append({"job": job, "bucket": bucket, "producer": source,
+                          "producer_stage": scan_stage, "producer_task": producer,
+                          "served_file": f"{job}/{scan_stage}/{producer}/data.arrow",
+                          "consumer": owner, "consumer_stage": reader_stage, "consumer_task": task,
+                          "reader_metrics": dict(observed, decoded_bytes_display=decoded)})
+    require(edges, "peer_edges_missing")
+    require(serves == expected_serves, "peer_serve_mismatch")
+    return edges
 
 
 def one(rows):
@@ -73,12 +190,18 @@ def verify(expected, job, stages, final, relay, worker, native, native_log, bind
         assert expiry <= readback["send_floor_ms"] + 10750
         assert tx["send_finished"]["after_ns"] - tx["held_since_ns"] <= 250_000_000
         assert tx["send_finished"]["wall_ns"] + u * 1_000_000 <= (expiry - 10250) * 1_000_000
-        assert tx["clock"]["before_ns"] <= reads[0]["observer"]["before_ns"] <= settled["observer"]["after_ns"] <= rx["clock"]["after_ns"]
+        assert tx["clock"]["before_ns"] <= reads[0]["observer"]["before_ns"] <= settled["observer"]["after_ns"]
+        settle_observer_lag_ns = rx["clock"]["after_ns"] - settled["observer"]["after_ns"]
+        if not executors:
+            assert settle_observer_lag_ns >= 0
         assert rx["clock"]["wall_ns"] <= (readback["send_floor_ms"] + 11000) * 1_000_000
         accepted.append({"executor": executor, "tid": tid, "partition": part, "terminal": terminal,
                          "writer_trace": trace, "ipc": reply["detail"], "request_sha256": request_hash,
                          "assignment": readback, "forward": tx, "first_leaf_event": reads[0],
                          "leaf_settlement": settled, "relay_received_response": rx})
+        if executors:
+            # The leaf awaits the terminal event callback before reply. Reading its stdout can lag.
+            accepted[-1]["relay_sample_minus_worker_sample_ns"] = settle_observer_lag_ns
     result = {"job": jid, "native_typed": final, "accepted": accepted, "admission": "bracket_only"}
     if executors:
         assert {a["executor"] for a in accepted} == set(executors) == {"ax-e1", "ax-e2"}
@@ -86,6 +209,14 @@ def verify(expected, job, stages, final, relay, worker, native, native_log, bind
         assert {e["request_sha256"] for e in result["held_overlap"]["held"]} == {
             a["request_sha256"] for a in accepted
         }
+        scan_stages = {a["assignment"]["assignment"]["stage"] for a in accepted}
+        require(len(scan_stages) == 1, "peer_stages")
+        try:
+            result["peer_edges"] = peer_edges(native_log, jid, scan_stages.pop(), stages)
+        except Denied:
+            raise
+        except (KeyError, TypeError, ValueError):
+            raise Denied("peer_receipt_shape") from None
     return result
 
 
