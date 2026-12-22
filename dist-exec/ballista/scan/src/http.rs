@@ -313,7 +313,7 @@ async fn delay_transient<T>(deadline: Instant, result: ScanResult<T>) -> ScanRes
 }
 
 fn transport_error(error: hyper::Error) -> ScanError {
-    if error.is_incomplete_message() {
+    if error.is_canceled() || error.is_incomplete_message() {
         return ScanError::Transient;
     }
     let mut source = error.source();
