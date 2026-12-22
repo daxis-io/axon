@@ -87,6 +87,17 @@ jobs:
         run: |
           set -euo pipefail
           bash qualification/ballista-noble-joined/run.sh "$RUNNER_TEMP/ballista-noble-joined" "$REVIEW_HEAD"
+      - name: Write the authoritative verdict after the gates and teardown
+        if: ${{ always() }}
+        env:
+          GATE_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/ballista-noble-joined/report"
+          mkdir -p "$report"
+          status=fail
+          if [[ "$GATE_STATUS" == success ]]; then status=pass; fi
+          printf '{"status":"%s","head":"%s","run_id":"%s"}\n' "$status" "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$report/verdict.json"
       - name: Retain only bounded qualification evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -97,9 +108,11 @@ jobs:
             ${{ runner.temp }}/ballista-noble-joined/report/prep.json
             ${{ runner.temp }}/ballista-noble-joined/report/joined.json
             ${{ runner.temp }}/ballista-noble-joined/report/image.json
+            ${{ runner.temp }}/ballista-noble-joined/report/native-root.json
             ${{ runner.temp }}/ballista-noble-joined/report/resources.json
             ${{ runner.temp }}/ballista-noble-joined/report/cleanup.json
             ${{ runner.temp }}/ballista-noble-joined/report/namespace.txt
             ${{ runner.temp }}/ballista-noble-joined/report/disk.txt
+            ${{ runner.temp }}/ballista-noble-joined/report/verdict.json
           if-no-files-found: warn
           retention-days: 7

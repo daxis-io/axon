@@ -23,6 +23,13 @@ done
 printf '%s\n' immutable_native_root
 rc=0
 /usr/bin/timeout --kill-after=12s 65s /usr/bin/python3 -B "$stage/src/qualification/ballista-noble-joined/guest.py" "$stage" "$assets" "$report" "$head" "$uid" "$gid" "$unit" || rc=$?
-test -z "$(/usr/bin/ss -H -lntu)"
+if ! listeners=$(/usr/bin/ss -H -lntu); then
+    printf '%s\n' listener_probe_failed
+    exit 1
+fi
+if [[ -n "$listeners" ]]; then
+    printf '%s\n' listeners_remain
+    exit 1
+fi
 printf '%s\n' no_remaining_tcp_or_udp_listeners
 exit "$rc"

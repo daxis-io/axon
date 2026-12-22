@@ -17,8 +17,12 @@ from operator_relay import clock
 from verify import one, verify
 
 
-def rows(path):
-    return [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
+def rows(path, *, complete_lines_only=False):
+    log = path.read_text()
+    if complete_lines_only:
+        # A terminated relay can leave a partial final write.
+        log = log[:log.rfind("\n") + 1]
+    return [json.loads(line) for line in log.splitlines() if line.startswith("{")]
 
 
 def wait_for(fn, timeout=8):
@@ -67,7 +71,7 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
     assets = assets or work
     elf = assets / "axon-ballista-spike"
     if noble_root is not None:
-        from noble_profile import identities, native_args
+        from noble_profile import identities, native_args, native_error_codes, verify_self_check
 
         os.chown(gen, sidecar_uid, sidecar_gid)
     setup = here / "setup"
@@ -77,6 +81,8 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
     worker_rows = []
     fail = []
     phase = "launch"
+    stage = "self_check"
+    failure_exits = {}
     result = {}
     resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 2**20, 16 * 2**20))
 
@@ -122,6 +128,9 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
     try:
         spawn("self_check", elf, "self-check").wait(timeout=10)
         assert processes["self_check"].returncode == 0
+        if noble_root is not None:
+            verify_self_check(work / "self_check.log")
+        stage = "worker_ready"
         proc = spawn("worker", "node", here.parent / "offline-width-one-worker-bridge/launch.mjs",
                      assets / "tools", setup, assets / "worker.zip", gen, worker=True)
         worker_thread = Thread(target=observe_worker, args=(proc,), daemon=True)
@@ -129,14 +138,17 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
         ready = wait_for(lambda: next((e for e in worker_rows if e["event"] == "ready"), None))
         bridge_url = urlsplit(ready["url"])
         assert bridge_url.scheme == "http" and bridge_url.hostname == "127.0.0.1" and bridge_url.path == "/scan"
+        stage = "scheduler_ready"
         scheduler_env = dict(os.environ, RUST_LOG="info,ballista_scheduler::state::task_manager=trace")
         spawn("scheduler", elf, "scheduler", str(scheduler), env=scheduler_env)
         wait_for(lambda: api(scheduler, "/api/version"))
+        stage = "relay_ready"
         spawn("relay", sys.executable, "-B", here / "operator_relay.py", gen, setup / "bindings.json",
               work / "scheduler.log", str(scheduler), str(bridge_url.port),
               str(time.time_ns() // 1_000_000 + 40000), "5")
         relay_path = work / "relay.log"
         relay_ready = wait_for(lambda: next((e for e in rows(relay_path) if e["event"] == "relay_ready"), None))
+        stage = "executor_registration"
         spawn("executor", elf, "executor", str(scheduler), "ax-e1", str(flight), str(grpc),
               str(relay_ready["port"]), work / "executor", setup / "bindings.json",
               env=dict(os.environ, RUST_LOG="info,ballista_executor=debug"))
@@ -163,8 +175,13 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
         result["clock"] = {"namespaces": namespace, "checkpoint": checkpoint, "finish": asdict(final_stamp)}
         result["worker_runtime"] = ready
         if noble_root is not None:
-            result["native_root_roles"] = identities(noble_root, work)
+            root_receipt = json.loads((report / "native-root.json").read_bytes())
+            result["native_root_roles"] = identities(root_receipt["root_identity"], work)
     except Exception as error:
+        if noble_root is not None:
+            failure_exits = {name: proc.poll() for name, proc in processes.items()}
+            if phase == "launch":
+                phase = stage
         fail.append({"phase": phase, "kind": type(error).__name__})
     finally:
         (gen / "STOP").touch()
@@ -183,11 +200,23 @@ def main(work, report, head, *, noble_root=None, sidecar_uid=None, sidecar_gid=N
             if worker_thread.is_alive() or not any(e["event"] == "closed" for e in worker_rows):
                 fail.append({"phase": "drain", "kind": "worker_close_missing"})
         # These structured events contain no environment, binding credentials or raw bodies.
-        (report / "joined.json").write_text(json.dumps({
-            "head": head, "status": "fail" if fail else "pass", "failures": fail,
-            "result": result, "worker_events": worker_rows, "relay_events": rows(work / "relay.log")
-            if (work / "relay.log").is_file() else [], "exits": {n:p.returncode for n,p in processes.items()},
-        }, indent=2) + "\n")
+        receipt = {"head": head}
+        if noble_root is not None:
+            receipt.update(query_gates_passed=not fail, failure_exit_codes=failure_exits,
+                           native_error_codes=native_error_codes(work) if fail else {})
+        else:
+            receipt["status"] = "fail" if fail else "pass"
+        receipt["failures"] = fail
+        if noble_root is None or not fail:
+            receipt["result"] = result
+        relay_path = work / "relay.log"
+        receipt["worker_events"] = worker_rows
+        receipt["relay_events"] = (
+            rows(relay_path, complete_lines_only=noble_root is not None and bool(fail))
+            if relay_path.is_file() else []
+        )
+        receipt["exits"] = {n: p.returncode for n, p in processes.items()}
+        (report / "joined.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return bool(fail)
 
 

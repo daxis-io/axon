@@ -28,16 +28,18 @@ finish() {
     else
         safe=true
     fi
-    for f in joined.json resources.json; do
+    for f in native-root.json joined.json resources.json; do
         if sudo -n /usr/bin/test -f "$stage/report/$f"; then
             # The runner intentionally owns the exported receipt.
             # shellcheck disable=SC2024
             sudo -n /usr/bin/cat "$stage/report/$f" > "$scratch/report/$f" || rc=1
+        else
+            rc=1
         fi
     done
     if [[ "$safe" == true ]] && sudo -n /usr/bin/rm -rf --one-file-system -- "$stage" &&
         sudo -n /usr/bin/test ! -e "$stage"; then
-        printf '{"unit":"%s","unit_teardown_verified":%s,"root_scratch_removed":true}\n' "$unit" "$owned" > "$scratch/report/cleanup.json"
+        printf '{"unit":"%s","unit_teardown_verified":%s,"root_scratch_removed":true}\n' "$unit" "$owned" > "$scratch/report/cleanup.json" || rc=1
     else
         printf '{"unit":"%s","unit_teardown_verified":false,"root_scratch_removed":false}\n' "$unit" > "$scratch/report/cleanup.json"
         rc=1
@@ -59,17 +61,23 @@ for f in manifest.json config.json layer.tar.gz; do
 done
 sudo -n /usr/bin/cp -R "$scratch/oci" "$stage/oci"
 sudo -n /usr/bin/install -m 0444 "$stage/src/qualification/ballista-width-one-bridge/setup/bindings.json" "$stage/input/bindings.json"
+sudo -n /usr/bin/install -m 0444 "$stage/src/qualification/ballista-noble-joined/ca.pem" "$stage/input/ca.pem"
 sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin LC_ALL=C     /usr/bin/python3 -B "$stage/src/qualification/ballista-noble-joined/image.py" "$stage"
 test "$(sudo -n /usr/bin/systemctl show "$unit" -p LoadState --value)" = not-found
 test ! -e "/sys/fs/cgroup/system.slice/$unit"
 owned=true
 rc=0
 # shellcheck disable=SC2024
-sudo -n /usr/bin/timeout --kill-after=5s 120s /usr/bin/systemd-run --quiet --wait --pipe --unit="$unit"     -p RuntimeMaxSec=90s -p TimeoutStopSec=10s -p KillMode=control-group     -p MemoryMax=3G -p TasksMax=128 -p CPUQuota=200% -p NoNewPrivileges=yes     -- /usr/bin/env -i PATH="$(dirname "$(command -v node)"):/usr/sbin:/usr/bin:/bin"     LC_ALL=C TZ=UTC HOME=/nonexistent TMPDIR="$stage/work"     /usr/bin/unshare --mount --net --pid --fork --kill-child --mount-proc     /bin/bash "$stage/src/qualification/ballista-noble-joined/namespace.sh"     "$stage" "$scratch/work" "$stage/report" "$head" "$(id -u)" "$(id -g)" "$unit"     > "$scratch/report/namespace.txt" 2>&1 || rc=$?
-if cmp -s "$scratch/report/namespace.txt" <(printf '%s\n' loopback_only_no_default_routes immutable_native_root no_remaining_tcp_or_udp_listeners); then
+sudo -n /usr/bin/timeout --kill-after=5s 120s /usr/bin/systemd-run --quiet --wait --pipe --unit="$unit"     -p RuntimeMaxSec=90s -p TimeoutStopSec=10s -p KillMode=control-group     -p MemoryMax=3G -p TasksMax=128 -p CPUQuota=200% -p NoNewPrivileges=yes     -- /usr/bin/env -i PATH="$(dirname "$(command -v node)"):/usr/sbin:/usr/bin:/bin"     LC_ALL=C TZ=UTC HOME=/nonexistent TMPDIR="$stage/work"     /usr/bin/unshare --mount --net --pid --fork --kill-child --mount-proc     /bin/bash "$stage/src/qualification/ballista-noble-joined/namespace.sh"     "$stage" "$scratch/work" "$stage/report" "$head" "$(id -u)" "$(id -g)" "$unit"     2>&1 | awk '
+        /^(loopback_only_no_default_routes|immutable_native_root|resources_collected|no_remaining_tcp_or_udp_listeners|listener_probe_failed|listeners_remain)$/ {
+            if (!seen[$0]++) print
+            else unexpected = 1
+            next
+        }
+        { unexpected = 1 }
+        END { if (unexpected) print "unexpected_namespace_output" }
+    ' > "$scratch/report/namespace.txt" || rc=$?
+if cmp -s "$scratch/report/namespace.txt" <(printf '%s\n' loopback_only_no_default_routes immutable_native_root resources_collected no_remaining_tcp_or_udp_listeners); then
     entered=true
-else
-    # Do not upload raw command diagnostics.
-    printf '%s\n' namespace_or_listener_gate_failed > "$scratch/report/namespace.txt"
 fi
 exit "$rc"

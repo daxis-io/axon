@@ -17,6 +17,7 @@ stop = Event()
 mounts = {"native": stage / "root/tmp", "sidecars": stage / "work"}
 peaks = dict.fromkeys(mounts, 0)
 samples = 0
+sample_errors = []
 
 
 def sample():
@@ -28,8 +29,11 @@ def sample():
 
 
 def monitor():
-    while not stop.wait(0.01):
-        sample()
+    try:
+        while not stop.wait(0.01):
+            sample()
+    except OSError as error:
+        sample_errors.append(error)
 
 
 sample()
@@ -42,6 +46,8 @@ finally:
     stop.set()
     watch.join()
     sample()
+if sample_errors:
+    raise sample_errors[0]
 cpu = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
 (report / "resources.json").write_text(json.dumps({
     "scope": "joined unit including native and Worker",
@@ -53,4 +59,5 @@ cpu = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
     "native_tmpfs_limit_bytes": 64 * 1024 * 1024,
     "sidecar_tmpfs_limit_bytes": 64 * 1024 * 1024,
 }, sort_keys=True) + "\n")
+print("resources_collected", flush=True)
 sys.exit(rc)
