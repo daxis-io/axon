@@ -94,7 +94,7 @@ async function serve(t, handler) {
   return "http://127.0.0.1:" + server.address().port;
 }
 
-async function boot(t) {
+async function boot(t, { admission = true } = {}) {
   const name = t.name;
   const dir = await mkdtemp(join(receipts, "state-" + name + "-"));
   const source = join(dir, "source");
@@ -123,7 +123,7 @@ async function boot(t) {
         STOP: service("authority", "CountControlStop"), LEAF: service("leaf", "CountLeaf") },
     }, {
       ...config, name: "authority", modules: controlModules,
-      bindings: { COUNT_CONTROL_ENABLED: "1", COUNT_CONTROL_ADMISSION: "1",
+      bindings: { COUNT_CONTROL_ENABLED: "1", COUNT_CONTROL_ADMISSION: admission ? "1" : "0",
         COUNT_CONTROL_SCOPE: scope, COUNT_CONTROL_EXECUTION_ID: execution, COUNT_CONTROL_OWNER: owner },
       durableObjects: { COUNT_CONTROL_AUTHORITY: { className: "CountControlAuthority", useSQLite: true } },
       r2Buckets: { CONTROL: "control" },
@@ -190,6 +190,11 @@ async function boot(t) {
     entry.body = JSON.parse(body);
     entry.sha256 = sha(body);
     if (route === "admit") assert.deepEqual(entry.body, pin);
+    if (route === "leaf") {
+      entry.planningBytes = Number(req.headers["x-axon-qualification-planning-bytes"]);
+      assert.ok(Number.isSafeInteger(entry.planningBytes) && entry.planningBytes >= log.length + data.length &&
+        entry.planningBytes <= 16384);
+    }
     if (route === "leaf" && faults.stopBeforeLeaf) await install();
     if (route === "leaf" && faults.unknownBeforeLeaf) {
       await inspect("testFault", { kind: "head-fails", key: stopKey });
@@ -335,9 +340,22 @@ test("unbound-clear-and-real-v0-leaf", async t => {
   grants(state, [1]);
   puts(state, [slot, marker]);
   assert.deepEqual(state.keys, [slot, marker].sort());
+  for (const effect of state.rows.control_effects) {
+    const object = await s.control.get(effect.object_key);
+    assert.deepEqual([await object.text(), object.version, object.etag, object.customMetadata.attempt],
+      [effect.body, effect.version, effect.etag, effect.attempt_id]);
+  }
   assert.deepEqual(state.claims, [claim]);
-  assert.deepEqual(s.trace.map(event => event.kind), ["invocation", "claim", "table", "table", "refused-part", "wasm"]);
-  const [invocation, claimed, manifestRead, partRead, proposed, wasm] = s.trace;
+  assert.deepEqual(s.trace.slice(0, 4).map(event => event.kind), ["invocation", "claim", "table", "table"]);
+  const [invocation, claimed, manifestRead, partRead] = s.trace;
+  // An R2 binding exception is ambiguous to the stock writer. Every repeat is refused
+  // in the adapter before reaching R2. Neither the claim nor the leaf dispatch repeats.
+  const [proposed, ...refusals] = s.trace.slice(4, -1);
+  assert.equal(proposed.kind, "refused-part");
+  assert.equal(refusals.length, 3);
+  for (const refusal of refusals) assert.deepEqual(refusal, proposed);
+  const wasm = s.trace.at(-1);
+  assert.equal(wasm.kind, "wasm");
   const task = s.calls[1].body;
   const allocation = s.calls[1].sha256 + ":16932";
   assert.deepEqual(invocation, { kind: "invocation", allocation, identity: task.identity, deadline });
@@ -403,6 +421,49 @@ test("concurrent-native-and-restart", async t => {
   assert.deepEqual(state.claims, [claim]);
   assert.equal(s.calls.filter(call => call.route === "leaf").length, 1);
   await s.record({ beforeRestart: before }, { localTableOpens: true });
+});
+
+test("definite-admit-refusal", async t => {
+  const s = await boot(t, { admission: false });
+  const { query } = await s.spawn();
+  const before = await s.snapshot();
+  assert.deepEqual(await query(), [503, "scoped_admission_refused"]);
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(s.calls[0].reply, { ok: false, admitted: false, error: "admission_disabled" });
+  assert.deepEqual(await s.snapshot(), before);
+  noLeaf(s);
+  await s.record({});
+});
+
+test("timeout-during-slot-write", async t => {
+  const s = await boot(t);
+  const { query } = await s.spawn();
+  await s.inspect("testArm", { op: "landed", key: slot });
+  const pending = query({ deadline: Date.now() + 2400 });
+  await untilPaused(s);
+  try {
+    assert.deepEqual(await pending, unknown);
+    assert.deepEqual(s.calls.map(call => call.route), ["admit"]);
+    const inFlight = await s.snapshot();
+    grants(inFlight, [0]);
+    puts(inFlight, [slot]);
+    assert.deepEqual(inFlight.keys, [slot]);
+  } finally {
+    await s.inspect("testRelease");
+  }
+  const ends = Date.now() + 4000;
+  while (s.calls[0].reply === undefined) {
+    assert.ok(Date.now() < ends, "late admission never completed");
+    await delay(10);
+  }
+  assert.deepEqual(s.calls[0].reply, fresh);
+  assert.deepEqual(await query(), used);
+  assert.deepEqual(s.calls[1].reply, tracked(true));
+  const state = await s.snapshot();
+  grants(state, [1]);
+  puts(state, [slot, marker]);
+  noLeaf(s);
+  await s.record({});
 });
 
 test("unknown-stop-at-admit", async t => {

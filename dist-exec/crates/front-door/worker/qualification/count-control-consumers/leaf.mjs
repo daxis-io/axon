@@ -48,7 +48,7 @@ export class CountLeaf extends WorkerEntrypoint {
     if (task.identity?.execution_id !== "a".repeat(64) || task.identity.fence !== 1 ||
         task.identity.invocation_id !== "f1-i1" || !Number.isSafeInteger(task.deadline_at_ms) ||
         task.deadline_at_ms <= Date.now() || scan?.table?.root_uri !== env.TABLE_URI_PREFIX ||
-        scan.files?.length !== 1 || !reads[1].key.endsWith("/" + scan.files[0].path) ||
+        scan?.table?.snapshot_version !== 0 || scan.files?.length !== 1 || !reads[1].key.endsWith("/" + scan.files[0].path) ||
         !/^[0-9a-f]{64}:16932$/.test(allocation)) {
       return Response.json({ error: "qualification_task_refused" }, { status: 403 });
     }

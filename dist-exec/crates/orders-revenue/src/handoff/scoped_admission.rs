@@ -237,7 +237,7 @@ impl ScopedAdmission {
         });
         // The receiver has already checked the combined cap. A fresh authority binds on admit.
         let reply = self
-            .control_call("admit", admit.to_string().into_bytes(), deadline)
+            .control_call("admit", admit.to_string().into_bytes(), deadline, None)
             .await?;
         control_grant(&reply)?;
 
@@ -301,7 +301,9 @@ impl ScopedAdmission {
         let task = tokio::time::timeout_at(deadline, planned)
             .await
             .map_err(|_| Rejection::DeadlineExceeded)??;
-        let reply = self.control_call("leaf", task, deadline).await?;
+        let reply = self
+            .control_call("leaf", task, deadline, Some(ops.snapshot().bytes_read))
+            .await?;
         match reply.as_slice() {
             b"observed" => Err(Rejection::QualificationAdmissionSettled),
             b"stopped" => Err(Rejection::Stopped),
@@ -314,19 +316,24 @@ impl ScopedAdmission {
         route: &str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
+        planning_bytes: Option<u64>,
     ) -> std::result::Result<Vec<u8>, Rejection> {
         if tokio::time::Instant::now() >= deadline {
             return Err(Rejection::DeadlineExceeded);
         }
         tokio::time::timeout_at(deadline, async {
-            let reply = self
+            let mut request = self
                 .client
                 .post(format!(
                     "http://{}/v1/control-qualification/{route}",
                     self.endpoint.addr()
                 ))
                 .header("content-type", "application/json")
-                .body(body)
+                .body(body);
+            if let Some(bytes) = planning_bytes {
+                request = request.header("x-axon-qualification-planning-bytes", bytes.to_string());
+            }
+            let reply = request
                 .send()
                 .await
                 .map_err(|_| Rejection::OutcomeUnknown)?;
@@ -1128,6 +1135,31 @@ impl ExecutionProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requires_exact_fresh_control_grant() {
+        assert_eq!(
+            control_grant(
+                br#"{"ok":true,"admitted":true,"disposition":"admitted","epoch":1,"generation":1}"#
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            control_grant(
+                br#"{"ok":true,"admitted":false,"disposition":"tracked","granted":true}"#
+            ),
+            Err(Rejection::ExecutionUsed)
+        );
+        for malformed in [
+            br#"{"ok":true,"admitted":true,"disposition":"admitted","epoch":1,"generation":2}"#.as_slice(),
+            br#"{"ok":false,"ok":true,"admitted":true,"disposition":"admitted","epoch":1,"generation":1}"#,
+            br#"{"ok":true,"admitted":true,"disposition":"admitted","epoch":1,"generation":1,"granted":true}"#,
+            br#"{"ok":false,"admitted":false,"error":"held","effect":"slot","reason":null}"#,
+        ] {
+            assert_eq!(control_grant(malformed), Err(Rejection::OutcomeUnknown));
+        }
+    }
+
     use axon_front_door::run::RunError;
 
     #[test]

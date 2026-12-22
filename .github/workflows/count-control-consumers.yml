@@ -117,7 +117,8 @@ jobs:
             bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$receipts/cases.tap"
           cases=(
             budget-one-byte-short wrong-request-identity unbound-clear-and-real-v0-leaf
-            concurrent-native-and-restart unknown-stop-at-admit physical-stop-before-admit stop-during-admit
+            concurrent-native-and-restart definite-admit-refusal timeout-during-slot-write
+            unknown-stop-at-admit physical-stop-before-admit stop-during-admit
             ambiguous-slot-write lost-admit-reply malformed-admit-reply timeout-admit-reply
             stop-before-leaf-claim unknown-stop-before-leaf-claim stop-after-claim-prevents-part-write
             default-feature-negative
