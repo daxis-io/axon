@@ -19,6 +19,7 @@ mod scan;
 
 pub use admission::{AdmissionRegistry, TableSpec};
 pub use codec::{ScanLogicalCodec, ScanPhysicalCodec};
+pub use host::logging::install_host_logging;
 pub use host::{HostQuery, QueryEvent, TrustedQuery};
 pub use http::HttpScanRunner;
 pub use ingress::{ReadOnlyLogicalPlan, RejectClientPhysicalPlan, read_only_sql_options};

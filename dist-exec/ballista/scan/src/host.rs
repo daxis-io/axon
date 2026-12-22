@@ -1,9 +1,11 @@
+pub(crate) mod logging;
 mod rpc;
 #[cfg(test)]
 mod tests;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,6 +49,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
+use crate::admission::PlanningBudget;
 use crate::{
     AdmissionRegistry, HttpScanRunner, ReadOnlyLogicalPlan, RejectClientPhysicalPlan, ScanAttempt,
     ScanError, ScanLogicalCodec, ScanPhysicalCodec, ScanRunner, ScanSliceResolver, TableSpec,
@@ -93,7 +96,7 @@ impl TrustedQuery {
         Self::launch(query, record_metrics, |_, _, _, _| {})
     }
 
-    fn launch(
+    pub(crate) fn launch(
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
         observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
@@ -105,12 +108,6 @@ impl TrustedQuery {
             .name("axon-ballista-query".into())
             .spawn(move || {
                 let outcome = (|| {
-                    let scratch = tempfile::tempdir()
-                        .map_err(|_| host_error("host work directory failed"))?;
-                    let path = scratch
-                        .path()
-                        .to_str()
-                        .ok_or_else(|| host_error("host work directory must be UTF-8"))?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .on_thread_start(quiet_blocking_worker)
@@ -127,17 +124,30 @@ impl TrustedQuery {
                             }
                         }
                     })?;
-                    let result = runtime.block_on(run(
-                        query,
-                        record_metrics,
-                        observe,
-                        send_events,
-                        cancelled,
-                        path,
-                    ));
+                    let scratch = tempfile::tempdir()
+                        .map_err(|_| host_error("host work directory failed"))?;
+                    let path = scratch
+                        .path()
+                        .to_str()
+                        .ok_or_else(|| host_error("host work directory must be UTF-8"))?;
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        runtime.block_on(run(
+                            query,
+                            record_metrics,
+                            observe,
+                            send_events,
+                            cancelled,
+                            path,
+                        ))
+                    }))
+                    .unwrap_or_else(|_| Err(host_error("host query panicked")));
                     // The pinned scheduler has background tasks which outlive its gRPC server.
                     drop(runtime);
+                    let cleaned = scratch
+                        .close()
+                        .map_err(|_| host_error("host scratch cleanup failed"));
                     drop(slot);
+                    cleaned?;
                     result
                 })();
                 let _ = complete.send(outcome);
@@ -225,8 +235,11 @@ async fn run(
     scratch: &str,
 ) -> Result<()> {
     let deadline = query.deadline;
-    let registry = Arc::new(AdmissionRegistry::for_http());
     let (stop_scans, stopped) = watch::channel(false);
+    let registry = Arc::new(AdmissionRegistry::for_host(PlanningBudget {
+        deadline,
+        stopped: stopped.clone(),
+    }));
     let runner = Arc::new(HostRunner {
         http: HttpScanRunner::new(query.worker, &query.leaf_secret, deadline, record_metrics)
             .map_err(DataFusionError::from)?,

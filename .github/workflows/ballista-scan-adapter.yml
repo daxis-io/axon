@@ -61,7 +61,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CLOUDFLARE_CF_FETCH_ENABLED: "false"
-      AXON_STAGE_C: ${{ runner.temp }}/axon-stage-c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -74,6 +73,7 @@ jobs:
           python-version: '3.12'
       - name: Install pinned build tools
         run: |
+          echo "AXON_STAGE_C=$RUNNER_TEMP/axon-stage-c" >> "$GITHUB_ENV"
           rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler clang

@@ -1,3 +1,8 @@
+mod storage;
+
+pub(crate) use storage::PlanningBudget;
+use storage::PlanningStore;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -96,6 +101,7 @@ pub(crate) struct ScanNode {
 #[derive(Default)]
 pub struct AdmissionRegistry {
     http: bool,
+    budget: Option<PlanningBudget>,
     sequence: AtomicU64,
     plans_built: AtomicUsize,
     tables: Mutex<HashMap<u64, Arc<AdmittedTable>>>,
@@ -109,9 +115,18 @@ impl fmt::Debug for AdmissionRegistry {
 }
 
 impl AdmissionRegistry {
+    #[cfg(test)]
     pub(crate) fn for_http() -> Self {
         Self {
             http: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_host(budget: PlanningBudget) -> Self {
+        Self {
+            http: true,
+            budget: Some(budget),
             ..Self::default()
         }
     }
@@ -120,7 +135,7 @@ impl AdmissionRegistry {
     pub async fn admit(self: &Arc<Self>, spec: TableSpec) -> Result<Arc<dyn TableProvider>> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let coordinator = Arc::new(
-            without_storage_traces(|| open_coordinator(&spec.root))?
+            without_storage_traces(|| open_coordinator(&spec.root, self.budget.clone()))?
                 .with_max_row_groups_per_task(MAX_ROW_GROUPS),
         );
         let request = ScanRequest {
@@ -366,11 +381,18 @@ fn without_storage_traces<T>(action: impl FnOnce() -> T) -> T {
     tracing::dispatcher::with_default(&tracing::Dispatch::none(), action)
 }
 
-fn open_coordinator(root: &str) -> Result<ScanCoordinator> {
+fn open_coordinator(root: &str, budget: Option<PlanningBudget>) -> Result<ScanCoordinator> {
     let open_failed = || rejected("cannot open admitted Delta root");
     let normalized = table_root_uri(root).map_err(|_| open_failed())?;
     let url = Url::parse(&normalized).map_err(|_| open_failed())?;
     let store = store_from_url(&url).map_err(|_| open_failed())?;
+    let store: Arc<dyn object_store::ObjectStore> = match budget {
+        Some(budget) => Arc::new(PlanningStore {
+            inner: store,
+            budget,
+        }),
+        None => store,
+    };
     let engine = DefaultEngineBuilder::new(store.clone())
         .with_task_executor(Arc::new(QuietStorageTasks::default()))
         .build();
