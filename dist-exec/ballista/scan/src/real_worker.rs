@@ -367,6 +367,7 @@ async fn parity(rig: &Rig) {
             }
         }
         for (table, version, sql) in [
+            ("multi-rg-dv", 0, "SELECT COUNT(*), SUM(id) FROM fact"),
             (
                 "basic_partitioned",
                 1,
@@ -923,12 +924,15 @@ async fn slow_consumer_host_rss() {
             }
         }
     });
+    let baseline = peak_rss();
     let mut query = start(input);
     let mut payload = 0;
     let mut rows = 0;
+    let mut first_result_peak = None;
     while let Some(event) = query.next_event().await {
         disk.fetch_max(scratch_bytes(&scratch), Ordering::Relaxed);
         if let QueryEvent::Batch(batch) = event {
+            first_result_peak.get_or_insert_with(peak_rss);
             let values = batch
                 .column(0)
                 .as_any()
@@ -941,20 +945,21 @@ async fn slow_consumer_host_rss() {
             sleep(Duration::from_millis(8)).await;
         }
     }
-    query.finish().await.unwrap();
+    let outcome = query.finish().await;
     sampler.abort();
     let _ = sampler.await;
     let disk = disk.load(Ordering::Relaxed);
     let peak = peak_rss();
     let frame = MAX_BATCH.load(Ordering::Relaxed);
     let state = rig.state().await;
+    println!(
+        "host_rss_bytes={peak} limit_bytes={RSS_LIMIT} result_payload_bytes={payload} scratch_peak_bytes={disk} frame_bytes={frame} concurrent={SLOTS} baseline_bytes={baseline} first_result_high_water_bytes={first_result_peak:?}"
+    );
+    outcome.unwrap();
     assert_eq!(state.peak_concurrent, SLOTS);
     assert!((7 * MIB / 2..=4 * MIB).contains(&frame), "frame {frame}");
     assert_eq!(rows, 192 * 1024);
     assert!(payload >= 4 * RSS_LIMIT, "{payload} vs {RSS_LIMIT}");
-    println!(
-        "host_rss_bytes={peak} limit_bytes={RSS_LIMIT} result_payload_bytes={payload} scratch_peak_bytes={disk} frame_bytes={frame} concurrent={SLOTS}"
-    );
     assert!(peak <= RSS_LIMIT, "host RSS {peak} exceeds {RSS_LIMIT}");
     assert!(disk > 0);
     assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
@@ -1090,6 +1095,33 @@ async fn host_shutdown(rig: &Rig) {
         assert!(TcpStream::connect(port).await.is_err());
     }
     assert!(rig.state().await.requests.is_empty());
+    scratch_empty();
+    timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
+
+    rig.reset("normal").await;
+    let (release, released) = oneshot::channel();
+    let query = TrustedQuery::launch(
+        rig.options(rig.spec("multi-rg-dv", 1), "SELECT COUNT(*) FROM fact"),
+        |_, _| panic!("deterministic scan task panic"),
+        move |addresses, registry, _, _| {
+            release.send((addresses, Arc::downgrade(registry))).unwrap();
+        },
+    )
+    .unwrap();
+    let (addresses, registry) = released.await.unwrap();
+    let error = timeout(FINISH_LIMIT, query.finish())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("deterministic scan task panic"),
+        "{error}"
+    );
+    assert!(!rig.state().await.requests.is_empty());
+    assert!(registry.upgrade().is_none());
+    for port in addresses {
+        assert!(TcpStream::connect(port).await.is_err());
+    }
     scratch_empty();
     timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
 }
