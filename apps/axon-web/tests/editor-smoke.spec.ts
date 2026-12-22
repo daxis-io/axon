@@ -1768,33 +1768,9 @@ test.describe('editor (Phase 1 smoke)', () => {
         return JSON.stringify(action);
       });
     writeFileSync(path, actions.join('\n') + '\n');
-    const files = readdirSync(tableDir, { recursive: true, withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => {
-        const file = join(entry.parentPath, entry.name);
-        return {
-          name: entry.name,
-          path: `table/${relative(tableDir, file)}`,
-          contents: readFileSync(file).toString('base64'),
-        };
-      });
     await connectLocalDeltaFolder(page, tableDir, 'kernel-sidecar', {
       expectedTable: 'table',
-      setFolderFiles: testInfo.project.name === 'firefox' ? async (input) => {
-        // Exercise Firefox's ordinary folder input without Playwright's recursive upload,
-        // which stalled on Linux for this fixture.
-        await input.evaluate((element: HTMLInputElement, entries) => {
-          const transfer = new DataTransfer();
-          for (const { name, path, contents } of entries) {
-            const bytes = Uint8Array.from(atob(contents), (char) => char.charCodeAt(0));
-            const file = new File([bytes], name);
-            Object.defineProperty(file, 'webkitRelativePath', { value: path });
-            transfer.items.add(file);
-          }
-          element.files = transfer.files;
-          element.dispatchEvent(new Event('change', { bubbles: true }));
-        }, files);
-      } : undefined,
+      setFolderFiles: (input) => setFolderFiles(input, tableDir, testInfo.project.name),
     });
     expect(
       await page.evaluate(
@@ -2371,7 +2347,7 @@ test.describe('editor (Phase 1 smoke)', () => {
     expect(activeId).toBeNull();
   });
 
-  test('local Delta catalog, history and pin survive an unreadable old commit and a refused folder', async ({
+  test('keeps a local Delta folder open after refusing another folder', async ({
     page,
   }, testInfo) => {
     const tableDir = testInfo.outputPath('table');
@@ -2380,16 +2356,20 @@ test.describe('editor (Phase 1 smoke)', () => {
     });
     // The checkpoint at version 2 supersedes this commit, so only the history view reads it.
     writeFileSync(join(tableDir, '_delta_log', '00000000000000000000.json'), '{unreadable\n');
-    const registryId = await connectLocalDeltaFolder(page, tableDir, 'kernel-history');
-    const run = async () => {
+    const registryId = await connectLocalDeltaFolder(page, tableDir, 'kernel-history', {
+      setFolderFiles: (input) => setFolderFiles(input, tableDir, testInfo.project.name),
+    });
+    // A distinct column name proves the grid shows this run and not an earlier one.
+    const run = async (column: string) => {
       await page
         .locator('.code-input')
-        .fill('SELECT COUNT(*) AS row_count FROM axon_prod_like_fixture');
-      await page.locator('.btn.primary', { hasText: 'Run' }).click();
-      await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 30_000 });
+        .fill(`SELECT COUNT(*) AS ${column} FROM axon_prod_like_fixture`);
       await page.locator('.res-tab', { hasText: 'Results' }).click();
+      await page.locator('.btn.primary', { hasText: 'Run' }).click();
+      await expect(page.locator('table.grid')).toContainText(column, { timeout: 30_000 });
+      await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i);
       await expect(page.locator('table.grid tbody tr')).toHaveCount(1);
-      await expect(page.locator('table.grid')).toContainText('4');
+      await expect(page.locator('table.grid tbody tr')).toContainText('4');
     };
     const expectSnapshot = async () => {
       await page.locator('.res-tab', { hasText: 'Snapshot' }).click();
@@ -2397,18 +2377,18 @@ test.describe('editor (Phase 1 smoke)', () => {
       await expect(snapshot.locator('.commit .v')).toHaveText(['v3', 'v2', 'v1', 'v0']);
       await expect(snapshot.locator('.commit.current .v')).toHaveText('v3');
     };
-    await run();
+    await run('before_refusal');
     await expectSnapshot();
     await page.locator('.snap-pill').click();
     await expect(page.locator('.snap-pill')).toContainText('v3');
 
     const connections = await page.evaluate(() => localStorage.getItem('axon.connect.catalogs.v1'));
     const localDialog = await openLocalDeltaConnectDialog(page);
-    await localDialog
-      .getByLabel('One-session local Delta folder import')
-      .setInputFiles(
-        fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
-      );
+    await setFolderFiles(
+      localDialog.getByLabel('One-session local Delta folder import'),
+      fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
+      testInfo.project.name,
+    );
     await expect(localDialog).toContainText(/unsupported features: deletionVectors/i);
     await page.keyboard.press('Escape');
     await expect(localDialog).toHaveCount(0);
@@ -2421,7 +2401,7 @@ test.describe('editor (Phase 1 smoke)', () => {
     expect(await page.evaluate((key) => localStorage.getItem(key), LOCAL_DELTA_ACTIVE_ID_KEY)).toBe(
       registryId,
     );
-    await run();
+    await run('after_refusal');
     await expectSnapshot();
   });
 
@@ -3006,6 +2986,33 @@ async function activateConnectedTable(
       exact: true,
     })
     .click();
+}
+
+async function setFolderFiles(input: Locator, folder: string, browser: string): Promise<void> {
+  if (browser !== 'firefox') return input.setInputFiles(folder);
+  // Exercise Firefox's ordinary folder input without Playwright's recursive upload,
+  // which stalled on Linux for the sidecar fixture.
+  const files = readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => {
+      const file = join(entry.parentPath, entry.name);
+      return {
+        name: entry.name,
+        path: `table/${relative(folder, file)}`,
+        contents: readFileSync(file).toString('base64'),
+      };
+    });
+  await input.evaluate((element: HTMLInputElement, entries) => {
+    const transfer = new DataTransfer();
+    for (const { name, path, contents } of entries) {
+      const bytes = Uint8Array.from(atob(contents), (char) => char.charCodeAt(0));
+      const file = new File([bytes], name);
+      Object.defineProperty(file, 'webkitRelativePath', { value: path });
+      transfer.items.add(file);
+    }
+    element.files = transfer.files;
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  }, files);
 }
 
 async function openLocalDeltaConnectDialog(page: Page) {

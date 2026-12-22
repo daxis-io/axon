@@ -543,6 +543,21 @@ describe('local Delta folders admitted by Kernel alone', () => {
     });
   });
 
+  // Before the cutover a checkpoint-only import took its folder name, here `dv_table`.
+  it('keeps the saved name of a checkpoint-only table that a new import would name differently', async () => {
+    const registryId = 'kernel-saved-name';
+    const files = folder(checkpoint(3, plain, named('events'), plainAdd));
+    try {
+      const imported = await openLocalDeltaTableFromFileList(files, { registryId });
+      expect(imported.tableName).toBe('events');
+      const saved = await loadLocalDeltaRuntime(registryId, { tableName: 'dv_table' });
+      expect(saved.tableName).toBe('dv_table');
+      expect(saved.descriptor.snapshotVersion).toBe(3n);
+    } finally {
+      await unregisterLocalDeltaRuntime(registryId);
+    }
+  });
+
   it('keeps the registered table when a replacement folder is refused', async () => {
     const registryId = 'kernel-replacement';
     const original = {

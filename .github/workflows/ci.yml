@@ -607,7 +607,7 @@ jobs:
           curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
           kill -0 "$server_pid"
           npx playwright test --config playwright.editor-smoke.config.ts \
-            --grep 'opens a local Kernel sidecar|connects public (r2|gcs|s3) through Kernel' \
+            --grep 'opens a local Kernel sidecar|keeps a local Delta folder open after refusing|connects public (r2|gcs|s3) through Kernel' \
             --output "$RUNNER_TEMP/browser-wasm-evidence/default-kernel"
 
       - name: Run the native-oracle browser spill corpus
