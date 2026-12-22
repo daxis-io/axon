@@ -9,7 +9,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"sync"
@@ -25,9 +24,10 @@ const (
 	grpcPort      = "15002"
 	relayPort     = "15003"
 	scanURL       = "http://axon-leaf.internal/scan"
-	startupLimit  = 20 * time.Second
-	queryLimit    = 15 * time.Second
-	scanLimit     = 3 * time.Second
+	startupLimit  = 55 * time.Second
+	queryLimit    = 35 * time.Second
+	scanLimit     = 10500 * time.Millisecond
+	resultGrace   = 2 * time.Second
 	maxScan       = 72 << 10
 	// The sealed client emits this only after checking Arrow types and every row.
 	fixtureResult = `{"rows":[[null,1000,1,1],["north",20000,2,2],["west",null,1,0]],"schema":[["region","Utf8",true],["revenue_cents","Int64",true],["row_count","Int64",false],["amount_count","Int64",false]]}`
@@ -50,10 +50,11 @@ func event(name, role, reason string) {
 }
 
 type child struct {
-	pid  int
-	role string
-	done chan struct{}
-	ok   bool
+	pid       int
+	role      string
+	done      chan struct{}
+	requested syscall.Signal
+	exit      string
 }
 
 // One waiter owns all wait4 calls so PID 1 also reaps adopted descendants.
@@ -99,12 +100,8 @@ func (p *children) reap() {
 			}
 			if c := p.live[pid]; c != nil {
 				delete(p.live, pid)
-				c.ok = status.Exited() && status.ExitStatus() == 0
-				reason := "ok"
-				if !c.ok {
-					reason = "nonzero_exit"
-				}
-				event("exited", c.role, reason)
+				c.exit = childExit(status, c.requested)
+				event("exited", c.role, c.exit)
 				close(c.done)
 			}
 		}
@@ -112,12 +109,31 @@ func (p *children) reap() {
 	}
 }
 
+func childExit(status syscall.WaitStatus, requested syscall.Signal) string {
+	if status.Signaled() {
+		switch {
+		case status.Signal() == syscall.SIGTERM && requested == syscall.SIGTERM:
+			return "terminated"
+		case status.Signal() == syscall.SIGKILL && requested == syscall.SIGKILL:
+			return "killed"
+		default:
+			return "signal"
+		}
+	}
+	if status.Exited() && status.ExitStatus() == 0 {
+		return "ok"
+	}
+	return "exit_status"
+}
+
 func (p *children) signal(c *child, s syscall.Signal, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.live[c.pid] == c {
 		event("stop", c.role, reason)
-		syscall.Kill(-c.pid, s)
+		if syscall.Kill(-c.pid, s) == nil {
+			c.requested = s
+		}
 	}
 }
 
@@ -241,7 +257,9 @@ func (s *service) collect(read *os.File, cancel context.CancelFunc) {
 	select {
 	case <-s.client.done:
 	case <-s.query.Done():
-		s.procs.signal(s.client, syscall.SIGKILL, "kill")
+		if s.ctx.Err() == nil {
+			s.procs.signal(s.client, syscall.SIGKILL, "kill")
+		}
 	}
 	var body []byte
 	select {
@@ -261,12 +279,38 @@ func (s *service) collect(read *os.File, cancel context.CancelFunc) {
 	case context.Canceled:
 		s.finish(503, "shutdown")
 	default:
-		if s.client.ok && bytes.Equal(bytes.TrimSpace(body), []byte(fixtureResult)) {
-			s.finish(200, "ok")
-		} else {
-			s.finish(502, "client_failed")
+		s.finish(clientOutcome(s.client.exit, body))
+	}
+}
+
+func clientOutcome(exit string, body []byte) (int, string) {
+	switch exit {
+	case "ok":
+		if bytes.Equal(bytes.TrimSpace(body), []byte(fixtureResult)) {
+			return 200, "ok"
+		}
+		return 502, "client_output_mismatch"
+	case "exit_status":
+		return 502, "client_exit_status"
+	default:
+		return 502, "client_signal"
+	}
+}
+
+// Keep the validated result available briefly while admission is closed.
+func (s *service) childLost(role string) (string, string) {
+	s.mu.Lock()
+	s.ready = false
+	finished := s.status == 200
+	s.mu.Unlock()
+	if finished && s.ctx.Err() == nil {
+		event("degraded", role, "result_retained")
+		select {
+		case <-s.ctx.Done():
+		case <-time.After(resultGrace):
 		}
 	}
+	return role, "child_lost"
 }
 
 func limited(r io.Reader, cap int64) ([]byte, bool) {
@@ -391,7 +435,7 @@ func registered(body []byte) bool {
 		executors[0].ID == executorID && executors[0].Specification.Vcores == 1
 }
 
-func run(ctx context.Context, upstream string) (string, string) {
+func run(ctx context.Context) (string, string) {
 	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		return "supervisor", "dev_null"
@@ -400,7 +444,7 @@ func run(ctx context.Context, upstream string) (string, string) {
 	procs := &children{live: make(map[int]*child), null: null}
 	go procs.reap()
 	lifetime, cancel := context.WithCancel(ctx)
-	s := &service{procs: procs, ctx: lifetime, upstream: upstream, http: outbound()}
+	s := &service{procs: procs, ctx: lifetime, upstream: scanURL, http: outbound()}
 	var selfCheck *child
 	defer func() {
 		cancel()
@@ -435,7 +479,7 @@ func run(ctx context.Context, upstream string) (string, string) {
 	case <-startup.Done():
 		return "self-check", "startup_interrupted"
 	case <-selfCheck.done:
-		if !selfCheck.ok {
+		if selfCheck.exit != "ok" {
 			return "self-check", "self_check_failed"
 		}
 	}
@@ -470,26 +514,16 @@ func run(ctx context.Context, upstream string) (string, string) {
 	case <-failed:
 		return "supervisor", "listener_failed"
 	case <-s.scheduler.done:
-		return "scheduler", "child_lost"
+		return s.childLost("scheduler")
 	case <-s.executor.done:
-		return "executor", "child_lost"
+		return s.childLost("executor")
 	}
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	upstream := os.Getenv("AXON_SCAN_URL")
-	if upstream == "" {
-		upstream = scanURL
-	}
-	u, err := url.Parse(upstream)
-	if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.Path != "/scan" ||
-		u.User != nil || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		event("exit", "relay", "invalid_upstream")
-		os.Exit(1)
-	}
-	role, reason := run(ctx, upstream)
+	role, reason := run(ctx)
 	if ctx.Err() != nil {
 		event("exit", "supervisor", "signal")
 		return

@@ -65,6 +65,8 @@ def serve(mode, ipc):
             if mode == "hang":
                 time.sleep(30)
                 return
+            if mode == "slow" and partition == 0:
+                time.sleep(6)
             response = {key: request[key] for key in ("contract_version", "query_id", "task_id", "attempt")}
             response["outcome"] = {"Ok": {"ArrowIpc": {"base64": ipc[partition]}}}
             response["metrics"] = {

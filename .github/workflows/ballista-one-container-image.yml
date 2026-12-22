@@ -41,7 +41,7 @@ jobs:
           scratch="$RUNNER_TEMP/ballista-one-container-image"
           mkdir -p "$scratch/download"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --max-filesize 83085198 --max-time 120 -H 'Accept: application/octet-stream' \
+            --max-filesize 83085198 --max-time 45 --retry 2 --retry-max-time 90 -H 'Accept: application/octet-stream' \
             -o "$scratch/download/elf.zip" \
             "https://api.github.com/repos/daxis-io/axon/releases/assets/923139925?download=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           timeout 180s /usr/bin/python3 -B "$q/stage.py" "$scratch/context" "$scratch/download"

@@ -7,18 +7,24 @@ Use one container per query. The root filesystem can be read-only with a
 writable `/tmp` for Ballista scratch.
 
 - `GET /healthz` on port 8080 returns 503 until registration, then 200.
+  Startup has a 55-second deadline.
 - An empty `POST /query` returns 202 when accepted. It returns 409 for every
   further start on that instance, including after a failed query.
 - `GET /result` returns 404 before admission, 202 while running, and the stored
-  fixture answer or failure afterward. The query has a 15-second deadline.
+  fixture answer or failure afterward. The query has a 35-second deadline.
 - Only the HTTP API listens outside loopback. The loopback scan relay forwards
   `POST /scan` to `http://axon-leaf.internal/scan` with fresh headers, a 72 KiB
-  cap in each direction, and a three-second outbound deadline inside the query
-  deadline. It never forwards the fixture credential or follows redirects.
-  Set `AXON_SCAN_URL` to another HTTP `/scan` URL for a local test peer.
+  cap in each direction, and a 10.5-second outbound deadline inside the query
+  deadline. It sends no credential and follows no redirects. The outbound
+  handler planned for the next PR injects the real leaf credential before
+  calling the scan Worker.
 - SIGTERM closes admission, stops the client if active, then the executor and
   scheduler in order. Each live role gets one second before SIGKILL and up to
-  250 ms for reaping. An unexpected owner exit ends the instance with status 1.
+  250 ms for reaping. An unexpected owner exit closes admission and ends the
+  instance with status 1. A result that already succeeded remains readable
+  for two seconds after owner loss. SIGTERM interrupts this grace period.
+- Failure codes distinguish client exit status, an unexpected signal, and
+  invalid output. Child stderr is discarded.
 
 ## Build inputs
 
@@ -54,8 +60,9 @@ serves Arrow IPC generated from the sealed partition rows using hash-pinned
 wheels. It echoes the native scan identity and lets the unchanged Ballista
 client validate the typed final result. The peer and deployed image share one
 internal Docker bridge with no published ports or default external route.
-The job summary records the image size as reported by Docker and the runtime's
-cgroup v2 memory peak in bytes, plus supervisor boot-to-registration time.
+The runner uses the shipped deadlines and limits the runtime to 0.5 CPU and
+4 GiB. The summary reports the Docker image size, cgroup v2 memory peak,
+supervisor registration time, and query time.
 
 The synthetic peer exercises HTTP forwarding and Ballista's width-one query.
 Hosted outbound interception, leaf authorization and real scan execution,
