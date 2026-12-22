@@ -43,17 +43,13 @@ def terminal(prompt, hidden=False):
         raise Refused("operator terminal unavailable") from None
 
 
-def runtime_credentials(fd, *, source=False):
+def runtime_credentials(fd):
     if fd is not None:
-        return credentials(read_pipe(fd, validate=False), source=source)
-    value = {
+        return read_pipe(fd)
+    return credentials({
         "api_token": terminal("Short-lived Cloudflare account API token: ", hidden=True),
         "registry_pull": terminal("Short-lived Cloudflare registry pull password: ", hidden=True),
-    }
-    if source:
-        value["ghcr_user"] = terminal("GHCR user for the pull credential: ", hidden=True)
-        value["ghcr_pull"] = terminal("Read-only GHCR pull token: ", hidden=True)
-    return credentials(value, source=source)
+    })
 
 
 INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -154,7 +150,7 @@ def main(argv=None):
         require(args.inputs and args.node and args.wrangler and args.skopeo and args.esbuild, "sealed inputs and dedicated tools required")
         checkout_matches(plan.data["commit"])
         inputs = plan.files(args.inputs)
-    creds = runtime_credentials(args.credential_fd, source=not cleanup)
+    creds = runtime_credentials(args.credential_fd)
     private_values = tuple(value for key, value in creds.items() if key != "ghcr_user")
     require(not (contains_secret(canonical(owner), private_values) or contains_secret(plan.raw, private_values)), "approval or manifest contains a credential")
     journal = Journal(args.state, plan, create=not cleanup and not args.state.exists())

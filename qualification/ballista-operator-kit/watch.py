@@ -109,11 +109,10 @@ def read_pipe(fd, validate=True):
     return credentials(value) if validate else value
 
 
-def credentials(value, *, source=False):
+def credentials(value):
     required = {"api_token", "registry_pull"}
     ghcr = {"ghcr_user", "ghcr_pull"}
-    require(isinstance(value, dict) and set(value) in (required, required | ghcr)
-            and (not source or ghcr <= set(value)), "runtime credentials missing required fields")
+    require(isinstance(value, dict) and set(value) in (required, required | ghcr), "runtime credentials missing required fields")
     require(all(isinstance(secret, str) and (1 if key == "ghcr_user" else 12) <= len(secret) <= 4096
                 and all(32 < ord(char) < 127 for char in secret)
                 for key, secret in value.items()), "invalid credential format")

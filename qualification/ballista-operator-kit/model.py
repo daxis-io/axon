@@ -25,6 +25,7 @@ SCAN = {
 }
 FIXTURE = {obj["path"]: obj for obj in EXPECTED["objects"]}
 # PR #349, f1e83ec6, Actions run 51147665017, job 157959531358.
+IMAGE_SOURCE = "ghcr.io/daxis-io/axon-ballista"
 IMAGE_CONFIG = "sha256:879bee7faa6e0c8e6277f8788dfffcc5e251975e9a4c620b2f273462b4039816"
 WORKER_FILES = {"stop.js", "leaf.js", "door.js"}
 APPROVALS = {
@@ -126,8 +127,8 @@ class Plan:
                 and sha(image["digest"][7:]) and sha(image["build_commit"], 40)
                 and type(image["build_run"]) is int and image["build_run"] > 0, "invalid image evidence")
         require(image["config_digest"] == IMAGE_CONFIG, "image config pin differs from reviewed #349 build")
-        require(re.fullmatch(r"ghcr\.io/daxis-io/[a-z0-9][a-z0-9-]*@" + image["digest"], image["source"]),
-                "image must be an exact daxis-io GHCR digest")
+        require(image["source"] == IMAGE_SOURCE + "@" + image["digest"],
+                "image must be an exact digest for the #357 GHCR package")
         self.registry = "registry.cloudflare.com/" + self.account + "/"
         self.image_ref = self.registry + prefix + "@" + image["digest"]
         self.root = "r2://" + self.names["output"] + "/qualification/"
@@ -144,8 +145,17 @@ class Plan:
         require(set(wrangler) == {"version", "node", "cli_sha256"} and wrangler["version"] == WRANGLER
                 and wrangler["node"] == NODE and sha(wrangler["cli_sha256"]), "invalid Wrangler pin")
 
+    def verify_publish_receipt(self, path):
+        image = self.data["image"]
+        receipt = read_json(path)
+        expected = {"image": IMAGE_SOURCE, "manifest_digest": image["digest"], "config_digest": IMAGE_CONFIG,
+                    "platform": "linux/amd64", "commit": image["build_commit"], "run_id": str(image["build_run"])}
+        require(isinstance(receipt, dict) and all(receipt.get(key) == value for key, value in expected.items()),
+                "#357 publish receipt does not match the approved image")
+
     def files(self, inputs):
         inputs = Path(inputs)
+        self.verify_publish_receipt(inputs / "ballista-publish-receipt.json")
         files = {}
         for group, hashes in (("scan", SCAN), ("workers", self.data["worker_sha256"]),
                               ("fixture", self.data["fixture_sha256"])):
@@ -199,7 +209,8 @@ class Plan:
             "manifest_sha256": self.digest,
             "pins": self.data,
             "resources": self.resources(),
-            "image_copy": {"source": self.data["image"]["source"], "destination": self.registry + self.image_tag},
+            "image_copy": {"source": self.data["image"]["source"], "destination": self.registry + self.image_tag,
+                           "ghcr_read": "anonymous by default; optional credentials through inherited pipe"},
             "commands": [
                 "preflight: verify approved token, account, live usage, inventories, image digest, Worker subdomain",
                 "render and verify three private Worker configs; prepare fixed loopback bridge",
@@ -219,14 +230,14 @@ class Plan:
                     "GET /workers/subdomain", "GET /workers/scripts", "GET /workers/workers",
                     "GET /workers/durable_objects/namespaces", "GET /containers/usage",
                     "GET /containers/applications", "GET /r2/buckets", "GET registry /v2/_catalog?tags=true",
-                    "skopeo inspect --raw --authfile <anonymous-fd> docker://" + self.data["image"]["source"],
-                    "skopeo inspect --raw --config --authfile <anonymous-fd> docker://" + self.data["image"]["source"],
+                    "skopeo inspect --raw --no-creds docker://" + self.data["image"]["source"],
+                    "skopeo inspect --raw --config --no-creds docker://" + self.data["image"]["source"],
                 ],
                 "creation": [
                     *[f"POST /r2/buckets name={name}" for kind, name in self.resources() if kind == "bucket"],
                     *[f"PUT then GET {self.target(kind, name)}" for kind, name in self.resources() if kind == "object"],
                     "POST /containers/registries/registry.cloudflare.com/credentials",
-                    "skopeo copy --preserve-digests --src-authfile <anonymous-fd> --dest-authfile <anonymous-fd> docker://"
+                    "skopeo copy --preserve-digests --src-no-creds --dest-authfile <anonymous-fd> docker://"
                     + self.data["image"]["source"] + " docker://" + self.registry + self.image_tag,
                     "HEAD " + self.target("image", self.image_tag),
                     *[f"POST /workers/workers name={name}; PUT /workers/scripts/{name}; GET /workers/scripts/{name}/subdomain"

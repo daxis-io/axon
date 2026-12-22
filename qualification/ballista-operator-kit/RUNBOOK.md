@@ -24,12 +24,15 @@ Mac only and preserve its state and one-use record.
    after ten minutes. The estimate cannot cap the invoice.
    [Container pricing](https://github.com/cloudflare/cloudflare-docs/blob/production/src/content/docs/containers/platform/pricing.mdx)
 
-3. **Approve image publication separately.** The separately reviewed publishing
-   workflow must publish the #349 linux/amd64 supervisor image to the approved
-   GHCR package. Supply the publishing run, commit and manifest digest, plus
-   the reviewed #349 config digest in the manifest. Preflight checks both
-   digests before any mutation. The package can stay private. The copy approval
-   covers only that manifest and its blobs at the Cloudflare tag in dry run.
+3. **Approve image publication separately.** [PR #357](https://github.com/daxis-io/axon/pull/357)
+   is a prerequisite. Approve the public GHCR package and image publication
+   before using its workflow. Treat first public publication as permanent.
+   Use the publishing run, commit and **published manifest digest from #357's
+   receipt**. Put the workflow's `ballista-publish-receipt.json` in the staged
+   inputs. Compression can change the manifest digest. The kit checks that
+   digest and the pinned #349 config digest before any mutation. The copy
+   approval covers that published manifest and its blobs at the Cloudflare
+   tag in dry run.
 
 4. **Preflight, then run.** Supply the manifest, approval, private state,
    inputs and tool paths. Use a short-lived Cloudflare account token scoped
@@ -38,10 +41,10 @@ Mac only and preserve its state and one-use record.
    session, obtain a pull-only Cloudflare registry password using
    `wrangler containers registries credentials registry.cloudflare.com --pull
 --expiration-minutes 15`. Keep its output private and use a fresh password
-   for preflight and run. GHCR uses a separate GitHub username and package token
-   with `read:packages` and access to the image. The Cloudflare password grants
-   access to the Cloudflare registry only. Use the hidden prompts or an inherited
-   pipe. Prefer the pipe for long passwords on macOS. The kit generates the
+   for preflight and run. The public GHCR source uses anonymous reads.
+   For an authenticated source, optionally supply a GitHub username and
+   `read:packages` token via the credential pipe. Use the hidden prompts or an
+   inherited pipe for the Cloudflare credentials. Prefer the pipe for long passwords on macOS. The kit generates the
    Worker secrets. Proceed only after read-only preflight passes.
 
 5. **Release STOP once.** Type the exact confirmation after STOP proof.

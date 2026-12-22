@@ -21,6 +21,10 @@ from model import (
 )
 
 
+# Wrangler 4.177.0 instanceTypes["standard-1"], consumed by inferInstanceType.
+STANDARD_1 = {"vcpus": 0.5, "memory_mib": 4096, "disk_mb": 8000}
+
+
 class HTTPFailure(Refused):
     def __init__(self, method, path, status):
         self.status = status
@@ -254,14 +258,20 @@ class Cloud:
             for name, tags in json.loads(raw)["repositories"].items():
                 catalog.setdefault(name, set()).update(tags)
             # Wrangler 4.177.0 nextCatalogQuery reanchors pagination to the catalog endpoint.
-            links = re.findall(r'<([^>]+)>\s*;\s*rel="?next"?(?:\s*[,;]|\s*$)', headers.get("link", ""), re.I)
+            links = []
+            for enclosed, bare, parameters in re.findall(r'(?:^|,)\s*(?:<([^>]+)>|([^;,\s]+))((?:;[^,]*)?)',
+                                                          headers.get("link", "")):
+                relation = re.search(r';\s*rel\s*=\s*(?:"([^"]+)"|([^;\s]+))', parameters, re.I)
+                if relation and "next" in (relation[1] or relation[2]).lower().split():
+                    links.append(enclosed or bare)
             if not links:
                 return catalog
             require(len(links) == 1, "registry catalog has ambiguous next links")
-            cursor = [(name, value) for name, value in parse_qsl(urlsplit(links[0]).query)
-                      if name in {"last", "page_token"} and value]
-            require(len(cursor) == 1, "registry catalog has no unambiguous next cursor")
-            path = "_catalog?" + urlencode([("tags", "true"), *cursor])
+            query = {key: value for key, value in parse_qsl(urlsplit(links[0]).query)
+                     if key in {"last", "page_token", "n"}}
+            require(query.get("last") or query.get("page_token"), "registry catalog has no next cursor")
+            query["tags"] = "true"
+            path = "_catalog?" + urlencode(sorted(query.items()))
             require(path not in seen, "registry catalog pagination repeated a cursor")
             seen.add(path)
         raise Refused("registry catalog pagination exceeded its bound")
@@ -306,7 +316,7 @@ class Cloud:
         self.api("GET", "/workers/scripts")
         self.paging("/workers/durable_objects/namespaces")
         usage = self.usage()
-        for key, need in (("vcpus", 0.5), ("memory_mib", 4096), ("disk_mb", 8192)):
+        for key, need in STANDARD_1.items():
             require(usage["maximum"][key] - usage["usage"][key] >= need, f"insufficient live Container {key}")
         return {"account": self.plan.account, "token_id": token, "usage": usage,
                 "permission_ids": grants, "subdomain_present": True}
@@ -346,12 +356,20 @@ class Cloud:
         self.pull = self.mint_registry(("pull",))
         self.pull_refresh_at = expires
 
+    @contextmanager
+    def ghcr_args(self, *, copy=False):
+        prefix = "--src-" if copy else "--"
+        if self.ghcr_user and self.ghcr_pull:
+            with authfile("ghcr.io", self.ghcr_user, self.ghcr_pull) as (fd, path):
+                yield [prefix + "authfile", path], (fd,)
+        else:
+            yield [prefix + "no-creds"], ()
+
     def image_source(self):
-        require(self.ghcr_user and self.ghcr_pull, "GHCR source credentials required")
         source = "docker://" + self.plan.data["image"]["source"]
         def inspect(*flags):
-            with authfile("ghcr.io", self.ghcr_user, self.ghcr_pull) as (fd, path):
-                return self.command([self.skopeo, "inspect", *flags, "--authfile", path, source], pass_fds=(fd,))
+            with self.ghcr_args() as (auth, fds):
+                return self.command([self.skopeo, "inspect", *flags, *auth, source], pass_fds=fds)
         raw = inspect("--raw")
         require("sha256:" + digest(raw) == self.plan.data["image"]["digest"], "source image digest mismatch")
         manifest = json.loads(raw)
@@ -373,13 +391,12 @@ class Cloud:
             self.obj("PUT", name, value)
             return digest(value)
         if kind == "image":
-            require(self.ghcr_user and self.ghcr_pull, "GHCR source credentials required")
             password = self.mint_registry()
-            with authfile("ghcr.io", self.ghcr_user, self.ghcr_pull) as (src_fd, src_path), \
+            with self.ghcr_args(copy=True) as (auth, fds), \
                  authfile("registry.cloudflare.com", "v1", password) as (dest_fd, dest_path):
-                self.command([self.skopeo, "copy", "--preserve-digests", "--src-authfile", src_path,
+                self.command([self.skopeo, "copy", "--preserve-digests", *auth,
                               "--dest-authfile", dest_path, "docker://" + self.plan.data["image"]["source"],
-                              "docker://" + self.plan.registry + name], pass_fds=(src_fd, dest_fd))
+                              "docker://" + self.plan.registry + name], pass_fds=(*fds, dest_fd))
             self.refresh_registry()
             return self.plan.data["image"]["digest"]
         if kind == "worker":
@@ -439,7 +456,7 @@ class Cloud:
         named = configuration.get("instance_type")
         expanded = (configuration.get("vcpu"), configuration.get("memory_mib"),
                     (configuration.get("disk") or {}).get("size_mb"))
-        standard = (0.5, 4096, 8000)
+        standard = tuple(STANDARD_1[key] for key in ("vcpus", "memory_mib", "disk_mb"))
         correct_size = (named is None and expanded == standard) or (
             named == "standard-1" and all(given is None or given == expected_value
                                          for given, expected_value in zip(expanded, standard)))

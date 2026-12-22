@@ -20,7 +20,7 @@ import offline_test
 from kit import main, protect_cleanup
 from live import Cloud, HTTPFailure, configs, part_form, worker_metadata
 from model import (
-    APPROVALS, EXPECTED, FIXTURE, HERE, IMAGE_CONFIG, LOCKDOWN_ENV, SCAN, CredentialRejected,
+    APPROVALS, EXPECTED, FIXTURE, HERE, IMAGE_CONFIG, IMAGE_SOURCE, LOCKDOWN_ENV, SCAN, CredentialRejected,
     Journal, Plan, Refused, approval, canonical,
     consume_run, digest, write_private,
 )
@@ -258,6 +258,10 @@ class KitTests(unittest.TestCase):
         inputs = self.root / "inputs"
         for folder in ("scan", "workers", "fixture"):
             (inputs / folder).mkdir(parents=True, exist_ok=True)
+        image = self.plan.data["image"]
+        write_private(inputs / "ballista-publish-receipt.json",
+                      {"image": IMAGE_SOURCE, "manifest_digest": image["digest"], "config_digest": IMAGE_CONFIG,
+                       "platform": "linux/amd64", "commit": image["build_commit"], "run_id": str(image["build_run"])})
         self.assertEqual(SCAN["index.js"], "1c43fac5966754611331e37102b9b0ed5a0bcf137d260b092a0bc94c1b8030cf")
         self.assertEqual(SCAN["index_bg.wasm"], "c57bbac08e3d56bdd2d34617d254ffcf7e99fadfdd98a1d16a209ac6734d5670")
         scan_stub = {"index.js": b"stub-js", "index_bg.wasm": b"stub-wasm"}
@@ -398,6 +402,46 @@ class KitTests(unittest.TestCase):
                         with self.assertRaisesRegex(Refused, "image config"):
                             cloud.image_source()
 
+    def test_public_ghcr_inspect_and_copy_need_no_ghcr_credential(self):
+        cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
+        cloud.skopeo = "/pinned/skopeo"
+        config = b'{"os":"linux","architecture":"amd64"}'
+        pin = "sha256:" + digest(config)
+        manifest = canonical({"config": {"digest": pin}, "layers": []})
+        self.plan.data["image"].update(config_digest=pin, digest="sha256:" + digest(manifest))
+
+        with patch.object(cloud, "command", side_effect=[manifest, config]) as command:
+            cloud.image_source()
+            self.assertEqual(command.call_count, 2)
+            for args, kwargs in ((call.args[0], call.kwargs) for call in command.call_args_list):
+                self.assertIn("--no-creds", args)
+                self.assertEqual(kwargs["pass_fds"], ())
+
+        def copy_image(args, *, pass_fds):
+            self.assertIn("--src-no-creds", args)
+            self.assertNotIn("--src-authfile", args)
+            fd, = pass_fds
+            self.assertEqual(args[args.index("--dest-authfile") + 1], f"/dev/fd/{fd}")
+            auth = json.loads(os.read(fd, 4096))["auths"]["registry.cloudflare.com"]["auth"]
+            self.assertEqual(base64.b64decode(auth), b"v1:synthetic-push-token")
+
+        with patch.object(cloud, "mint_registry", side_effect=["synthetic-push-token", "synthetic-pull-token"]), \
+             patch.object(cloud, "command", side_effect=copy_image):
+            self.assertEqual(cloud.create("image", self.plan.image_tag), self.plan.data["image"]["digest"])
+
+    def test_publish_receipt_must_match_manifest_config_package_and_build(self):
+        image = self.plan.data["image"]
+        value = {"image": IMAGE_SOURCE, "manifest_digest": image["digest"], "config_digest": IMAGE_CONFIG,
+                 "platform": "linux/amd64", "commit": image["build_commit"], "run_id": str(image["build_run"])}
+        path = self.root / "ballista-publish-receipt.json"
+        write_private(path, value)
+        self.plan.verify_publish_receipt(path)
+        for key in value:
+            with self.subTest(key=key):
+                write_private(path, {**value, key: "wrong"})
+                with self.assertRaisesRegex(Refused, "publish receipt"):
+                    self.plan.verify_publish_receipt(path)
+
     def test_stage_bundles_approved_git_blobs(self):
         scan = self.root / "scan-source"
         scan.mkdir()
@@ -478,7 +522,7 @@ class KitTests(unittest.TestCase):
             "/workers/scripts": [],
             "/workers/durable_objects/namespaces?per_page=100&page=1": {"result": []},
             "/containers/usage": {
-                "maximum": {"vcpus": 1, "memory_mib": 5000, "disk_mb": 9000},
+                "maximum": {"vcpus": 1, "memory_mib": 5000, "disk_mb": 8000},
                 "usage": {"vcpus": 0, "memory_mib": 0, "disk_mb": 0},
             },
         }
@@ -518,15 +562,15 @@ class KitTests(unittest.TestCase):
     def test_registry_paginates_and_refreshes_pull_only_after_expiry(self):
         cloud = Cloud(self.plan, {"api_token": "synthetic-token", "registry_pull": "synthetic-pull"}, self.root)
         pages = [
-            (b'{"repositories":{"first":["attempt"]}}', {"link": '</v2/_catalog?last=first%2Btag>; rel="next"'}),
-            (b'{"repositories":{"second":["attempt"]}}', {"link": '</v2/_catalog?page_token=abc>; rel=next'}),
+            (b'{"repositories":{"first":["attempt"]}}', {"link": '</v2/_catalog?last=first%2Btag&n=2>; type="application/json"; rel="prev next"'}),
+            (b'{"repositories":{"second":["attempt"]}}', {"link": '/v2/_catalog?page_token=abc; rel=next'}),
             (b'{"repositories":{"first":["extra"]}}', {}),
         ]
         with patch.object(cloud, "registry", side_effect=pages) as registry:
             self.assertEqual(cloud.registry_catalog(), {"first": {"attempt", "extra"}, "second": {"attempt"}})
             self.assertEqual([call.args[1] for call in registry.call_args_list],
-                             ["_catalog?tags=true", "_catalog?tags=true&last=first%2Btag",
-                              "_catalog?tags=true&page_token=abc"])
+                             ["_catalog?tags=true", "_catalog?last=first%2Btag&n=2&tags=true",
+                              "_catalog?page_token=abc&tags=true"])
         cloud.pull_refresh_at = 20
         with patch("live.time.monotonic", return_value=30), \
              patch.object(cloud, "mint_registry", return_value="fresh-pull-password") as mint, \
