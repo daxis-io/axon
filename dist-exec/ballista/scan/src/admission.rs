@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::SchemaRef;
-use axon_scan_coordinator::{Placement, ScanCoordinator, ScanRequest};
+use axon_scan_coordinator::{Placement, ScanCoordinator, ScanRequest, table_root_uri};
 use axon_scan_leaf::export::output_schema;
 use axon_scan_task::stream::MAX_ROW_GROUPS;
 use axon_scan_task::{CONTRACT_VERSION_V2, ScanTask, ScanTaskV2, TaskLimitsV2};
@@ -12,9 +13,15 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{Result, TableReference};
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::{ExecutionPlan, empty::EmptyExec};
+use delta_kernel::KernelResult;
+use delta_kernel_default_engine::executor::{TaskExecutor, tokio::TokioBackgroundExecutor};
+use delta_kernel_default_engine::{DefaultEngineBuilder, storage::store_from_url};
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
+use tracing::instrument::WithSubscriber;
+use url::Url;
 
 use crate::http::preflight_request;
 use crate::rejected;
@@ -113,8 +120,7 @@ impl AdmissionRegistry {
     pub async fn admit(self: &Arc<Self>, spec: TableSpec) -> Result<Arc<dyn TableProvider>> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let coordinator = Arc::new(
-            without_storage_traces(|| ScanCoordinator::try_new(&spec.root))
-                .map_err(|_| rejected("cannot open admitted Delta root"))?
+            without_storage_traces(|| open_coordinator(&spec.root))?
                 .with_max_row_groups_per_task(MAX_ROW_GROUPS),
         );
         let request = ScanRequest {
@@ -358,4 +364,52 @@ impl TableProvider for Provider {
 fn without_storage_traces<T>(action: impl FnOnce() -> T) -> T {
     // Kernel span fields contain the admitted root, including on failed planning.
     tracing::dispatcher::with_default(&tracing::Dispatch::none(), action)
+}
+
+fn open_coordinator(root: &str) -> Result<ScanCoordinator> {
+    let open_failed = || rejected("cannot open admitted Delta root");
+    let normalized = table_root_uri(root).map_err(|_| open_failed())?;
+    let url = Url::parse(&normalized).map_err(|_| open_failed())?;
+    let store = store_from_url(&url).map_err(|_| open_failed())?;
+    let engine = DefaultEngineBuilder::new(store.clone())
+        .with_task_executor(Arc::new(QuietStorageTasks::default()))
+        .build();
+    Ok(ScanCoordinator::new(root, Arc::new(engine), store))
+}
+
+// Kernel's background runtime does not inherit the planning thread's dispatch.
+#[derive(Default)]
+struct QuietStorageTasks(TokioBackgroundExecutor);
+
+impl TaskExecutor for QuietStorageTasks {
+    type Guard<'a> = <TokioBackgroundExecutor as TaskExecutor>::Guard<'a>;
+
+    fn block_on<F>(&self, task: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.0
+            .block_on(task.with_subscriber(tracing::Dispatch::none()))
+    }
+
+    fn spawn<F>(&self, task: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.0
+            .spawn(task.with_subscriber(tracing::Dispatch::none()));
+    }
+
+    fn spawn_blocking<F, T>(&self, task: F) -> BoxFuture<'_, KernelResult<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.0.spawn_blocking(move || without_storage_traces(task))
+    }
+
+    fn enter(&self) -> Self::Guard<'_> {
+        self.0.enter()
+    }
 }

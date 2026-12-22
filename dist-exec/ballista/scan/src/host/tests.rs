@@ -696,14 +696,8 @@ async fn raw_grpc_refuses_settings_before_create_update_and_both_query_rpcs() {
     assert_eq!(duplicate.message(), "host accepts one query");
     drop(client);
     running.cancel();
-    assert!(
-        running
-            .finish()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("query cancelled")
-    );
+    let outcome = running.finish().await.unwrap_err();
+    assert!(outcome.to_string().contains("query cancelled"), "{outcome}");
 }
 
 fn assert_listeners(ports: [SocketAddr; 3]) {
@@ -818,6 +812,14 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
     let rendered = format!("{plan:?}");
     assert!(rendered.contains("AxonDeltaScan"));
 
+    let mut scan = options("SELECT COUNT(*) FROM fact", &worker);
+    scan.tables = vec![spec("fact", root.path(), 0)];
+    let (_, rows) = collect(TrustedQuery::start(scan, |_, _| {}).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(int_rows(&rows), [110]);
+    assert!(!worker.calls.lock().unwrap().ids.is_empty());
+
     let mut broken = options("SELECT id FROM fact", &worker);
     broken.tables = vec![spec("fact", root.path(), 77)];
     let failure = collect(TrustedQuery::start(broken, |_, _| {}).unwrap())
@@ -825,12 +827,25 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
         .unwrap_err()
         .to_string();
     assert!(failure.contains("Delta planning failed"));
-    let captured = logs.0.lock().unwrap();
+    let captured = logs.0.lock().unwrap().clone();
     let captured = String::from_utf8_lossy(&captured);
     assert!(captured.contains("Planning an admitted Ballista query"));
-    for material in [rendered.as_str(), failure.as_str(), captured.as_ref()] {
-        for private in [canary, delta_root.as_str(), SECRET] {
-            assert!(!material.contains(private));
+    for (kind, material) in [
+        ("plan", rendered.as_str()),
+        ("error", failure.as_str()),
+        ("log", captured.as_ref()),
+    ] {
+        if let Some(line) = material.lines().find(|line| {
+            [canary, delta_root.as_str(), SECRET]
+                .iter()
+                .any(|value| line.contains(value))
+        }) {
+            let scrubbed = line
+                .replace(&delta_root, "<root>")
+                .replace(root.path().to_str().unwrap(), "<root>")
+                .replace(canary, "<root-canary>")
+                .replace(SECRET, "<credential>");
+            panic!("private value reached {kind}: {scrubbed}");
         }
     }
 }
@@ -853,14 +868,8 @@ async fn second_query_waits_for_the_single_host_slot() {
     );
     assert!(serving.calls.lock().unwrap().ids.is_empty());
     first.cancel();
-    assert!(
-        first
-            .finish()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("query cancelled")
-    );
+    let outcome = first.finish().await.unwrap_err();
+    assert!(outcome.to_string().contains("query cancelled"), "{outcome}");
 
     second_ready.await.unwrap();
     let (_, rows) = collect(second).await.unwrap();

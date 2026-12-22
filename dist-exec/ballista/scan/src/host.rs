@@ -10,6 +10,7 @@ use std::time::Duration;
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow_flight::flight_service_server::FlightServiceServer;
+use axon_scan_task::ScanTask;
 use axon_scan_task::stream::{Identity, Metrics};
 use ballista_core::BALLISTA_PROTOCOL_VERSION;
 use ballista_core::config::{
@@ -40,15 +41,16 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use futures::TryStreamExt;
+use futures::stream::{self, BoxStream};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::{
-    AdmissionRegistry, HttpScanRunner, ReadOnlyLogicalPlan, RejectClientPhysicalPlan,
-    ScanLogicalCodec, ScanPhysicalCodec, ScanSliceResolver, TableSpec, read_only_sql_options,
-    rejected,
+    AdmissionRegistry, HttpScanRunner, ReadOnlyLogicalPlan, RejectClientPhysicalPlan, ScanAttempt,
+    ScanError, ScanLogicalCodec, ScanPhysicalCodec, ScanRunner, ScanSliceResolver, TableSpec,
+    read_only_sql_options, rejected,
 };
 use rpc::{HostRpc, SUBMITTER_HEADER};
 
@@ -213,10 +215,12 @@ async fn run(
 ) -> Result<()> {
     let deadline = query.deadline;
     let registry = Arc::new(AdmissionRegistry::for_http());
-    let runner = Arc::new(
-        HttpScanRunner::new(query.worker, &query.leaf_secret, deadline, record_metrics)
+    let (stop_scans, stopped) = watch::channel(false);
+    let runner = Arc::new(HostRunner {
+        http: HttpScanRunner::new(query.worker, &query.leaf_secret, deadline, record_metrics)
             .map_err(DataFusionError::from)?,
-    );
+        stopped,
+    });
     let config = host_config(query.adaptive, query.one_slice_per_task);
     let submitter = Uuid::new_v4().to_string();
     let client_config = config
@@ -406,6 +410,7 @@ async fn run(
     };
 
     scheduler.start_draining();
+    let _ = stop_scans.send(true);
     let cancel_job = outcome.is_err().then(|| distributed.job_id()).flatten();
     drop((distributed, ctx, registry));
     let drained = timeout(SHUTDOWN_LIMIT, async {
@@ -432,4 +437,44 @@ async fn run(
         return Err(host_error("host shutdown failed"));
     }
     outcome
+}
+
+struct HostRunner {
+    http: HttpScanRunner,
+    stopped: watch::Receiver<bool>,
+}
+
+type ScanStream = BoxStream<'static, std::result::Result<RecordBatch, ScanError>>;
+
+#[async_trait::async_trait]
+impl ScanRunner for HostRunner {
+    fn deadline(&self) -> Option<Instant> {
+        self.http.deadline()
+    }
+
+    async fn scan(
+        &self,
+        attempt: ScanAttempt,
+        task: ScanTask,
+        schema: SchemaRef,
+    ) -> std::result::Result<ScanStream, ScanError> {
+        let mut stopped = self.stopped.clone();
+        // Close this query's HTTP I/O even when Ballista has yet to cancel a task.
+        let rows = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => return Err(ScanError::Terminal),
+            rows = self.http.scan(attempt, task, schema) => rows?,
+        };
+        Ok(Box::pin(stream::try_unfold(
+            (rows, stopped),
+            |(mut rows, mut stopped)| async move {
+                let next = tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|stopped| *stopped) => return Err(ScanError::Terminal),
+                    row = rows.try_next() => row?,
+                };
+                Ok(next.map(|row| (row, (rows, stopped))))
+            },
+        )))
+    }
 }
