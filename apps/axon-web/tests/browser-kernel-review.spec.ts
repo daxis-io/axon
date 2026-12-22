@@ -249,6 +249,60 @@ test('ordinary local folders open, pin and refuse through Kernel alone', async (
   ]);
 });
 
+test('the bundled SDK worker opens a named local table and keeps it after a refusal', async ({ page }) => {
+  const root = fileURLToPath(new URL('../public/fixtures/prod-like/table/', import.meta.url));
+  const table = readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map(({ parentPath, name }) => {
+      const path = join(parentPath, name);
+      return [relative(root, path), readFileSync(path).toString('base64')];
+    });
+  const unsupported = JSON.stringify({
+    protocol: {
+      minReaderVersion: 3,
+      minWriterVersion: 7,
+      readerFeatures: ['rowTracking'],
+      writerFeatures: ['rowTracking'],
+    },
+  });
+  await page.goto('/');
+  const result = await page.evaluate(
+    async ({ table, commit, unsupported }) => {
+      const { createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
+      const sdk = createAxonBrowserClient({
+        workerUrl: new URL('/src/sandbox-query-worker.ts', location.href),
+      });
+      const local = (path: string, body: BlobPart) => {
+        const file = new File([body], path.split('/').at(-1)!);
+        Object.defineProperty(file, 'webkitRelativePath', { value: `folder/${path}` });
+        return file;
+      };
+      const files = table.map(([path, text]) =>
+        local(path, Uint8Array.from(atob(text), (char) => char.charCodeAt(0))),
+      );
+      const count = async () =>
+        (await sdk.query('events', 'SELECT COUNT(*) AS n FROM events')).preview?.rows;
+      try {
+        await sdk.openDeltaLocation('events', { source: { kind: 'local_files', files } });
+        const before = await count();
+        const refusal = await sdk
+          .openDeltaLocation('events', {
+            source: { kind: 'local_files', files: [...files, local(commit, unsupported)] },
+          })
+          .then(
+            () => 'opened',
+            (error: { queryError?: { code: string } }) => error.queryError?.code,
+          );
+        return { before, refusal, after: await count() };
+      } finally {
+        sdk.terminate();
+      }
+    },
+    { table, commit: commitPath(4), unsupported },
+  );
+  expect(result).toEqual({ before: [['4']], refusal: 'unsupported_feature', after: [['4']] });
+});
+
 async function serveUnversionedR2(
   page: Page,
   tailLength: number,

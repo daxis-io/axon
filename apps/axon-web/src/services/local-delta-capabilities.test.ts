@@ -18,8 +18,12 @@ vi.mock('../wasm/axon_web_wasm.js', async (importOriginal) => {
   };
 });
 
+import { HandleStore } from '../persistence/handle-store.ts';
 import {
   hasLocalDeltaRuntime,
+  isCurrentLocalDeltaObjectUrl,
+  loadLocalDeltaRuntime,
+  localDeltaCommitHistory,
   openLocalDeltaTableFromFileList,
   releaseLocalDeltaObjectUrls,
   unregisterLocalDeltaRuntime,
@@ -539,16 +543,59 @@ describe('local Delta folders admitted by Kernel alone', () => {
     });
   });
 
+  it('keeps the registered table when a replacement folder is refused', async () => {
+    const registryId = 'kernel-replacement';
+    const original = {
+      [commit(0)]: [plain, named('events'), plainAdd],
+      [commit(1)]: [commitInfo('WRITE')],
+    };
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    try {
+      const latest = await openLocalDeltaTableFromFileList(folder(original), { registryId });
+      const pinned = await loadLocalDeltaRuntime(registryId, { snapshotVersion: 0 });
+      const store = new HandleStore({
+        databaseName: 'axon-local-delta-registry',
+        version: 1,
+        storeName: 'tables',
+      });
+      const record = await store.get(registryId);
+      expect(record).toBeDefined();
+
+      const refused = { [commit(0)]: [protocol(3, 7, ['rowTracking']), named('other'), plainAdd] };
+      await expect(
+        openLocalDeltaTableFromFileList(folder(refused), { registryId }),
+      ).rejects.toMatchObject({ code: 'unsupported_delta_feature' });
+
+      const revoked = new Set(revoke.mock.calls.map(([url]) => url));
+      for (const runtime of [latest, pinned]) {
+        for (const { url } of runtime.descriptor.activeFiles) {
+          expect(revoked.has(url)).toBe(false);
+          expect(isCurrentLocalDeltaObjectUrl(registryId, url)).toBe(true);
+        }
+      }
+      expect(await loadLocalDeltaRuntime(registryId)).toBe(latest);
+      expect(await loadLocalDeltaRuntime(registryId, { snapshotVersion: 0 })).toBe(pinned);
+      expect(localDeltaCommitHistory(registryId)?.map(({ v }) => v)).toEqual([1, 0]);
+      expect(localDeltaCommitHistory(registryId, 0)?.map(({ v }) => v)).toEqual([0]);
+      expect(await store.get(registryId)).toEqual(record);
+      expect(localStorage.getItem('axon-local-delta-active-id')).toBe(registryId);
+    } finally {
+      revoke.mockRestore();
+      await unregisterLocalDeltaRuntime(registryId);
+    }
+  });
+
+  function folder(log: LogActions): File[] {
+    return [
+      ...Object.entries(log).map(([path, actions]) => tableFile(path, jsonLines(...actions))),
+      tableFile('part-00000.parquet', new Uint8Array(7)),
+    ];
+  }
+
   async function open(log: LogActions, snapshotVersion?: number) {
     const registryId = 'kernel-admission';
     try {
-      return await openLocalDeltaTableFromFileList(
-        [
-          ...Object.entries(log).map(([path, actions]) => tableFile(path, jsonLines(...actions))),
-          tableFile('part-00000.parquet', new Uint8Array(7)),
-        ],
-        { registryId, snapshotVersion },
-      );
+      return await openLocalDeltaTableFromFileList(folder(log), { registryId, snapshotVersion });
     } finally {
       if (hasLocalDeltaRuntime(registryId)) await unregisterLocalDeltaRuntime(registryId);
     }

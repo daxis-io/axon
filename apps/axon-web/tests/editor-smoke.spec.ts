@@ -2371,6 +2371,60 @@ test.describe('editor (Phase 1 smoke)', () => {
     expect(activeId).toBeNull();
   });
 
+  test('local Delta catalog, history and pin survive an unreadable old commit and a refused folder', async ({
+    page,
+  }, testInfo) => {
+    const tableDir = testInfo.outputPath('table');
+    cpSync(fileURLToPath(new URL('../public/fixtures/prod-like/table', import.meta.url)), tableDir, {
+      recursive: true,
+    });
+    // The checkpoint at version 2 supersedes this commit, so only the history view reads it.
+    writeFileSync(join(tableDir, '_delta_log', '00000000000000000000.json'), '{unreadable\n');
+    const registryId = await connectLocalDeltaFolder(page, tableDir, 'kernel-history');
+    const run = async () => {
+      await page
+        .locator('.code-input')
+        .fill('SELECT COUNT(*) AS row_count FROM axon_prod_like_fixture');
+      await page.locator('.btn.primary', { hasText: 'Run' }).click();
+      await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 30_000 });
+      await page.locator('.res-tab', { hasText: 'Results' }).click();
+      await expect(page.locator('table.grid tbody tr')).toHaveCount(1);
+      await expect(page.locator('table.grid')).toContainText('4');
+    };
+    const expectSnapshot = async () => {
+      await page.locator('.res-tab', { hasText: 'Snapshot' }).click();
+      const snapshot = page.locator('.plan-body');
+      await expect(snapshot.locator('.commit .v')).toHaveText(['v3', 'v2', 'v1', 'v0']);
+      await expect(snapshot.locator('.commit.current .v')).toHaveText('v3');
+    };
+    await run();
+    await expectSnapshot();
+    await page.locator('.snap-pill').click();
+    await expect(page.locator('.snap-pill')).toContainText('v3');
+
+    const connections = await page.evaluate(() => localStorage.getItem('axon.connect.catalogs.v1'));
+    const localDialog = await openLocalDeltaConnectDialog(page);
+    await localDialog
+      .getByLabel('One-session local Delta folder import')
+      .setInputFiles(
+        fileURLToPath(new URL('./fixtures/unsupported-feature-table', import.meta.url)),
+      );
+    await expect(localDialog).toContainText(/unsupported features: deletionVectors/i);
+    await page.keyboard.press('Escape');
+    await expect(localDialog).toHaveCount(0);
+
+    await expect(page.locator('.conn-pill')).toContainText('kernel-history');
+    await expect(page.locator('.snap-pill')).toContainText('v3');
+    expect(await page.evaluate(() => localStorage.getItem('axon.connect.catalogs.v1'))).toBe(
+      connections,
+    );
+    expect(await page.evaluate((key) => localStorage.getItem(key), LOCAL_DELTA_ACTIVE_ID_KEY)).toBe(
+      registryId,
+    );
+    await run();
+    await expectSnapshot();
+  });
+
   test('disconnecting a local Delta catalog removes its local registry entry', async ({ page }) => {
     const tableDir = fileURLToPath(new URL('../public/fixtures/prod-like/table', import.meta.url));
     const localRegistryId = await connectLocalDeltaFolder(page, tableDir, 'local-prod-like');
