@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, test } from '@playwright/test';
+import { expect, test } from './support/webkit-failure-evidence.ts';
 
 const fixtureRoot = fileURLToPath(
   new URL('./fixtures/canonical-checkpoint-tail/', import.meta.url),

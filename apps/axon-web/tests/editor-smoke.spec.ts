@@ -1,17 +1,10 @@
 import { commitPath, evolvedR2History, invalidR2Histories, largeR2History, r2Index } from './fixtures/browser-kernel-r2/tables.ts';
 import { create, toJson } from '@bufbuild/protobuf';
-import {
-  expect,
-  test,
-  type ConsoleMessage,
-  type Locator,
-  type Page,
-  type Request,
-  type Route,
-} from '@playwright/test';
+import type { ConsoleMessage, Locator, Page, Request, Route } from '@playwright/test';
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { expect, test } from './support/webkit-failure-evidence.ts';
 import {
   ColumnNodeSchema,
   DeltaProtocolFeatureSchema,

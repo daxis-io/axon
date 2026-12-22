@@ -554,9 +554,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Check that forced WebKit failures leave sanitized evidence
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: node tests/webkit-failure-evidence/check.mjs
+
       - name: Run checkpoint parity across Chromium, Firefox and WebKit
         if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
+        env:
+          AXON_WEBKIT_FAILURE_EVIDENCE: "1"
         run: |
           npx playwright test tests/canonical-checkpoint-worker.spec.ts \
             tests/canonical-checkpoint-multipart.spec.ts \
@@ -600,6 +607,7 @@ jobs:
         env:
           AXON_EDITOR_BROWSER_MATRIX: "1"
           PLAYWRIGHT_BASE_URL: https://127.0.0.1:5175
+          AXON_WEBKIT_FAILURE_EVIDENCE: "1"
         run: |
           ./node_modules/.bin/vite --host 127.0.0.1 --port 5175 --strictPort &
           server_pid=$!
