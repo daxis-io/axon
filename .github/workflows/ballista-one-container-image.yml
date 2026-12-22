@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/ballista-one-container-image.yml
       - qualification/ballista-one-container-image/**
+      - qualification/ballista-noble-loader/noble-index.json
       - qualification/ballista-noble-loader/package_image.py
       - qualification/ballista-noble-loader/prepare.py
       - qualification/ballista-noble-loader/pins.py

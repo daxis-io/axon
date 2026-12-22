@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import shutil
 import sys
-from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 LOADER = HERE.parent / "ballista-noble-loader"
@@ -29,17 +28,11 @@ def stage(context, download):
     sys.path.insert(0, str(LOADER))
     import package_image
     import pins
-    from prepare import file_pin, stream, unpack_artifact, verify_materials
+    from prepare import file_pin, materials, unpack_artifact
 
     file_pin(download / "elf.zip", pins.ZIP)
     unpack_artifact(download, keep_archive=True)
-    mirror = "https://mirror.gcr.io/v2/library/ubuntu"
-    for name, kind, (size, digest) in (("manifest.json", "manifests", pins.MANIFEST),
-                                      ("config.json", "blobs", pins.CONFIG),
-                                      ("layer.tar.gz", "blobs", pins.LAYER)):
-        with urlopen(f"{mirror}/{kind}/sha256:{digest}", timeout=30) as reply:
-            stream(reply, download / name, size, size, digest)
-    verify_materials(download)
+    materials(download)
     noble = context.with_name("noble")
     base, = json.loads((download / "manifest.json").read_bytes())["layers"]
     package_image.assemble(noble, download, download / "elf.tar.xz", base)
