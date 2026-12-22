@@ -77,8 +77,9 @@ async function run(name, grep, env = {}) {
 function failure({ cases }, title, original) {
   const found = cases.get(title);
   assert.ok(found, `missing case ${title}`);
-  assert.equal(found.status, 'failed', title);
-  assert.equal(found.errors.length, 1, JSON.stringify(found.errors));
+  const outcome = JSON.stringify({ title, status: found.status, errors: found.errors });
+  assert.equal(found.status, 'failed', outcome);
+  assert.equal(found.errors.length, 1, outcome);
   assert.match(found.errors[0].message, original);
   assert.equal(found.lines.length, 1, title);
   assert.ok(!/SENTINEL_SECRET|http|Bearer/.test(found.lines[0] + found.files.join('')), title);
@@ -113,35 +114,75 @@ function linkedInstall() {
   return directory;
 }
 
+// Every check runs even after one fails, so a single hosted run shows all that differs on WebKit.
+const problems = [];
+function check(name, body) {
+  try {
+    body();
+  } catch (error) {
+    problems.push(name);
+    console.error(`FAILED ${name}: ${error.stack}`);
+  }
+}
+
 try {
   const forced = await run('forced', '.');
-  assert.equal(forced.status, 1);
 
-  const passing = forced.cases.get('passes');
-  assert.equal(passing.status, 'passed', JSON.stringify(passing.errors));
-  assert.deepEqual([passing.files, passing.lines], [[], []]);
+  check('a passing case leaves nothing', () => {
+    assert.equal(forced.status, 1);
+    const passing = forced.cases.get('passes');
+    assert.equal(passing.status, 'passed', JSON.stringify(passing.errors));
+    assert.deepEqual([passing.files, passing.lines], [[], []]);
+  });
 
   for (const title of ['trap without loading WASM', 'trap after different WASM was served']) {
-    const trap = recorded(forced, title, /access to a null reference/);
-    assert.equal(trap.failures[0].kind, 'wasm-null-reference');
-    assert.ok(trap.failures[0].wasm_export);
-    assert.deepEqual(trap.types, ['context-close-requested', 'browser-exit'], title);
+    check(title, () => {
+      const trap = recorded(forced, title, /access to a null reference/);
+      assert.equal(trap.failures[0].kind, 'wasm-null-reference');
+      assert.ok(trap.failures[0].wasm_export);
+      assert.deepEqual(trap.types, ['context-close-requested', 'browser-exit']);
+    });
   }
-  assert.deepEqual(recorded(forced, 'default page trap', /null reference/).types, []);
+  check('default page trap', () => {
+    assert.deepEqual(recorded(forced, 'default page trap', /null reference/).types, []);
+  });
 
-  const crash = recorded(forced, 'persistent page crash', /crashed|closed/);
-  assert.ok(crash.types.includes('page-crash'));
-  assert.ok(!crash.types.includes('browser-disconnected'));
-  assert.ok(recorded(forced, 'default page crash', /crashed|closed/).types.includes('page-crash'));
+  check('persistent page close', () => {
+    const { types, failures } = recorded(forced, 'persistent page close', /closed/);
+    assert.equal(failures[0].kind, 'target-closed');
+    assert.equal(types[0], 'page-close');
+    assert.ok(!types.includes('page-crash') && !types.includes('browser-disconnected'));
+  });
 
-  const exit = recorded(forced, 'persistent browser exit', /closed/);
-  for (const type of ['page-close', 'context-close', 'browser-disconnected', 'browser-exit']) {
-    assert.equal(exit.types.filter((seen) => seen === type).length, 1, type);
+  // The error is not a crash error, so the event alone must carry the simulated crash.
+  for (const [title, types] of [
+    [
+      'persistent page simulated crash event',
+      ['page-crash', 'context-close-requested', 'browser-exit'],
+    ],
+    ['default page simulated crash event', ['page-crash']],
+  ]) {
+    check(title, () => {
+      const crash = recorded(forced, title, /failed after a simulated crash event/);
+      assert.equal(crash.failures[0].kind, 'other');
+      assert.deepEqual(crash.types, types);
+    });
   }
 
-  assert.deepEqual(failure(forced, 'unwritable evidence file', /original failure/).files, []);
-  const unlisted = recorded(forced, 'https://user:SENTINEL_SECRET@example.test/', /Authorization/);
-  assert.equal(unlisted.case.title, 'unlisted');
+  check('persistent browser exit', () => {
+    const exit = recorded(forced, 'persistent browser exit', /closed/);
+    for (const type of ['page-close', 'context-close', 'browser-disconnected', 'browser-exit']) {
+      assert.equal(exit.types.filter((seen) => seen === type).length, 1, type);
+    }
+  });
+
+  check('unwritable evidence file', () => {
+    assert.deepEqual(failure(forced, 'unwritable evidence file', /original failure/).files, []);
+  });
+  check('unlisted identity', () => {
+    const title = 'https://user:SENTINEL_SECRET@example.test/';
+    assert.equal(recorded(forced, title, /Authorization/).case.title, 'unlisted');
+  });
 
   const missing = join(root, 'missing-install');
   mkdirSync(missing);
@@ -155,17 +196,28 @@ try {
     run('custom', 'persistent browser exit', { PLAYWRIGHT_BROWSERS_PATH: linkedInstall() }),
     run('absent', 'persistent browser exit', { PLAYWRIGHT_BROWSERS_PATH: missing }),
   ]);
-  for (const silent of [otherEngine, notRequested]) {
-    const trap = silent.cases.get('trap without loading WASM');
-    assert.equal(trap.status, 'failed');
-    assert.match(trap.errors[0].message, /access to a null reference/);
-    assert.deepEqual([silent.files, trap.lines], [[], []]);
+  for (const [name, silent] of [
+    ['another engine', otherEngine],
+    ['recording not requested', notRequested],
+  ]) {
+    check(name, () => {
+      const trap = silent.cases.get('trap without loading WASM');
+      assert.equal(trap.status, 'failed');
+      assert.match(trap.errors[0].message, /access to a null reference/);
+      assert.deepEqual([silent.files, trap.lines], [[], []]);
+    });
   }
-  assert.ok(recorded(custom, 'persistent browser exit', /closed/).types.includes('browser-exit'));
-  const unlaunched = recorded(absent, 'persistent browser exit', /Executable doesn't exist/);
-  assert.equal(unlaunched.failures[0].kind, 'browser-launch-failed');
-  assert.deepEqual(unlaunched.types, []);
+  check('custom browser install', () => {
+    const { types } = recorded(custom, 'persistent browser exit', /closed/);
+    assert.ok(types.includes('browser-exit'));
+  });
+  check('missing browser install', () => {
+    const absentExit = recorded(absent, 'persistent browser exit', /Executable doesn't exist/);
+    assert.equal(absentExit.failures[0].kind, 'browser-launch-failed');
+    assert.deepEqual(absentExit.types, []);
+  });
 
+  assert.deepEqual(problems, []);
   console.log('webkit failure evidence check passed');
 } finally {
   rmSync(root, { recursive: true, force: true });

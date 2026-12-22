@@ -1,3 +1,4 @@
+import type { EventEmitter } from 'node:events';
 import { rmSync, writeFileSync } from 'node:fs';
 
 import type {
@@ -9,7 +10,7 @@ import type {
 } from '@playwright/test';
 
 import { createEvidenceTest, expect } from '../support/webkit-failure-evidence.ts';
-import { closeOwnedBrowser, crashPage } from './force.ts';
+import { closeOwnedBrowser } from './force.ts';
 
 const test = createEvidenceTest(
   process.env.AXON_EVIDENCE_CHECK_ENGINE === 'chromium' ? 'chromium' : 'webkit',
@@ -70,12 +71,24 @@ test('trap after different WASM was served', async ({ playwright, browserName },
   });
 });
 
-test('persistent page crash', async ({ playwright, browserName }, testInfo) => {
+test('persistent page close', async ({ playwright, browserName }, testInfo) => {
   await inPersistentContext({ playwright, browserName }, testInfo, async (page) => {
-    const crashed = page.waitForEvent('crash');
-    await crashPage(page, browserName);
-    await crashed;
+    await page.close();
     await page.evaluate(() => 1);
+  });
+});
+
+// Simulated: the page is real and stays alive, and only Playwright's `crash` event is emitted.
+// WebKit offers no supported way to crash a page, and Playwright's internal crash command stalls on
+// Linux WebKit. This checks that a crash event on a real page is recorded, not that WebKit sends one.
+function simulateCrashEvent(page: Page): never {
+  (page as unknown as EventEmitter).emit('crash', page);
+  throw new Error('failed after a simulated crash event');
+}
+
+test('persistent page simulated crash event', async ({ playwright, browserName }, testInfo) => {
+  await inPersistentContext({ playwright, browserName }, testInfo, async (page) => {
+    simulateCrashEvent(page);
   });
 });
 
@@ -86,11 +99,8 @@ test('persistent browser exit', async ({ playwright, browserName }, testInfo) =>
   });
 });
 
-test('default page crash', async ({ page, browserName }) => {
-  const crashed = page.waitForEvent('crash');
-  await crashPage(page, browserName);
-  await crashed;
-  await page.evaluate(() => 1);
+test('default page simulated crash event', async ({ page }) => {
+  simulateCrashEvent(page);
 });
 
 test('default page trap', async ({ page }) => {

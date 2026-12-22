@@ -11,7 +11,7 @@ import {
   parseRunnerMemory,
   type EvidenceIo,
 } from '../tests/support/webkit-failure-evidence.ts';
-import { closeOwnedBrowser, crashPage } from '../tests/webkit-failure-evidence/force.ts';
+import { closeOwnedBrowser } from '../tests/webkit-failure-evidence/force.ts';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -286,6 +286,5 @@ test('forcing a loss without a target fails clearly and signals nothing', async 
   await expect(closeOwnedBrowser({ browser: () => null } as never)).rejects.toThrow(
     'no owned browser',
   );
-  await expect(crashPage({} as never, 'webkit')).rejects.toThrow('no WebKit page session');
   expect(kill).not.toHaveBeenCalled();
 });
