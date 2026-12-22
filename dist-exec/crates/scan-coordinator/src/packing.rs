@@ -61,14 +61,17 @@ pub(crate) fn pack(
     files: &[Vec<RowGroupInfo>],
     target_task_bytes: u64,
     max_buffered_bytes: u64,
+    max_row_groups: usize,
 ) -> Vec<TaskDraft> {
     let mut tasks = Vec::new();
     let mut current = TaskDraft::empty();
+    let mut groups = 0;
     for (file, row_groups) in files.iter().enumerate() {
         for rg in row_groups.iter().copied().filter(|rg| rg.num_rows > 0) {
             if rg.projected_uncompressed_bytes > max_buffered_bytes {
                 if !current.slices.is_empty() {
                     tasks.push(std::mem::replace(&mut current, TaskDraft::empty()));
+                    groups = 0;
                 }
                 let mut native = TaskDraft::empty();
                 native.placement = Placement::Native;
@@ -79,10 +82,12 @@ pub(crate) fn pack(
             let would_be = current
                 .projected_compressed_bytes
                 .saturating_add(rg.projected_compressed_bytes);
-            if !current.slices.is_empty() && would_be > target_task_bytes {
+            if groups == max_row_groups || (groups > 0 && would_be > target_task_bytes) {
                 tasks.push(std::mem::replace(&mut current, TaskDraft::empty()));
+                groups = 0;
             }
             current.push(file, rg);
+            groups += 1;
         }
     }
     if !current.slices.is_empty() {
@@ -129,7 +134,7 @@ mod tests {
     #[test]
     fn splits_a_file_across_tasks_at_row_group_boundaries() {
         let files = vec![rgs(&[(10, 40, 80), (10, 40, 80), (10, 40, 80)])];
-        let tasks = pack(&files, 100, 1_000);
+        let tasks = pack(&files, 100, 1_000, usize::MAX);
         assert_eq!(
             shape(&tasks),
             vec![vec![(0, vec![0, 1])], vec![(0, vec![2])]]
@@ -145,7 +150,7 @@ mod tests {
             rgs(&[(1, 10, 10)]),
             rgs(&[(1, 90, 90)]),
         ];
-        let tasks = pack(&files, 25, 1_000);
+        let tasks = pack(&files, 25, 1_000, usize::MAX);
         assert_eq!(
             shape(&tasks),
             vec![vec![(0, vec![0]), (1, vec![0])], vec![(2, vec![0])]]
@@ -156,7 +161,7 @@ mod tests {
     #[test]
     fn oversize_row_group_is_isolated_on_native() {
         let files = vec![rgs(&[(5, 10, 10), (5, 10, 5_000), (5, 10, 10)])];
-        let tasks = pack(&files, 1_000, 100);
+        let tasks = pack(&files, 1_000, 100, usize::MAX);
         assert_eq!(
             shape(&tasks),
             vec![vec![(0, vec![0])], vec![(0, vec![1])], vec![(0, vec![2])]]
@@ -172,14 +177,35 @@ mod tests {
     #[test]
     fn empty_row_groups_and_files_are_dropped() {
         let files = vec![rgs(&[(0, 0, 0)]), rgs(&[(0, 0, 0), (3, 1, 1)]), Vec::new()];
-        let tasks = pack(&files, 100, 100);
+        let tasks = pack(&files, 100, 100, usize::MAX);
         assert_eq!(shape(&tasks), vec![vec![(1, vec![1])]]);
     }
 
     #[test]
     fn a_row_group_larger_than_the_target_still_gets_a_task() {
         let files = vec![rgs(&[(1, 500, 10), (1, 500, 10)])];
-        let tasks = pack(&files, 100, 1_000);
+        let tasks = pack(&files, 100, 1_000, usize::MAX);
         assert_eq!(shape(&tasks), vec![vec![(0, vec![0])], vec![(0, vec![1])]]);
+    }
+
+    #[test]
+    fn bounds_zero_column_tasks_across_files() {
+        let files = vec![
+            rgs(&[(5, 0, 0), (7, 0, 0)]),
+            rgs(&[(11, 0, 0)]),
+            rgs(&[(13, 0, 0)]),
+        ];
+        let tasks = pack(&files, 100, 1_000, 2);
+        assert_eq!(
+            shape(&tasks),
+            vec![vec![(0, vec![0, 1])], vec![(1, vec![0]), (2, vec![0])]]
+        );
+        let rows: u64 = tasks
+            .iter()
+            .flat_map(|t| &t.slices)
+            .flat_map(|f| &f.row_groups)
+            .map(|rg| rg.num_rows)
+            .sum();
+        assert_eq!(rows, 36);
     }
 }
