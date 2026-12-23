@@ -174,6 +174,21 @@ async function failedOperationKind(
   throw new Error('operation did not complete');
 }
 
+async function retirementExecution() {
+  const root = new FakeDirectory();
+  const execution = await beginOpfsSpillExecution({
+    getRoot: async () => root,
+    maxBytes: 4,
+    randomId: () => 'retirement',
+    wakeOperation: () => undefined,
+  });
+  const version = root.directories.get('axon-spill')?.directories.get('v1');
+  const directory = version?.directories.get('retirement');
+  if (!version || !directory) throw new Error('execution directory missing');
+  const [scope] = await completedOperation(execution, execution.startCreateScope());
+  return { execution, version, directory, scope };
+}
+
 describe('browser OPFS spill storage', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -712,35 +727,148 @@ describe('browser OPFS spill storage', () => {
     await execution.finish();
   });
 
-  it('reports a stalled file deletion and still removes the enclosing namespace', async () => {
+  it('keeps a timed-out retirement charged across writers and refunds its late deletion once', async () => {
     vi.useFakeTimers();
-    const root = new FakeDirectory();
-    const execution = await beginOpfsSpillExecution({
-      getRoot: async () => root,
-      maxBytes: 64,
-      randomId: () => 'stalled-delete',
-      wakeOperation: () => undefined,
-    });
-    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const { execution, directory, version, scope } = await retirementExecution();
     const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.write(writer, new Uint8Array(4), 0);
     execution.close(writer);
-    const version = root.directories.get('axon-spill')?.directories.get('v1');
-    const directory = version?.directories.get('stalled-delete');
-    if (!directory) throw new Error('execution directory missing');
-    vi.spyOn(directory, 'removeEntry').mockImplementationOnce(() => new Promise(() => {}));
+    const removeEntry = directory.removeEntry.bind(directory);
+    const removeFile = vi.spyOn(directory, 'removeEntry').mockImplementationOnce(async (name) => {
+      await new Promise((resolve) => setTimeout(resolve, 1070));
+      await removeEntry(name);
+    });
 
     execution.retireFile(file);
-    const result = execution.finish().then(
-      () => undefined,
-      (error: unknown) => error,
-    );
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(version?.directories.has('stalled-delete')).toBe(false);
-    await expect(result).resolves.toMatchObject({
-      message: 'spill_storage/io_failure/delete_file/TimeoutError',
+    const next = execution.startCreateWriter(scope);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(execution.operationStatus(next)).toBe(0);
+    expect(execution.accounting()).toMatchObject({ active_bytes: 4, files_deleted: 0 });
+    await vi.advanceTimersByTimeAsync(1);
+    const [, nextWriter] = await completedOperation(execution, next);
+    execution.retireFile(file);
+    const [, laterWriter] = await completedOperation(execution, execution.startCreateWriter(scope));
+    expect(execution.accounting()).toMatchObject({ active_bytes: 4, files_deleted: 0 });
+    expect(directory.files.has('spill-1')).toBe(true);
+    for (const handle of [nextWriter, laterWriter]) {
+      expect(() => execution.write(handle, new Uint8Array(1), 0)).toThrow('quota exceeded');
+    }
+
+    await vi.advanceTimersByTimeAsync(70);
+    expect(directory.files.has('spill-1')).toBe(false);
+    expect(removeFile).toHaveBeenCalledExactlyOnceWith('spill-1');
+    expect(execution.accounting()).toMatchObject({ active_bytes: 0, files_deleted: 1 });
+    expect(execution.write(laterWriter, new Uint8Array(4), 0)).toBe(4);
+    const finish = execution.finish();
+    expect(execution.finish()).toBe(finish);
+    await finish;
+    expect(version.removed).toEqual(['retirement']);
+    expect(execution.accounting()).toMatchObject({
+      active_bytes: 0,
+      files_deleted: 3,
+      scopes_deleted: 1,
+      error_operation: 'write',
     });
-    expect(execution.accounting()).toMatchObject({ active_files: 0, scopes_deleted: 1 });
   });
+
+  it.each([
+    { other: 'none', expected: undefined },
+    { other: 'pending', expected: 'TimeoutError' },
+    { other: 'UnknownError', expected: 'UnknownError' },
+    { other: 'TimeoutError', expected: 'TimeoutError' },
+    { other: 'NotFoundError', expected: 'NotFoundError' },
+    { other: 'live handle', expected: 'Error' },
+    { other: 'scope failure', expected: 'InvalidStateError' },
+  ])(
+    'reconciles a late deletion during scope cleanup alongside $other',
+    async ({ other, expected }) => {
+      vi.useFakeTimers();
+      const { execution, directory, version, scope } = await retirementExecution();
+      const [file, writer] = await completedOperation(
+        execution,
+        execution.startCreateWriter(scope),
+      );
+      execution.write(writer, new Uint8Array(2), 0);
+      execution.close(writer);
+      if (other !== 'none') {
+        const [otherFile, otherWriter] = await completedOperation(
+          execution,
+          execution.startCreateWriter(scope),
+        );
+        execution.write(otherWriter, new Uint8Array(2), 0);
+        if (other !== 'live handle') execution.close(otherWriter);
+        execution.retireFile(otherFile);
+      }
+      const removeEntry = directory.removeEntry.bind(directory);
+      const removeScope = version.removeEntry.bind(version);
+      let settleOther!: () => void;
+      const otherDeletion = new Promise<void>((resolve) => {
+        settleOther = resolve;
+      });
+      const removeFile = vi.spyOn(directory, 'removeEntry').mockImplementation(async (name) => {
+        if (name === 'spill-2') {
+          if (other === 'pending' || other === 'scope failure') await otherDeletion;
+          else {
+            // Check a native rejection on each side of the local deadline.
+            if (other === 'UnknownError') await new Promise((resolve) => setTimeout(resolve, 1070));
+            throw new DOMException('native delete failed', other);
+          }
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 1070));
+        }
+        await removeEntry(name);
+      });
+      vi.spyOn(version, 'removeEntry').mockImplementation(async (name, options) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (other === 'scope failure') throw new DOMException('scope failed', expected);
+        await removeScope(name, options);
+      });
+
+      execution.retireFile(file);
+      const cancelledWriter = execution.startCreateWriter(scope);
+      const finish = execution.finish();
+      const result = finish.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(execution.operationErrorKind(cancelledWriter)).toBe(SPILL_ERROR_UNAVAILABLE);
+      await vi.advanceTimersByTimeAsync(1070);
+      expect(directory.files.has('spill-1')).toBe(false);
+      const hasOther = other !== 'none';
+      expect(execution.accounting()).toMatchObject({
+        active_bytes: hasOther ? 2 : 0,
+        files_deleted: 1,
+      });
+      await vi.advanceTimersByTimeAsync(30);
+      const failedScope = other === 'scope failure';
+      const operation = failedScope ? 'delete_scope' : 'delete_file';
+      if (expected) {
+        await expect(result).resolves.toMatchObject({
+          message: `spill_storage/io_failure/${operation}/${expected}`,
+        });
+      } else {
+        await expect(result).resolves.toBeUndefined();
+      }
+      const terminal = execution.accounting();
+      expect(terminal).toMatchObject({
+        active_bytes: failedScope ? 2 : 0,
+        abandoned_scopes: failedScope ? 1 : 0,
+        files_deleted: failedScope || !hasOther ? 1 : 2,
+        scopes_deleted: failedScope ? 0 : 1,
+        error_operation: expected ? operation : undefined,
+        error_name: expected,
+      });
+      expect(version.directories.has('retirement')).toBe(failedScope);
+      expect(version.removed).toEqual(failedScope ? [] : ['retirement']);
+      expect(execution.finish()).toBe(finish);
+      expect(removeFile.mock.calls.map(([name]) => name).sort()).toEqual(
+        hasOther && other !== 'live handle' ? ['spill-1', 'spill-2'] : ['spill-1'],
+      );
+      settleOther();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(execution.accounting()).toEqual(terminal);
+    },
+  );
 
   it('reports a stalled namespace deletion as abandoned work', async () => {
     vi.useFakeTimers();
@@ -811,6 +939,27 @@ describe('browser OPFS spill storage', () => {
       error_operation: 'delete_file',
       error_name: 'UnknownError',
       active_handles: 0,
+    });
+  });
+
+  it('preserves a writer creation error reported after an earlier retirement failure', async () => {
+    const { execution, directory, version, scope } = await retirementExecution();
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.close(writer);
+    directory.removeError = new DOMException('retirement failed', 'UnknownError');
+    directory.getFileError = new DOMException('writer creation failed', 'NotReadableError');
+
+    execution.retireFile(file);
+    await expect(failedOperationKind(execution, execution.startCreateWriter(scope))).resolves.toBe(
+      32,
+    );
+    await expect(execution.finish()).rejects.toThrow(
+      'spill_storage/io_failure/delete_file/UnknownError',
+    );
+    expect(version.directories.has('retirement')).toBe(false);
+    expect(execution.accounting()).toMatchObject({
+      error_operation: 'create_writer',
+      error_name: 'NotReadableError',
     });
   });
 

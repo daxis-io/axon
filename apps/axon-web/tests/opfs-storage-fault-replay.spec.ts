@@ -23,6 +23,7 @@ import {
   WASM_PATH,
   type StorageFaultRuntimeIdentity,
 } from './support/storage-fault-runtime.ts';
+import { RETIREMENT_SAMPLE_PATH } from './support/opfs-retirement-fault.ts';
 import { QUOTA_SAMPLE_PATH, type QuotaBoundary } from './support/opfs-quota-fault.ts';
 import {
   STORAGE_FAULT_REPLAY_FIXTURE as FIXTURE,
@@ -1591,6 +1592,99 @@ test('a short Delta range read fails typed, and termination during an OPFS spill
   expect(second.fresh?.outcome.spill.bytes_written).toBe(first.fresh?.outcome.spill.bytes_written);
   expect(second.fresh?.outcome.spill.bytes_read).toBe(first.fresh?.outcome.spill.bytes_read);
 });
+
+for (const mode of ['late', 'pending'] as const) {
+  test(`a ${mode} OPFS retirement preserves atomic query results and leaves no spill files`, async ({
+    context,
+    page,
+  }) => {
+    const label = `retirement-${mode}`;
+    const runtime = storageFaultRuntimeIdentity();
+    assertStorageFaultRuntimeIdentity(runtime);
+    const evidence: Pick<RunEvidence, 'wasm_responses'> = {};
+    const samples: Array<{ mode: string | null; elapsed_ms: number }> = [];
+    let childInterceptions = 0;
+    await context.route(`**${RETIREMENT_SAMPLE_PATH}?*`, async (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      samples.push({ mode: params.get('mode'), elapsed_ms: Number(params.get('elapsed_ms')) });
+      await route.fulfill({ status: 204 });
+    });
+    await context.route('**/src/sandbox-query-child-worker.ts*', async (route) => {
+      childInterceptions += 1;
+      const response = await route.fetch({ timeout: ROUTE_CONTINUE_TIMEOUT_MS });
+      await route.fulfill({
+        response,
+        body:
+          "import { injectOpfsRetirementFault } from '/tests/support/opfs-retirement-fault.ts';\n" +
+          `injectOpfsRetirementFault('${mode}');\n${await response.text()}`,
+      });
+    });
+
+    await page.goto('/');
+    assertOpenPinned(
+      await openObservedReplayClient(page, label, 'fault', evidence, runtime, 'identity'),
+    );
+    await startStoredQuery(page, undefined, label);
+    const outcome = await withDeadline(awaitStoredQuery(page), QUERY_OUTCOME_TIMEOUT_MS, label);
+    const events = await page.evaluate(
+      () => (window as unknown as FaultReplayGlobals).__axonStorageIdentityEvents,
+    );
+    const cleanup = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, `${label} cleanup`);
+    const receipt = {
+      runtime,
+      ...evidence,
+      samples,
+      child_interceptions: childInterceptions,
+      outcome,
+      events,
+      cleanup,
+    };
+    await writeRunEvidence(label, receipt);
+    expect(childInterceptions).toBe(1);
+    expect(samples).toEqual([{ mode, elapsed_ms: expect.any(Number) }]);
+    expect(cleanup).toMatchObject({ files: 0, namespaces: [] });
+
+    let completed = outcome;
+    if (mode === 'late') {
+      expect(samples[0].elapsed_ms).toBeGreaterThan(1000);
+    } else {
+      expect(outcome).toMatchObject({
+        status: 'failed',
+        name: 'AxonWorkerError',
+        query_error: {
+          code: 'resource_exhausted',
+          message: 'browser aggregate spill storage I/O failed during delete_file',
+          target: 'browser_wasm',
+          resource_details: { resource: 'spill_storage', reason: 'io_failure' },
+        },
+        spill: { backend: 'opfs', active_files: 0 },
+      });
+      expect(events?.published_chunks).toBe(0);
+      await startStoredQuery(page, undefined, `${label}-fresh`);
+      completed = await withDeadline(
+        awaitStoredQuery(page),
+        QUERY_OUTCOME_TIMEOUT_MS,
+        'fresh query',
+      );
+      const freshCleanup = await withDeadline(probeSpill(page), PROBE_TIMEOUT_MS, 'fresh cleanup');
+      await writeRunEvidence(label, {
+        ...receipt,
+        fresh_outcome: completed,
+        fresh_cleanup: freshCleanup,
+      });
+      expect(freshCleanup).toMatchObject({ files: 0, namespaces: [] });
+      expect(samples).toHaveLength(1);
+    }
+    expect(completed.status).toBe('completed');
+    if (completed.status !== 'completed') throw new Error(completed.message);
+    expect(completed.rows).toEqual(expectedSpillForcingRows(65_536, PINS.unionSegments));
+    expect(completed.row_count).toBe(500);
+    expect(completed.spill.bytes_written).toBeGreaterThan(0);
+    expect(completed.spill.bytes_read).toBe(completed.spill.bytes_written);
+    expect(completed.spill.active_files).toBe(0);
+    await withDeadline(terminateStoredClient(page), TERMINATE_TIMEOUT_MS, label);
+  });
+}
 
 test('an injected OPFS append quota failure leaves a fresh Delta query correct twice', async ({
   browser,
