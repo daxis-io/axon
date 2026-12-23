@@ -54,6 +54,12 @@ const resultTests = [
 ];
 
 const gateTests = [
+  "gate and scan examples agree on the metadata bucket and prefix",
+  "bind returns job limits and roots and refreshes only the authority time on retry",
+  "invalid table config prevents binding and spending",
+  "object reads stay under listed table roots",
+  "lists require the exact log folder of a listed table",
+  "R2 root paths decode once into metadata keys",
   "scan bytes, status and type survive without forwarding guest credentials",
   "scan loss spends the unit and upstream busy stays marked as debited",
   "guest disconnect cancels the upstream scan stream",
@@ -130,6 +136,12 @@ const guards = [
     "", "metadata scopes and ranges are checked before one charged R2 operation", "gate.js"],
   ["metadata prefix", ": !permitted(key))", ": false)",
     "metadata scopes and ranges are checked before one charged R2 operation", "gate.js"],
+  ["object root", "name.startsWith(path) && ", "",
+    "object reads stay under listed table roots", "gate.js"],
+  ["exact log list", "!folders.includes(key) || ", "",
+    "lists require the exact log folder of a listed table", "gate.js"],
+  ["bind job limits", "limits: JSON.parse(job.limits)", "limits: LIMITS.debits",
+    "bind returns job limits and roots and refreshes only the authority time on retry"],
   ["STOP for ended jobs", 'Boolean(!service.stopped && job && job.state === "Active" && job.boot !== null)',
     'Boolean(!service.stopped && job && job.boot !== null)',
     "cancel fences guest during scan"],

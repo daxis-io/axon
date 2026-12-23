@@ -1,5 +1,13 @@
 {
   "name": "ballista-job-gate-example",
   "compatibility_date": "2026-11-17",
-  "limits": { "cpu_ms": 1000 }
+  "limits": { "cpu_ms": 1000 },
+  "r2_buckets": [{ "binding": "METADATA", "bucket_name": "bench" }],
+  "vars": {
+    "TABLE_URI_PREFIX": "s3://bench/tiny/",
+    "TABLE_ROOTS": {
+      "fact": "s3://bench/tiny/fact/",
+      "dim": "s3://bench/tiny/dim/"
+    }
+  }
 }

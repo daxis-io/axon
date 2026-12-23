@@ -193,6 +193,7 @@ const metadata = [];
 let tableReads = 0;
 let cancelled = 0;
 let scanMode;
+let tableConfig;
 let hold;
 let phase;
 let putMode;
@@ -206,6 +207,8 @@ async function pause(label) {
 }
 
 export class ResultControl extends WorkerEntrypoint {
+  configureTables(config) { tableConfig = config; }
+
   hold(label) {
     hold = { label };
     phase = null;
@@ -276,7 +279,7 @@ export class TestResultReader extends ResultReader {
 
 export class TestGuestGate extends GuestGate {
   constructor(ctx, env) {
-    super(ctx, { ...env, RESULTS: wrappedBucket(env.RESULTS), METADATA: {
+    super(ctx, { ...env, ...tableConfig, RESULTS: wrappedBucket(env.RESULTS), METADATA: {
       get(key, opts) {
         metadata.push("get");
         return env.METADATA.get(key, opts);
