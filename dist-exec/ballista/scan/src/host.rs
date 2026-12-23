@@ -425,6 +425,12 @@ async fn run(
             let mut rows = distributed.execute(0, ctx.task_ctx())?;
             output.send(QueryEvent::Schema(rows.schema())).await
                 .map_err(|_| host_error("query cancelled"))?;
+            // Ballista submits on the first poll, even if the caller has not read the schema.
+            let Some(first) = rows.try_next().await? else {
+                return Ok(());
+            };
+            output.send(QueryEvent::Batch(first)).await
+                .map_err(|_| host_error("query cancelled"))?;
             loop {
                 // Apply channel backpressure before Flight decodes the next batch.
                 let slot = output.reserve().await.map_err(|_| host_error("query cancelled"))?;
