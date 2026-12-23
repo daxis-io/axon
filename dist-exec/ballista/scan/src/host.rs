@@ -1,9 +1,11 @@
+pub(crate) mod logging;
 mod rpc;
 #[cfg(test)]
 mod tests;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,6 +49,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
+use crate::admission::PlanningBudget;
 use crate::{
     AdmissionRegistry, HttpScanRunner, ReadOnlyLogicalPlan, RejectClientPhysicalPlan, ScanAttempt,
     ScanError, ScanLogicalCodec, ScanPhysicalCodec, ScanRunner, ScanSliceResolver, TableSpec,
@@ -93,7 +96,7 @@ impl TrustedQuery {
         Self::launch(query, record_metrics, |_, _, _, _| {})
     }
 
-    fn launch(
+    pub(crate) fn launch(
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
         observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
@@ -105,12 +108,6 @@ impl TrustedQuery {
             .name("axon-ballista-query".into())
             .spawn(move || {
                 let outcome = (|| {
-                    let scratch = tempfile::tempdir()
-                        .map_err(|_| host_error("host work directory failed"))?;
-                    let path = scratch
-                        .path()
-                        .to_str()
-                        .ok_or_else(|| host_error("host work directory must be UTF-8"))?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .on_thread_start(quiet_blocking_worker)
@@ -127,17 +124,36 @@ impl TrustedQuery {
                             }
                         }
                     })?;
-                    let result = runtime.block_on(run(
-                        query,
-                        record_metrics,
-                        observe,
-                        send_events,
-                        cancelled,
-                        path,
-                    ));
+                    let scratch = tempfile::tempdir()
+                        .map_err(|_| host_error("host work directory failed"))?;
+                    let path = scratch
+                        .path()
+                        .to_str()
+                        .ok_or_else(|| host_error("host work directory must be UTF-8"))?;
+                    let planning = PlanningBudget::new(query.deadline);
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        runtime.block_on(run(
+                            query,
+                            record_metrics,
+                            observe,
+                            send_events,
+                            cancelled,
+                            path,
+                            &planning,
+                        ))
+                    }))
+                    .unwrap_or_else(|_| Err(host_error("host query panicked")));
+                    planning.stop();
+                    // A failed physical plan can drop siblings' join handles.
+                    // Their blocking work still depends on this runtime's I/O and timer drivers.
+                    runtime.block_on(planning.drain());
                     // The pinned scheduler has background tasks which outlive its gRPC server.
                     drop(runtime);
+                    let cleaned = scratch
+                        .close()
+                        .map_err(|_| host_error("host scratch cleanup failed"));
                     drop(slot);
+                    cleaned?;
                     result
                 })();
                 let _ = complete.send(outcome);
@@ -223,10 +239,11 @@ async fn run(
     output: mpsc::Sender<QueryEvent>,
     mut cancelled: oneshot::Receiver<()>,
     scratch: &str,
+    planning: &PlanningBudget,
 ) -> Result<()> {
     let deadline = query.deadline;
-    let registry = Arc::new(AdmissionRegistry::for_http());
-    let (stop_scans, stopped) = watch::channel(false);
+    let stopped = planning.subscribe();
+    let registry = Arc::new(AdmissionRegistry::for_host(planning.clone()));
     let runner = Arc::new(HostRunner {
         http: HttpScanRunner::new(query.worker, &query.leaf_secret, deadline, record_metrics)
             .map_err(DataFusionError::from)?,
@@ -243,6 +260,8 @@ async fn run(
             .with_default_features()
             .build(),
     );
+    #[cfg(test)]
+    crate::real_worker::rss::pool(&ctx.runtime_env().memory_pool);
     let plan = tokio::select! {
         _ = &mut cancelled => return Err(host_error("query cancelled")),
         result = timeout_at(deadline, async {
@@ -263,6 +282,9 @@ async fn run(
             Ok::<_, DataFusionError>(plan)
         }) => result.map_err(|_| host_error("query deadline expired"))??,
     };
+
+    #[cfg(test)]
+    crate::real_worker::rss::mark("planned");
 
     let (listener, address) = bind_loopback().await?;
     let (flight_listener, flight_addr) = bind_loopback().await?;
@@ -336,11 +358,12 @@ async fn run(
         metadata,
         scratch,
         Arc::new(move |_| {
-            Ok(Arc::new(
-                RuntimeEnvBuilder::new()
-                    .with_temp_file_path(work_dir.clone())
-                    .build()?,
-            ))
+            let runtime = RuntimeEnvBuilder::new()
+                .with_temp_file_path(work_dir.clone())
+                .build()?;
+            #[cfg(test)]
+            crate::real_worker::rss::pool(&runtime.memory_pool);
+            Ok(Arc::new(runtime))
         }),
         Arc::new(move || executor_config.clone()),
         VCORES,
@@ -412,16 +435,26 @@ async fn run(
             let mut rows = distributed.execute(0, ctx.task_ctx())?;
             output.send(QueryEvent::Schema(rows.schema())).await
                 .map_err(|_| host_error("query cancelled"))?;
-            while let Some(batch) = rows.try_next().await? {
-                output.send(QueryEvent::Batch(batch)).await
-                    .map_err(|_| host_error("query cancelled"))?;
+            // Ballista submits on the first poll, even if the caller has not read the schema.
+            let Some(first) = rows.try_next().await? else {
+                return Ok(());
+            };
+            output.send(QueryEvent::Batch(first)).await
+                .map_err(|_| host_error("query cancelled"))?;
+            loop {
+                // Apply channel backpressure before Flight decodes the next batch.
+                let slot = output.reserve().await.map_err(|_| host_error("query cancelled"))?;
+                let Some(batch) = rows.try_next().await? else {
+                    break;
+                };
+                slot.send(QueryEvent::Batch(batch));
             }
             Ok(())
         }) => result.unwrap_or_else(|_| Err(host_error("query deadline expired"))),
     };
 
     scheduler.start_draining();
-    let _ = stop_scans.send(true);
+    planning.stop();
     let cancel_job = outcome.is_err().then(|| distributed.job_id()).flatten();
     drop((distributed, ctx, registry));
     let drained = timeout(SHUTDOWN_LIMIT, async {
