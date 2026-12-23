@@ -273,6 +273,12 @@ fn start(query: HostQuery) -> TrustedQuery {
 }
 
 async fn collect(mut query: TrustedQuery) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+    let (schema, rows) = read_events(&mut query).await;
+    query.finish().await.map_err(|e| e.to_string())?;
+    Ok((schema.unwrap(), rows))
+}
+
+async fn read_events(query: &mut TrustedQuery) -> (Option<SchemaRef>, Vec<RecordBatch>) {
     let mut schema = None;
     let mut rows = Vec::new();
     while let Some(event) = query.next_event().await {
@@ -281,8 +287,7 @@ async fn collect(mut query: TrustedQuery) -> Result<(SchemaRef, Vec<RecordBatch>
             QueryEvent::Batch(value) => rows.push(value),
         }
     }
-    query.finish().await.map_err(|e| e.to_string())?;
-    Ok((schema.unwrap(), rows))
+    (schema, rows)
 }
 
 fn oracle(root: &Path, pin: u64) -> (SchemaRef, Arc<dyn TableProvider>) {
@@ -480,17 +485,31 @@ fn i64_rows(batches: &[RecordBatch]) -> Vec<i64> {
 }
 
 async fn follow(rig: &Rig) -> u64 {
+    follow_within(rig, DEADLINE).await.unwrap()
+}
+
+async fn follow_within(rig: &Rig, wait: Duration) -> Result<u64, tokio::time::error::Elapsed> {
     let before = rig.gets().await;
     let reads = Arc::new(AtomicU64::new(0));
     let recorded = reads.clone();
-    let query = TrustedQuery::start(
+    let mut query = TrustedQuery::start(
         rig.options(rig.spec("multi-rg-dv", 1), "SELECT COUNT(*) FROM fact"),
         move |_, metrics| {
             recorded.fetch_add(metrics.table_gets, Ordering::Relaxed);
         },
     )
     .unwrap();
-    let (_, rows) = collect(query).await.unwrap();
+    let result = timeout(wait, read_events(&mut query)).await;
+    if result.is_err() {
+        query.cancel();
+    }
+    // The mutation deliberately times out. Join its host before the test
+    // process exits so the normal scratch cleanup can finish.
+    let outcome = timeout(FINISH_LIMIT, query.finish())
+        .await
+        .expect("following host did not shut down");
+    let (_, rows) = result?;
+    outcome.unwrap();
     assert_eq!(i64_rows(&rows), [105]);
     let gets = rig.gets().await - before;
     assert!(gets > 0);
@@ -499,7 +518,7 @@ async fn follow(rig: &Rig) -> u64 {
         reads.load(Ordering::Relaxed),
         "GETs outside the following query"
     );
-    gets
+    Ok(gets)
 }
 
 fn slow_spec(rig: &Rig) -> TableSpec {
@@ -722,7 +741,7 @@ async fn cancellation_case(
         .expect("host Worker connection stayed open");
     let cancelled_at = rig.gets().await;
     assert!((before + 1..before + full_gets).contains(&cancelled_at));
-    let next = timeout(NEXT_SCAN_LIMIT, follow(rig)).await;
+    let next = follow_within(rig, NEXT_SCAN_LIMIT).await;
     rig.command("release/proxy-body").await;
     rig.wait_state(|s| s.barriers.get("proxy-resumed") == Some(&1))
         .await;
