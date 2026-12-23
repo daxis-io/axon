@@ -6,6 +6,7 @@ mod tests;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,9 @@ use ballista_core::serde::protobuf::{
     scheduler_grpc_server::SchedulerGrpcServer,
 };
 use ballista_core::shutdown::ShutdownNotifier;
-use ballista_core::utils::{GrpcServerConfig, create_grpc_server, tcp_incoming_from_listener};
+use ballista_core::utils::{
+    GrpcServerConfig, create_grpc_server, default_session_builder, tcp_incoming_from_listener,
+};
 use ballista_executor::executor::{Executor, TasksDrainedFuture};
 use ballista_executor::executor_process::ExecutorProcessConfig;
 use ballista_executor::executor_server;
@@ -37,6 +40,7 @@ use ballista_scheduler::cluster::BallistaCluster;
 use ballista_scheduler::config::{SchedulerConfig, TaskDistributionPolicy};
 use ballista_scheduler::scheduler_process::create_scheduler;
 use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
@@ -50,6 +54,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::admission::PlanningBudget;
+use crate::process::{
+    QUERY_BYTES, SCRATCH_BYTES, ScratchMonitor, check_usage, request_cancel, scratch_root,
+};
 use crate::{
     AdmissionRegistry, HttpScanRunner, ReadOnlyLogicalPlan, RejectClientPhysicalPlan, ScanAttempt,
     ScanError, ScanLogicalCodec, ScanPhysicalCodec, ScanRunner, ScanSliceResolver, TableSpec,
@@ -84,26 +91,51 @@ pub enum QueryEvent {
 pub struct TrustedQuery {
     events: mpsc::Receiver<QueryEvent>,
     result: oneshot::Receiver<Result<()>>,
-    cancel: Option<oneshot::Sender<()>>,
+    cancel: watch::Sender<Option<&'static str>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TrustedQuery {
+    /// Start after [crate::prepare_guest_process] has validated the host.
     pub fn start(
+        query: HostQuery,
+        record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::launch_inner(
+            query,
+            record_metrics,
+            |_, _, _, _| {},
+            Some(scratch_root()?),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_loopback_test(
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
     ) -> Result<Self> {
         Self::launch(query, record_metrics, |_, _, _, _| {})
     }
 
+    #[cfg(test)]
     pub(crate) fn launch(
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
         observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
     ) -> Result<Self> {
+        Self::launch_inner(query, record_metrics, observe, None)
+    }
+
+    fn launch_inner(
+        query: HostQuery,
+        record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
+        observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
+        root: Option<&'static Path>,
+    ) -> Result<Self> {
         let (send_events, events) = mpsc::channel(1);
         let (complete, result) = oneshot::channel();
-        let (cancel, mut cancelled) = oneshot::channel();
+        let (cancel, mut cancelled) = watch::channel(None);
+        let scratch_cancel = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("axon-ballista-query".into())
             .spawn(move || {
@@ -116,7 +148,7 @@ impl TrustedQuery {
                     let slot = runtime.block_on(async {
                         tokio::select! {
                             biased;
-                            _ = &mut cancelled => Err(host_error("query cancelled")),
+                            reason = cancel_reason(&mut cancelled) => Err(host_error(reason)),
                             result = timeout_at(query.deadline, HOST_SLOT.acquire()) => {
                                 result
                                     .map_err(|_| host_error("query deadline expired"))?
@@ -124,8 +156,14 @@ impl TrustedQuery {
                             }
                         }
                     })?;
-                    let scratch = tempfile::tempdir()
-                        .map_err(|_| host_error("host work directory failed"))?;
+                    let scratch = match root {
+                        Some(root) => tempfile::tempdir_in(root),
+                        None => tempfile::tempdir(),
+                    }
+                    .map_err(|_| host_error("host work directory failed"))?;
+                    let monitor = root
+                        .map(|_| ScratchMonitor::start(scratch.path().to_owned(), scratch_cancel))
+                        .transpose()?;
                     let path = scratch
                         .path()
                         .to_str()
@@ -137,7 +175,7 @@ impl TrustedQuery {
                             record_metrics,
                             observe,
                             send_events,
-                            cancelled,
+                            cancelled.clone(),
                             path,
                             &planning,
                         ))
@@ -149,11 +187,20 @@ impl TrustedQuery {
                     runtime.block_on(planning.drain());
                     // The pinned scheduler has background tasks which outlive its gRPC server.
                     drop(runtime);
+                    drop(monitor);
+                    let check = root.map(|_| check_usage(scratch.path()));
+                    let cancelled = *cancelled.borrow();
                     let cleaned = scratch
                         .close()
                         .map_err(|_| host_error("host scratch cleanup failed"));
                     drop(slot);
                     cleaned?;
+                    if let Some(reason) = cancelled {
+                        return Err(host_error(reason));
+                    }
+                    if let Some(checked) = check {
+                        checked.map_err(host_error)?;
+                    }
                     result
                 })();
                 let _ = complete.send(outcome);
@@ -162,7 +209,7 @@ impl TrustedQuery {
         Ok(Self {
             events,
             result,
-            cancel: Some(cancel),
+            cancel,
             thread: Some(thread),
         })
     }
@@ -172,9 +219,7 @@ impl TrustedQuery {
     }
 
     pub fn cancel(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
+        request_cancel(&self.cancel, "query cancelled");
     }
 
     /// Waits for shutdown and returns the final query outcome.
@@ -206,8 +251,15 @@ fn quiet_blocking_worker() {
     DISPATCH.with(|_| {});
 }
 
-fn host_error(message: &'static str) -> DataFusionError {
+pub(crate) fn host_error(message: &'static str) -> DataFusionError {
     DataFusionError::Execution(message.into())
+}
+
+async fn cancel_reason(cancelled: &mut watch::Receiver<Option<&'static str>>) -> &'static str {
+    match cancelled.wait_for(Option::is_some).await {
+        Ok(reason) => reason.unwrap_or("query cancelled"),
+        Err(_) => "query cancelled",
+    }
 }
 
 fn host_config(adaptive: bool, one_slice: bool) -> SessionConfig {
@@ -237,7 +289,7 @@ async fn run(
     record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
     observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str),
     output: mpsc::Sender<QueryEvent>,
-    mut cancelled: oneshot::Receiver<()>,
+    mut cancelled: watch::Receiver<Option<&'static str>>,
     scratch: &str,
     planning: &PlanningBudget,
 ) -> Result<()> {
@@ -254,16 +306,25 @@ async fn run(
     let client_config = config
         .clone()
         .with_ballista_grpc_metadata([(SUBMITTER_HEADER.into(), submitter.clone())].into());
+    let runtime = Arc::new(
+        RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(QUERY_BYTES)))
+            .with_temp_file_path(scratch)
+            .with_max_temp_directory_size(SCRATCH_BYTES)
+            .build()
+            .map_err(|_| host_error("guest_query_runtime_failed"))?,
+    );
     let ctx = SessionContext::new_with_state(
         SessionStateBuilder::new()
             .with_config(client_config)
+            .with_runtime_env(runtime.clone())
             .with_default_features()
             .build(),
     );
     #[cfg(test)]
     crate::real_worker::rss::pool(&ctx.runtime_env().memory_pool);
     let plan = tokio::select! {
-        _ = &mut cancelled => return Err(host_error("query cancelled")),
+        reason = cancel_reason(&mut cancelled) => return Err(host_error(reason)),
         result = timeout_at(deadline, async {
             tracing::info!("Planning an admitted Ballista query");
             for table in query.tables {
@@ -292,6 +353,7 @@ async fn run(
     let logical = Arc::new(ScanLogicalCodec::new(registry.clone()));
     let physical = Arc::new(ScanPhysicalCodec::new(registry.clone()));
     let session_config = config.clone();
+    let scheduler_runtime = runtime.clone();
     let scheduler_config = Arc::new(
         SchedulerConfig {
             bind_host: address.ip().to_string(),
@@ -303,6 +365,14 @@ async fn run(
             override_logical_codec: Some(logical.clone()),
             override_physical_codec: Some(physical),
             override_config_producer: Some(Arc::new(move || session_config.clone())),
+            override_session_builder: Some(Arc::new(move |config| {
+                let session = default_session_builder(config)?;
+                let id = session.session_id().to_owned();
+                Ok(SessionStateBuilder::new_from_existing(session)
+                    .with_session_id(id)
+                    .with_runtime_env(scheduler_runtime.clone())
+                    .build())
+            })),
             ..SchedulerConfig::default()
         }
         .with_partition_sliceable_resolver(Arc::new(ScanSliceResolver)),
@@ -352,19 +422,11 @@ async fn run(
         }),
         ballista_protocol_version: BALLISTA_PROTOCOL_VERSION,
     };
-    let work_dir = scratch.to_owned();
     let executor_config = config.clone();
     let executor = Arc::new(Executor::new_basic(
         metadata,
         scratch,
-        Arc::new(move |_| {
-            let runtime = RuntimeEnvBuilder::new()
-                .with_temp_file_path(work_dir.clone())
-                .build()?;
-            #[cfg(test)]
-            crate::real_worker::rss::pool(&runtime.memory_pool);
-            Ok(Arc::new(runtime))
-        }),
+        Arc::new(move |_| Ok(runtime.clone())),
         Arc::new(move || executor_config.clone()),
         VCORES,
     ));
@@ -402,7 +464,7 @@ async fn run(
     let scheduler_url = format!("http://{address}");
     let (stop_executor, _stop_requests) = mpsc::channel(1);
     let mut executor_server = tokio::select! {
-        _ = &mut cancelled => return Err(host_error("query cancelled")),
+        reason = cancel_reason(&mut cancelled) => return Err(host_error(reason)),
         result = timeout_at(deadline, async {
             let client = SchedulerGrpcClient::connect(scheduler_url.clone())
                 .await
@@ -430,7 +492,7 @@ async fn run(
         ctx.session_id(),
     );
     let outcome = tokio::select! {
-        _ = &mut cancelled => Err(host_error("query cancelled")),
+        reason = cancel_reason(&mut cancelled) => Err(host_error(reason)),
         result = timeout_at(deadline, async {
             let mut rows = distributed.execute(0, ctx.task_ctx())?;
             output.send(QueryEvent::Schema(rows.schema())).await

@@ -37,6 +37,9 @@ url = "2"
 object_store = "=0.14.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"
+
 [dev-dependencies]
 axon-dist-datagen = { path = "../../crates/datagen" }
 axon-scan-leaf = { path = "../../crates/scan-leaf", features = ["native"] }

@@ -15,6 +15,7 @@ mod codec;
 mod host;
 mod http;
 mod ingress;
+mod process;
 mod scan;
 
 pub use admission::{AdmissionRegistry, TableSpec};
@@ -23,6 +24,7 @@ pub use host::logging::install_host_logging;
 pub use host::{HostQuery, QueryEvent, TrustedQuery};
 pub use http::HttpScanRunner;
 pub use ingress::{ReadOnlyLogicalPlan, RejectClientPhysicalPlan, read_only_sql_options};
+pub use process::{GuestExitTimer, GuestResultBudget, MAX_PART_BYTES, prepare_guest_process};
 pub use scan::{ScanAttempt, ScanError, ScanRunner, ScanSliceResolver};
 
 use datafusion::common::DataFusionError;

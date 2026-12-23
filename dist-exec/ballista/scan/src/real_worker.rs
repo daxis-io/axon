@@ -269,7 +269,7 @@ fn limits() -> TaskLimitsV2 {
 }
 
 fn start(query: HostQuery) -> TrustedQuery {
-    TrustedQuery::start(query, |_, _| {}).unwrap()
+    TrustedQuery::start_loopback_test(query, |_, _| {}).unwrap()
 }
 
 async fn collect(mut query: TrustedQuery) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
@@ -357,7 +357,7 @@ async fn parity(rig: &Rig) {
             let receipts = Arc::new(Mutex::new(Vec::new()));
             let receipts_copy = receipts.clone();
             let (actual_schema, actual) = collect(
-                TrustedQuery::start(query, move |identity, _| {
+                TrustedQuery::start_loopback_test(query, move |identity, _| {
                     receipts_copy.lock().unwrap().push(identity.clone());
                 })
                 .unwrap(),
@@ -492,7 +492,7 @@ async fn follow_within(rig: &Rig, wait: Duration) -> Result<u64, tokio::time::er
     let before = rig.gets().await;
     let reads = Arc::new(AtomicU64::new(0));
     let recorded = reads.clone();
-    let mut query = TrustedQuery::start(
+    let mut query = TrustedQuery::start_loopback_test(
         rig.options(rig.spec("multi-rg-dv", 1), "SELECT COUNT(*) FROM fact"),
         move |_, metrics| {
             recorded.fetch_add(metrics.table_gets, Ordering::Relaxed);

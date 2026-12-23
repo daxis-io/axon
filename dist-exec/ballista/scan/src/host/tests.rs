@@ -75,6 +75,16 @@ fn options(sql: &str, worker: &Worker) -> HostQuery {
     }
 }
 
+#[tokio::test]
+async fn start_refuses_before_process_checks() {
+    let worker = Worker::start(Mode::Normal).await;
+    let outcome = TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {});
+    assert!(
+        matches!(outcome, Err(DataFusionError::Execution(ref reason)) if reason == "guest_not_prepared")
+    );
+    assert!(worker.calls.lock().unwrap().ids.is_empty());
+}
+
 fn fixture_copy(prefix: &str, adds: bool) -> TempDir {
     let target = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
     fs::create_dir(target.path().join("_delta_log")).unwrap();
@@ -400,7 +410,8 @@ async fn identical_sql_jobs_send_different_identities() {
     let expected = expected_ids();
     for _ in 0..2 {
         let (_, rows) = collect(
-            TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {}).unwrap(),
+            TrustedQuery::start_loopback_test(options("SELECT id FROM fact", &worker), |_, _| {})
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -423,7 +434,8 @@ async fn identical_sql_jobs_send_different_identities() {
 async fn transient_http_failure_has_four_ballista_attempts() {
     let worker = Worker::start(Mode::Transient).await;
     let failure = collect(
-        TrustedQuery::start(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {}).unwrap(),
+        TrustedQuery::start_loopback_test(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {})
+            .unwrap(),
     )
     .await
     .unwrap_err()
@@ -444,7 +456,8 @@ async fn transient_http_failure_has_four_ballista_attempts() {
 async fn busy_http_admission_keeps_the_ballista_attempt() {
     let worker = Worker::start(Mode::BusyFive).await;
     let (_, rows) = collect(
-        TrustedQuery::start(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {}).unwrap(),
+        TrustedQuery::start_loopback_test(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {})
+            .unwrap(),
     )
     .await
     .unwrap();
@@ -458,10 +471,12 @@ async fn busy_http_admission_keeps_the_ballista_attempt() {
 #[tokio::test]
 async fn retry_after_partial_http_output_preserves_bundled_rows() {
     let worker = Worker::start(Mode::PartialBundle).await;
-    let (_, rows) =
-        collect(TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {}).unwrap())
-            .await
-            .unwrap();
+    let (_, rows) = collect(
+        TrustedQuery::start_loopback_test(options("SELECT id FROM fact", &worker), |_, _| {})
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(int_rows(&rows), expected_ids());
     let calls = worker.calls.lock().unwrap();
     assert_eq!(calls.partial, 1);
@@ -502,7 +517,7 @@ async fn count_over_130_files_uses_bounded_slices() {
     let fixture = many_files();
     let mut query = options("SELECT COUNT(*) FROM fact", &worker);
     query.tables = vec![spec("fact", fixture.path(), 0)];
-    let (_, rows) = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+    let (_, rows) = collect(TrustedQuery::start_loopback_test(query, |_, _| {}).unwrap())
         .await
         .unwrap();
     assert_eq!(int_rows(&rows), [1300]);
@@ -521,7 +536,7 @@ async fn empty_snapshot_keeps_its_schema_without_contacting_worker() {
     let root = fixture_copy("axon-empty-delta-", false);
     let mut query = options("SELECT id FROM fact", &worker);
     query.tables = vec![spec("fact", root.path(), 0)];
-    let (schema, rows) = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+    let (schema, rows) = collect(TrustedQuery::start_loopback_test(query, |_, _| {}).unwrap())
         .await
         .unwrap();
     assert_eq!(schema.field(0).name(), "id");
@@ -596,7 +611,7 @@ async fn a_late_native_or_oversize_scan_prevents_all_worker_calls() {
             &worker,
         );
         query.tables.push(blocked);
-        let failure = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+        let failure = collect(TrustedQuery::start_loopback_test(query, |_, _| {}).unwrap())
             .await
             .unwrap_err();
         assert!(
@@ -833,7 +848,7 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
     let mut explain = options("EXPLAIN SELECT id FROM fact", &worker);
     explain.tables = vec![spec("fact", root.path(), 0)];
     let delta_root = explain.tables[0].root.clone();
-    let (_, plan) = collect(TrustedQuery::start(explain, |_, _| {}).unwrap())
+    let (_, plan) = collect(TrustedQuery::start_loopback_test(explain, |_, _| {}).unwrap())
         .await
         .unwrap();
     let rendered = format!("{plan:?}");
@@ -841,7 +856,7 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
 
     let mut scan = options("SELECT COUNT(*) FROM fact", &worker);
     scan.tables = vec![spec("fact", root.path(), 0)];
-    let (_, rows) = collect(TrustedQuery::start(scan, |_, _| {}).unwrap())
+    let (_, rows) = collect(TrustedQuery::start_loopback_test(scan, |_, _| {}).unwrap())
         .await
         .unwrap();
     assert_eq!(int_rows(&rows), [110]);
@@ -849,7 +864,7 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
 
     let mut broken = options("SELECT id FROM fact", &worker);
     broken.tables = vec![spec("fact", root.path(), 77)];
-    let failure = collect(TrustedQuery::start(broken, |_, _| {}).unwrap())
+    let failure = collect(TrustedQuery::start_loopback_test(broken, |_, _| {}).unwrap())
         .await
         .unwrap_err()
         .to_string();
