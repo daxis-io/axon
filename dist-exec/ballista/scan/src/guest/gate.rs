@@ -24,6 +24,8 @@ pub(crate) const MAX_SLICES: usize = 192;
 pub(crate) const SLICE_BYTES: u64 = 32 << 20;
 pub(crate) const ROW_GROUPS: usize = 32;
 pub(crate) const ROW_GROUP_BYTES: u64 = 16 << 20;
+// Eight 1,024-byte object prefixes can more than double in size when URL-encoded.
+const BIND_BYTES: usize = 64 << 10;
 const AMBIGUOUS: &str = "guest_gate_unavailable";
 
 #[derive(Clone, Copy)]
@@ -139,7 +141,7 @@ impl Credentials {
             }
             let attempt = startup.min(t0 + Duration::from_millis(1400));
             let response = match self
-                .request(Method::POST, "/v1/bind", None, 16 << 10, attempt)
+                .request(Method::POST, "/v1/bind", None, BIND_BYTES, attempt)
                 .await
             {
                 Err(AMBIGUOUS) => continue,

@@ -128,6 +128,31 @@ async fn bind_uses_clock_difference_and_repeats_lost_reply_with_same_boot() {
     }
 }
 
+#[tokio::test]
+async fn bind_accepts_eight_long_url_encoded_roots() {
+    let mut roots = BTreeMap::new();
+    for i in 0..8 {
+        roots.insert(
+            format!("table{i}"),
+            format!("s3://tables/fixture{i}/{}/", "%C3%A9".repeat(500)),
+        );
+    }
+    let reply = serde_json::to_vec(&json!({
+        "ok": true, "now": 100, "deadline": 1000,
+        "limits": {"metadata": 512, "scan": 256, "upload": 160},
+        "roots": roots
+    }))
+    .unwrap();
+    assert!(reply.len() > 16 << 10);
+    let server = Server::serve(move |_, _| Some(response("200 OK", "", &reply))).await;
+    let (_, returned) = server
+        .credentials()
+        .bind(Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(returned, roots);
+}
+
 fn identity(scan: u64, slice: u32) -> Identity {
     Identity {
         job: "job".into(),
@@ -185,6 +210,21 @@ fn full_budget_enforces_layout_cap_and_four_sends_per_slice() {
     }
     assert_eq!(
         gate.charge_scan(&identity(1, 0)),
+        Err("guest_scan_retries_exhausted")
+    );
+
+    let gate = fresh();
+    gate.reserve(192).unwrap();
+    for slice in 0..64 {
+        let id = identity(1, slice);
+        gate.charge_scan(&id).unwrap();
+        gate.charge_scan(&id).unwrap();
+    }
+    for slice in 64..192 {
+        gate.charge_scan(&identity(1, slice)).unwrap();
+    }
+    assert_eq!(
+        gate.charge_scan(&identity(1, 191)),
         Err("guest_scan_retries_exhausted")
     );
 }
