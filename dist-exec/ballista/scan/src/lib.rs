@@ -12,6 +12,7 @@
 
 mod admission;
 mod codec;
+mod guest;
 mod host;
 mod http;
 mod ingress;
@@ -20,6 +21,7 @@ mod scan;
 
 pub use admission::{AdmissionRegistry, TableSpec};
 pub use codec::{ScanLogicalCodec, ScanPhysicalCodec};
+pub use guest::run_guest;
 pub use host::{HostQuery, QueryEvent, TrustedQuery};
 pub use http::HttpScanRunner;
 pub use ingress::{ReadOnlyLogicalPlan, RejectClientPhysicalPlan, read_only_sql_options};

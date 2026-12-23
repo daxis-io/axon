@@ -1,0 +1,352 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axon_scan_task::TaskLimitsV2;
+use datafusion::prelude::SessionContext;
+use object_store::path::Path as ObjectPath;
+use object_store::{GetOptions, GetRange, ObjectStore};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use super::*;
+use crate::admission::PlanningBudget;
+use crate::{AdmissionRegistry, TableSpec, read_only_sql_options};
+
+struct Server {
+    door: Door,
+    calls: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Server {
+    async fn serve(reply: impl Fn(&str, usize) -> Option<Vec<u8>> + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let door = Door::Loopback(listener.local_addr().unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut input = Vec::new();
+                while !input.ends_with(b"\r\n\r\n") {
+                    input.push(socket.read_u8().await.unwrap());
+                }
+                let input = String::from_utf8(input).unwrap();
+                let mut call = input.lines().next().unwrap().to_owned();
+                for line in input.lines() {
+                    if line.starts_with("range:") {
+                        call.push(' ');
+                        call.push_str(line);
+                    }
+                }
+                let index = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(call);
+                    seen.len()
+                };
+                assert!(input.contains("x-axon-job: job"));
+                assert!(input.contains("x-axon-attempt: attempt"));
+                assert!(input.contains("x-axon-boot: boot"));
+                assert!(!input.contains("x-leaf-shared-secret"));
+                if let Some(bytes) = reply(&input, index) {
+                    if input.starts_with("POST /v1/bind") {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    socket.write_all(&bytes).await.unwrap();
+                }
+            }
+        });
+        Self { door, calls, task }
+    }
+
+    fn credentials(&self) -> Credentials {
+        Credentials::new(self.door, "job", "attempt", "boot").unwrap()
+    }
+}
+
+fn response(status: &str, rest: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = format!(
+        "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n{rest}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn bound(now: u64, remaining: u64, metadata: usize, scan: usize) -> Vec<u8> {
+    response(
+        "200 OK",
+        "",
+        &serde_json::to_vec(&json!({
+            "ok": true, "now": now, "deadline": now + remaining,
+            "limits": {"metadata": metadata, "scan": scan, "upload": 50},
+            "roots": {"fact": "s3://tables/fixture/"}
+        }))
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn bind_uses_clock_difference_and_repeats_lost_reply_with_same_boot() {
+    for now in [1_766_500_000_000 - 3_600_000, 1_766_500_000_000 + 3_600_000] {
+        let server = Server::serve(move |_, index| match index {
+            1 => None,
+            _ => Some(bound(now, 1_000, 12, 8)),
+        })
+        .await;
+        let before = Instant::now();
+        let (gate, roots) = server
+            .credentials()
+            .bind(before + Duration::from_secs(3))
+            .await
+            .unwrap();
+        let received = Instant::now();
+        assert!(gate.deadline >= before + Duration::from_secs(1));
+        assert!(gate.deadline <= received + Duration::from_millis(970));
+        assert_eq!(roots["fact"], "s3://tables/fixture/");
+        assert_eq!(server.calls.lock().unwrap().len(), 2);
+        assert_eq!(gate.units.lock().unwrap().metadata, 12);
+        assert_eq!(gate.units.lock().unwrap().retries, 2);
+        assert_eq!(gate.units.lock().unwrap().primary, 6);
+    }
+}
+
+fn identity(scan: u64, slice: u32) -> Identity {
+    Identity {
+        job: "job".into(),
+        stage: 0,
+        stage_attempt: 0,
+        task: 0,
+        task_attempt: 0,
+        scan,
+        slice,
+    }
+}
+
+#[test]
+fn slice_retries_never_consume_another_slices_first_send() {
+    let gate = Gate::new(
+        Credentials::new(Door::Private, "job", "attempt", "boot").unwrap(),
+        Instant::now(),
+        Limits {
+            metadata: 512,
+            scan: 8,
+            upload: 160,
+        },
+    );
+    gate.reserve(6).unwrap();
+    for slice in 0..5 {
+        gate.charge_scan(&identity(1, slice)).unwrap();
+    }
+    gate.charge_scan(&identity(1, 0)).unwrap();
+    gate.charge_scan(&identity(1, 1)).unwrap();
+    gate.charge_scan(&identity(1, 5)).unwrap();
+    assert_eq!(
+        gate.charge_scan(&identity(1, 0)),
+        Err("guest_scan_retries_exhausted")
+    );
+}
+
+#[test]
+fn full_budget_enforces_layout_cap_and_four_sends_per_slice() {
+    let fresh = || {
+        Gate::new(
+            Credentials::new(Door::Private, "job", "attempt", "boot").unwrap(),
+            Instant::now(),
+            Limits {
+                metadata: 512,
+                scan: 256,
+                upload: 160,
+            },
+        )
+    };
+    assert_eq!(fresh().reserve(193), Err("guest_scan_slice_count"));
+    let gate = fresh();
+    gate.reserve(192).unwrap();
+    for _ in 0..4 {
+        gate.charge_scan(&identity(1, 0)).unwrap();
+    }
+    assert_eq!(
+        gate.charge_scan(&identity(1, 0)),
+        Err("guest_scan_retries_exhausted")
+    );
+}
+
+#[tokio::test]
+async fn charged_metadata_retries_ranges_and_unit_refusal() {
+    let server = Server::serve(|_, index| {
+        Some(match index {
+            1 => bound(100, 10_000, 3, 256),
+            2 => response("502 Bad Gateway", "", b""),
+            3 => response(
+                "206 Partial Content",
+                "content-range: bytes 0-1048575/1048577\r\n",
+                &vec![1; 1 << 20],
+            ),
+            4 => response(
+                "206 Partial Content",
+                "content-range: bytes 1048576-1048576/1048577\r\n",
+                &[2],
+            ),
+            _ => panic!("unexpected metadata call"),
+        })
+    })
+    .await;
+    let (gate, _) = server
+        .credentials()
+        .bind(Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    let gate = Arc::new(gate);
+    let store = GateStore::new(gate.clone(), "fixture/".into());
+    let key = ObjectPath::from("fixture/part");
+    let read = || {
+        store.get_opts(
+            &key,
+            GetOptions {
+                range: Some(GetRange::Bounded(0..1_048_577)),
+                ..Default::default()
+            },
+        )
+    };
+    let (a, b) = tokio::join!(read(), read());
+    assert_eq!(
+        a.unwrap().bytes().await.unwrap(),
+        b.unwrap().bytes().await.unwrap()
+    );
+    assert_eq!(server.calls.lock().unwrap().len(), 4);
+    assert!(
+        store
+            .get_opts(
+                &ObjectPath::from("fixture/other"),
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..1)),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(*gate.stopped.borrow(), Some("guest_footer_units"));
+    assert_eq!(server.calls.lock().unwrap().len(), 4);
+}
+
+fn table_request(request: &str) -> Option<Vec<u8>> {
+    let uri = request
+        .lines()
+        .next()
+        .unwrap()
+        .split_ascii_whitespace()
+        .nth(1)
+        .unwrap();
+    if uri == "/v1/bind" {
+        return Some(bound(100, 10_000, 100, 256));
+    }
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/scan-coordinator/tests/data/multi-rg-dv");
+    let (route, query) = uri.split_once('?').unwrap();
+    let params: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    if route == "/v1/metadata/list" {
+        assert_eq!(params["prefix"], "fixture/_delta_log/");
+        let mut entries = std::fs::read_dir(base.join("_delta_log"))
+            .unwrap()
+            .map(|item| {
+                let item = item.unwrap();
+                json!({"key":format!("fixture/_delta_log/{}", item.file_name().to_string_lossy()),
+                "size":item.metadata().unwrap().len(), "uploaded":"2026-01-01T00:00:00Z"})
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry["key"].as_str().unwrap().to_owned());
+        return Some(response(
+            "200 OK",
+            "",
+            &serde_json::to_vec(&json!({"objects":entries})).unwrap(),
+        ));
+    }
+    assert_eq!(route, "/v1/metadata/object");
+    let rel = params["key"].strip_prefix("fixture/").unwrap();
+    let Ok(bytes) = std::fs::read(base.join(rel)) else {
+        return Some(response("404 Not Found", "", b""));
+    };
+    Some(
+        match request
+            .lines()
+            .find_map(|line| line.strip_prefix("range: bytes="))
+        {
+            Some(range) => {
+                let (start, end) = range.split_once('-').unwrap();
+                let start = start.parse::<usize>().unwrap();
+                let end = end.parse::<usize>().unwrap().min(bytes.len() - 1);
+                response(
+                    "206 Partial Content",
+                    &format!("content-range: bytes {start}-{end}/{}\r\n", bytes.len()),
+                    &bytes[start..=end],
+                )
+            }
+            None => response("200 OK", "", &bytes),
+        },
+    )
+}
+
+use crate::guest::GateStore;
+
+#[tokio::test]
+async fn self_join_and_plain_projection_send_the_same_delta_reads() {
+    let mut counts = Vec::new();
+    for sql in [
+        "SELECT id FROM fact",
+        "SELECT l.id FROM fact l JOIN fact r ON l.id = r.id WHERE r.value IS NOT NULL",
+    ] {
+        let server = Server::serve(|request, _| table_request(request)).await;
+        let (gate, _) = server
+            .credentials()
+            .bind(Instant::now() + Duration::from_secs(3))
+            .await
+            .unwrap();
+        let registry = Arc::new(AdmissionRegistry::for_host(
+            PlanningBudget::new(gate.deadline),
+            Some(Arc::new(gate)),
+        ));
+        let provider = registry
+            .admit(TableSpec {
+                name: "fact".into(),
+                root: "s3://tables/fixture/".into(),
+                snapshot_version: 1,
+                columns: Vec::new(),
+                target_task_bytes: SLICE_BYTES,
+                limits: TaskLimitsV2 {
+                    max_buffered_bytes: ROW_GROUP_BYTES,
+                    max_output_bytes: 1 << 30,
+                    max_groups: 1024,
+                    max_distinct_values: 1024,
+                    deadline_ms: 75_000,
+                },
+            })
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("fact", provider).unwrap();
+        let plan = ctx
+            .sql_with_options(sql, read_only_sql_options())
+            .await
+            .unwrap()
+            .into_optimized_plan()
+            .unwrap();
+        ctx.state().create_physical_plan(&plan).await.unwrap();
+        assert!(registry.plans_built() >= 2);
+        let mut calls = server.calls.lock().unwrap().clone();
+        assert!(calls.len() > 2);
+        calls.sort_unstable();
+        counts.push(calls);
+    }
+    assert_eq!(counts[0], counts[1]);
+}

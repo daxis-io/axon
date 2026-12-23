@@ -55,6 +55,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::admission::PlanningBudget;
+use crate::guest::Gate;
 use crate::process::{
     QUERY_BYTES, SCRATCH_BYTES, ScratchMonitor, check_exit_deadline, check_usage, request_cancel,
     scratch_root,
@@ -83,6 +84,35 @@ pub struct HostQuery {
     pub one_slice_per_task: bool,
 }
 
+enum Backend {
+    Loopback(SocketAddr, String),
+    Gate(Arc<Gate>),
+}
+
+struct Query {
+    sql: String,
+    tables: Vec<TableSpec>,
+    backend: Backend,
+    deadline: Instant,
+    max_concurrent_scans: NonZeroUsize,
+    adaptive: bool,
+    one_slice_per_task: bool,
+}
+
+impl From<HostQuery> for Query {
+    fn from(query: HostQuery) -> Self {
+        Self {
+            sql: query.sql,
+            tables: query.tables,
+            backend: Backend::Loopback(query.worker, query.leaf_secret),
+            deadline: query.deadline,
+            max_concurrent_scans: query.max_concurrent_scans,
+            adaptive: query.adaptive,
+            one_slice_per_task: query.one_slice_per_task,
+        }
+    }
+}
+
 pub enum QueryEvent {
     Schema(SchemaRef),
     Batch(RecordBatch),
@@ -104,6 +134,32 @@ impl TrustedQuery {
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::start_checked(query.into(), record_metrics)
+    }
+
+    pub(crate) fn start_guest(
+        sql: String,
+        tables: Vec<TableSpec>,
+        gate: Arc<Gate>,
+    ) -> Result<Self> {
+        Self::start_checked(
+            Query {
+                sql,
+                tables,
+                deadline: gate.deadline,
+                backend: Backend::Gate(gate),
+                max_concurrent_scans: NonZeroUsize::new(VCORES).unwrap(),
+                adaptive: false,
+                one_slice_per_task: false,
+            },
+            |_, _| {},
+        )
+    }
+
+    fn start_checked(
+        query: Query,
+        record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
+    ) -> Result<Self> {
         let scratch = scratch_root()?;
         check_exit_deadline(query.deadline.into_std())?;
         Self::launch_inner(query, record_metrics, |_, _, _, _| {}, Some(scratch))
@@ -123,18 +179,22 @@ impl TrustedQuery {
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
         observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
     ) -> Result<Self> {
-        Self::launch_inner(query, record_metrics, observe, None)
+        Self::launch_inner(query.into(), record_metrics, observe, None)
     }
 
     fn launch_inner(
-        query: HostQuery,
+        query: Query,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
         observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
         root: Option<&'static Path>,
     ) -> Result<Self> {
         let (send_events, events) = mpsc::channel(1);
         let (complete, result) = oneshot::channel();
-        let (cancel, mut cancelled) = watch::channel(None);
+        let cancel = match &query.backend {
+            Backend::Loopback(..) => watch::channel(None).0,
+            Backend::Gate(gate) => gate.stopped.clone(),
+        };
+        let mut cancelled = cancel.subscribe();
         let scratch_cancel = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("axon-ballista-query".into())
@@ -305,7 +365,7 @@ async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
 }
 
 async fn run(
-    query: HostQuery,
+    query: Query,
     record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
     observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str),
     output: mpsc::Sender<QueryEvent>,
@@ -315,12 +375,19 @@ async fn run(
 ) -> Result<()> {
     let deadline = query.deadline;
     let stopped = planning.subscribe();
-    let registry = Arc::new(AdmissionRegistry::for_host(planning.clone()));
-    let runner = Arc::new(HostRunner {
-        http: HttpScanRunner::new(query.worker, &query.leaf_secret, deadline, record_metrics)
-            .map_err(DataFusionError::from)?,
-        stopped,
-    });
+    let (http, gate) = match query.backend {
+        Backend::Loopback(worker, secret) => (
+            HttpScanRunner::new(worker, &secret, deadline, record_metrics)
+                .map_err(DataFusionError::from)?,
+            None,
+        ),
+        Backend::Gate(gate) => (
+            HttpScanRunner::through_guest_gate(gate.clone(), record_metrics),
+            Some(gate),
+        ),
+    };
+    let registry = Arc::new(AdmissionRegistry::for_host(planning.clone(), gate.clone()));
+    let runner = Arc::new(HostRunner { http, stopped });
     let config = host_config(query.adaptive, query.one_slice_per_task);
     let submitter = Uuid::new_v4().to_string();
     let client_config = config
@@ -354,8 +421,19 @@ async fn run(
                 .map_err(|_| rejected("cannot plan read-only SQL"))?;
             // Plan every scan before opening a Worker connection. The scheduler
             // independently validates the projected scans it creates on decode.
-            ctx.state().create_physical_plan(&plan).await
+            let physical = ctx.state().create_physical_plan(&plan).await
                 .map_err(|_| rejected("query cannot use the admitted Worker slices"))?;
+            if let Some(gate) = &gate {
+                use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+                let mut slices = 0usize;
+                physical.apply(|plan| {
+                    if let Some(scan) = plan.downcast_ref::<crate::scan::Scan>() {
+                        slices = slices.saturating_add(scan.slices.len());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+                gate.reserve(slices).map_err(host_error)?;
+            }
             Ok::<_, DataFusionError>(plan)
         }) => result.map_err(|_| host_error("query deadline expired"))??,
     };

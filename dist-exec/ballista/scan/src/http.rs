@@ -30,6 +30,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
+use crate::guest::Gate;
 use crate::{ScanAttempt, ScanError, ScanRunner};
 
 const MAX_REQUEST: usize = 1 << 20;
@@ -45,10 +46,14 @@ type RecordMetrics = dyn Fn(&Identity, Metrics) + Send + Sync;
 /// A query-scoped runner for the private scan Worker. An explicit busy refusal
 /// waits for admission within the current attempt. Ballista owns task retries.
 pub struct HttpScanRunner {
-    worker: SocketAddr,
-    secret: HeaderValue,
+    target: Target,
     deadline: Instant,
     record_metrics: Arc<RecordMetrics>,
+}
+
+enum Target {
+    Loopback(SocketAddr, HeaderValue),
+    Gate(Arc<Gate>),
 }
 
 impl HttpScanRunner {
@@ -64,11 +69,21 @@ impl HttpScanRunner {
         let mut secret = HeaderValue::from_str(secret).map_err(|_| ScanError::Terminal)?;
         secret.set_sensitive(true);
         Ok(Self {
-            worker,
-            secret,
+            target: Target::Loopback(worker, secret),
             deadline,
             record_metrics: Arc::new(record_metrics),
         })
+    }
+
+    pub(crate) fn through_guest_gate(
+        gate: Arc<Gate>,
+        record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            deadline: gate.deadline,
+            target: Target::Gate(gate),
+            record_metrics: Arc::new(record_metrics),
+        }
     }
 
     fn remaining_ms(&self) -> ScanResult<u64> {
@@ -146,8 +161,22 @@ impl HttpScanRunner {
             }
             match parts.status {
                 StatusCode::SERVICE_UNAVAILABLE if response.read_busy().await? => {
+                    if matches!(self.target, Target::Gate(_)) {
+                        // The gate charges Worker busy responses. Let Ballista
+                        // retry the whole task and charge each rerun slice.
+                        return Err(ScanError::Transient);
+                    }
                     drop(response);
                     sleep(BUSY_DELAY).await;
+                }
+                StatusCode::BAD_GATEWAY if matches!(self.target, Target::Gate(_)) => {
+                    return Err(ScanError::Transient);
+                }
+                StatusCode::CONFLICT => {
+                    if let Target::Gate(gate) = &self.target {
+                        gate.reject("guest_gate_conflict");
+                    }
+                    return Err(ScanError::Terminal);
                 }
                 StatusCode::OK => break (parts, response),
                 _ => return Err(ScanError::Terminal),
@@ -193,9 +222,15 @@ impl HttpScanRunner {
         body: &mut RequestBody,
     ) -> ScanResult<(hyper::http::response::Parts, Body)> {
         request.remaining_ms = self.remaining_ms()?;
-        let tcp = TcpStream::connect(self.worker)
-            .await
-            .map_err(|_| ScanError::Transient)?;
+        let tcp = match &self.target {
+            Target::Loopback(worker, _) => TcpStream::connect(worker).await,
+            Target::Gate(gate) => {
+                gate.charge_scan(&request.identity)
+                    .map_err(|_| ScanError::Terminal)?;
+                gate.connect().await
+            }
+        }
+        .map_err(|_| ScanError::Transient)?;
         let (mut sender, connection) = http1::Builder::new()
             .max_buf_size(MAX_HTTP_BUFFER)
             .handshake(TokioIo::new(tcp))
@@ -214,14 +249,23 @@ impl HttpScanRunner {
         crate::real_worker::before_send().await;
         request.remaining_ms = self.remaining_ms()?;
         encode_request(request, body)?;
-        let request = Request::builder()
+        let mut builder = Request::builder()
             .method(Method::POST)
             .uri(PATH)
-            .header(HOST, self.worker.to_string())
             .header(CONNECTION, "close")
             .header(CONTENT_TYPE_HEADER, "application/json")
-            .header("accept", CONTENT_TYPE)
-            .header("x-leaf-shared-secret", self.secret.clone())
+            .header("accept", CONTENT_TYPE);
+        match &self.target {
+            Target::Loopback(worker, secret) => {
+                builder = builder
+                    .header(HOST, worker.to_string())
+                    .header("x-leaf-shared-secret", secret.clone());
+            }
+            Target::Gate(gate) => {
+                gate.authenticate(builder.headers_mut().ok_or(ScanError::Terminal)?);
+            }
+        }
+        let request = builder
             .body(Full::new(Bytes::from(std::mem::take(&mut body.0))))
             .map_err(|_| ScanError::Terminal)?;
         let response = send(&mut sender, request, self.deadline).await?;

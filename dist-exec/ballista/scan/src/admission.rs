@@ -28,6 +28,7 @@ use tokio::sync::OnceCell;
 use tracing::instrument::WithSubscriber;
 use url::Url;
 
+use crate::guest::{Gate, GateStore, ROW_GROUPS, SLICE_BYTES};
 use crate::http::preflight_request;
 use crate::rejected;
 use crate::scan::Scan;
@@ -75,6 +76,7 @@ pub(crate) struct Planned {
     pub schema: SchemaRef,
     pub tasks: Vec<ScanTask>,
     requires_native: bool,
+    oversize: bool,
 }
 
 type ProjectionCache = HashMap<Vec<usize>, Arc<OnceCell<Arc<Planned>>>>;
@@ -102,6 +104,7 @@ pub(crate) struct ScanNode {
 pub struct AdmissionRegistry {
     http: bool,
     budget: Option<PlanningBudget>,
+    guest: Option<Arc<Gate>>,
     sequence: AtomicU64,
     plans_built: AtomicUsize,
     tables: Mutex<HashMap<u64, Arc<AdmittedTable>>>,
@@ -123,21 +126,43 @@ impl AdmissionRegistry {
         }
     }
 
-    pub(crate) fn for_host(budget: PlanningBudget) -> Self {
+    pub(crate) fn for_host(budget: PlanningBudget, guest: Option<Arc<Gate>>) -> Self {
         Self {
             http: true,
             budget: Some(budget),
+            guest,
             ..Self::default()
         }
     }
 
     /// Loads a table from trusted admission metadata before SQL submission.
-    pub async fn admit(self: &Arc<Self>, spec: TableSpec) -> Result<Arc<dyn TableProvider>> {
+    pub async fn admit(self: &Arc<Self>, mut spec: TableSpec) -> Result<Arc<dyn TableProvider>> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let coordinator = Arc::new(
+        let coordinator = if let Some(guest) = &self.guest {
+            let budget = self
+                .budget
+                .clone()
+                .ok_or_else(|| rejected("guest_planning_missing"))?;
+            let active = budget
+                .enter()
+                .await
+                .map_err(|_| rejected("guest_planning_cancelled"))?;
+            let root = spec.root.clone();
+            let version = spec.snapshot_version;
+            let guest = guest.clone();
+            let (coordinator, columns) = tokio::task::spawn_blocking(move || {
+                let _active = active;
+                without_storage_traces(|| open_guest_coordinator(&root, version, guest, budget))
+            })
+            .await
+            .map_err(|_| rejected("guest_table_schema"))??;
+            spec.columns = columns;
+            coordinator.with_max_row_groups_per_task(ROW_GROUPS)
+        } else {
             without_storage_traces(|| open_coordinator(&spec.root, self.budget.clone()))?
-                .with_max_row_groups_per_task(MAX_ROW_GROUPS),
-        );
+                .with_max_row_groups_per_task(MAX_ROW_GROUPS)
+        };
+        let coordinator = Arc::new(coordinator);
         let request = ScanRequest {
             query_id: format!("admission-{id}"),
             snapshot_version: Some(spec.snapshot_version),
@@ -195,6 +220,7 @@ impl AdmissionRegistry {
                     schema: plan.schema.clone(),
                     tasks,
                     requires_native: plan.requires_native,
+                    oversize: plan.oversize,
                 }))));
             }
         }
@@ -285,6 +311,11 @@ impl AdmissionRegistry {
             .tasks
             .iter()
             .any(|task| task.placement == Placement::Native);
+        let oversize = self.guest.is_some()
+            && plan
+                .tasks
+                .iter()
+                .any(|task| task.projected_compressed_bytes > SLICE_BYTES);
         let tasks = plan.tasks.into_iter().map(|task| task.task).collect();
         Ok((
             root_digest,
@@ -292,6 +323,7 @@ impl AdmissionRegistry {
                 schema,
                 tasks,
                 requires_native,
+                oversize,
             }),
         ))
     }
@@ -364,15 +396,34 @@ impl TableProvider for Provider {
             return Err(rejected("Delta projection schema changed"));
         }
         if plan.requires_native {
-            return Err(rejected("Delta slice exceeds the Worker placement limit"));
+            let code = self
+                .registry
+                .guest
+                .as_ref()
+                .map_or("Delta slice exceeds the Worker placement limit", |gate| {
+                    gate.reject("guest_scan_row_group_bytes")
+                });
+            return Err(rejected(code));
+        }
+        if plan.oversize {
+            let gate = self.registry.guest.as_ref().unwrap();
+            return Err(rejected(gate.reject("guest_scan_slice_bytes")));
         }
         for task in &plan.tasks {
             if !self.table.pin.matches_task(task) {
                 return Err(rejected("Delta task changed the admitted root or snapshot"));
             }
             if self.registry.http {
-                preflight_request(task)
-                    .map_err(|_| rejected("Delta slice exceeds the HTTP request limit"))?;
+                preflight_request(task).map_err(|_| {
+                    let code = self
+                        .registry
+                        .guest
+                        .as_ref()
+                        .map_or("Delta slice exceeds the HTTP request limit", |gate| {
+                            gate.reject("guest_scan_request_bytes")
+                        });
+                    rejected(code)
+                })?;
             }
         }
         if plan.tasks.is_empty() {
@@ -416,6 +467,35 @@ fn open_coordinator(root: &str, budget: Option<PlanningBudget>) -> Result<ScanCo
         .with_task_executor(Arc::new(QuietStorageTasks::default()))
         .build();
     Ok(ScanCoordinator::new(root, Arc::new(engine), store))
+}
+
+fn open_guest_coordinator(
+    root: &str,
+    version: u64,
+    gate: Arc<Gate>,
+    budget: PlanningBudget,
+) -> Result<(ScanCoordinator, Vec<String>)> {
+    let table = axon_scan_task::location::TableRoot::parse(root)
+        .map_err(|_| rejected("guest_table_root"))?;
+    let store = Arc::new(PlanningStore {
+        inner: Arc::new(GateStore::new(gate, table.object_prefix())),
+        budget,
+    });
+    let engine = Arc::new(
+        DefaultEngineBuilder::new(store.clone())
+            .with_task_executor(Arc::new(QuietStorageTasks::default()))
+            .build(),
+    );
+    let snapshot = delta_kernel::Snapshot::builder_for(root)
+        .at_version(version)
+        .build(engine.as_ref())
+        .map_err(|_| rejected("guest_table_schema"))?;
+    let columns = snapshot
+        .schema()
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect();
+    Ok((ScanCoordinator::new(root, engine, store), columns))
 }
 
 // Kernel's background runtime does not inherit the planning thread's dispatch.
