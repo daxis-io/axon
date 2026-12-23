@@ -19,6 +19,7 @@ mod error;
 mod exec;
 pub mod export;
 mod filter;
+mod group;
 mod io;
 #[cfg(feature = "native")]
 mod native;
@@ -35,6 +36,7 @@ pub use exec::{
 pub use export::{
     execute_scan_to_objects, ExportMetrics, ExportOptions, ExportOutcome, TaskRejectedV3,
 };
+pub use group::{GroupError, GroupMemory, ScanCancel, SharedScanGroup};
 pub use io::{Bytes, IoError, MaybeSendSync, MemoryRangeReader, RangeFuture, RangeReader};
 #[cfg(feature = "native")]
 pub use native::{local_roots_overlap, EpochClock, ObjectStoreRangeReader, SystemClock};

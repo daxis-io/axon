@@ -35,6 +35,7 @@ const WASM_REACHABLE: &[(&str, &str)] = &[
         include_str!("../src/export/sorted_run.rs"),
     ),
     ("filter.rs", include_str!("../src/filter.rs")),
+    ("group.rs", include_str!("../src/group.rs")),
     ("io.rs", include_str!("../src/io.rs")),
     ("lib.rs", include_str!("../src/lib.rs")),
     ("plan.rs", include_str!("../src/plan.rs")),
