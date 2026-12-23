@@ -539,7 +539,7 @@ async fn receive(
     let preview_cap = request.max_preview_string_bytes.unwrap_or(u64::MAX);
     #[cfg(feature = "count-admission-qualification")]
     if let Some(scoped) = &state.scoped {
-        if scoped.control_enabled() {
+        if scoped.control_enabled() && !scoped.exchange_enabled() {
             return scoped
                 .qualify_control(&state, deadline_at_ms, request_deadline)
                 .await;
@@ -1000,6 +1000,12 @@ fn load_ingress(
                 .ok_or("COUNT budget dispatch requires the CONTROL endpoint")?
                 .with_budget_dispatch(deployment, sha)?,
         ),
+        Some("publication") if control => Some(
+            scoped
+                .ok_or("COUNT publication requires the CONTROL endpoint")?
+                .with_budget_dispatch(deployment, sha)?
+                .with_execution(deployment, sha, "exchange")?,
+        ),
         Some(_) => return Err("invalid COUNT budget dispatch opt-in".into()),
     };
     #[cfg(feature = "count-admission-qualification")]
@@ -1019,9 +1025,10 @@ fn load_ingress(
     let writer_token = deployment("AXON_COUNT_QUALIFICATION_WRITER_TOKEN");
     #[cfg(feature = "count-admission-qualification")]
     if writer_token.is_some()
-        && (!scoped
-            .as_ref()
-            .is_some_and(|scoped| scoped.exchange_enabled())
+        && (control
+            || !scoped
+                .as_ref()
+                .is_some_and(|scoped| scoped.exchange_enabled())
             || profile.readiness.is_none())
     {
         return Err("COUNT writer qualification requires scoped exchange and readiness".into());

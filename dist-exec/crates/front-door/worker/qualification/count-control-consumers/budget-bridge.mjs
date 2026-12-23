@@ -11,6 +11,12 @@ export default {
     if (request.method !== "POST") return new Response(null, { status: 404 });
     if (path === "/admit") return Response.json(await env.COORDINATOR.admit(await request.json()));
     if (path === "/bind") return Response.json(await env.COORDINATOR.bindDispatch(await request.json()));
+    if (path === "/coordinator" && env.PUBLICATION) return env.PUBLICATION.fetch(request);
+    if (path === "/native" && env.REDUCER) return env.REDUCER.fetch(request);
+    if (path === "/authorize" && env.REDUCER) {
+      const granted = await env.REDUCER.authorize(new Uint8Array(await request.arrayBuffer()));
+      return Response.json(granted === true, { status: granted === true ? 200 : 403 });
+    }
     const target = path === "/dispatch" ? env.DISPATCH : env["TEST_" + path.slice(1)];
     if (target) {
       return target.fetch(new Request("https://dispatch.internal/v3/count", request));

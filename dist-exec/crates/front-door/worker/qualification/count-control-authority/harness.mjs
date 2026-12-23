@@ -97,7 +97,8 @@ export class CountControlAuthority extends Production {
 
   constructor(ctx, env) {
     const own = new Probe(ctx);
-    super(ctx, { ...env, CONTROL: own.bucket(env.CONTROL, env.NETWORK) });
+    super(ctx, { ...env, CONTROL: own.bucket(env.CONTROL, env.NETWORK),
+      ...(env.OUTPUT && { OUTPUT: own.bucket(env.OUTPUT, env.NETWORK) }) });
     this.#probe = own;
     probe = own;
     const sync = ctx.storage.sync.bind(ctx.storage);

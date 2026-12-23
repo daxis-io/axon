@@ -1,7 +1,7 @@
 // The hosted qualification invokes this file explicitly with its native and WASM artifacts.
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ const worker = fileURLToPath(new URL("../..", import.meta.url));
 const leafBuild = process.env.COUNT_CONTROL_LEAF_BUILD;
 const receipts = process.env.COUNT_CONTROL_RECEIPTS;
 const bin = process.env.COUNT_CONTROL_NATIVE;
+const reducerBin = process.env.COUNT_PUBLICATION_REDUCER;
 const stock = process.env.COUNT_CONTROL_STOCK;
 assert.ok(leafBuild && receipts && bin && stock, "exact native/WASM artifacts and receipt directory are required");
 const require = createRequire(new URL("../../../../scan-leaf-worker/package.json", import.meta.url));
@@ -76,12 +77,20 @@ const leafModules = [
   { type: "CompiledWasm", path: join(leafBuild, "build/index_bg.wasm") },
 ];
 
+const joined = "qualification/count-admission-authority";
+const publicationModules = [module(join(worker, qualify, "publication.mjs")), ...controlModules,
+  ...["gate.js", "execution-probe.mjs", "joined-dispatch.mjs", "joined-exchange.mjs",
+    "fixtures/count-store-239e5833/count-store.js", "fixtures/count-store-239e5833/lib.js"]
+    .map(path => module(join(worker, joined, path)))];
+const publicationLeaf = [module(join(leafBuild, "joined-leaf.mjs"),
+  await readFile(join(worker, joined, "joined-leaf.mjs"), "utf8")), ...leafModules.slice(1)];
+const verifiedReads = reads.map((read, i) => ({ ...read, sha256: sha(i ? data : manifest) }));
 const results = {};
 after(async () => {
   await writeFile(join(receipts, "cases.json"), JSON.stringify({
     fixture: { binding, log0: sha(log), append: sha(v1), parquet: sha(data), v0Rows: 10, v1Rows: 20 },
     allowance: { planning: 16384, leaf: 16932, combined: allowance },
-    artifacts: { native: sha(await readFile(bin)), stock: sha(await readFile(stock)),
+    artifacts: { ...(reducerBin && { reducer: sha(await readFile(reducerBin)) }), native: sha(await readFile(bin)), stock: sha(await readFile(stock)),
       wasm: sha(await readFile(join(leafBuild, "build/index_bg.wasm"))) },
     results,
   }, null, 2));
@@ -97,7 +106,7 @@ async function serve(t, handler) {
 }
 
 async function boot(t, { admission = true, budget = false, profileCap = allowance,
-  deploymentCap = allowance, variants = {} } = {}) {
+  deploymentCap = allowance, variants = {}, publication = false } = {}) {
   const name = t.name;
   const dir = await mkdtemp(join(receipts, "state-" + name + "-"));
   const source = join(dir, "source");
@@ -113,6 +122,9 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
   const profilePath = join(dir, "profile.json");
   await writeFile(profilePath, profile, { mode: 0o600 });
   const service = (target, entrypoint) => ({ name: target, entrypoint });
+  const reducerCaller = sha("local reducer " + name);
+  const nativeCalls = [];
+  const storeCalls = [];
   const trace = [];
   const calls = [];
   const storeArrivals = [];
@@ -136,25 +148,34 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
       ...config, name: "bridge", modules: [module(join(worker, qualify, budget ? "budget-bridge.mjs" : "bridge.mjs"))],
       serviceBindings: { COORDINATOR: service("authority", "CountControlCoordinator"),
         STOP: service("authority", "CountControlStop"),
+        ...(publication && { PUBLICATION: service("authority", "PublicationCoordinator"),
+          REDUCER: service("authority", "PublicationReducer") }),
         ...(budget ? { DISPATCH: service("dispatch", "CountDispatch"), ...Object.fromEntries(
           Object.keys(variants).map(name => ["TEST_" + name, service(name, "CountDispatch")])) }
           : { LEAF: service("leaf", "CountLeaf") }) },
     }, {
-      ...config, name: "authority", modules: controlModules,
+      ...config, name: "authority", modules: publication ? publicationModules : controlModules,
       bindings: { COUNT_CONTROL_ENABLED: "1", COUNT_CONTROL_ADMISSION: admission ? "1" : "0",
         COUNT_CONTROL_SCOPE: scope, COUNT_CONTROL_EXECUTION_ID: execution, COUNT_CONTROL_OWNER: owner,
+        ...(publication && { COUNT_EXECUTION_PROBE: "1", COUNT_JOINED_DISPATCH: "1", COUNT_JOINED_EXCHANGE: "1",
+          COUNT_STORE_ENABLED: "1", COUNT_STORE_ROOT: root, COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: sha(owner),
+          COUNT_JOINED_TABLE_READS: JSON.stringify(verifiedReads), PROFILE: sha(profile), MANIFEST: sha(manifest),
+          TABLE_URI: table, REDUCER_CALLER: reducerCaller, LEAF_SHARED_SECRET: "fixture-only" }),
         ...(budget && { COUNT_CONTROL_BUDGET_DISPATCH: "1", COUNT_CONTROL_BUDGET_MAX_BYTES: String(deploymentCap) }) },
       durableObjects: { COUNT_CONTROL_AUTHORITY: { className: "CountControlAuthority", useSQLite: true } },
-      r2Buckets: { CONTROL: "control" },
+      r2Buckets: { CONTROL: "control", ...(publication && { OUTPUT: "output" }) },
     }, {
       ...config, name: "operator", modules: [module(join(worker, controlHarness, "caller.mjs"))],
       serviceBindings: { OPERATOR: service("authority", "CountControlOperator") },
     }, {
-      ...config, name: "leaf", modulesRoot: leafBuild, modules: leafModules,
+      ...config, name: "leaf", modulesRoot: leafBuild, modules: publication ? publicationLeaf : leafModules,
       bindings: { LEAF_SHARED_SECRET: "fixture-only", TABLE_URI_PREFIX: table,
+        ...(publication && { COUNT_JOINED_EXCHANGE: "1", COUNT_TABLE_FIXTURE: JSON.stringify(reads),
+          MAX_CONCURRENT_SCANS: "1", MAX_BUFFERED_BYTES: "16777216" }),
         OUTPUT_URI_PREFIX: scope, QUALIFICATION_READS: JSON.stringify(reads) },
-      r2Buckets: { TABLES: "tables", CLAIMS: "claims" },
+      r2Buckets: { TABLES: "tables", ...(!publication && { CLAIMS: "claims" }) },
       serviceBindings: { STOP_STATUS: service("authority", "CountControlStop"),
+        ...(publication && { AUTHORITY: service("authority", "PublicationLeaf") }),
         TRACE: async request => {
           const kind = new URL(request.url).pathname.slice(1);
           trace.push({ kind, ...await request.json() });
@@ -169,7 +190,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
   }));
   t.after(() => mf.dispose());
   const tables = await mf.getR2Bucket("TABLES", "leaf");
-  const claims = await mf.getR2Bucket("CLAIMS", "leaf");
+  const claims = publication ? await mf.getR2Bucket("OUTPUT", "authority") : await mf.getR2Bucket("CLAIMS", "leaf");
   const control = await mf.getR2Bucket("CONTROL", "authority");
   await Promise.all([[log0, log], [part, data], [log1, v1], ["new-data.parquet", data], ["_fixture.json", manifest]]
     .map(([key, bytes]) => tables.put(tablePrefix + key, bytes)));
@@ -192,18 +213,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
     "x-axon-count-epoch", "x-axon-count-generation"];
   const sendDispatch = (body, headers, name = "dispatch") =>
     bridge.fetch("http://test.invalid/" + name, { method: "POST", body, headers });
-  const relay = await serve(t, async (req, res) => {
-    const path = req.url;
-    const routes = budget ? ["admit", "bind", "dispatch"] : ["admit", "leaf"];
-    if (!routes.some(route => path === "/v1/control-qualification/" + route)) {
-      storeArrivals.push(path);
-      res.writeHead(404).end();
-      return;
-    }
-    const route = path.split("/").at(-1);
-    const entry = { route };
-    calls.push(entry);
-    assert.equal(req.method, "POST");
+  const readBody = async req => {
     const chunks = [];
     let length = 0;
     for await (const chunk of req) {
@@ -211,7 +221,77 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
       assert.ok(length <= 64 * 1024);
       chunks.push(chunk);
     }
-    const body = Buffer.concat(chunks);
+    return Buffer.concat(chunks);
+  };
+  const forwardStore = async (route, req, res, body) => {
+    const wire = JSON.parse(body);
+    const headers = Object.fromEntries(Object.entries(req.headers)
+      .filter(([key]) => key === "x-leaf-shared-secret" || key.startsWith("x-axon-count-")));
+    const entry = { route, op: wire.op, key: wire.args.key, task: headers["x-axon-count-reducer-task"] };
+    storeCalls.push(entry);
+    if (faults.stopBeforePublish && wire.op === "cas" && wire.args.key.endsWith("/_execution.json") &&
+        JSON.parse(Buffer.from(wire.args.body_hex, "hex")).state.Published) await install();
+    const reply = await sendDispatch(body, headers, route);
+    const result = await reply.text();
+    entry.status = JSON.parse(result).status;
+    res.writeHead(reply.status).end(result);
+  };
+  const authorize = body => sendDispatch(body, {}, "authorize");
+  let reducer, address;
+  if (publication) {
+    const store = await serve(t, async (req, res) => {
+      assert.equal(req.url, "/v1/count-store");
+      assert.equal(req.method, "POST");
+      await forwardStore("native", req, res, await readBody(req));
+    });
+    reducer = startBoundedChild(t, reducerBin, [], { env: {
+      LEAF_SHARED_SECRET: "fixture-only", TABLE_URI_PREFIX: `file://${dir}/reducer-no-tables/`,
+      OUTPUT_URI_PREFIX: scope, LISTEN_ADDR: "127.0.0.1:0", MAX_CONCURRENT_SCANS: "1",
+      MAX_BUFFERED_BYTES: "16777216", STOP_CHECK_MS: "0", REQUEST_TIMEOUT_MS: "10000",
+      SCRATCH_DIR: join(dir, "reducer-scratch"), AXON_COUNT_REDUCER_CALLER: reducerCaller,
+      AXON_COUNT_REDUCER_EXECUTION: execution, AXON_COUNT_REDUCER_STORE_ENDPOINT: store + "/v1/count-store",
+    } });
+    address = await reducer.announce(line => {
+      assert.match(line, /^127\.0\.0\.1:[1-9][0-9]{0,4}$/);
+      return "http://" + line;
+    }).catch(error => { throw new Error(reducer.stderrText(), { cause: error }); });
+  }
+  const relay = await serve(t, async (req, res) => {
+    const path = req.url;
+    const routes = budget ? ["admit", "bind", "dispatch"] : ["admit", "leaf"];
+    const publicationRoute = publication && ({ "/v1/count-store": "coordinator", "/probe-leaf/v3/count": "dispatch",
+      "/probe-native/v3/tasks": "authorize" })[path];
+    if (!publicationRoute && !routes.some(route => path === "/v1/control-qualification/" + route && !(publication && route === "dispatch"))) {
+      storeArrivals.push(path);
+      res.writeHead(404).end();
+      return;
+    }
+    const route = publicationRoute || path.split("/").at(-1);
+    assert.equal(req.method, "POST");
+    const body = await readBody(req);
+    if (route === "coordinator") return forwardStore(route, req, res, body);
+    if (route === "authorize") {
+      assert.equal(req.headers["x-leaf-shared-secret"], "fixture-only");
+      const task = JSON.parse(body);
+      const drift = structuredClone(task);
+      drift.identity.invocation_id = "f1-i2";
+      assert.equal((await authorize(JSON.stringify(drift))).status, 403);
+      const permit = await authorize(body);
+      if (permit.status !== 200 || await permit.json() !== true) return res.writeHead(403).end();
+      if (faults.stopAtNative) await install();
+      const entry = { task, bodySha256: sha(body), complete: false };
+      nativeCalls.push(entry);
+      const reply = await fetch(address + "/v3/tasks", { method: "POST", body, redirect: "error",
+        headers: { "x-leaf-shared-secret": "fixture-only", "content-type": "application/json" },
+        signal: AbortSignal.timeout(5000) });
+      const result = await reply.text();
+      Object.assign(entry, { complete: true, result: JSON.parse(result), status: reply.status });
+      const metrics = reply.headers.get("x-axon-export-metrics");
+      return res.writeHead(reply.status, { "content-type": "application/json",
+        ...(metrics && { "x-axon-export-metrics": metrics }) }).end(result);
+    }
+    const entry = { route };
+    calls.push(entry);
     entry.wire = body.toString();
     entry.body = JSON.parse(body);
     entry.sha256 = sha(body);
@@ -220,7 +300,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
       assert.deepEqual(identity, pin);
       assert.equal(proposed !== undefined, budget);
     }
-    if (route === "leaf" || route === "dispatch") {
+    if (!publication && (route === "leaf" || route === "dispatch")) {
       entry.planningBytes = Number(req.headers["x-axon-qualification-planning-bytes"]);
       assert.ok(Number.isSafeInteger(entry.planningBytes) && entry.planningBytes >= log.length + data.length &&
         entry.planningBytes <= 16384);
@@ -239,7 +319,13 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
       reply = await bridge.fetch("http://test.invalid/" + route, { method: "POST", body });
     }
     entry.status = reply.status;
-    entry.reply = await reply.json();
+    const result = await reply.text();
+    entry.reply = JSON.parse(result);
+    if (publication && route === "dispatch") {
+      const metrics = reply.headers.get("x-axon-export-metrics");
+      return res.writeHead(reply.status, { "content-type": "application/json",
+        ...(metrics && { "x-axon-export-metrics": metrics }) }).end(result);
+    }
     if (route === "leaf" || route === "dispatch") {
       if (faults.dropDispatchReply) return res.destroy();
       return res.end(reply.status === 200 ? "observed" : reply.status === 503 && entry.reply.error === "stopped" ? "stopped" : "unknown");
@@ -274,7 +360,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
       AWS_ENDPOINT_URL_S3: spies.endpoints.s3, CONTROL_AWS_ENDPOINT: controlEndpoint,
       OUTPUT_AWS_ENDPOINT: spies.endpoints.output, TABLE_AWS_ENDPOINT: spies.endpoints.table,
       LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
-      ...(budget && { AXON_COUNT_QUALIFICATION_BUDGET_DISPATCH: "1",
+      ...(budget && { AXON_COUNT_QUALIFICATION_BUDGET_DISPATCH: publication ? "publication" : "1",
         LEAF_SHARED_SECRET: "fixture-only", COUNT_DISPATCH_HMAC_KEY: dispatchKey }),
       ...(useStock && {
         AWS_ACCESS_KEY_ID: "stock-fixture-key", AWS_SECRET_ACCESS_KEY: "stock-fixture-secret",
@@ -299,6 +385,9 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
           sql: "SELECT COUNT(*) AS row_count FROM axon_table" }),
         signal: AbortSignal.timeout(12_000),
       });
+      if (publication && reply.status === 200) {
+        return [200, Buffer.from(await reply.arrayBuffer()), Object.fromEntries(reply.headers)];
+      }
       return [reply.status, (await reply.json()).error];
     } };
   };
@@ -306,6 +395,11 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
     keys: (await control.list()).objects.map(o => o.key).sort(), trace: structuredClone(trace),
     claims: (await claims.list()).objects.map(o => o.key) });
   const record = async (details, { localTableOpens = false, stockControl = false } = {}) => {
+    if (publication) {
+      const exit = await reducer.stop();
+      assert.ok(exit.confirmed && !exit.escalated);
+      Object.assign(details, { nativeCalls, storeCalls, reducerExit: exit });
+    }
     const audits = [];
     for (const { child, audit, credentialNames } of children) {
       assert.equal((await child.stop()).confirmed, true);
@@ -323,7 +417,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
     const state = await snapshot();
     results[name] = { ...details, calls, nativeAudits: audits, direct: { ...spies.counts, control: directControl }, storeArrivals, ...state };
   };
-  return { spawn, faults, calls, trace, inspect, install, stopStatus, snapshot, record, control, claims, sendDispatch,
+  return { spawn, faults, calls, trace, inspect, install, nativeCalls, storeCalls, authorize, source, stopStatus, snapshot, record, control, claims, sendDispatch,
     profileSha: sha(profile), async bridgeLeaf() {
       return (await bridge.fetch("http://test.invalid/leaf", { method: "POST", body: "{}" })).status;
     },
@@ -891,6 +985,153 @@ if (process.env.COUNT_CONTROL_BUDGET_GATE === "1") {
       assert.equal(after.rows.control_dispatch[0].task, null);
       noLeaf(s);
       await s.record({ held });
+    });
+  }
+}
+
+if (reducerBin) {
+  const start = t => boot(t, { budget: true, publication: true });
+
+  test("publication-short-before-read", async t => {
+    const s = await start(t);
+    const { query } = await s.spawn();
+    const before = await s.snapshot();
+    const refused = await query({ cap: 33315 });
+    assert.deepEqual(refused, [413, "read_limit_exceeded"]);
+    assert.deepEqual(await s.snapshot(), before);
+    assert.deepEqual([s.calls, s.nativeCalls, s.storeCalls, s.trace], [[], [], [], []]);
+    await s.record({ cap: 33315, refused });
+  });
+
+  const decode = row => JSON.parse(Buffer.from(row.body_hex, "hex"));
+  for (const [name, fault, effects] of [
+    ["sealed-v0", null, 21],
+    ["exchange-ack-lost", ".aggstate", 10],
+    ["output-ack-lost", ".parquet", 16],
+    ["stop-at-native", "stopAtNative", 15],
+    ["stop-before-cas", "stopBeforePublish", 20],
+  ]) {
+    test("publication-" + name, async t => {
+      const s = await start(t);
+      const { query, child } = await s.spawn();
+      const stop = fault?.startsWith("stop");
+      if (stop) s.faults[fault] = true;
+      else if (fault) await s.inspect("testFault", { kind: "ack-lost", key: fault });
+      const deadline = Date.now() + 9500;
+      const response = await query({ deadline });
+      const before = await s.snapshot();
+      const { rows } = before;
+      const journal = { execution: rows.execution_effects, exchange: rows.joined_exchange[0],
+        reads: rows.joined_table_reads, exchangeReads: rows.joined_exchange_reads };
+      const proof = { journal, nativeCalls: s.nativeCalls, status: response[0], headers: response[2],
+        transport: s.storeCalls, calls: s.calls, trace: s.trace, stderr: child.stderrText() };
+      await writeFile(join(receipts, "publication-" + name + ".json"), JSON.stringify(proof, null, 2));
+      const history = journal.execution;
+      assert.equal(history.length, effects, JSON.stringify(proof).slice(-5000));
+      assert.deepEqual(s.calls.map(c => c.route), ["admit", "bind", "dispatch"]);
+      const [admit, bind, dispatch] = s.calls;
+      assert.deepEqual(admit.reply, fresh);
+      assert.deepEqual(bind.reply, { ok: true, bound: true });
+      assert.equal(dispatch.body.task.ScanToObjects.scan.table.snapshot_version, 0);
+      const [budget] = rows.control_dispatch;
+      assert.deepEqual(JSON.parse(budget.receipt), { scope, execution_id: execution, owner, owner_sha256: sha(owner),
+        epoch: 1, generation: 1, profile_sha256: s.profileSha, deadline_at_ms: deadline,
+        planning_read_bytes: 16384, leaf_read_bytes: 16932, reserved_table_read_bytes: 33316 });
+      assert.deepEqual(JSON.parse(budget.task), { identity: dispatch.body.identity, sha256: dispatch.sha256,
+        bytes: Buffer.byteLength(dispatch.wire) });
+      assert.equal(budget.spent, 1);
+      const [attempt] = rows.joined_dispatch;
+      assert.equal(attempt.attempt_operation, history[7].operation_id);
+      assert.equal(attempt.allocation, dispatch.sha256 + ":16932");
+      assert.equal(await (await s.claims.get(claim)).text(), attempt.allocation);
+      assert.deepEqual(journal.reads, verifiedReads.map(({ key, requested, bytes, sha256 }) =>
+        ({ key, requested, returned: bytes, sha256, state: "complete" })));
+      assert.deepEqual(s.trace.map(e => e.kind), ["table", "table", "wasm"]);
+      const wasm = s.trace.at(-1);
+      assert.ok(JSON.parse(wasm.metrics).wasm_memory_bytes > 0);
+      assert.deepEqual(JSON.parse(wasm.body).identity, dispatch.body.identity);
+      const id = dispatch.body.identity;
+      assert.equal(decode(history[1]).limits.max_bytes, 65536);
+      assert.equal(decode(history[4]).limits.max_bytes, 4096);
+      const exchangeKey = root + `x/${execution}/${execution}/partial/${id.task_id}/00000000000000000001/f1-i1/0000000000/00000000000000000000.aggstate`;
+      assert.deepEqual([history[9].key, history[9].op, history[9].condition], [exchangeKey, "create", "*"]);
+      const partBytes = Buffer.from(history[9].body_hex, "hex");
+      assert.deepEqual(Buffer.from(await (await s.claims.get(exchangeKey)).arrayBuffer()), partBytes);
+      assert.deepEqual(JSON.parse(partBytes.toString().split("\n")[1]), { keys: [], states: [{ Count: 10 }] });
+      assert.equal(s.nativeCalls.length, effects < 15 ? 0 : 1);
+      if (effects >= 15) {
+        assert.equal(journal.exchange.native_task, s.nativeCalls[0].bodySha256);
+        assert.equal(journal.exchange.native_grant, history[14].operation_id);
+        assert.ok(s.nativeCalls[0].complete);
+        assert.ok(s.storeCalls.filter(c => c.route === "native").every(c => c.task === journal.exchange.native_task));
+      }
+      assert.ok(history.every(r => r.bucket_attempted === 1 && r.identity === budget.receipt));
+      const writes = before.operations.filter(e => e.op === "put");
+      assert.deepEqual(writes.map(e => e.key), [slot, marker, ...history.map(r => r.key), ...(stop ? [stopKey] : [])]);
+      assert.ok(writes.every(e => e.key === stopKey || e.stopped === 0));
+      assert.ok(!before.operations.some(e => e.op === "delete"));
+      const published = history.filter(r => r.key.endsWith("/_execution.json") && decode(r).state.Published);
+      const physical = await (await s.control.get(history[0].key)).json();
+      assert.equal(rows.lifecycle[0].active_generation, 1);
+      assert.equal(rows.lifecycle[0].drained, 0);
+      assert.deepEqual(rows.stop_ack, []);
+      for (const key of [slot, marker]) {
+        const effect = rows.control_effects.find(e => e.object_key === key);
+        const object = await s.control.get(key);
+        assert.deepEqual([await object.text(), object.version, object.etag, object.customMetadata.attempt],
+          [effect.body, effect.version, effect.etag, effect.attempt_id]);
+      }
+      if (!fault) {
+        const [status, arrow, headers] = response;
+        assert.equal(status, 200);
+        assert.equal(headers["content-type"], "application/vnd.apache.arrow.stream");
+        for (const [field, expected] of Object.entries({ "snapshot-version": "0", "scan-bytes": "33316",
+          "snapshot-files": "1", "leaf-invocations": "1", "native-invocations": "1",
+          "execution-id": execution, "snapshot-manifest": sha(manifest) })) assert.equal(headers["x-axon-" + field], expected);
+        assert.equal(published.length, 1);
+        assert.equal(published[0].op, "cas");
+        assert.equal(published[0].condition, history[5].etag);
+        assert.deepEqual(physical, decode(published[0]));
+        assert.ok(history.every(r => r.state === "settled"));
+        assert.ok(s.nativeCalls[0].result.outcome.Ok);
+        assert.deepEqual(journal.exchangeReads.filter(r => r.role === "native").map(r => r.key),
+          [13, 11, 10, 9].map(i => history[i].key));
+        assert.ok(journal.exchangeReads.every(r => r.state === "complete" && r.returned === r.requested));
+        assert.equal(sha(arrow), "82db6865204309f5e22c7c4881791e3e20b7675d72128a28b514ebf925637024");
+        await writeFile(join(receipts, "result.arrow"), arrow);
+        await cp(s.source, join(receipts, "fixture"), { recursive: true });
+        await writeFile(join(receipts, "capture-joined-exchange.json"), JSON.stringify(proof, null, 2));
+      } else {
+        assert.deepEqual(response, unknown);
+        assert.deepEqual(published, []);
+        assert.equal(physical.state, "Running");
+        if (stop) {
+          assert.equal(rows.lifecycle[0].stopped, 1);
+          assert.ok(await s.control.head(stopKey));
+          if (fault === "stopAtNative") assert.equal(s.nativeCalls[0].result.error, "stop_unknown");
+        } else {
+          const pending = history.at(-1);
+          assert.equal(pending.state, "dispatched");
+          assert.ok(pending.key.endsWith(fault));
+          assert.equal((await s.claims.head(pending.key)).customMetadata.operation, pending.operation_id);
+        }
+      }
+      const counts = [s.storeCalls.length, s.nativeCalls.length, s.trace.length];
+      assert.equal((await child.stop()).confirmed, true);
+      await s.inspect("testAbort");
+      const next = await s.spawn();
+      const replay = await next.query();
+      assert.deepEqual(replay, stop ? stopped : used);
+      const repeated = await s.replay();
+      assert.deepEqual(repeated, stop ? stopped : [403, "count_dispatch_refused"]);
+      if (s.nativeCalls.length) assert.equal((await s.authorize(JSON.stringify(s.nativeCalls[0].task))).status, 403);
+      assert.deepEqual([s.storeCalls.length, s.nativeCalls.length, s.trace.length], counts);
+      const after = await s.snapshot();
+      puts(after, []);
+      assert.deepEqual(after.rows, rows);
+      assert.deepEqual(after.keys, before.keys);
+      assert.deepEqual(after.claims, before.claims);
+      await s.record({ replay, repeated, before, status: response[0] }, { localTableOpens: true });
     });
   }
 }
