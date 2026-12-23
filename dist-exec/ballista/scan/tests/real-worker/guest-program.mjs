@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
+import {createHash} from "node:crypto";
 import {readdir, readFile, stat} from "node:fs/promises";
 import {createServer} from "node:http";
 import {join} from "node:path";
@@ -68,6 +69,35 @@ export async function guestProgram(fixtures, worker, mutated, occupyWorker) {
                 return;
             }
 
+            if (url.pathname.startsWith("/v1/parts/")) {
+                assert.equal(request.method, "PUT");
+                assert.equal(url.pathname, `/v1/parts/${job.parts.length}`);
+                const hash = createHash("sha256");
+                let bytes = 0;
+                for await (const chunk of request) {
+                    hash.update(chunk);
+                    bytes += chunk.length;
+                }
+                assert.equal(hash.digest("hex"), request.headers["x-axon-sha256"]);
+                assert.ok(bytes > 0 && bytes <= 8 << 20);
+                job.parts.push(bytes);
+                return response.end('{"ok":true}');
+            }
+            if (url.pathname === "/v1/publish" || url.pathname === "/v1/fail") {
+                assert.equal(request.method, "POST");
+                let body = "";
+                for await (const chunk of request) body += chunk;
+                if (url.pathname === "/v1/fail") {
+                    assert.deepEqual(JSON.parse(body), {reason: "job_failed"});
+                    job.failed++;
+                    return response.end('{"ok":true}');
+                }
+                const result = JSON.parse(body);
+                assert.deepEqual(result, {count: job.parts.length, totalBytes: job.parts.reduce((acc, bytes) => acc + bytes, 0)});
+                assert.ok(result.count > 0);
+                job.published++;
+                return response.end(JSON.stringify({ok: true, result}));
+            }
             assert.equal(request.method, "GET");
             job.metadata++;
             assert.ok(job.metadata <= job.metadataLimit);
@@ -123,7 +153,7 @@ export async function guestProgram(fixtures, worker, mutated, occupyWorker) {
         tables: {fact: "guest-three"},
         sql: `SELECT CASE WHEN string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) = '${exact}'
                   THEN count(*) ELSE CAST(concat('bad-', count(*)) AS BIGINT) END FROM fact`,
-        scans: 4, code: "guest_publish_not_built", occupy: true,
+        scans: 4, code: null, occupy: true,
     };
     const dim = {dim: "guest-dim"};
     const cross = "SELECT count(*) FROM dim d CROSS JOIN fact f";
@@ -155,7 +185,7 @@ export async function guestProgram(fixtures, worker, mutated, occupyWorker) {
     ];
     try {
         for (const expected of mutated ? [full] : cases) {
-            job = {binds: 0, metadata: 0, busy: 0, scans: [], metadataLimit: 512, scanLimit: 256, ...expected, expectedScans: expected.scans};
+            job = {binds: 0, metadata: 0, busy: 0, scans: [], parts: [], failed: 0, published: 0, metadataLimit: 512, scanLimit: 256, ...expected, expectedScans: expected.scans};
             job.scans = [];
             const child = spawn(process.env.AXON_GUEST_BINARY, [], {
                 env: {...process.env, MALLOC_ARENA_MAX: "2", BALLISTA_GATE: "http://gate.internal",
@@ -169,8 +199,10 @@ export async function guestProgram(fixtures, worker, mutated, occupyWorker) {
             child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
             const [code] = await once(child, "close");
             if (job.error) throw job.error;
-            assert.notEqual(code, 0, expected.name);
-            assert.equal(stderr.trim().split("\n").at(-1), expected.code, expected.name);
+            assert.equal(stderr.trim().split("\n").at(-1), expected.code ?? "", expected.name);
+            assert.equal(code, expected.code === null ? 0 : 1, expected.name);
+            assert.equal(job.published, expected.code === null ? 1 : 0, expected.name);
+            assert.equal(job.failed, expected.code && expected.code !== "guest_gate_conflict" ? 1 : 0, expected.name);
             assert.ok(!stderr.includes("guest-proof-token") && !stdout.includes("guest-proof-token"));
             assert.equal(job.binds, 1, expected.name);
             assert.equal(job.scans.length, job.expectedScans, expected.name);

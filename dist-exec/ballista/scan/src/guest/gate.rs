@@ -27,7 +27,7 @@ pub(crate) const ROW_GROUP_BYTES: u64 = 16 << 20;
 // Eight 1,024-byte object prefixes can more than double in size when URL-encoded.
 const BIND_BYTES: usize = 64 << 10;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
-const AMBIGUOUS: &str = "guest_gate_unavailable";
+pub(super) const AMBIGUOUS: &str = "guest_gate_unavailable";
 
 #[derive(Clone, Copy)]
 pub(super) enum Door {
@@ -85,6 +85,25 @@ impl Credentials {
         cap: usize,
         deadline: Instant,
     ) -> Result<Reply> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(range) = range {
+            builder = builder.header(RANGE, range);
+        }
+        self.exchange(builder, Bytes::new(), cap, false, deadline)
+            .await
+    }
+
+    pub(super) async fn exchange(
+        &self,
+        builder: hyper::http::request::Builder,
+        body: Bytes,
+        cap: usize,
+        read_busy: bool,
+        deadline: Instant,
+    ) -> Result<Reply> {
+        if Instant::now() >= deadline {
+            return Err(AMBIGUOUS);
+        }
         timeout_at(deadline, async {
             let tcp = self.door.connect().await.map_err(|_| AMBIGUOUS)?;
             let (mut sender, connection) = http1::Builder::new()
@@ -96,24 +115,20 @@ impl Credentials {
                 let _ = connection.await;
             });
             let _driver = Driver(driver);
-            let mut request = Request::builder()
-                .method(method)
-                .uri(uri)
+            let mut request = builder
                 .header(CONNECTION, "close")
-                .body(Full::new(Bytes::new()))
+                .body(Full::new(body))
                 .map_err(|_| "guest_gate_protocol")?;
             self.authenticate(request.headers_mut());
-            if let Some(range) = range {
-                request.headers_mut().insert(RANGE, range);
-            }
             let response = sender.send_request(request).await.map_err(|_| AMBIGUOUS)?;
             let (parts, mut stream) = response.into_parts();
             if parts.headers.contains_key(CONTENT_ENCODING) {
                 return Err("guest_gate_protocol");
             }
             let mut body = BytesMut::new();
-            // Only successful replies carry data. Never relay a gate error body.
-            if parts.status.is_success() {
+            if parts.status.is_success()
+                || (read_busy && parts.status == StatusCode::SERVICE_UNAVAILABLE)
+            {
                 while let Some(frame) = stream.frame().await {
                     let frame = frame.map_err(|_| AMBIGUOUS)?;
                     if let Ok(bytes) = frame.into_data() {

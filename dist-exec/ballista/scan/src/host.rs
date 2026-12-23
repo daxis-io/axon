@@ -332,7 +332,9 @@ impl TrustedQuery {
 
 impl Drop for TrustedQuery {
     fn drop(&mut self) {
-        self.cancel();
+        if self.thread.is_some() {
+            self.cancel();
+        }
     }
 }
 

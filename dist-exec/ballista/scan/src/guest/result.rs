@@ -1,0 +1,389 @@
+use std::io::{self, Write};
+use std::time::Duration;
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
+use arrow::ipc::MetadataVersion;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use bytes::Bytes;
+use hyper::header::CONTENT_TYPE;
+use hyper::{Method, Request, StatusCode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::time::{Instant, sleep_until};
+
+use super::gate::{AMBIGUOUS, Gate, Result};
+use super::query_failure;
+use crate::{GuestResultBudget, MAX_PART_BYTES, QueryEvent, TrustedQuery};
+
+const END_BYTES: usize = 8;
+const CONTROL_BYTES: usize = 1024;
+const SEND_TIMEOUT: Duration = Duration::from_secs(65);
+
+#[derive(Default)]
+struct PartBuffer {
+    bytes: Vec<u8>,
+    finishing: bool,
+    full: bool,
+}
+
+impl Write for PartBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let reserve = if self.finishing { 0 } else { END_BYTES };
+        if bytes.len() > MAX_PART_BYTES - reserve - self.bytes.len() {
+            self.full = true;
+            return Err(io::Error::other("part capacity"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Part {
+    writer: StreamWriter<PartBuffer>,
+    has_rows: bool,
+}
+
+impl Part {
+    fn new(schema: &SchemaRef) -> Result<Self> {
+        let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)
+            .map_err(|_| "guest_result_encoding")?;
+        let writer = StreamWriter::try_new_with_options(
+            PartBuffer {
+                bytes: Vec::with_capacity(MAX_PART_BYTES),
+                ..Default::default()
+            },
+            schema,
+            options,
+        )
+        .map_err(|_| "guest_result_encoding")?;
+        Ok(Self {
+            writer,
+            has_rows: false,
+        })
+    }
+
+    fn append(&mut self, batch: &RecordBatch) -> Result<bool> {
+        let start = self.writer.get_ref().bytes.len();
+        if self.writer.write(batch).is_ok() {
+            self.has_rows = true;
+            return Ok(true);
+        }
+        let buffer = self.writer.get_mut();
+        if !buffer.full {
+            return Err("guest_result_encoding");
+        }
+        // The Arrow writer may have advanced its dictionary state. Seal or
+        // discard this part before attempting to encode another batch.
+        buffer.bytes.truncate(start);
+        Ok(false)
+    }
+
+    fn seal(mut self) -> Result<Bytes> {
+        self.writer.get_mut().finishing = true;
+        let buffer = self
+            .writer
+            .into_inner()
+            .map_err(|_| "guest_result_encoding")?;
+        Ok(Bytes::from(buffer.bytes))
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Summary {
+    count: usize,
+    total_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    ok: bool,
+    result: Summary,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Accepted {
+    ok: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Refusal<'a> {
+    error: &'a str,
+}
+
+struct UploadUnits {
+    first: usize,
+    retry: usize,
+}
+
+impl UploadUnits {
+    fn new(limit: usize) -> Self {
+        let retry = limit.div_ceil(5);
+        Self {
+            first: limit - retry,
+            retry,
+        }
+    }
+
+    fn share(&mut self, retry: bool) -> &mut usize {
+        if retry {
+            &mut self.retry
+        } else {
+            &mut self.first
+        }
+    }
+}
+
+fn active(gate: &Gate) -> Result<()> {
+    if let Some(code) = *gate.stopped.borrow() {
+        return Err(code);
+    }
+    if Instant::now() >= gate.deadline {
+        return Err("guest_query_deadline");
+    }
+    Ok(())
+}
+
+async fn upload(gate: &Gate, units: &mut UploadUnits, number: usize, bytes: Bytes) -> Result<()> {
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let path = format!("/v1/parts/{number}");
+    let mut failures = 0;
+    let mut delay = 1;
+    let mut stopped = gate.stopped.subscribe();
+    loop {
+        active(gate)?;
+        let share = units.share(failures != 0);
+        *share = share.checked_sub(1).ok_or("guest_upload_units")?;
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(path.as_str())
+            .header("x-axon-sha256", &digest);
+        let cutoff = gate.deadline.min(Instant::now() + SEND_TIMEOUT);
+        let reply = tokio::select! {
+            biased;
+            reason = stopped.wait_for(Option::is_some) => {
+                return Err(reason.ok().and_then(|value| *value).unwrap_or("guest_query_failed"));
+            }
+            reply = gate.credentials.exchange(request, bytes.clone(), CONTROL_BYTES, true, cutoff) => reply,
+        };
+        match reply {
+            Ok(reply) if reply.status == StatusCode::OK => {
+                return if serde_json::from_slice::<Accepted>(&reply.body).is_ok_and(|ack| ack.ok) {
+                    Ok(())
+                } else {
+                    Err("guest_upload_protocol")
+                };
+            }
+            Ok(reply) if reply.status == StatusCode::CONFLICT => {
+                return Err(gate.reject("guest_gate_conflict"));
+            }
+            Ok(reply)
+                if reply.status == StatusCode::SERVICE_UNAVAILABLE
+                    && serde_json::from_slice::<Refusal>(&reply.body)
+                        .is_ok_and(|msg| msg.error == "busy") =>
+            {
+                // The gate returns busy before taking an upload unit.
+                *share += 1;
+                tokio::select! {
+                    biased;
+                    reason = stopped.wait_for(Option::is_some) => {
+                        return Err(reason.ok().and_then(|value| *value).unwrap_or("guest_query_failed"));
+                    }
+                    _ = sleep_until(gate.deadline.min(Instant::now() + Duration::from_secs(delay))) => {}
+                }
+                delay = (delay * 2).min(4);
+            }
+            Ok(reply) if reply.status == StatusCode::BAD_GATEWAY => failures += 1,
+            Err(AMBIGUOUS) => failures += 1,
+            _ => return Err("guest_upload_refused"),
+        }
+        active(gate)?;
+        if failures == 3 {
+            return Err("guest_upload_unavailable");
+        }
+    }
+}
+
+async fn send_part(
+    part: Part,
+    budget: &mut GuestResultBudget,
+    units: &mut UploadUnits,
+    gate: &Gate,
+) -> Result<()> {
+    let bytes = part.seal()?;
+    let (number, _) = budget.totals();
+    budget.add_part(bytes.len()).map_err(query_failure)?;
+    upload(gate, units, number, bytes).await
+}
+
+pub(super) async fn save(mut query: TrustedQuery, gate: &Gate) -> Result<Summary> {
+    let Some(QueryEvent::Schema(schema)) = query.next_event().await else {
+        query.finish().await.map_err(query_failure)?;
+        return Err("guest_result_encoding");
+    };
+    let mut part = Part::new(&schema)?;
+    let mut budget = GuestResultBudget::default();
+    let mut units = UploadUnits::new(gate.upload_limit);
+    while let Some(event) = query.next_event().await {
+        let QueryEvent::Batch(batch) = event else {
+            return Err("guest_result_encoding");
+        };
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let mut rows = batch.num_rows() - offset;
+            loop {
+                active(gate)?;
+                if part.append(&batch.slice(offset, rows))? {
+                    offset += rows;
+                    break;
+                }
+                if part.has_rows {
+                    send_part(part, &mut budget, &mut units, gate).await?;
+                } else {
+                    if rows == 1 {
+                        return Err("guest_row_too_large");
+                    }
+                    rows /= 2;
+                    drop(part);
+                }
+                part = Part::new(&schema)?;
+            }
+        }
+    }
+
+    query.finish().await.map_err(query_failure)?;
+    send_part(part, &mut budget, &mut units, gate).await?;
+    let (count, total_bytes) = budget.totals();
+    Ok(Summary { count, total_bytes })
+}
+
+pub(super) async fn publish(gate: &Gate, summary: Summary) -> Result<()> {
+    let body = Bytes::from(serde_json::to_vec(&summary).map_err(|_| "guest_result_encoding")?);
+    let mut delay = 1;
+    for attempt in 0..=5 {
+        if Instant::now() >= gate.deadline {
+            return Err("guest_publish_unconfirmed");
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/publish")
+            .header(CONTENT_TYPE, "application/json");
+        let cutoff = gate.deadline.min(Instant::now() + SEND_TIMEOUT);
+        match gate
+            .credentials
+            .exchange(request, body.clone(), CONTROL_BYTES, false, cutoff)
+            .await
+        {
+            Ok(reply) if reply.status == StatusCode::OK => {
+                return if serde_json::from_slice::<Confirmation>(&reply.body)
+                    .is_ok_and(|ack| ack.ok && ack.result == summary)
+                {
+                    Ok(())
+                } else {
+                    Err("guest_publish_unconfirmed")
+                };
+            }
+            Ok(reply) if reply.status == StatusCode::CONFLICT => return Err("guest_gate_conflict"),
+            Ok(reply) if reply.status == StatusCode::BAD_GATEWAY => {}
+            Err(AMBIGUOUS) => {}
+            Ok(_) => return Err("guest_publish_refused"),
+            Err(_) => return Err("guest_publish_unconfirmed"),
+        }
+        if attempt < 5 {
+            sleep_until(
+                gate.deadline
+                    .min(Instant::now() + Duration::from_secs(delay)),
+            )
+            .await;
+            delay = (delay * 2).min(4);
+        }
+    }
+    Err("guest_publish_unconfirmed")
+}
+
+pub(super) async fn fail(gate: &Gate) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/fail")
+        .header(CONTENT_TYPE, "application/json");
+    let cutoff = gate.deadline.min(Instant::now() + Duration::from_secs(2));
+    let _ = gate
+        .credentials
+        .exchange(
+            request,
+            Bytes::from_static(br#"{"reason":"job_failed"}"#),
+            CONTROL_BYTES,
+            false,
+            cutoff,
+        )
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::BinaryArray;
+    use arrow::ipc::reader::StreamReader;
+
+    use super::*;
+
+    fn binary(payload: &[u8]) -> RecordBatch {
+        RecordBatch::try_from_iter([("value", Arc::new(BinaryArray::from_vec(vec![payload])) as _)])
+            .unwrap()
+    }
+
+    #[test]
+    fn eight_mib_includes_the_end_marker() {
+        let batch = binary(&[]);
+        let mut small = Part::new(&batch.schema()).unwrap();
+        assert!(small.append(&batch).unwrap());
+        let overhead = small.seal().unwrap().len();
+        let payload = vec![7; MAX_PART_BYTES - overhead + 1];
+        let mut exact = Part::new(&batch.schema()).unwrap();
+        assert!(
+            exact
+                .append(&binary(&payload[..payload.len() - 1]))
+                .unwrap()
+        );
+        let bytes = exact.seal().unwrap();
+        assert_eq!(bytes.len(), MAX_PART_BYTES);
+        assert_eq!(&bytes[bytes.len() - 8..], &[255, 255, 255, 255, 0, 0, 0, 0]);
+        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap().num_rows(), 1);
+        assert!(reader.next().is_none());
+        drop(bytes);
+
+        let mut over = Part::new(&batch.schema()).unwrap();
+        assert!(!over.append(&binary(&payload)).unwrap());
+    }
+
+    #[test]
+    fn rejected_batch_leaves_the_previous_rows_readable() {
+        let first = binary(b"first");
+        let mut part = Part::new(&first.schema()).unwrap();
+        assert!(part.append(&first).unwrap());
+        assert!(!part.append(&binary(&vec![0; MAX_PART_BYTES])).unwrap());
+        let bytes = part.seal().unwrap();
+        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), first);
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn upload_unit_shares_are_separate_and_round_up() {
+        for (limit, first, retry) in [(0, 0, 0), (2, 1, 1), (6, 4, 2), (160, 128, 32)] {
+            let mut units = UploadUnits::new(limit);
+            assert_eq!(*units.share(false), first);
+            assert_eq!(*units.share(true), retry);
+        }
+    }
+}

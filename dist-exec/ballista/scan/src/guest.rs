@@ -1,8 +1,10 @@
 mod gate;
+mod result;
 mod store;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axon_scan_task::TaskLimitsV2;
@@ -74,7 +76,7 @@ impl Input {
         })
     }
 
-    async fn bind(self, cutoff: Instant, initial_deadline: Instant) -> gate::Result<TrustedQuery> {
+    async fn run(self, cutoff: Instant, initial_deadline: Instant) -> gate::Result<()> {
         // Refuse malformed versions before authenticating a bind.
         let pins = self
             .tables
@@ -83,34 +85,49 @@ impl Input {
             .collect::<gate::Result<Vec<_>>>()?;
         let (mut gate, roots) = self.credentials.bind(cutoff.min(initial_deadline)).await?;
         gate.deadline = gate.deadline.min(initial_deadline);
-        arm_guest_exit(gate.deadline.into_std()).map_err(|_| "guest_watchdog_failed")?;
-        let tables = pins
-            .into_iter()
-            .map(|(name, snapshot_version)| {
-                let root = roots.get(&name).ok_or("guest_table_not_admitted")?.clone();
-                Ok(TableSpec {
-                    name,
-                    root,
-                    snapshot_version,
-                    columns: Vec::new(),
-                    limits: TaskLimitsV2 {
-                        max_buffered_bytes: ROW_GROUP_BYTES,
-                        max_output_bytes: 1 << 30,
-                        max_groups: 1024,
-                        max_distinct_values: 1024,
-                        deadline_ms: 75_000,
-                    },
-                    target_task_bytes: SLICE_BYTES,
+        let gate = Arc::new(gate);
+        let outcome = async {
+            arm_guest_exit(gate.deadline.into_std()).map_err(|_| "guest_watchdog_failed")?;
+            let tables = pins
+                .into_iter()
+                .map(|(name, snapshot_version)| {
+                    let root = roots.get(&name).ok_or("guest_table_not_admitted")?.clone();
+                    Ok(TableSpec {
+                        name,
+                        root,
+                        snapshot_version,
+                        columns: Vec::new(),
+                        limits: TaskLimitsV2 {
+                            max_buffered_bytes: ROW_GROUP_BYTES,
+                            max_output_bytes: 1 << 30,
+                            max_groups: 1024,
+                            max_distinct_values: 1024,
+                            deadline_ms: 75_000,
+                        },
+                        target_task_bytes: SLICE_BYTES,
+                    })
                 })
-            })
-            .collect::<gate::Result<_>>()?;
-        TrustedQuery::start_guest(self.sql, tables, std::sync::Arc::new(gate))
-            .map_err(|_| "guest_query_start")
+                .collect::<gate::Result<_>>()?;
+            let query = TrustedQuery::start_guest(self.sql, tables, gate.clone())
+                .map_err(|_| "guest_query_start")?;
+            result::save(query, &gate).await
+        }
+        .await;
+        match outcome {
+            Ok(summary) => result::publish(&gate, summary).await,
+            Err(code) => {
+                if code != "guest_gate_conflict"
+                    && *gate.stopped.borrow() != Some("guest_gate_conflict")
+                {
+                    result::fail(&gate).await;
+                }
+                Err(code)
+            }
+        }
     }
 }
 
-/// Boot the admitted guest and drain one query. Result publication is not
-/// enabled until the guest's Arrow part and publish path is installed.
+/// Run one admitted query and exit successfully only after publication is confirmed.
 pub fn run_guest(scratch: &Path) -> gate::Result<()> {
     let start = Instant::now();
     let env = |key: &str| std::env::var(key).ok();
@@ -127,13 +144,7 @@ pub fn run_guest(scratch: &Path) -> gate::Result<()> {
         .enable_all()
         .build()
         .map_err(|_| "guest_runtime_failed")?;
-    runtime.block_on(async {
-        let query = input
-            .bind(start + Duration::from_secs(5), initial_deadline)
-            .await?;
-        query.finish().await.map_err(query_failure)?;
-        Err("guest_publish_not_built")
-    })
+    runtime.block_on(input.run(start + Duration::from_secs(5), initial_deadline))
 }
 
 fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
@@ -149,6 +160,8 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
             "guest_gate_protocol" => "guest_gate_protocol",
             "guest_scan_worker_limit" => "guest_scan_worker_limit",
             "guest_scan_stopped" => "guest_scan_stopped",
+            "guest_result_limit" => "guest_result_limit",
+            "guest_part_limit" => "guest_part_limit",
             "guest_scan_read_limit" => "guest_scan_read_limit",
             "guest_scan_repeated_build" => "guest_scan_repeated_build",
             "guest_stage_planning" => "guest_stage_planning",
