@@ -46,10 +46,9 @@ export async function guestJoined(rig, selected, memory = false) {
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
     assert.equal(pick.length, selected || memory ? 1 : 20, "missing joined test");
     let job, authority;
-    let generation = 0;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
-        requestId: `stop-${generation}`, name: "proof", reason: "test",
+        requestId: `stop-${job.name}`, name: "proof", reason: "test",
     })).ok, true);
     const fault = async request => {
         const route = new URL(request.url).pathname;
@@ -183,7 +182,8 @@ export async function guestJoined(rig, selected, memory = false) {
         const failed = [];
         for (const test of pick) {
             try {
-                const opened = await control("open", {generation: ++generation, allowance: 10_000_000});
+                const {generation} = await control("overview");
+                const opened = await control("open", {generation, allowance: 10_000_000});
                 assert.equal(opened.ok, true, test.name);
                 const admitted = await control("submit", {...owner, key: test.name, digest: "proof",
                     duration: test.duration ?? 45_000, ...(test.upload !== undefined && {limits: {upload: test.upload}})});

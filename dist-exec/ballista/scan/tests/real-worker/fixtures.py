@@ -260,7 +260,9 @@ special_path = "part-sp ace-é+%.parquet"
 (scratch / special_name / special_path).hardlink_to(single)
 delta_table(special_name, [("id", "long"), ("value", "string")], [(special_path, len(ids))])
 special_log = scratch / special_name / log_path
-special_log.write_text(special_log.read_text().replace(special_path, quote(special_path, safe="")))
+special_actions = [json.loads(line) for line in special_log.read_text().splitlines()]
+next(action["add"] for action in special_actions if "add" in action)["path"] = quote(special_path, safe="")
+special_log.write_text("".join(json.dumps(action) + "\n" for action in special_actions))
 
 # A compressible file projected into near-4 MiB batches. Repeated rows make the
 # native and Ballista streams comparable regardless of task completion order.

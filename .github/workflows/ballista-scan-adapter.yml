@@ -82,6 +82,7 @@ jobs:
       - name: Run the guest executable on an isolated private door
         run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh guest
       - name: Join the guest, real gate, authority, Worker and ResultReader
+        if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
         run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish
       - name: Measure guest RSS with uploads enabled
         if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
