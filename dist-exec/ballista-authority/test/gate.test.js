@@ -410,10 +410,10 @@ test("private role entrypoints reject every other role operation", async (t) => 
   const role = (name, op, ...args) => g.f.call("role", name, op, ...args);
   const methods = {
     GATE: ["fetch"], OPERATOR: ["open", "stop", "overview"],
-    RUNNER: ["submit", "status", "cancel", "fail", "confirmStopped", "overview"],
+    RUNNER: ["submit", "launch", "status", "cancel", "fail", "overview"],
     READER: ["describe", "read"], STOP_STATUS: ["fetch"],
   };
-  const all = new Set([...Object.values(methods).flat(), "request", "debit", "publish", "put", "recordPart", "scanStatus"]);
+  const all = new Set([...Object.values(methods).flat(), "confirmStopped", "request", "debit", "publish", "put", "recordPart", "scanStatus", "runnerStatus", "runnerSubmit", "runnerOverview", "reconcile", "wake"]);
   for (const [name, allowed] of Object.entries(methods)) {
     for (const property of ["env", "ctx", "AUTHORITY", "RESULTS"]) {
       assert.deepEqual(await g.f.call("roleProperty", name, property), { denied: true }, `${name}.${property}`);
