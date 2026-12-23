@@ -431,7 +431,9 @@ def hosted_stop(worker, task, large, parallel):
         assert worker.metrics()["table_get"] - before == gets
         print(f"hosted_stop_status_{case}: {code}, {gets} table GETs", flush=True)
 
-    for delay, rows, gets, error in [("1", 0, 2, "stopped"), ("0", 8, 4, None)]:
+    # This fixture fits its footer in one tail read. The next two GETs
+    # are the separated projected column ranges in one buffered fetch.
+    for delay, rows, gets, error in [("1", 0, 1, "stopped"), ("0", 8, 3, None)]:
         before = worker.metrics()["table_get"]
         conn, response = worker.submit(request(parallel), **{"x-test-delay-footer": delay})
         with closing(conn), response:
