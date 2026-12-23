@@ -156,6 +156,28 @@ impl TrustedQuery {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_guest_test(
+        sql: String,
+        tables: Vec<TableSpec>,
+        gate: Arc<Gate>,
+    ) -> Result<Self> {
+        Self::launch_inner(
+            Query {
+                sql,
+                tables,
+                deadline: gate.deadline,
+                backend: Backend::Gate(gate),
+                max_concurrent_scans: NonZeroUsize::new(VCORES).unwrap(),
+                adaptive: false,
+                one_slice_per_task: false,
+            },
+            |_, _| {},
+            |_, _, _, _| {},
+            None,
+        )
+    }
+
     fn start_checked(
         query: Query,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,

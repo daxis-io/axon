@@ -556,3 +556,198 @@ async fn self_join_and_plain_projection_send_the_same_delta_reads() {
     }
     assert_eq!(counts[0], counts[1]);
 }
+
+#[tokio::test]
+async fn charged_busy_retries_inside_the_same_scan_attempt() {
+    use crate::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sends = Arc::new(AtomicUsize::new(0));
+    let seen = sends.clone();
+    let server = Server::serve(move |request, _| {
+        if request.starts_with("POST /v1/scan-stream") {
+            return Some(match seen.fetch_add(1, Ordering::Relaxed) {
+                0 => response(
+                    "503 Service Unavailable",
+                    "x-axon-debited: 1\r\n",
+                    br#"{"error":"busy"}"#,
+                ),
+                1 => response("409 Conflict", "", b""),
+                _ => panic!("unexpected scan"),
+            });
+        }
+        table_request(request)
+    })
+    .await;
+    let (gate, _) = server
+        .credentials()
+        .bind(Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    let gate = Arc::new(gate);
+    let plan = plan(gate.clone(), "SELECT id FROM fact").await;
+    let mut scan = None;
+    plan.apply(|node| {
+        if let Some(node) = node.downcast_ref::<crate::scan::Scan>() {
+            scan = Some((
+                node.node.plan.tasks[0].clone(),
+                node.node.plan.schema.clone(),
+            ));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    let (task, schema) = scan.unwrap();
+    gate.reserve(1).unwrap();
+    let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
+    let started = Instant::now();
+    let outcome = runner
+        .scan(
+            ScanAttempt {
+                job: "job".into(),
+                stage: 0,
+                stage_attempt: 0,
+                task: 0,
+                task_attempt: 0,
+                scan: 1,
+                slice: 0,
+            },
+            task,
+            schema,
+        )
+        .await;
+    assert_eq!(
+        sends.load(Ordering::Relaxed),
+        2,
+        "charged busy ended the task attempt before a resend"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(matches!(outcome, Err(ScanError::Terminal)));
+    assert_eq!(*gate.stopped.borrow(), Some("guest_gate_conflict"));
+}
+
+fn join_table_request(request: &str) -> Option<Vec<u8>> {
+    let uri = request
+        .lines()
+        .next()
+        .unwrap()
+        .split_ascii_whitespace()
+        .nth(1)
+        .unwrap();
+    let (route, query) = uri.split_once('?')?;
+    let params: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let key = params.get("key").or_else(|| params.get("prefix")).unwrap();
+    let root = key.split('/').next().unwrap();
+    let files = if root == "fact" { 15 } else { 1 };
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/scan-coordinator/tests/data/multi-rg-dv");
+    let single = fixture.join("part-00001-single-rg.snappy.parquet");
+    let log = || {
+        let original =
+            std::fs::read_to_string(fixture.join("_delta_log/00000000000000000000.json")).unwrap();
+        let mut lines: Vec<_> = original.lines().take(3).map(str::to_owned).collect();
+        for index in 0..files {
+            lines.push(json!({"add":{"path":format!("{index}.parquet"),"size":858,
+                "modificationTime":1,"dataChange":true,"partitionValues":{},"stats":"{\"numRecords\":10}"}}).to_string());
+        }
+        lines.join("\n") + "\n"
+    };
+    match route {
+        "/v1/metadata/list" => Some(response(
+            "200 OK",
+            "",
+            json!({"objects":[{
+                "key":format!("{root}/_delta_log/00000000000000000000.json"),
+                "size":log().len(),"uploaded":"2026-01-01T00:00:00Z"
+            }]})
+            .to_string()
+            .as_bytes(),
+        )),
+        "/v1/metadata/object" => {
+            let bytes = if key.ends_with("00000000000000000000.json") {
+                log().into_bytes()
+            } else if key.ends_with(".parquet") {
+                std::fs::read(single).unwrap()
+            } else {
+                return Some(response("404 Not Found", "", b""));
+            };
+            Some(
+                match request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                {
+                    Some(range) => {
+                        let (start, end) = range.split_once('-').unwrap();
+                        let start = start.parse::<usize>().unwrap();
+                        let end = end.parse::<usize>().unwrap().min(bytes.len() - 1);
+                        response(
+                            "206 Partial Content",
+                            &format!("content-range: bytes {start}-{end}/{}\r\n", bytes.len()),
+                            &bytes[start..=end],
+                        )
+                    }
+                    None => response("200 OK", "", &bytes),
+                },
+            )
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn guest_rejects_repeated_cross_and_range_build_before_scanning() {
+    use crate::TrustedQuery;
+
+    for sql in [
+        "SELECT d.id, f.id FROM dim d CROSS JOIN fact f",
+        "SELECT d.id, f.id FROM dim d JOIN fact f ON f.id BETWEEN d.id AND d.id + 2",
+    ] {
+        let server = Server::serve(|request, _| {
+            if request.starts_with("POST /v1/scan-stream") {
+                return Some(response("409 Conflict", "", b""));
+            }
+            join_table_request(request)
+        })
+        .await;
+        let gate = Arc::new(Gate::new(
+            server.credentials(),
+            Instant::now() + Duration::from_secs(15),
+            Limits {
+                metadata: 512,
+                scan: 256,
+                upload: 160,
+            },
+        ));
+        let tables = ["dim", "fact"]
+            .map(|name| TableSpec {
+                name: name.into(),
+                root: format!("s3://tables/{name}/"),
+                snapshot_version: 0,
+                columns: Vec::new(),
+                target_task_bytes: 1,
+                limits: TaskLimitsV2 {
+                    max_buffered_bytes: ROW_GROUP_BYTES,
+                    max_output_bytes: 1 << 30,
+                    max_groups: 1024,
+                    max_distinct_values: 1024,
+                    deadline_ms: 75_000,
+                },
+            })
+            .into();
+        let outcome = TrustedQuery::start_guest_test(sql.into(), tables, gate)
+            .unwrap()
+            .finish()
+            .await;
+        let calls = server.calls.lock().unwrap();
+        let scans = calls
+            .iter()
+            .filter(|call| call.contains("scan-stream"))
+            .count();
+        assert!(
+            matches!(outcome, Err(datafusion::common::DataFusionError::Execution(ref code)) if code == "guest_scan_repeated_build"),
+            "{sql}: {outcome:?}; sent {scans} scan requests"
+        );
+        assert_eq!(scans, 0);
+    }
+}
