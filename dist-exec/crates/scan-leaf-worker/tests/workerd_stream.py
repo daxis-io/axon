@@ -413,18 +413,21 @@ def lease_recovery(worker, tasks, large, suite):
             assert worker.metrics()["table_get"] == settled
 
 
-def hosted_stop(worker, task, parallel):
-    for case, code, expected_rows, gets in [
-        ("before_first_read", "stopped", 0, 0),
-        ("before_success", "stopped", 8, 3),
-        ("service_error", "stop_unknown", 0, 0),
-        ("slow_reply", "stop_unknown", 0, 0),
+def hosted_stop(worker, task, large, parallel):
+    # The one-group payload projection uses exactly three GETs, as in table_read_cap.
+    one_group = copy.deepcopy(large)
+    one_group["files"][0]["row_groups"] = one_group["files"][0]["row_groups"][:1]
+    for case, scan, code, expected_rows, gets in [
+        ("before_first_read", task, "stopped", 0, 0),
+        ("before_success", one_group, "stopped", 1024, 3),
+        ("service_error", task, "stop_unknown", 0, 0),
+        ("slow_reply", task, "stop_unknown", 0, 0),
     ]:
         before = worker.metrics()["table_get"]
-        conn, response = worker.submit(request(task))
+        conn, response = worker.submit(request(scan))
         with closing(conn), response:
             _, rows, _, metrics = decode(response, expected_error=code)
-            assert rows == expected_rows and metrics["table_gets"] == gets
+            assert (rows, metrics["table_gets"]) == (expected_rows, gets), (case, rows, metrics)
         assert worker.metrics()["table_get"] - before == gets
         print(f"hosted_stop_status_{case}: {code}, {gets} table GETs", flush=True)
 
@@ -433,7 +436,7 @@ def hosted_stop(worker, task, parallel):
         conn, response = worker.submit(request(parallel), **{"x-test-delay-footer": delay})
         with closing(conn), response:
             _, found_rows, _, metrics = decode(response, expected_error=error)
-            assert found_rows == rows and metrics["table_gets"] == gets
+            assert (found_rows, metrics["table_gets"]) == (rows, gets), (delay, found_rows, metrics)
         assert worker.metrics()["table_get"] - before == gets
     print("hosted_stop_refresh_blocks_both_parallel_ranges", flush=True)
 
@@ -459,4 +462,4 @@ if __name__ == "__main__":
         if suite.startswith("lease"):
             lease_recovery(worker, small, large, suite)
         if suite == "hosted-stop":
-            hosted_stop(worker, small["v2"], cases["parallel-stop"]["tasks"][0]["v2"])
+            hosted_stop(worker, small["v2"], large, cases["parallel-stop"]["tasks"][0]["v2"])
