@@ -24,6 +24,7 @@ pub(crate) struct TaskDraft {
     pub projected_compressed_bytes: u64,
     pub projected_uncompressed_bytes: u64,
     pub max_row_group_uncompressed_bytes: u64,
+    pub worker_reads: usize,
 }
 
 impl TaskDraft {
@@ -34,10 +35,15 @@ impl TaskDraft {
             projected_compressed_bytes: 0,
             projected_uncompressed_bytes: 0,
             max_row_group_uncompressed_bytes: 0,
+            worker_reads: 0,
         }
     }
 
-    fn push(&mut self, file: usize, rg: RowGroupInfo) {
+    fn push(&mut self, file: usize, rg: RowGroupInfo, file_reads: usize) {
+        if self.slices.last().is_none_or(|slice| slice.file != file) {
+            self.worker_reads = self.worker_reads.saturating_add(file_reads);
+        }
+        self.worker_reads = self.worker_reads.saturating_add(rg.worker_reads);
         self.projected_compressed_bytes += rg.projected_compressed_bytes;
         self.projected_uncompressed_bytes += rg.projected_uncompressed_bytes;
         self.max_row_group_uncompressed_bytes = self
@@ -62,11 +68,13 @@ pub(crate) fn pack(
     target_task_bytes: u64,
     max_buffered_bytes: u64,
     max_row_groups: usize,
+    reads: Option<(usize, &[usize])>,
 ) -> Vec<TaskDraft> {
     let mut tasks = Vec::new();
     let mut current = TaskDraft::empty();
     let mut groups = 0;
     for (file, row_groups) in files.iter().enumerate() {
+        let file_reads = reads.map_or(0, |(_, overhead)| overhead[file]);
         for rg in row_groups.iter().copied().filter(|rg| rg.num_rows > 0) {
             if rg.projected_uncompressed_bytes > max_buffered_bytes {
                 if !current.slices.is_empty() {
@@ -75,18 +83,30 @@ pub(crate) fn pack(
                 }
                 let mut native = TaskDraft::empty();
                 native.placement = Placement::Native;
-                native.push(file, rg);
+                native.push(file, rg, file_reads);
                 tasks.push(native);
                 continue;
             }
             let would_be = current
                 .projected_compressed_bytes
                 .saturating_add(rg.projected_compressed_bytes);
-            if groups == max_row_groups || (groups > 0 && would_be > target_task_bytes) {
+            let additional = if current.slices.last().is_none_or(|slice| slice.file != file) {
+                file_reads
+            } else {
+                0
+            };
+            let would_read = current
+                .worker_reads
+                .saturating_add(additional)
+                .saturating_add(rg.worker_reads);
+            let exceeds_reads = reads.is_some_and(|(max, _)| would_read > max);
+            if groups == max_row_groups
+                || (groups > 0 && (would_be > target_task_bytes || exceeds_reads))
+            {
                 tasks.push(std::mem::replace(&mut current, TaskDraft::empty()));
                 groups = 0;
             }
-            current.push(file, rg);
+            current.push(file, rg, file_reads);
             groups += 1;
         }
     }
@@ -112,6 +132,7 @@ mod tests {
                     num_rows: rows,
                     projected_compressed_bytes: compressed,
                     projected_uncompressed_bytes: uncompressed,
+                    worker_reads: 1,
                 };
                 first += rows;
                 rg
@@ -132,9 +153,22 @@ mod tests {
     }
 
     #[test]
+    fn read_budget_charges_footers_and_deletion_vectors_again_after_splitting() {
+        let mut files = vec![rgs(&[(1, 10, 10); 32]), rgs(&[(1, 10, 10)])];
+        for group in &mut files[0] {
+            group.worker_reads = 8;
+        }
+        let tasks = pack(&files, 1_000, 16_000, 32, Some((256, &[4, 2])));
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].slices[0].row_groups.len(), 31);
+        assert_eq!(tasks[0].worker_reads, 252);
+        assert_eq!(tasks[1].worker_reads, 15);
+    }
+
+    #[test]
     fn splits_a_file_across_tasks_at_row_group_boundaries() {
         let files = vec![rgs(&[(10, 40, 80), (10, 40, 80), (10, 40, 80)])];
-        let tasks = pack(&files, 100, 1_000, usize::MAX);
+        let tasks = pack(&files, 100, 1_000, usize::MAX, None);
         assert_eq!(
             shape(&tasks),
             vec![vec![(0, vec![0, 1])], vec![(0, vec![2])]]
@@ -150,7 +184,7 @@ mod tests {
             rgs(&[(1, 10, 10)]),
             rgs(&[(1, 90, 90)]),
         ];
-        let tasks = pack(&files, 25, 1_000, usize::MAX);
+        let tasks = pack(&files, 25, 1_000, usize::MAX, None);
         assert_eq!(
             shape(&tasks),
             vec![vec![(0, vec![0]), (1, vec![0])], vec![(2, vec![0])]]
@@ -161,7 +195,7 @@ mod tests {
     #[test]
     fn oversize_row_group_is_isolated_on_native() {
         let files = vec![rgs(&[(5, 10, 10), (5, 10, 5_000), (5, 10, 10)])];
-        let tasks = pack(&files, 1_000, 100, usize::MAX);
+        let tasks = pack(&files, 1_000, 100, usize::MAX, None);
         assert_eq!(
             shape(&tasks),
             vec![vec![(0, vec![0])], vec![(0, vec![1])], vec![(0, vec![2])]]
@@ -177,14 +211,14 @@ mod tests {
     #[test]
     fn empty_row_groups_and_files_are_dropped() {
         let files = vec![rgs(&[(0, 0, 0)]), rgs(&[(0, 0, 0), (3, 1, 1)]), Vec::new()];
-        let tasks = pack(&files, 100, 100, usize::MAX);
+        let tasks = pack(&files, 100, 100, usize::MAX, None);
         assert_eq!(shape(&tasks), vec![vec![(1, vec![1])]]);
     }
 
     #[test]
     fn a_row_group_larger_than_the_target_still_gets_a_task() {
         let files = vec![rgs(&[(1, 500, 10), (1, 500, 10)])];
-        let tasks = pack(&files, 100, 1_000, usize::MAX);
+        let tasks = pack(&files, 100, 1_000, usize::MAX, None);
         assert_eq!(shape(&tasks), vec![vec![(0, vec![0])], vec![(0, vec![1])]]);
     }
 
@@ -195,7 +229,7 @@ mod tests {
             rgs(&[(11, 0, 0)]),
             rgs(&[(13, 0, 0)]),
         ];
-        let tasks = pack(&files, 100, 1_000, 2);
+        let tasks = pack(&files, 100, 1_000, 2, None);
         assert_eq!(
             shape(&tasks),
             vec![vec![(0, vec![0, 1])], vec![(1, vec![0]), (2, vec![0])]]

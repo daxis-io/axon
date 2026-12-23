@@ -1,5 +1,8 @@
+export { TestJobRunner, TestReconciler } from "./runner-worker.js";
+
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { MAX_PART_BYTES, MAX_PARTS, ResultReader, storePart, withUpload } from "../src/results.js";
+import { HARD_STOP_MS, POLL_MS, RUNNER_INSTANCE } from "../src/runner.js";
 import { GuestGate, SCAN_BYTES } from "../src/gate.js";
 import { BallistaJobAuthority, LIMITS, default as handler } from "../src/authority.js";
 
@@ -63,6 +66,7 @@ export class TestAuthority extends BallistaJobAuthority {
   #hold;
   #phase;
   #syncCount = 0;
+  #lose;
 
   constructor(ctx, env) {
     super(ctx, env, () => this.#time);
@@ -103,9 +107,13 @@ export class TestAuthority extends BallistaJobAuthority {
   }
 
   async request(input) {
-    await this.#pause(input?.op, "before");
+    await this.#pause(input?.op, "before", input?.token);
     const result = await super.request(input);
-    await this.#pause(input?.op, "after");
+    await this.#pause(input?.op, "after", input?.token);
+    if (this.#lose === input?.op && this.#lose !== undefined) {
+      this.#lose = undefined;
+      throw new Error("fake lost authority reply");
+    }
     return result;
   }
 
@@ -115,16 +123,19 @@ export class TestAuthority extends BallistaJobAuthority {
     await this.#pause("alarm", "after");
   }
 
-  async #pause(op, phase) {
-    if (op !== this.#hold?.op || phase !== this.#hold?.phase) return;
+  async #pause(op, phase, token) {
+    if (op !== this.#hold?.op || phase !== this.#hold?.phase || (this.#hold.tokenOnly && !token)) return;
     this.#phase = phase;
     await Promise.race([this.#hold.promise, scheduler.wait(30_000)]);
   }
 
-  hold(op, phase) {
+  hold(op, phase, tokenOnly = false) {
     const { promise, resolve } = Promise.withResolvers();
-    this.#hold = { op, phase, promise, resolve };
+    this.#phase = undefined;
+    this.#hold = { op, phase, promise, resolve, tokenOnly };
   }
+
+  loseNext(op) { this.#lose = op; }
 
   phase() {
     return this.#phase ?? null;
@@ -155,6 +166,7 @@ export class TestAuthority extends BallistaJobAuthority {
       service: rows("service"),
       jobs: rows("jobs"),
       stops: rows("stops"),
+      runnerFence: rows("runner_fence"),
       parts: rows("parts"),
       alarm: await storage.getAlarm(),
     };
@@ -181,6 +193,7 @@ const metadata = [];
 let tableReads = 0;
 let cancelled = 0;
 let scanMode;
+let tableConfig;
 let hold;
 let phase;
 let putMode;
@@ -194,6 +207,8 @@ async function pause(label) {
 }
 
 export class ResultControl extends WorkerEntrypoint {
+  configureTables(config) { tableConfig = config; }
+
   hold(label) {
     hold = { label };
     phase = null;
@@ -214,7 +229,7 @@ export class ResultControl extends WorkerEntrypoint {
 
   scanMode(mode) { scanMode = mode; }
 
-  priceLimits() { return { ...LIMITS, MAX_PART_BYTES, MAX_PARTS, SCAN_BYTES }; }
+  priceLimits() { return { ...LIMITS, MAX_PART_BYTES, MAX_PARTS, SCAN_BYTES, HARD_STOP_MS, POLL_MS, RUNNER_INSTANCE }; }
 
   calls() {
     return { puts: [...puts], gets: [...gets], scans: [...scans], metadata: [...metadata], tableReads, cancelled };
@@ -264,7 +279,7 @@ export class TestResultReader extends ResultReader {
 
 export class TestGuestGate extends GuestGate {
   constructor(ctx, env) {
-    super(ctx, { ...env, RESULTS: wrappedBucket(env.RESULTS), METADATA: {
+    super(ctx, { ...env, ...tableConfig, RESULTS: wrappedBucket(env.RESULTS), METADATA: {
       get(key, opts) {
         metadata.push("get");
         return env.METADATA.get(key, opts);

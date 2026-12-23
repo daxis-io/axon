@@ -22,17 +22,24 @@ export class Operator extends WorkerEntrypoint {
 }
 
 export class Runner extends WorkerEntrypoint {
-  submit(args) {
+  async submit(args) {
     if (!args || Object.getPrototypeOf(args) !== Object.prototype || Object.hasOwn(args, "op")
       || Object.hasOwn(args, "protocol")) return { ok: false, error: "invalid_request" };
-    return ask(this.env, "submit", args);
+    try {
+      return await this.env.RUNNER_RECONCILER.getByName("reconcile").submit(args);
+    } catch {
+      return { ok: false, error: "unavailable" };
+    }
+  }
+  launch(job, token, sql, tables) {
+    if (!id(job) || !id(token)) return { ok: false, error: "invalid_request" };
+    return this.env.JOB_RUNNERS.getByName(job).launch(job, token, sql, tables);
   }
   status(tenant, principal, job) { return ask(this.env, "status", { tenant, principal, job }); }
   cancel(tenant, principal, job) { return ask(this.env, "cancel", { tenant, principal, job }); }
   fail(job, token, reason, boot) {
     return ask(this.env, "fail", { job, token, reason, ...(boot === undefined ? {} : { boot }) });
   }
-  confirmStopped(job) { return ask(this.env, "confirmStopped", { job }); }
   overview() { return ask(this.env, "overview"); }
 }
 
@@ -135,20 +142,50 @@ function safeSegment(segment) {
 
 const segments = (key) => key.split("/").every(safeSegment);
 
-async function metadata(env, request, url, attempt) {
+// Match scan-leaf-worker Prefix and TableRoot before a URL parser can collapse dot segments.
+function tableRoot(uri) {
+  if (typeof uri !== "string" || !uri.isWellFormed() || !uri.endsWith("/")) return null;
+  const match = /^((?:s3|r2):\/\/[^/@:%?#\\\s\p{Cc}]+)(\/.*)$/su.exec(uri);
+  if (!match) return null;
+  let parts;
+  try {
+    parts = match[2].split("/").slice(1, -1).map(decodeURIComponent);
+  } catch {
+    return null;
+  }
+  if (parts.some((part) => !part || part === "." || part === ".." || /[/\\?#\x00-\x1f\x7f]/.test(part))) return null;
+  return { store: match[1], path: parts.length ? parts.join("/") + "/" : "" };
+}
+
+function tablePrefixes(env) {
+  const roots = env.TABLE_ROOTS;
+  const prefix = tableRoot(env.TABLE_URI_PREFIX);
+  if (!env.METADATA || !prefix || !roots || Object.getPrototypeOf(roots) !== Object.prototype) return null;
+  const entries = Object.entries(roots);
+  if (entries.length < 1 || entries.length > 8) return null;
+  const paths = [];
+  for (const [name, uri] of entries) {
+    const root = tableRoot(uri);
+    if (!text(name) || !name.trim() || root?.store !== prefix.store || !keyString(root.path)
+      || !root.path.startsWith(prefix.path) || root.path === prefix.path
+      || paths.some((path) => path.startsWith(root.path) || root.path.startsWith(path))) return null;
+    paths.push(root.path);
+  }
+  return paths;
+}
+
+async function metadata(env, request, url, attempt, prefixes) {
   const list = url.pathname.endsWith("/list");
-  const prefix = env.TABLE_PREFIX?.replace(/\/$/, "");
-  if (!env.METADATA || !keyString(prefix) || prefix.includes("\\") || !segments(prefix)) return error("invalid_config", 503);
-  const folder = `${prefix}/_delta_log/`;
+  const folders = prefixes.map((path) => path + "_delta_log/");
   const fields = list ? ["prefix", "cursor"] : ["key"];
   if ([...url.searchParams].some(([key]) => !fields.includes(key) || url.searchParams.getAll(key).length !== 1)) {
     return error("invalid_request", 400);
   }
   const key = url.searchParams.get(list ? "prefix" : "key");
   const cursor = url.searchParams.get("cursor");
-  const permitted = (name) => keyString(name) && name.startsWith(`${prefix}/`)
-    && segments(name.slice(prefix.length + 1));
-  if (list ? key !== folder || (cursor !== null && !string(4096)(cursor)) : !permitted(key)) {
+  const permitted = (name) => keyString(name)
+    && prefixes.some((path) => name.startsWith(path) && segments(name.slice(path.length)));
+  if (list ? !folders.includes(key) || (cursor !== null && !string(4096)(cursor)) : !permitted(key)) {
     return error("invalid_request", 400);
   }
   const rangeHeader = request.headers.get("range");
@@ -162,10 +199,12 @@ async function metadata(env, request, url, attempt) {
       || length < 1 || length > MAX_PART_BYTES) return error("invalid_request", 400);
     range = { offset, length };
   }
-  if (!list && !key.startsWith(folder) && (!range || range.length > SCAN_BYTES)) return error("invalid_request", 400);
+  if (!list && !folders.some((folder) => key.startsWith(folder))
+    && (!range || range.length > SCAN_BYTES)) return error("invalid_request", 400);
   const debit = await ask(env, "debit", { ...attempt, kind: "metadata", units: 1 });
   if (!debit.ok) return error(debit.error, 409);
   if (list) {
+    const folder = key;
     const page = await env.METADATA.list({ prefix: folder, delimiter: "/", limit: 1000, cursor: cursor ?? undefined });
     return Response.json({
       objects: page.objects.filter(({ key }) => permitted(key) && key.startsWith(folder))
@@ -204,8 +243,10 @@ export class GuestGate extends WorkerEntrypoint {
     if (!Object.values(attempt).every(id)) return error("invalid_request", 400);
     if (url.search && !route.startsWith("GET /v1/metadata/")) return error("invalid_request", 400);
     try {
+      const prefixes = tablePrefixes(this.env);
+      if (!prefixes && route !== "POST /v1/fail") return error("invalid_config", 503);
       if (route === "POST /v1/scan-stream") return await scan(this.env, request, attempt);
-      if (route.startsWith("GET /v1/metadata/")) return await metadata(this.env, request, url, attempt);
+      if (route.startsWith("GET /v1/metadata/")) return await metadata(this.env, request, url, attempt, prefixes);
       if (upload) {
         const number = Number(upload[1]);
         const sha256 = request.headers.get("x-axon-sha256");
@@ -219,7 +260,8 @@ export class GuestGate extends WorkerEntrypoint {
       if (!bytes) return error("invalid_request", 400);
       if (route === "POST /v1/bind") {
         if (bytes.length) return error("invalid_request", 400);
-        return response(await ask(this.env, "bind", attempt));
+        const result = await ask(this.env, "bind", attempt);
+        return result.ok ? Response.json({ ...result, roots: this.env.TABLE_ROOTS }) : response(result);
       }
       let args;
       try { args = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }

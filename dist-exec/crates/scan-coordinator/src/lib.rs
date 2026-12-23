@@ -169,6 +169,7 @@ pub struct PlannedTask {
     pub projected_compressed_bytes: u64,
     pub projected_uncompressed_bytes: u64,
     pub max_row_group_uncompressed_bytes: u64,
+    pub worker_reads: usize,
 }
 
 /// Planning statistics.
@@ -339,6 +340,7 @@ pub struct ScanCoordinator {
     footer_concurrency: usize,
     extended_leaf_json: bool,
     max_row_groups_per_task: usize,
+    worker_budget: Option<(usize, u64)>,
 }
 
 impl std::fmt::Debug for ScanCoordinator {
@@ -383,6 +385,7 @@ impl ScanCoordinator {
             footer_concurrency: DEFAULT_FOOTER_CONCURRENCY,
             extended_leaf_json: false,
             max_row_groups_per_task: usize::MAX,
+            worker_budget: None,
         }
     }
 
@@ -395,6 +398,12 @@ impl ScanCoordinator {
     /// Number of footers read concurrently (at least 1).
     pub fn with_footer_concurrency(mut self, concurrency: usize) -> Self {
         self.footer_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Budget Worker reads and hold back bytes for file-level buffers when packing slices.
+    pub fn with_worker_budget(mut self, max_reads: usize, headroom: u64) -> Self {
+        self.worker_budget = Some((max_reads, headroom));
         self
     }
 
@@ -468,7 +477,13 @@ impl ScanCoordinator {
                 .try_collect()
                 .await?;
 
-        build_plan(&request, resolved, footers, self.max_row_groups_per_task)
+        build_plan(
+            &request,
+            resolved,
+            footers,
+            self.max_row_groups_per_task,
+            self.worker_budget,
+        )
     }
 }
 
@@ -1080,6 +1095,7 @@ fn build_plan(
     resolved: Resolved,
     footers: Vec<FooterInfo>,
     max_row_groups_per_task: usize,
+    worker_budget: Option<(usize, u64)>,
 ) -> Result<ScanPlan, PlanError> {
     let mut stats = PlanStats {
         files: resolved.files.len() as u64,
@@ -1097,11 +1113,31 @@ fn build_plan(
     }
 
     let row_groups: Vec<_> = footers.iter().map(|f| f.row_groups.clone()).collect();
+    let file_reads =
+        worker_budget.map(|_| {
+            resolved
+                .files
+                .iter()
+                .map(|(file, _)| {
+                    // One suffix probe and one possible exact footer read. An on-disk
+                    // deletion vector can need a version-byte read and its own range.
+                    2 + 2 * usize::from(file.deletion_vector.as_ref().is_some_and(|dv| {
+                        dv.storage_type != axon_scan_task::DvStorageTypeV1::Inline
+                    }))
+                })
+                .collect::<Vec<_>>()
+        });
     let drafts = packing::pack(
         &row_groups,
         request.target_task_bytes,
-        request.limits.max_buffered_bytes,
+        request
+            .limits
+            .max_buffered_bytes
+            .saturating_sub(worker_budget.map_or(0, |(_, headroom)| headroom)),
         max_row_groups_per_task,
+        worker_budget
+            .zip(file_reads.as_deref())
+            .map(|((max_reads, _), overhead)| (max_reads, overhead)),
     );
 
     let table = TableRefV1 {
@@ -1196,6 +1232,7 @@ fn build_plan(
             projected_compressed_bytes: draft.projected_compressed_bytes,
             projected_uncompressed_bytes: draft.projected_uncompressed_bytes,
             max_row_group_uncompressed_bytes: draft.max_row_group_uncompressed_bytes,
+            worker_reads: draft.worker_reads,
         });
     }
     stats.tasks = tasks.len() as u64;

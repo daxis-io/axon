@@ -3,7 +3,10 @@
   "compatibility_date": "2026-11-17",
   "limits": { "cpu_ms": 30000 },
   "vars": {
+    "TABLE_URI_PREFIX": "s3://bench/tiny/",
     "MAX_TABLE_GETS_PER_SCAN": "256",
+    "MAX_CONCURRENT_SCANS": "1",
+    "MAX_BUFFERED_BYTES": "16777216",
     "STOP_CHECK_INTERVAL_MS": "10000",
     "MAX_STOP_CHECKS_PER_SCAN": "16"
   }

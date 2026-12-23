@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { createServer, request as upstream } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { guestProgram } from "./guest-program.mjs";
+import { cases, workerLoad } from "./worker-load.mjs";
 
 const crates = fileURLToPath(new URL("../../../../crates/", import.meta.url));
 const leafPath = join(crates, "scan-leaf-worker");
@@ -35,6 +37,7 @@ const stopModules = [
 let mf, target, state, starting, concurrency;
 let loadedTables;
 let stopLimitViolations = 0;
+let occupied;
 let waiters = new Map();
 const live = new Set();
 const common = {
@@ -69,6 +72,7 @@ function rendezvous(request) {
         const old = waiters.get(action) ?? [];
         old.push(() => resolve(new Response(null, {status: 204})));
         waiters.set(action, old);
+        if (action === "occupy") occupied?.();
     });
 }
 
@@ -86,7 +90,7 @@ async function startWorker(slots, memorySizes = []) {
                     LEAF_SHARED_SECRET: secret, ENABLE_SCAN_STREAM: "1",
                     MAX_TABLE_GETS_PER_SCAN: "256",
                     MAX_CONCURRENT_SCANS: String(slots),
-                    MAX_BUFFERED_BYTES: String(slots * (64 << 20)),
+                    MAX_BUFFERED_BYTES: String(slots * ((memorySizes.some(name => name.startsWith("cpu") || name.startsWith("guest")) ? 16 : 64) << 20)),
                 }},
             {...common, name: "stop", modules: stopModules,
                 r2Buckets: {CONTROL: "control"}, serviceBindings: {TEST_CONTROL: rendezvous},
@@ -100,7 +104,9 @@ async function startWorker(slots, memorySizes = []) {
     target = await mf.ready;
     const tables = await mf.getR2Bucket("TABLES", "leaf");
     for (const table of await readdir(fixtures)) {
-        if (table.startsWith("memory") && !memorySizes.includes(table)) continue;
+        if (table.endsWith(".json")) continue;
+        if (["memory", "cpu", "guest"].some(prefix => table.startsWith(prefix))
+            && !memorySizes.includes(table)) continue;
         for (const file of await readdir(join(fixtures, table), {recursive: true})) {
             if (/\.(parquet|bin)$/.test(file)) {
                 await tables.put(`fixtures/${table}/${file}`, await readFile(join(fixtures, table, file)));
@@ -316,6 +322,28 @@ async function withWorker(slots, memorySizes, tests) {
     }
 }
 
+async function cpuSlices() {
+    const children = execFileSync("ps", ["-o", "pid=,comm=", "--ppid", String(process.pid)],
+        {encoding: "utf8"}).trim().split("\n").filter(line => /\bworkerd$/.test(line));
+    assert.equal(children.length, 1, "expected one isolated workerd process");
+    const pid = Number(children[0].trim().split(/\s+/)[0]);
+    const ticks = Number(execFileSync("getconf", ["CLK_TCK"], {encoding: "utf8"}));
+    const model = (await readFile("/proc/cpuinfo", "utf8")).match(/^model name\s*:\s*(.+)$/m)?.[1];
+    async function cpu() {
+        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        return (Number(fields[11]) + Number(fields[12])) / ticks;
+    }
+    for (let run = 1; run <= 3; run++) {
+        reset("normal");
+        const before = await cpu();
+        await runChild({name: `cpu32-${run}`, filter: "cpu_slice_32_mib"});
+        const seconds = await cpu() - before;
+        console.log(`guest_slice_workerd_cpu_seconds=${seconds.toFixed(2)} run=${run} machine=${model ?? process.arch}`);
+        assert.ok(seconds > 0 && seconds < 15, "32 MiB slice used more than half the 30-second CPU budget");
+    }
+}
+
 try {
     for (const listener of [proxy, control]) {
         listener.listen(0, "127.0.0.1");
@@ -327,13 +355,42 @@ try {
         catch (error) { failures.push(error); }
     };
     const mode = process.argv[2];
-    assert.ok(["functional", "memory", "full"].includes(mode), "unknown Worker proof suite");
-    if (mode === "functional") {
+    assert.ok(["functional", "memory", "full", "guest", "guest-mutation", "cpu-expanded"].includes(mode), "unknown Worker proof suite");
+    if (mode.startsWith("guest")) {
+        const occupyWorker = async (plan, send) => {
+            const barrier = Promise.withResolvers();
+            occupied = barrier.resolve;
+            const occupying = fetch(new URL("/v1/scan-stream", target), {
+                method: "POST", signal: AbortSignal.timeout(10_000),
+                headers: {"x-leaf-shared-secret": secret, "content-type": "application/json", "x-axon-stage-c": "occupy"},
+                body: JSON.stringify({...plan, identity: {...plan.identity, job: "guest-slot-control"},
+                    task: {...plan.task, files: plan.task.files.slice(0, 1)}}),
+            }).then(async reply => {
+                assert.equal(reply.status, 200, "slot control was not admitted");
+                for await (const chunk of reply.body) assert.ok(chunk.length > 0);
+            });
+            try {
+                await Promise.race([barrier.promise, occupying.then(() => assert.fail("slot control did not hold the first GET"))]);
+                await send();
+            } finally {
+                occupied = undefined;
+                release("occupy");
+                await occupying;
+            }
+        };
+        await withWorker(1, ["guest-dim", "guest-one", "guest-three"], () =>
+            guestProgram(fixtures, target, mode === "guest-mutation", occupyWorker));
+    } else if (mode === "functional") {
         await attempt(() => withWorker(1, [], async () => {
             await attempt(() => runChild({name: "worker_", prefix: true}));
             await attempt(() => runChild({name: "shutdown_stress", env: {AXON_STAGE_C_SHUTDOWN_RUNS: "10"}}));
         }));
         await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
+        await attempt(() => withWorker(1, ["cpu32"], cpuSlices));
+    } else if (mode === "cpu-expanded") {
+        for (const name of cases) {
+            await attempt(() => withWorker(3, [name], () => workerLoad(fixtures, target, name, () => state.peakConcurrent, reset)));
+        }
     } else {
         const full = mode === "full";
         if (full) await attempt(() => withWorker(1, [], () =>

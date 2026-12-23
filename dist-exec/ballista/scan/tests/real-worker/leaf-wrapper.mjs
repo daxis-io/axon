@@ -76,7 +76,7 @@ export default {
         const mode = request.headers.get("x-axon-stage-c");
         if (mode === "headers") await rendezvous(env, "headers");
         if (mode === "read-cap") env = {...env, MAX_TABLE_GETS_PER_SCAN: "2"};
-        if (mode === "transient" || mode === "concurrency") {
+        if (["transient", "concurrency", "occupy"].includes(mode)) {
             let first = true;
             const bucket = env.TABLES;
             env = {...env, TABLES: new Proxy(bucket, {
@@ -86,7 +86,7 @@ export default {
                         if (mode === "transient") throw new Error("fixture unavailable (10043)");
                         if (first) {
                             first = false;
-                            await rendezvous(env, "concurrency");
+                            await rendezvous(env, mode);
                         }
                         return bucket.get(...args);
                     };

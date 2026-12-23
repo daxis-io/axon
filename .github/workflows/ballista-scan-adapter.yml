@@ -57,7 +57,7 @@ jobs:
 
   real-worker:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -76,3 +76,27 @@ jobs:
           echo "AXON_STAGE_C_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Run SQL, disconnect control and 10 shutdown repetitions
         run: node dist-exec/ballista/scan/tests/real-worker/run.mjs functional
+      - name: Build the guest executable
+        working-directory: dist-exec/ballista
+        run: cargo +1.95.0 build --locked -p axon-ballista-scan --bin axon-ballista-guest
+      - name: Run the guest executable on an isolated private door
+        run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh guest
+      - name: Prove removing scan reservation breaks the guest test
+        run: |
+          source=dist-exec/ballista/scan/src/host.rs
+          cp "$source" "$AXON_STAGE_C/reserve-original.rs"
+          trap 'cp "$AXON_STAGE_C/reserve-original.rs" "$source"' EXIT
+          sed -i 's/gate.reserve(slices).map_err(host_error)?;/let _ = (gate, slices);/' "$source"
+          if cmp -s "$source" "$AXON_STAGE_C/reserve-original.rs"; then exit 1; fi
+          cargo +1.95.0 build --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --bin axon-ballista-guest
+          if bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh guest-mutation > "$AXON_STAGE_C/reserve-control.log" 2>&1; then
+            cat "$AXON_STAGE_C/reserve-control.log"
+            exit 1
+          fi
+          cat "$AXON_STAGE_C/reserve-control.log"
+          grep -q 'guest_three_slices_one_slot' "$AXON_STAGE_C/reserve-control.log"
+          grep -q 'guest_scan_primary_units' "$AXON_STAGE_C/reserve-control.log"
+      - name: Measure wide, dictionary and deletion-vector Worker scans
+        if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
+        timeout-minutes: 10
+        run: node dist-exec/ballista/scan/tests/real-worker/run.mjs cpu-expanded
