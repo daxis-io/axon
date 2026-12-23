@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 export const NOW = 2_000_000_000_000;
 export const OWNER = { tenant: "tenant", principal: "owner" };
 export const START = { ...OWNER, key: "key", digest: "digest", duration: 60_000 };
-export const CEILING = 50_000;
+export const CEILING = 500_000;
 export const STOP = { requestId: "stop", name: "operator", reason: "maintenance" };
 export const BOOT = { boot: "boot" };
 export const deny = (error) => ({ ok: false, error });

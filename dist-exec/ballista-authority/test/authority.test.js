@@ -31,7 +31,7 @@ function oneReservation(before, reply, input) {
       client_key: input.key, digest: input.digest, state: "Active", reason: null,
       token, boot: null, start_by: NOW + 30_000, deadline: NOW + input.duration,
       lifetime_end: NOW + input.duration + 120_000, ceiling: CEILING,
-      limits: JSON.stringify({ metadata: 100, scan: 1000, upload: 1000 }),
+      limits: JSON.stringify({ metadata: 512, scan: 256, upload: 160 }),
       counts: "{}", result: null, container_stopped: 0,
     }],
     alarm: NOW + 30_000,
@@ -169,7 +169,7 @@ test("debits charge the actual units against each kind's exact limit", async (t)
 test("submit refuses a supplied ceiling and always reserves the fixed amount", async (t) => {
   const f = await fixture(t);
   await open(f);
-  for (const args of [{ ceiling: 1 }, { ceiling: CEILING }, { duration: 900_001 }, { limits: { scan: 1001 } }]) {
+  for (const args of [{ ceiling: 1 }, { ceiling: CEILING }, { duration: 900_001 }, { limits: { scan: 257 } }]) {
     await refused(f, "invalid_request", () => f.request("submit", { ...START, ...args }));
   }
   await submit(f, { limits: { upload: 0 } });

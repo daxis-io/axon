@@ -39,7 +39,7 @@ const expected = [
 const resultTests = [
   "result reader requires publication and owner and checks the complete part",
   "publication rejects missing and extra parts and incorrect totals",
-  "one thousand parts consume exactly one thousand upload debits",
+  "128 parts leave 32 upload debits for retries",
   "invalid bytes, checksum and attempt never reach R2",
   "a write follows its own upload debit and exhaustion prevents another send",
   "create-only writes preserve identical and competing parts",
@@ -53,6 +53,34 @@ const resultTests = [
     .map((phase) => `${cause} fences results ${phase}`)),
 ];
 
+const gateTests = [
+  "scan bytes, status and type survive without forwarding guest credentials",
+  "scan loss spends the unit and upstream busy stays marked as debited",
+  "guest disconnect cancels the upstream scan stream",
+  "metadata scopes and ranges are checked before one charged R2 operation",
+  "Parquet footer ranges stay inside the exact table root",
+  "timed STOP checks serve 256 reads within the 16-call budget",
+  "metadata lists one page of at most one thousand names",
+  "unknown routes and invalid guest inputs send nothing",
+  ...["scan", "metadata", "upload"].map((kind) => `guest ${kind} cap permits the last send and refuses the next`),
+  "STOP status covers idle, unbound, active, stopped and expired without caching",
+  ...["STOP", "cancel", "deadline"].flatMap((cause) => ["before debit", "during scan"]
+    .map((phase) => `${cause} fences guest ${phase}`)),
+  ...["fail", "publish"].map((cause) => `${cause} fences guest during scan`),
+  ...["after debit", "during send", "before reply"].map((phase) => `scan SIGKILL ${phase} holds its debit and retry spends another`),
+  "STOP fences upload read-back after a lost write reply",
+  "third simultaneous upload is busy before debit or write",
+  "upload slots stay occupied during both read-backs",
+  "two hung PUTs release their leases and a later upload succeeds",
+  "third simultaneous result read is busy before accessing R2",
+  "private role entrypoints reject every other role operation",
+  "recordPart refuses conflicting metadata directly",
+];
+const priceTest = "priced job envelope fits the fixed reservation";
+const suites = new Map([
+  ["authority.test.js", expected], ["results.test.js", resultTests], ["gate.test.js", gateTests], ["price.test.js", [priceTest]],
+]);
+
 const guards = [
   ["token", 'if (job.token !== args.token) return refuse("stale_attempt");', "", "only the attempt token, first boot and actual owner can act"],
   ["STOP", 'if (service.stopped) return refuse("stopped");', "", "STOP blocks new submissions and beats a held publish"],
@@ -64,27 +92,49 @@ const guards = [
   ["debit kind", "JSON.parse(job.limits)[args.kind]", "JSON.parse(job.limits).scan", debitTest],
   ["result-conflict", 'if (result.count !== args.count || result.totalBytes !== args.totalBytes) return refuse("result_conflict");', "", "first publication wins, survives STOP and rejects a conflicting reference"],
   ["create-only", 'onlyIf: new Headers({ "If-None-Match": "*" }), ', "", resultTests[5], "results.js"],
-  ["read-back comparison", 'if (!await verifiedBytes(existing, bytes.byteLength, sha256)) return refuse("part_conflict");',
+  ["read-back comparison", 'if (!await verifiedBytes(existing, bytes.byteLength, sha256, lease)) return refuse("part_conflict");',
     "", resultTests[6], "results.js"],
-  ["debit before write", 'const debit = await ask(this.env, "debit", { ...attempt, kind: "upload", units: 1 });\n      if (!debit.ok) return debit;',
+  ["debit before write", 'const debit = await ask(env, "debit", { ...attempt, kind: "upload", units: 1 });\n    if (!debit.ok) return debit;',
     "", resultTests[4], "results.js"],
   ["gap check", " || first !== 0 || last !== count - 1", "", resultTests[1]],
   ["total check", 'if (total !== args.totalBytes) return refuse("incomplete_result");', "", resultTests[1]],
   ["publication on read", 'if (job.state !== "Published") return refuse("not_published");', "", resultTests[0]],
   ["owner on read", " || job.tenant !== args.tenant || job.principal !== args.principal", "", resultTests[0]],
-  ["checksum on read", "await verifiedBytes(object, part.size, part.sha256)",
-    "object.size === part.size ? await object.arrayBuffer() : null", resultTests[0], "results.js"],
+  ["checksum on read", "await verifiedBytes(object, part.size, part.sha256, lease)",
+    "object.size === part.size ? new Uint8Array(await object.arrayBuffer()) : null", resultTests[0], "results.js"],
+  ["scan debit", 'const debit = await ask(env, "debit", { ...attempt, kind: "scan", units: 1 });\n  if (!debit.ok) return error(debit.error, 409);',
+    "", "scan bytes, status and type survive without forwarding guest credentials", "gate.js"],
+  ["metadata debit", 'const debit = await ask(env, "debit", { ...attempt, kind: "metadata", units: 1 });\n  if (!debit.ok) return error(debit.error, 409);',
+    "", "metadata scopes and ranges are checked before one charged R2 operation", "gate.js"],
+  ["metadata prefix", ": !permitted(key))", ": false)",
+    "metadata scopes and ranges are checked before one charged R2 operation", "gate.js"],
+  ["STOP for ended jobs", 'Boolean(!service.stopped && job && job.state === "Active" && job.boot !== null)',
+    'Boolean(!service.stopped && job && job.boot !== null)',
+    "cancel fences guest during scan"],
+  ["simultaneous upload limit", 'if (slots.size >= 2) return refuse("busy");', "",
+    "third simultaneous upload is busy before debit or write", "results.js"],
+  ["price row", '    ["R2 reads", scan * gets + upload, 0.36 / 1e6, R2, CHECKED],', "", priceTest, "../test/price.test.js"],
+  ["STOP call cap", "if (scan.checks >= maxChecks) return 503;", "",
+    "timed STOP checks serve 256 reads within the 16-call budget", "../test/worker.js"],
+  ["lease expiry", "if (lease.expires <= now) {", "if (false) {",
+    "two hung PUTs release their leases and a later upload succeeds", "results.js"],
+  ["footer range cap", "(!range || range.length > SCAN_BYTES)", "false",
+    "Parquet footer ranges stay inside the exact table root", "gate.js"],
+  ["list attributes", ".map(({ key, size, uploaded }) => ({ key, size, uploaded: uploaded.toISOString() }))",
+    ".map(({ key }) => ({ key }))", "metadata lists one page of at most one thousand names", "gate.js"],
+  ["pinned gate CPU", '"cpu_ms": 1000', '"cpu_ms": 30000', priceTest, "../config/wrangler.gate.example.json"],
 ];
 
 async function results(folder, name) {
   const found = new Map();
   const stream = run({
-    files: (name ? [resultTests.includes(name) ? "results.test.js" : "authority.test.js"]
-      : ["authority.test.js", "results.test.js"]).map((file) => join(folder, "test", file)),
+    files: [...suites].filter(([, names]) => !name || names.includes(name))
+      .map(([file]) => join(folder, "test", file)),
     timeout: 240_000,
     testNamePatterns: name ? [new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)] : undefined,
   });
   for await (const { type, data } of stream) {
+    if (!name && type === "test:diagnostic" && data.message.startsWith("required:")) console.log(data.message);
     if ((type !== "test:pass" && type !== "test:fail") || data.name === data.file) continue;
     assert.equal(found.has(data.name), false, `duplicate test result: ${data.name}`);
     found.set(data.name, { type, data });
@@ -93,7 +143,7 @@ async function results(folder, name) {
 }
 
 const baseline = await results(root);
-assert.deepEqual([...baseline.keys()].sort(), [...expected, ...resultTests].sort(), "test manifest differs");
+assert.deepEqual([...baseline.keys()].sort(), [...suites.values()].flat().sort(), "test manifest differs");
 for (const [name, { type, data }] of baseline) {
   assert.equal(type, "test:pass", `${name}: ${data.details.error?.stack}`);
   assert.ok(!data.skip && !data.todo, `test did not run: ${name}`);
@@ -107,6 +157,7 @@ try {
   await cp(join(root, "test"), join(folder, "test"), { recursive: true });
   await cp(join(root, "package.json"), join(folder, "package.json"));
   await symlink(join(root, "node_modules"), join(folder, "node_modules"), "dir");
+  await cp(join(root, "config"), join(folder, "config"), { recursive: true });
   await cp(join(root, "src"), join(folder, "src"), { recursive: true });
   for (const [guard, original, replacement, name, file = "authority.js"] of guards) {
     const path = join(folder, "src", file);

@@ -103,17 +103,17 @@ test("publication rejects missing and extra parts and incorrect totals", async (
   await r.account(3);
 });
 
-test("one thousand parts consume exactly one thousand upload debits", async (t) => {
+test("128 parts leave 32 upload debits for retries", async (t) => {
   const r = await setup(t);
   const bytes = Uint8Array.of(9);
-  for (let i = 999; i >= 0; i--) assert.deepEqual(await r.put(i, bytes), ok);
-  await refused(r.f, "invalid_request", () => r.put(1000, bytes));
-  await refused(r.f, "invalid_request", () => r.publish(1001, 1000));
-  assert.deepEqual(await r.publish(1000, 1000), { ok: true, result: { count: 1000, totalBytes: 1000 } });
+  for (let i = 127; i >= 0; i--) assert.deepEqual(await r.put(i, bytes), ok);
+  await refused(r.f, "invalid_request", () => r.put(128, bytes));
+  await refused(r.f, "invalid_request", () => r.publish(129, 128));
+  assert.deepEqual(await r.publish(128, 128), { ok: true, result: { count: 128, totalBytes: 128 } });
   const manifest = await r.describe();
-  assert.deepEqual(manifest.parts.map(({ number }) => number), Array.from({ length: 1000 }, (_, i) => i));
-  assert.deepEqual(await r.read(999), { ok: true, bytes });
-  await r.account(1000);
+  assert.deepEqual(manifest.parts.map(({ number }) => number), Array.from({ length: 128 }, (_, i) => i));
+  assert.deepEqual(await r.read(127), { ok: true, bytes });
+  await r.account(128);
 });
 
 test("invalid bytes, checksum and attempt never reach R2", async (t) => {

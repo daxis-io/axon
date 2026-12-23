@@ -1,17 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
 import { checksum, partCount, partNumber, partSize, refuse, string, totalSize } from "./results.js";
 
-export { ResultReader, ResultStore } from "./results.js";
+export { ResultReader } from "./results.js";
+export { GuestGate, Operator, Runner, StopStatus } from "./gate.js";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 3;
 
-const LIMITS = Object.freeze({
-  ceiling: 50_000,
+export const LIMITS = Object.freeze({
+  ceiling: 500_000,
   duration: 15 * 60_000,
   launchWindow: 30_000,
   tail: 120_000,
   unconfirmed: 2,
-  debits: Object.freeze({ metadata: 100, scan: 1000, upload: 1000 }),
+  debits: Object.freeze({ metadata: 512, scan: 256, upload: 160 }),
 });
 
 const uint = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -34,6 +35,7 @@ const lowerDebits = (value) => record(value)
 const REQUESTS = {
   open: [{ generation: uint, allowance: uint }],
   overview: [{}],
+  scanStatus: [{}],
   stop: [{ requestId: text, name: text, reason: text }],
   submit: [
     { ...owner, key: text, digest: text, duration: atMost(LIMITS.duration) },
@@ -173,6 +175,10 @@ export class BallistaJobAuthority extends DurableObject {
   }
 
   #operate(op, args, now, service) {
+    if (op === "scanStatus") {
+      const job = this.#latest();
+      return { ok: true, allowed: Boolean(!service.stopped && job && job.state === "Active" && job.boot !== null) };
+    }
     if (op === "overview") {
       const unconfirmedJobs = this.#sql("SELECT id FROM jobs WHERE container_stopped = 0 ORDER BY seq")
         .toArray().map(({ id }) => id);
