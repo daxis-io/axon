@@ -691,6 +691,83 @@ async fn charged_busy_waits_one_two_four_and_does_not_send_a_fifth_request() {
     }
 }
 
+#[tokio::test]
+async fn charged_busy_wait_stops_when_the_guest_is_cancelled() {
+    use crate::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let busy = seen.clone();
+    let server = Server::serve(move |request, _| {
+        if request.starts_with("POST /v1/scan-stream") {
+            busy.notify_one();
+            return Some(response(
+                "503 Service Unavailable",
+                "x-axon-debited: 1\r\n",
+                br#"{"error":"busy"}"#,
+            ));
+        }
+        table_request(request)
+    })
+    .await;
+    let (gate, _) = server
+        .credentials()
+        .bind(Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    let gate = Arc::new(gate);
+    let physical = plan(gate.clone(), "SELECT id FROM fact").await;
+    let mut scan = None;
+    physical
+        .apply(|node| {
+            if let Some(node) = node.downcast_ref::<crate::scan::Scan>() {
+                scan = Some((
+                    node.node.plan.tasks[0].clone(),
+                    node.node.plan.schema.clone(),
+                ));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    let (task, schema) = scan.unwrap();
+    gate.reserve(1).unwrap();
+    let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
+    let scan = tokio::spawn(async move {
+        runner
+            .scan(
+                ScanAttempt {
+                    job: "job".into(),
+                    stage: 0,
+                    stage_attempt: 0,
+                    task: 0,
+                    task_attempt: 0,
+                    scan: 1,
+                    slice: 0,
+                },
+                task,
+                schema,
+            )
+            .await
+    });
+    seen.notified().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.reject("guest_scan_stopped");
+    let result = timeout_at(Instant::now() + Duration::from_millis(500), scan)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(ScanError::Terminal)));
+    assert_eq!(
+        server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.contains("scan-stream"))
+            .count(),
+        1
+    );
+}
+
 fn join_table_request(request: &str) -> Option<Vec<u8>> {
     let uri = request
         .lines()

@@ -44,6 +44,7 @@ export async function guestProgram(fixtures, worker, mutated) {
                 job.scans.push(plan.identity);
                 response.setHeader("x-axon-debited", "1");
                 if (job.conflict) return response.writeHead(409).end("{}");
+                if (job.workerLimit) return response.writeHead(422).end('{"error":"limit_exceeded"}');
                 if (job.injectBusy && job.scans.length === 1) {
                     return response.writeHead(503).end('{"error":"busy"}');
                 }
@@ -139,6 +140,9 @@ export async function guestProgram(fixtures, worker, mutated) {
         refuse("guest_refuses_low_footer_units", "guest-dim", "guest_footer_units", {metadataLimit: 2}),
         refuse("guest_refuses_oversize_log", "guest-dim", "guest_log_object_limit", {logTooLarge: true}),
         {...full, name: "guest_scan_409", scans: 1, code: "guest_gate_conflict", conflict: true, injectBusy: false},
+        {...full, name: "guest_scan_worker_limit", scans: 1, code: "guest_scan_worker_limit", workerLimit: true, injectBusy: false},
+        {name: "guest_earlier_runner_deadline", tables: {fact: "guest-dim"}, sql: "SELECT id FROM fact",
+            scans: 1, code: full.code, initialMillis: "5000"},
     ];
     try {
         for (const expected of mutated ? [full] : cases) {
@@ -147,7 +151,7 @@ export async function guestProgram(fixtures, worker, mutated) {
             const child = spawn(process.env.AXON_GUEST_BINARY, [], {
                 env: {...process.env, MALLOC_ARENA_MAX: "2", BALLISTA_GATE: "http://gate.internal",
                     BALLISTA_JOB: "guest-proof", BALLISTA_ATTEMPT: "guest-proof-token",
-                    BALLISTA_REMAINING_MS: "25000", BALLISTA_SQL: expected.sql,
+                    BALLISTA_REMAINING_MS: expected.initialMillis ?? "25000", BALLISTA_SQL: expected.sql,
                     BALLISTA_TABLES: JSON.stringify(Object.fromEntries(Object.keys(expected.tables).map(name => [name, 0])))},
                 signal: AbortSignal.timeout(30_000),
             });

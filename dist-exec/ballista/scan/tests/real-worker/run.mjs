@@ -353,7 +353,7 @@ try {
         catch (error) { failures.push(error); }
     };
     const mode = process.argv[2];
-    assert.ok(["functional", "memory", "full", "guest", "guest-mutation"].includes(mode), "unknown Worker proof suite");
+    assert.ok(["functional", "memory", "full", "guest", "guest-mutation", "cpu-expanded"].includes(mode), "unknown Worker proof suite");
     if (mode.startsWith("guest")) {
         await withWorker(1, ["guest-dim", "guest-three"], () => guestProgram(fixtures, target, mode === "guest-mutation"));
     } else if (mode === "functional") {
@@ -363,6 +363,7 @@ try {
         }));
         await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
         await attempt(() => withWorker(1, ["cpu32"], cpuSlices));
+    } else if (mode === "cpu-expanded") {
         for (const name of cases) {
             await attempt(() => withWorker(3, [name], () => workerLoad(fixtures, target, name, () => state.peakConcurrent, reset)));
         }

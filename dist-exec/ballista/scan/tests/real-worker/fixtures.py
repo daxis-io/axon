@@ -220,9 +220,9 @@ def cpu_task(name, schema, group_rows, deleted=0):
 
 mixed_rows = 32768
 mixed = pa.table({
-    **{f"n{i}": pa.array([(row * (i + 1)) % 8192 for row in range(mixed_rows)], type=pa.int64())
+    **{f"n{i}": pa.array([((row // 64) * (i + 1)) % 8192 for row in range(mixed_rows)], type=pa.int64())
        for i in range(8)},
-    **{f"s{i}": pa.array([f"{row % 113:04}".ljust(44, chr(65 + i)) for row in range(mixed_rows)])
+    **{f"s{i}": pa.array([f"{(row // 8) % 113:04}".ljust(44, chr(65 + i)) for row in range(mixed_rows)])
        for i in range(8)},
 })
 mixed_schema = [(f"n{i}", "long") for i in range(8)] + [(f"s{i}", "string") for i in range(8)]

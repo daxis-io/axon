@@ -81,6 +81,6 @@ export async function workerLoad(fixtures, target, name, peakConcurrency, reset)
         const high = await rss("VmHWM");
         if (width === 3) assert.equal(peakConcurrency(), 3);
         console.log(`guest_worker_load case=${name} sample=${sample} parallel=${width} cpu_s=${elapsed.toFixed(2)} rss_before_mib=${base.toFixed(1)} rss_peak_mib=${high.toFixed(1)} wire_bytes=${wire} machine=${model ?? process.arch}`);
-        assert.ok(elapsed > 0 && elapsed < 15 * width, name);
+        assert.ok(elapsed > 0 && elapsed < 15, name);
     }
 }
