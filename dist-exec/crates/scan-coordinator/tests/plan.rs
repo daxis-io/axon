@@ -2183,10 +2183,17 @@ async fn export_workerd_stream_tasks() {
                 .into(),
             128,
         ),
+        (
+            "parallel-stop",
+            "parallel-stop",
+            0,
+            vec!["id".into(), "payload".into()],
+            1,
+        ),
         ("slow", "slow", 0, vec!["payload".into()], 128),
         ("empty", MULTI_RG, 1, all_columns(MULTI_RG), 2),
     ] {
-        let source = if matches!(table, "generated" | "slow") {
+        let source = if matches!(table, "generated" | "slow" | "parallel-stop") {
             output.join(table).to_str().unwrap().to_owned()
         } else {
             table_path(table)

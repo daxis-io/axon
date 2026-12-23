@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::io::Write;
 use std::task::Poll;
@@ -15,7 +15,7 @@ use axon_scan_task::stream::{
     MAX_FRAME_BYTES, MAX_ROW_GROUPS, SCHEMA, SUCCESS,
 };
 use axon_scan_task::{LeafErrorKindV1, LeafMetricsV1, ScanTask, TaskLimitsV2};
-use futures::stream;
+use futures::{lock::Mutex, stream};
 
 use super::super::pure::{Permit, StreamStopChecks};
 use super::{
@@ -118,7 +118,7 @@ pub(super) fn respond(
         deadline,
         progress: progress.clone(),
         reads_left: Cell::new(limits.max_table_gets),
-        stop_checks: RefCell::new(StreamStopChecks::after_admission()),
+        stop_checks: Mutex::new(StreamStopChecks::after_admission()),
         failure: Cell::new(None),
     };
     let mut work = Some(Box::pin(async move {
@@ -227,7 +227,7 @@ struct StreamReader {
     deadline: u64,
     progress: Rc<Progress>,
     reads_left: Cell<u64>,
-    stop_checks: RefCell<StreamStopChecks>,
+    stop_checks: Mutex<StreamStopChecks>,
     failure: Cell<Option<FailureCode>>,
 }
 
@@ -241,10 +241,32 @@ impl StreamReader {
     }
 
     async fn check_before_success(&self) -> std::result::Result<(), FailureCode> {
-        if !self.stop_checks.borrow_mut().before_success() {
+        if !self.stop_checks.lock().await.before_success() {
             return Err(FailureCode::StopUnknown);
         }
         self.check_stop().await
+    }
+
+    async fn check_before_read(&self) -> std::result::Result<(), FailureCode> {
+        // Several range futures can be live. A sibling cannot use a refresh
+        // until STOP answers, or proceed after that refresh fails.
+        let mut checks = self.stop_checks.lock().await;
+        if let Some(code) = self.failure.get() {
+            return Err(code);
+        }
+        self.check_deadline()?;
+        // Workers advance Date.now() at I/O boundaries.
+        let due = checks
+            .before_read(WallClock.now_ms())
+            .ok_or(FailureCode::StopUnknown)?;
+        if due {
+            let result = self.check_stop().await;
+            if let Err(code) = result {
+                self.failure.set(Some(code));
+            }
+            result?;
+        }
+        Ok(())
     }
 
     async fn check_stop(&self) -> std::result::Result<(), FailureCode> {
@@ -281,17 +303,7 @@ impl StreamReader {
             .checked_sub(1)
             .ok_or(FailureCode::LimitExceeded)?;
         self.reads_left.set(left);
-        self.check_deadline()?;
-        // Workers advance Date.now() at I/O boundaries. Evaluate at every
-        // read so a slow reply or a resumed body cannot reuse expired status.
-        let due = self
-            .stop_checks
-            .borrow_mut()
-            .before_read(WallClock.now_ms())
-            .ok_or(FailureCode::StopUnknown)?;
-        if due {
-            self.check_stop().await?;
-        }
+        self.check_before_read().await?;
         bump(&self.progress.table_gets);
         let bytes = self
             .counters

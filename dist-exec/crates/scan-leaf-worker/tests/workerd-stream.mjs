@@ -47,8 +47,9 @@ const mf = new Miniflare(convertV4MiniflareOptions({
             }
             const call = ++stopCalls;
             if (call === 13) await new Promise(resolve => setTimeout(resolve, 1250));
+            if (call === 17) await new Promise(resolve => setTimeout(resolve, 150));
             return new Response(null, {
-                status: call === 3 || call === 7 ? 423 : call === 10 ? 503 : 204,
+                status: [3, 7, 17].includes(call) ? 423 : call === 10 ? 503 : 204,
                 headers: { "x-axon-stop-root-v1": bindings.OUTPUT_URI_PREFIX },
             });
         } } }),
@@ -130,7 +131,7 @@ try {
         String(control.address().port), suite], { stdio: "inherit" });
     const [code] = await once(child, "exit");
     if (code !== 0) throw new Error(`workerd stream test exited with ${code}`);
-    if (hosted) assert.equal(stopCalls, 13, "unexpected hosted STOP count");
+    if (hosted) assert.equal(stopCalls, 21, "unexpected hosted STOP count");
 } finally {
     if (control) {
         control.closeAllConnections();

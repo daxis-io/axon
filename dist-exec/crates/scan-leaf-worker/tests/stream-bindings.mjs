@@ -6,16 +6,21 @@ export default {
     fetch(req, env, ctx) {
         const phase = req.headers.get("x-test-r2-phase");
         const suffix = req.headers.get("x-test-r2-suffix");
-        if (phase) {
+        const delayFooter = req.headers.get("x-test-delay-footer") === "1";
+        if (phase || delayFooter) {
             const failure = () => new Error("get: private-r2-error-canary " + suffix);
             const bucket = env.TABLES;
             let reads = 0;
-            const at = Number(req.headers.get("x-test-r2-at") ?? "1");
+            const at = delayFooter ? 2 : Number(req.headers.get("x-test-r2-at") ?? "1");
             env = { ...env, TABLES: new Proxy(bucket, {
                 get(target, name) {
                     if (name !== "get") return Reflect.get(target, name);
                     return async (...args) => {
                         if (++reads !== at) return bucket.get(...args);
+                        if (delayFooter) {
+                            await new Promise(resolve => setTimeout(resolve, 10_100));
+                            return bucket.get(...args);
+                        }
                         if (phase === "get") throw failure();
                         const object = await bucket.get(...args);
                         return new Proxy(object, {

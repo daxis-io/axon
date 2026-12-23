@@ -25,8 +25,9 @@ IDENTITY = dict(job="workerd-test", stage=5, stage_attempt=2, task=19,
 
 
 def generate(root):
-    delta_types = ["long", "timestamp", "decimal(18,2)", "string"]
-    for name, rows, width in [("generated", 8, 16), ("slow", SLOW_ROWS, 1024)]:
+    for name, rows, width in [("generated", 8, 16), ("slow", SLOW_ROWS, 1024),
+                              ("parallel-stop", 8, 16)]:
+        delta_types = ["long", "timestamp", "decimal(18,2)", "string"]
         folder = root / name
         (folder / "_delta_log").mkdir(parents=True)
         payload = [None if i % 7 == 0 else str(i).ljust(width, "x") for i in range(rows)]
@@ -39,7 +40,13 @@ def generate(root):
             "payload": pa.array(payload, type=pa.string()),
         })
         data = folder / "data.parquet"
-        pq.write_table(arrow, data, row_group_size=1024, compression="snappy", use_dictionary=False)
+        if name == "parallel-stop":
+            # Keep the two projected column ranges over 32 KiB apart.
+            arrow = arrow.add_column(1, "gap", pa.array([bytes(8192)] * rows))
+            delta_types.insert(1, "binary")
+        pq.write_table(arrow, data, row_group_size=1024,
+                       compression="NONE" if name == "parallel-stop" else "snappy",
+                       use_dictionary=False)
         schema = dict(type="struct", fields=[
             dict(name=column, type=kind, nullable=True, metadata={})
             for column, kind in zip(arrow.column_names, delta_types, strict=True)
@@ -406,7 +413,7 @@ def lease_recovery(worker, tasks, large, suite):
             assert worker.metrics()["table_get"] == settled
 
 
-def hosted_stop(worker, task):
+def hosted_stop(worker, task, parallel):
     for case, code, expected_rows, gets in [
         ("before_first_read", "stopped", 0, 0),
         ("before_success", "stopped", 8, 3),
@@ -420,6 +427,15 @@ def hosted_stop(worker, task):
             assert rows == expected_rows and metrics["table_gets"] == gets
         assert worker.metrics()["table_get"] - before == gets
         print(f"hosted_stop_status_{case}: {code}, {gets} table GETs", flush=True)
+
+    for delay, rows, gets, error in [("1", 0, 2, "stopped"), ("0", 8, 4, None)]:
+        before = worker.metrics()["table_get"]
+        conn, response = worker.submit(request(parallel), **{"x-test-delay-footer": delay})
+        with closing(conn), response:
+            _, found_rows, _, metrics = decode(response, expected_error=error)
+            assert found_rows == rows and metrics["table_gets"] == gets
+        assert worker.metrics()["table_get"] - before == gets
+    print("hosted_stop_refresh_blocks_both_parallel_ranges", flush=True)
 
 
 if __name__ == "__main__":
@@ -443,4 +459,4 @@ if __name__ == "__main__":
         if suite.startswith("lease"):
             lease_recovery(worker, small, large, suite)
         if suite == "hosted-stop":
-            hosted_stop(worker, small["v2"])
+            hosted_stop(worker, small["v2"], cases["parallel-stop"]["tasks"][0]["v2"])
