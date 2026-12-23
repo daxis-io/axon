@@ -231,7 +231,7 @@ pub(super) async fn save(mut query: TrustedQuery, gate: &Gate) -> Result<Summary
     };
     let mut part = Part::new(&schema)?;
     let mut budget = GuestResultBudget::default();
-    let mut units = UploadUnits::new(gate.upload_limit);
+    let mut units = UploadUnits::new(query.guest_upload_limit().ok_or("guest_upload_units")?);
     while let Some(event) = query.next_event().await {
         let QueryEvent::Batch(batch) = event else {
             return Err("guest_result_encoding");

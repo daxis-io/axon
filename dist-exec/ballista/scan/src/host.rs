@@ -143,6 +143,7 @@ impl TrustedQuery {
         tables: Vec<TableSpec>,
         gate: Arc<Gate>,
     ) -> Result<Self> {
+        let stats = gate.clone();
         Self::start_checked(
             Query {
                 sql,
@@ -153,7 +154,7 @@ impl TrustedQuery {
                 adaptive: false,
                 one_slice_per_task: false,
             },
-            |_, _| {},
+            move |_, metrics| stats.record_scan(metrics),
         )
     }
 

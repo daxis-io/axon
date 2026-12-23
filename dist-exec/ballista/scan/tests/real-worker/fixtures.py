@@ -250,3 +250,30 @@ with pq.ParquetWriter(scratch / name / "data.parquet", dictionary.schema,
     for _ in range(32):
         writer.write_table(dictionary)
 cpu_task(name, [("text", "string")], dict_rows)
+
+# The log encodes the literal percent, plus, space and UTF-8 bytes separately.
+from urllib.parse import quote
+
+special_name = "guest-sp ace-é+%"
+special_path = "part-sp ace-é+%.parquet"
+(scratch / special_name).mkdir()
+(scratch / special_name / special_path).hardlink_to(single)
+delta_table(special_name, [("id", "long"), ("value", "string")], [(special_path, len(ids))])
+special_log = scratch / special_name / log_path
+special_log.write_text(special_log.read_text().replace(special_path, quote(special_path, safe="")))
+
+# A compressible file projected into near-4 MiB batches. Repeated rows make the
+# native and Ballista streams comparable regardless of task completion order.
+row = random.Random(0xC378).randbytes(4091)
+upload_table = pa.table({
+    "id": pa.array(range(1024), type=pa.int64()),
+    "payload": pa.array([row] * 1024, type=pa.binary()),
+})
+for name, files_count in [("guest-publish-data", 8), ("guest-publish-memory", 256)]:
+    folder = scratch / name
+    folder.mkdir()
+    files = [(f"part-{i:03}.parquet", 1024) for i in range(files_count)]
+    pq.write_table(upload_table, folder / files[0][0], compression="ZSTD", use_dictionary=False)
+    for file, _ in files[1:]:
+        (folder / file).hardlink_to(folder / files[0][0])
+    delta_table(name, [("id", "long"), ("payload", "binary")], files)

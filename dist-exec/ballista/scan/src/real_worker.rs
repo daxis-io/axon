@@ -1416,3 +1416,70 @@ async fn logs(rig: &Rig) {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the joined guest, authority, and ResultReader rig"]
+async fn guest_published_matches_native() {
+    use arrow::ipc::reader::StreamReader;
+    use std::collections::BTreeMap;
+    use std::fs::File;
+
+    let fixture = PathBuf::from(std::env::var("AXON_GUEST_FIXTURES").unwrap());
+    let saved = PathBuf::from(std::env::var("AXON_GUEST_PARTS").unwrap());
+    let tables: BTreeMap<String, (String, u64)> =
+        serde_json::from_str(&std::env::var("AXON_GUEST_ORACLE").unwrap()).unwrap();
+    let ctx = SessionContext::new();
+    for (name, (folder, pin)) in tables {
+        let (_, native) = oracle(&fixture.join(folder), pin);
+        ctx.register_table(name, native).unwrap();
+    }
+    let mut expected = ctx
+        .sql(&std::env::var("AXON_GUEST_SQL").unwrap())
+        .await
+        .unwrap()
+        .execute_stream()
+        .await
+        .unwrap();
+    let schema = expected.schema();
+    let parts = std::fs::read_dir(&saved).unwrap().count();
+    let mut next = expected.try_next().await.unwrap();
+    let mut position = 0;
+    let mut rows = 0;
+    for number in 0..parts {
+        let file = File::open(saved.join(format!("{number}.arrow"))).unwrap();
+        let reader = StreamReader::try_new(file, None).unwrap();
+        assert_eq!(reader.schema(), schema);
+        for received in reader {
+            let received = received.unwrap();
+            let mut offset = 0;
+            while offset < received.num_rows() {
+                while next
+                    .as_ref()
+                    .is_some_and(|batch| batch.num_rows() == position)
+                {
+                    position = 0;
+                    next = expected.try_next().await.unwrap();
+                }
+                let batch = next.as_ref().expect("published extra rows");
+                let count = (received.num_rows() - offset).min(batch.num_rows() - position);
+                assert_eq!(received.slice(offset, count), batch.slice(position, count));
+                position += count;
+                offset += count;
+                rows += count;
+            }
+        }
+    }
+    while next
+        .as_ref()
+        .is_some_and(|batch| batch.num_rows() == position)
+    {
+        position = 0;
+        next = expected.try_next().await.unwrap();
+    }
+    assert!(next.is_none(), "published rows missing");
+    if std::env::var("AXON_GUEST_SCHEMA_ONLY").as_deref() == Ok("1") {
+        assert_eq!((parts, rows), (1, 0));
+    } else {
+        assert!(rows > 0);
+    }
+}

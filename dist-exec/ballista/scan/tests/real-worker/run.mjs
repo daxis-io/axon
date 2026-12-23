@@ -6,6 +6,7 @@ import { createServer, request as upstream } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { guestJoined } from "./guest-joined.mjs";
 import { guestProgram } from "./guest-program.mjs";
 import { cases, workerLoad } from "./worker-load.mjs";
 
@@ -355,8 +356,12 @@ try {
         catch (error) { failures.push(error); }
     };
     const mode = process.argv[2];
-    assert.ok(["functional", "memory", "full", "guest", "guest-mutation", "cpu-expanded"].includes(mode), "unknown Worker proof suite");
-    if (mode.startsWith("guest")) {
+    assert.ok(["functional", "memory", "full", "guest", "guest-mutation", "cpu-expanded", "publish", "publish-memory", "publish-one"].includes(mode), "unknown Worker proof suite");
+    if (mode.startsWith("publish")) {
+        await guestJoined({Miniflare, convertV4MiniflareOptions, leafModules, artifact, common,
+            fixtures, secret, output, authorityRoot: join(crates, "../ballista-authority")},
+            process.env.AXON_GUEST_CASE, mode === "publish-memory");
+    } else if (mode.startsWith("guest")) {
         const occupyWorker = async (plan, send) => {
             const barrier = Promise.withResolvers();
             occupied = barrier.resolve;

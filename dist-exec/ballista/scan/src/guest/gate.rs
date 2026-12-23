@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use axon_scan_task::location::TableRoot;
-use axon_scan_task::stream::Identity;
+use axon_scan_task::stream::{Identity, Metrics};
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
@@ -264,12 +264,21 @@ struct Units {
     slices: HashMap<(u64, u32), u8>,
 }
 
+#[derive(Default)]
+pub(super) struct ScanReport {
+    pub(super) slices: usize,
+    pub(super) sends: usize,
+    pub(super) bytes: u64,
+    pub(super) millis: u64,
+}
+
 pub(crate) struct Gate {
     pub(super) credentials: Credentials,
     pub(crate) deadline: Instant,
     pub(crate) upload_limit: usize,
     pub(crate) stopped: watch::Sender<Option<&'static str>>,
     units: Mutex<Units>,
+    scanned: Mutex<(u64, u64)>,
     pub(super) cache: tokio::sync::Mutex<Cache>,
 }
 
@@ -282,6 +291,7 @@ impl Gate {
             upload_limit: limits.upload,
             stopped: watch::channel(None).0,
             cache: tokio::sync::Mutex::new(Cache::default()),
+            scanned: Mutex::new((0, 0)),
             units: Mutex::new(Units {
                 metadata: limits.metadata,
                 retries,
@@ -289,6 +299,23 @@ impl Gate {
                 reserved: None,
                 slices: HashMap::new(),
             }),
+        }
+    }
+
+    pub(crate) fn record_scan(&self, metrics: Metrics) {
+        let mut scanned = self.scanned.lock().unwrap();
+        scanned.0 = scanned.0.saturating_add(metrics.bytes_fetched);
+        scanned.1 = scanned.1.saturating_add(metrics.scan_ms);
+    }
+
+    pub(super) fn scan_report(&self) -> ScanReport {
+        let units = self.units.lock().unwrap();
+        let (bytes, millis) = *self.scanned.lock().unwrap();
+        ScanReport {
+            slices: units.reserved.unwrap_or_default(),
+            sends: units.slices.values().map(|sends| usize::from(*sends)).sum(),
+            bytes,
+            millis,
         }
     }
 

@@ -76,7 +76,12 @@ impl Input {
         })
     }
 
-    async fn run(self, cutoff: Instant, initial_deadline: Instant) -> gate::Result<()> {
+    async fn run(
+        self,
+        cutoff: Instant,
+        initial_deadline: Instant,
+        report: &mut gate::ScanReport,
+    ) -> gate::Result<()> {
         // Refuse malformed versions before authenticating a bind.
         let pins = self
             .tables
@@ -113,6 +118,7 @@ impl Input {
             result::save(query, &gate).await
         }
         .await;
+        *report = gate.scan_report();
         match outcome {
             Ok(summary) => result::publish(&gate, summary).await,
             Err(code) => {
@@ -129,6 +135,16 @@ impl Input {
 
 /// Run one admitted query and exit successfully only after publication is confirmed.
 pub fn run_guest(scratch: &Path) -> gate::Result<()> {
+    let mut report = gate::ScanReport::default();
+    let result = run(scratch, &mut report);
+    println!(
+        "{} {} {} {}",
+        report.slices, report.sends, report.bytes, report.millis
+    );
+    result
+}
+
+fn run(scratch: &Path, report: &mut gate::ScanReport) -> gate::Result<()> {
     let start = Instant::now();
     let env = |key: &str| std::env::var(key).ok();
     let remaining = env("BALLISTA_REMAINING_MS")
@@ -144,7 +160,7 @@ pub fn run_guest(scratch: &Path) -> gate::Result<()> {
         .enable_all()
         .build()
         .map_err(|_| "guest_runtime_failed")?;
-    runtime.block_on(input.run(start + Duration::from_secs(5), initial_deadline))
+    runtime.block_on(input.run(start + Duration::from_secs(5), initial_deadline, report))
 }
 
 fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {

@@ -81,7 +81,13 @@ jobs:
         run: cargo +1.95.0 build --locked -p axon-ballista-scan --bin axon-ballista-guest
       - name: Run the guest executable on an isolated private door
         run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh guest
+      - name: Join the guest, real gate, authority, Worker and ResultReader
+        run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish
+      - name: Measure guest RSS with uploads enabled
+        if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
+        run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish-memory
       - name: Prove removing scan reservation breaks the guest test
+        if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
         run: |
           source=dist-exec/ballista/scan/src/host.rs
           cp "$source" "$AXON_STAGE_C/reserve-original.rs"

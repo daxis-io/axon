@@ -203,12 +203,17 @@ export async function guestProgram(fixtures, worker, mutated, occupyWorker) {
             assert.equal(code, expected.code === null ? 0 : 1, expected.name);
             assert.equal(job.published, expected.code === null ? 1 : 0, expected.name);
             assert.equal(job.failed, expected.code && expected.code !== "guest_gate_conflict" ? 1 : 0, expected.name);
-            assert.ok(!stderr.includes("guest-proof-token") && !stdout.includes("guest-proof-token"));
+            assert.ok(!stderr.includes("guest-proof-token"));
+            assert.match(stdout, /^\d+ \d+ \d+ \d+\n$/, expected.name);
+            const [slices, sends, bytes] = stdout.trim().split(" ").map(Number);
+            assert.equal(sends, job.expectedScans, expected.name);
             assert.equal(job.binds, 1, expected.name);
             assert.equal(job.scans.length, job.expectedScans, expected.name);
             assert.deepEqual(await readdir("/scratch"), [], "guest scratch leaked");
             if (expected === full) {
                 assert.equal(job.metadata, 68, expected.name);
+                assert.equal(slices, 3);
+                assert.ok(bytes > 0);
                 assert.equal(job.busy, 1, expected.name);
                 assert.deepEqual(job.scans[0], job.scans[1], "busy resend changed identity");
                 assert.equal(new Set(job.scans.map(scan => scan.slice)).size, 3);
