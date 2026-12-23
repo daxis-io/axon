@@ -267,16 +267,20 @@ async function resume(mf, epoch, stopRequestId, stopSeq, evidence = {}, attemptS
   return call(mf, "resume", { epoch, stop_request_id: stopRequestId, evidence: { binding, ...evidence } });
 }
 
-test("the lifecycle module is not imported or bound by any production entry or config", async () => {
+test("only the COUNT CONTROL authority imports the lifecycle module, and no config binds it", async () => {
   const worker = new URL("../", import.meta.url);
   const sources = (await readdir(new URL("src/", worker)))
-    .filter(name => name.endsWith(".js") && name !== "count-lifecycle.js")
+    .filter(name => name.endsWith(".js") && !["count-lifecycle.js", "count-control-authority.js"].includes(name))
     .map(name => new URL(`src/${name}`, worker));
   const configs = (await readdir(worker)).filter(name => name.endsWith(".toml")).map(name => new URL(name, worker));
   configs.push(new URL("tools/private-bridge/wrangler.toml", worker));
   for (const path of [...sources, ...configs]) {
     assert.doesNotMatch(await readFile(path, "utf8"), /count-lifecycle|CountLifecycle/, path.pathname);
   }
+  // The one importer holds the lifecycle privately: it never exports or extends it as its own object.
+  const authority = await readFile(new URL("src/count-control-authority.js", worker), "utf8");
+  assert.deepEqual(authority.match(/^export .*/gm), ["export const STOP_READ_WAIT_MS = 750; // the wait of the existing stopStatus contract in lib.js",
+    "export function controlConfig(env) {", "export class CountControlAuthority extends DurableObject {"]);
 });
 
 test("STOP-first: a registration after STOP makes zero provider calls", async (t) => {
