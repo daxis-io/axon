@@ -61,7 +61,7 @@ export class StopStatus extends WorkerEntrypoint {
   }
 }
 
-async function readBody(request, limit) {
+async function readBody(request, limit, signal) {
   const length = request.headers.get("content-length");
   if (length !== null && !/^\d+$/.test(length)) return null;
   const capacity = length === null ? limit : Number(length);
@@ -69,6 +69,8 @@ async function readBody(request, limit) {
   const bytes = new Uint8Array(capacity);
   if (!request.body) return length === null || capacity === 0 ? bytes.subarray(0, 0) : null;
   const reader = request.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
   let used = 0;
   try {
     for (;;) {
@@ -84,6 +86,7 @@ async function readBody(request, limit) {
   } catch {
     return null;
   } finally {
+    signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
 }
@@ -118,7 +121,19 @@ async function scan(env, request, attempt) {
   return new Response(upstream.body, { status: upstream.status, headers });
 }
 
-const segments = (key) => key.split("/").every((p) => p && p !== "." && p !== "..");
+function safeSegment(segment) {
+  for (;;) {
+    const normalized = segment.normalize("NFKC");
+    if (!normalized || normalized === "." || normalized === ".." || /[\/\\\u0000-\u001f\u007f\ufffd]/u.test(normalized)) {
+      return false;
+    }
+    if (!/%[0-9a-f]{2}/i.test(segment)) return true;
+    try { segment = decodeURIComponent(segment); }
+    catch { return false; }
+  }
+}
+
+const segments = (key) => key.split("/").every(safeSegment);
 
 async function metadata(env, request, url, attempt) {
   const list = url.pathname.endsWith("/list");
@@ -131,8 +146,8 @@ async function metadata(env, request, url, attempt) {
   }
   const key = url.searchParams.get(list ? "prefix" : "key");
   const cursor = url.searchParams.get("cursor");
-  const permitted = (name) => keyString(name) && name.startsWith(folder) && !name.includes("\\")
-    && segments(name.slice(folder.length));
+  const permitted = (name) => keyString(name) && name.startsWith(`${prefix}/`)
+    && segments(name.slice(prefix.length + 1));
   if (list ? key !== folder || (cursor !== null && !string(4096)(cursor)) : !permitted(key)) {
     return error("invalid_request", 400);
   }
@@ -147,16 +162,24 @@ async function metadata(env, request, url, attempt) {
       || length < 1 || length > MAX_PART_BYTES) return error("invalid_request", 400);
     range = { offset, length };
   }
+  if (!list && !key.startsWith(folder) && (!range || range.length > SCAN_BYTES)) return error("invalid_request", 400);
   const debit = await ask(env, "debit", { ...attempt, kind: "metadata", units: 1 });
   if (!debit.ok) return error(debit.error, 409);
   if (list) {
     const page = await env.METADATA.list({ prefix: folder, delimiter: "/", limit: 1000, cursor: cursor ?? undefined });
     return Response.json({
-      keys: page.objects.map(({ key }) => key).filter(permitted),
+      objects: page.objects.filter(({ key }) => permitted(key) && key.startsWith(folder))
+        .map(({ key, size, uploaded }) => ({ key, size, uploaded: uploaded.toISOString() })),
       ...(page.truncated ? { cursor: page.cursor } : {}),
     });
   }
-  const object = await env.METADATA.get(key, range ? { range } : undefined);
+  let object;
+  try {
+    object = await env.METADATA.get(key, range ? { range } : undefined);
+  } catch (cause) {
+    if (range && /\(10039\)$/.test(cause.message ?? "")) return error("invalid_request", 400);
+    throw cause;
+  }
   if (!object) return error("not_found", 404);
   const size = range ? object.range?.length : object.size;
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_PART_BYTES) {
@@ -187,9 +210,9 @@ export class GuestGate extends WorkerEntrypoint {
         const number = Number(upload[1]);
         const sha256 = request.headers.get("x-axon-sha256");
         if (!partNumber(number) || !checksum(sha256)) return error("invalid_request", 400);
-        return response(await withUpload(async (track) => {
-          const bytes = await readBody(request, MAX_PART_BYTES);
-          return storePart(this.env, attempt, number, sha256, bytes, track);
+        return response(await withUpload(async (lease) => {
+          const bytes = await readBody(request, MAX_PART_BYTES, lease.signal);
+          return storePart(this.env, attempt, number, sha256, bytes, lease);
         }), true);
       }
       const bytes = await readBody(request, 1024);

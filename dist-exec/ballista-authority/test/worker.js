@@ -229,6 +229,7 @@ function wrappedBucket(bucket) {
       if (puts.length <= 2) await pause("firstTwoUploads");
       await pause("inFlight");
       if (putMode === "never") await scheduler.wait(40_000);
+      if (putMode === "hung") await scheduler.wait(120_000);
       if (putMode === "fail") throw new Error("test put failure");
       const stored = await bucket.put(key, bytes, options);
       await pause("afterWrite");
@@ -279,17 +280,36 @@ export class TestGuestGate extends GuestGate {
 export class FakeScan extends WorkerEntrypoint {
   async fetch(request) {
     const bytes = new Uint8Array(await request.arrayBuffer());
-    scans.push({
-      bytes: bytes.toBase64(),
-      headers: Object.fromEntries(request.headers),
-    });
+    const scan = {
+      bytes: bytes.toBase64(), headers: Object.fromEntries(request.headers), checks: 0,
+    };
+    scans.push(scan);
     if (scanMode === "lost") throw new Error("private transport failure");
-    const check = () => this.env.STOP_STATUS.fetch("https://stop.internal/v1/status");
-    if ((await check()).status !== 204) return new Response(null, { status: 423 });
-    tableReads++;
-    await pause("scan");
-    if ((await check()).status !== 204) return new Response(null, { status: 423 });
-    tableReads++;
+    const maxChecks = Number(this.env.MAX_STOP_CHECKS_PER_SCAN);
+    const interval = Number(this.env.STOP_CHECK_INTERVAL_MS);
+    const check = async () => {
+      if (scan.checks >= maxChecks) return 503;
+      scan.checks++;
+      return (await this.env.STOP_STATUS.fetch("https://stop.internal/v1/status")).status;
+    };
+    let status = await check();
+    if (status === 204) status = await check();
+    if (status !== 204) return new Response(null, { status });
+    const length = ["timed", "checkLimit"].includes(scanMode) ? Number(this.env.MAX_TABLE_GETS_PER_SCAN) : 2;
+    const step = scanMode === "timed" ? 120_000 / length : interval;
+    let last = -interval;
+    for (let read = 0; read < length; read++) {
+      const now = read * step;
+      if (now - last >= interval) {
+        last = now;
+        status = await check();
+        if (status !== 204) return new Response(null, { status });
+      }
+      tableReads++;
+      if (read === 0) await pause("scan");
+    }
+    status = await check();
+    if (status !== 204) return new Response(null, { status });
     if (scanMode === "stream") {
       return new Response(new ReadableStream({
         start(controller) { controller.enqueue(bytes); },

@@ -4,15 +4,15 @@ import { checksum, partCount, partNumber, partSize, refuse, string, totalSize } 
 export { ResultReader } from "./results.js";
 export { GuestGate, Operator, Runner, StopStatus } from "./gate.js";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 export const LIMITS = Object.freeze({
-  ceiling: 40_602_400,
+  ceiling: 500_000,
   duration: 15 * 60_000,
   launchWindow: 30_000,
   tail: 120_000,
   unconfirmed: 2,
-  debits: Object.freeze({ metadata: 100, scan: 256, upload: 160 }),
+  debits: Object.freeze({ metadata: 512, scan: 256, upload: 160 }),
 });
 
 const uint = (value) => Number.isSafeInteger(value) && value >= 0;

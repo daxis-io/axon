@@ -1,0 +1,10 @@
+{
+  "name": "ballista-scan-example",
+  "compatibility_date": "2026-11-17",
+  "limits": { "cpu_ms": 30000 },
+  "vars": {
+    "MAX_TABLE_GETS_PER_SCAN": "256",
+    "STOP_CHECK_INTERVAL_MS": "10000",
+    "MAX_STOP_CHECKS_PER_SCAN": "16"
+  }
+}

@@ -17,7 +17,7 @@ A new authority starts closed. Reservations are permanent. The Runner gets a
 token on the first successful submission, binds the guest to its job and boot ID,
 and owns physical shutdown. It calls `confirmStopped` only when the container
 cannot run that job again. The slot reopens on confirmation or at deadline plus
-two minutes. Two unconfirmed jobs block admission. Use schema version 2 storage
+two minutes. Two unconfirmed jobs block admission. Use schema version 3 storage
 for this revision. Earlier draft stores are refused because their jobs have
 different spend limits.
 
@@ -31,10 +31,13 @@ Send `x-axon-job`, `x-axon-attempt` and `x-axon-boot` on every request.
   Upstream replies carry `x-axon-debited: 1`, including a busy reply from the
   scan Worker.
 - `GET /v1/metadata/object?key=...` reads a file in
-  `<TABLE_PREFIX>/_delta_log/`, optionally with a single closed byte range.
-  Each response is limited to 8 MiB.
+  the configured table root. Delta-log files may be read whole or in a closed
+  range up to 8 MiB. Other files require a closed range of at most 1 MiB.
+  An unsatisfiable range returns a final HTTP 400.
 - `GET /v1/metadata/list?prefix=...` lists that exact folder, at most 1,000
-  direct names. Pass an optional `cursor` from the previous page.
+  direct objects in an `objects` array with `key`, `size`, and ISO-8601
+  `uploaded`. Pass an optional
+  `cursor` from the previous page.
 - `PUT /v1/parts/<number>` accepts up to 8 MiB with the `x-axon-sha256` header.
   A paid unit covers a create-only PUT and at most one read-back. The gate
   checks the attempt again before a read-back and before recording.
@@ -47,11 +50,13 @@ retrying spends another unit. The durable debit is the send authorization
 boundary. A send already authorized can reach its provider after concurrent
 STOP. Recording and publication are fenced separately.
 
-The slot caps are two simultaneous uploads and four result reads per Worker
-instance. A timed-out PUT retains its slot while the underlying send is pending.
+The caps are two simultaneous uploads and two result reads per Worker instance.
+Slots expire 60 seconds after admission. A timed-out PUT keeps its slot until
+expiry. The Worker ends the logical upload at expiry and retains no request
+buffers in the slot pool. A late PUT remains create-only.
 The download service maps the reader's RPC `busy` to HTTP 503 and supplies
 verified owner identity. Publishing freezes a manifest of 1 to 128 parts.
-Each job can spend 256 scan, 100 metadata and 160 upload units.
+Each job can spend 256 scan, 512 metadata and 160 upload units.
 
 ## STOP and hosted dependencies
 
@@ -61,30 +66,45 @@ An unbound or finished job returns 423. A scan carries no job identity on its
 STOP checks, so a leftover scan can resume reads under a successor until the
 old scan's 120-second lease ends. It uses its original paid and capped reads.
 
-Join this Worker only after #355's scan stream route enforces a ceiling of 256
-table GET attempts per scan, counting failures before the STOP check, and
-consults StopStatus before each read. This suite uses a fake scan Worker.
-Rerun #363 on the resulting hosted WASM stack. For disconnect signaling use
-a Worker compatibility date of at least 2026-11-17 or `enable_request_signal`.
+Join this Worker only after #355 enforces 256 R2 GET attempts per scan,
+including failures. Check STOP at admission, before the first read, before a
+read once 10 seconds have elapsed since the last check started, and before
+success. Cap the whole scan at 16 checks and fail closed on exhaustion.
+Cloudflare limits each incoming request to 32 Worker invocations through
+service bindings. A running scan may start reads for up to 10 seconds after
+STOP. This suite models that cadence with a fake scan Worker. Rerun #363
+against the resulting real Worker.
+
+For the first hosted deployment, provision the gate and authority privately
+before binding the scan Worker's STOP target. Bind that scan deployment to
+the gate only after both sides exist, then verify the pair fail closed before
+opening the authority. Use a Worker compatibility date of at least
+2026-11-17 or `enable_request_signal` for disconnect signaling.
+
+The host treats `409` as final, backs off from debited `503 busy` with at most
+four tries per scan, and may retry `502` or a lost connection against the job
+budget. An unmarked gate `503 busy` has spent no unit.
 
 ## Cost gate
 
-`test/price.test.js` records the official rates and verification date and
-prices the bounded job workload without included usage. This snapshot
-requires 40,602,400 micro-dollars ($40.602400) per job. The profile assumes
-Standard R2, at most one billing month of result retention, a standard-1
-container for up to 1,020 seconds, and deployment CPU limits of at most
-30,000 ms for the gate and scan Workers. It prices each modeled Worker
-invocation, including STOP, at that CPU limit. It also reserves four additional
-STOP calls per scan, 32 control-plane calls per job, and storage overhead.
-Verify those ceilings and a result lifecycle that completes deletion within
-the priced 30 days before approving pilot spending. Until that deadline is
-verified, the storage term has no established upper bound.
+`config/wrangler.gate.example.json` and `config/wrangler.scan.example.json`
+are non-deployed configuration examples with no entrypoints or bindings.
+The price test reads their CPU limits, 1,000 ms for the gate and 30,000 ms for
+the scan Worker, and the scan caps. The scan PR must adopt the corresponding
+settings before hosted use.
 
-The reservation covers the modeled paid workload at marginal rates.
-Account-level billing rounding, recurring control traffic, arbitrary invalid
-traffic, unbounded result downloads, retained authority data after the priced
-month, and leaked containers require separate operational controls.
+The price test requires 413,306 micro-dollars ($0.413306) for the modeled
+workload at public marginal rates. The job reservation is 500,000
+micro-dollars ($0.50). The model includes a standard-1 container for up to
+1,020 seconds, Standard R2, and one month of result retention. It prices all
+modeled CPU, including STOP. Before approval, verify that result deletion fits
+the priced month, a full scan fits in 30 seconds of CPU, and a full upload
+fits the one-second limit.
+
+This is a reservation, not a guaranteed maximum bill. Cloudflare applies
+CPU limits approximately. Invalid traffic, download traffic, account rounding,
+retention past the priced month, and leaked containers can add costs. Set the
+account Workers spending limit before the pilot.
 
 Run `npm ci --ignore-scripts --no-audit --no-fund`, `npm run lint`, and
 `npm test` in this directory. Tests use loopback Workerd, local R2 and SQLite,

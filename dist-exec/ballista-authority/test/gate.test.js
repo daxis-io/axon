@@ -7,7 +7,7 @@ import { NOW, OWNER, START, STOP, bind, deny, fixture, open, submit } from "./ha
 const scanPath = "/v1/scan-stream";
 const root = "r2://fake/scan-output";
 const stopUrl = "https://stop.internal/v1/status";
-const folder = "tables/t/_delta_log/";
+const folder = "tables/table-a/_delta_log/";
 const key = folder + "0001.json";
 const payload = Buffer.from('{"number":18446744073709551615}\n');
 const part = Uint8Array.of(1, 2, 3);
@@ -112,9 +112,9 @@ test("metadata scopes and ranges are checked before one charged R2 operation", a
   await g.f.call("seedMetadata", "tables/other/_delta_log/secret", "secret");
   await g.f.call("seedMetadata", folder + "_sidecars/data", "sidecar");
   const refused = [
-    objectRoute("tables/other/_delta_log/secret"), objectRoute("tables/t/data.parquet"),
-    objectRoute("tables/t-neighbor/_delta_log/secret"), objectRoute(folder + "../escape"),
-    objectRoute("tables/t/archive/_delta_log/secret"), listRoute("tables/t"),
+    objectRoute("tables/other/_delta_log/secret"), objectRoute("tables/table-a/data.parquet"),
+    objectRoute("tables/table-ab/_delta_log/secret"), objectRoute(folder + "../escape"),
+    listRoute("tables/table-a"),
     objectRoute(key) + "&key=" + encodeURIComponent(key),
   ];
   for (const path of refused) {
@@ -132,7 +132,10 @@ test("metadata scopes and ranges are checked before one charged R2 operation", a
   assert.equal(partial.status, 206);
   assert.equal(partial.headers["content-range"], "bytes 1-2/4");
   assert.equal(Buffer.from(partial.body, "base64").toString(), "bc");
-  assert.deepEqual(message(await g.metadata(listRoute(folder))), { keys: [key] });
+  const { objects } = message(await g.metadata(listRoute(folder)));
+  assert.equal(objects.length, 1);
+  assert.deepEqual({ ...objects[0], uploaded: Boolean(Date.parse(objects[0].uploaded)) },
+    { key, size: 4, uploaded: true });
   await g.f.call("seedMetadata", folder + "wide", new Uint8Array(8 * 1024 * 1024 + 1));
   assert.equal((await g.metadata(objectRoute(folder + "wide"))).status, 400);
   const last = await g.metadata(objectRoute(folder + "wide"), { range: "bytes=8388608-8388608" });
@@ -142,15 +145,57 @@ test("metadata scopes and ranges are checked before one charged R2 operation", a
   await g.account();
 });
 
+test("Parquet footer ranges stay inside the exact table root", async (t) => {
+  const g = await setup(t);
+  const name = "tables/table-a/part-été.parquet";
+  await g.f.call("seedMetadata", name, "abcd");
+  await g.f.call("seedMetadata", "tables/table-ab/hidden.parquet", "private");
+  for (const path of [
+    objectRoute("tables/table-ab/hidden.parquet"),
+    objectRoute("tables/table-a/../table-ab/hidden.parquet"),
+    objectRoute("tables/table-a/%2e%2e/table-ab/hidden.parquet"),
+    objectRoute("tables/table-a/%252e%252e/table-ab/hidden.parquet"),
+    objectRoute("tables/table-a/．．/table-ab/hidden.parquet"),
+    objectRoute("tables/table-a/part／hidden.parquet"),
+    objectRoute("tables/table-a/part%2fhidden.parquet"),
+    objectRoute("tables/table-a/part\\hidden.parquet"),
+    "/v1/metadata/object?key=tables%2Ftable-a%2F%FF.parquet",
+  ]) {
+    assert.equal((await g.metadata(path, { range: "bytes=0-1" })).status, 400);
+  }
+  assert.equal((await g.metadata(objectRoute(name))).status, 400);
+  assert.equal((await g.metadata(objectRoute(name), { range: "bytes=0-1048576" })).status, 400);
+  assert.deepEqual((await g.calls()).metadata, []);
+  const footer = await g.metadata(objectRoute(name), { range: "bytes=2-3" });
+  assert.equal(footer.status, 206);
+  assert.equal(Buffer.from(footer.body, "base64").toString(), "cd");
+  assert.equal((await g.metadata(objectRoute(name), { range: "bytes=10-11" })).status, 400);
+  await g.account({ metadata: 2 });
+});
+
+test("timed STOP checks serve 256 reads within the 16-call budget", async (t) => {
+  const g = await setup(t);
+  await g.ctl("scanMode", "timed");
+  assert.equal((await g.scan()).status, 207);
+  const full = await g.calls();
+  assert.equal(full.tableReads, 256);
+  assert.equal(full.scans[0].checks, 15);
+  await g.ctl("scanMode", "checkLimit");
+  assert.equal((await g.scan()).status, 503);
+  assert.equal((await g.calls()).scans[1].checks, 16);
+  await g.account({ scan: 2 });
+});
+
 test("metadata lists one page of at most one thousand names", async (t) => {
   const g = await setup(t);
   await g.f.call("seedMetadataPage", folder);
   const first = message(await g.metadata(listRoute(folder)));
-  assert.equal(first.keys.length, 1000);
+  assert.equal(first.objects.length, 1000);
   assert.equal(typeof first.cursor, "string");
   assert.equal((await g.calls()).metadata.length, 1);
   const next = message(await g.metadata(listRoute(folder) + "&cursor=" + encodeURIComponent(first.cursor)));
-  assert.deepEqual(next, { keys: [folder + "1000.json"] });
+  assert.deepEqual(next.objects.map(({ key, size }) => ({ key, size })), [{ key: folder + "1000.json", size: 4 }]);
+  assert.ok(Date.parse(next.objects[0].uploaded));
   assert.deepEqual((await g.calls()).metadata, ["list", "list"]);
   await g.account({ metadata: 2 });
 });
@@ -179,7 +224,7 @@ test("unknown routes and invalid guest inputs send nothing", async (t) => {
   await g.account();
 });
 
-for (const [kind, cap] of [["scan", 256], ["metadata", 100], ["upload", 160]]) {
+for (const [kind, cap] of [["scan", 256], ["metadata", 512], ["upload", 160]]) {
   test(`guest ${kind} cap permits the last send and refuses the next`, async (t) => {
     const g = await setup(t);
     if (kind === "metadata") await g.f.call("seedMetadata", key, "abc");
@@ -330,16 +375,31 @@ test("upload slots stay occupied during both read-backs", async (t) => {
   await g.account({ upload: 2 });
 });
 
-test("fifth simultaneous result read is busy before accessing R2", async (t) => {
+test("two hung PUTs release their leases and a later upload succeeds", { timeout: 90_000 }, async (t) => {
+  const g = await setup(t);
+  await g.ctl("faults", "hung");
+  const started = Date.now();
+  const expired = await Promise.all([g.upload(0), g.upload(1)]);
+  assert.deepEqual(expired.map(({ status }) => status), [502, 502]);
+  assert.equal((await g.upload(2)).status, 503);
+  await g.account({ upload: 2 });
+  await delay(Math.max(0, started + 61_000 - Date.now()));
+  await g.ctl("faults", null);
+  assert.equal((await g.upload(2)).status, 200);
+  assert.deepEqual((await g.f.snapshot()).parts.map(({ number }) => number), [2]);
+  await g.account({ upload: 3 });
+});
+
+test("third simultaneous result read is busy before accessing R2", async (t) => {
   const g = await setup(t);
   assert.equal((await g.upload()).status, 200);
   assert.equal((await g.gate("/v1/publish", "POST", Buffer.from('{"count":1,"totalBytes":3}'))).status, 200);
   const read = () => g.f.call("read", OWNER.tenant, OWNER.principal, g.a.job, 0);
   await g.ctl("hold", "resultRead");
-  const pending = Array.from({ length: 4 }, read);
-  await g.waitFor(({ gets }) => gets.length === 4);
+  const pending = Array.from({ length: 2 }, read);
+  await g.waitFor(({ gets }) => gets.length === 2);
   assert.deepEqual(await read(), deny("busy"));
-  assert.equal((await g.calls()).gets.length, 4);
+  assert.equal((await g.calls()).gets.length, 2);
   await g.ctl("release");
   for (const reply of await Promise.all(pending)) assert.deepEqual(reply, { ok: true, bytes: part });
   await g.account({ upload: 1 });

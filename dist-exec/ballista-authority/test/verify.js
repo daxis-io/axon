@@ -58,6 +58,8 @@ const gateTests = [
   "scan loss spends the unit and upstream busy stays marked as debited",
   "guest disconnect cancels the upstream scan stream",
   "metadata scopes and ranges are checked before one charged R2 operation",
+  "Parquet footer ranges stay inside the exact table root",
+  "timed STOP checks serve 256 reads within the 16-call budget",
   "metadata lists one page of at most one thousand names",
   "unknown routes and invalid guest inputs send nothing",
   ...["scan", "metadata", "upload"].map((kind) => `guest ${kind} cap permits the last send and refuses the next`),
@@ -69,7 +71,8 @@ const gateTests = [
   "STOP fences upload read-back after a lost write reply",
   "third simultaneous upload is busy before debit or write",
   "upload slots stay occupied during both read-backs",
-  "fifth simultaneous result read is busy before accessing R2",
+  "two hung PUTs release their leases and a later upload succeeds",
+  "third simultaneous result read is busy before accessing R2",
   "private role entrypoints reject every other role operation",
   "recordPart refuses conflicting metadata directly",
 ];
@@ -89,7 +92,7 @@ const guards = [
   ["debit kind", "JSON.parse(job.limits)[args.kind]", "JSON.parse(job.limits).scan", debitTest],
   ["result-conflict", 'if (result.count !== args.count || result.totalBytes !== args.totalBytes) return refuse("result_conflict");', "", "first publication wins, survives STOP and rejects a conflicting reference"],
   ["create-only", 'onlyIf: new Headers({ "If-None-Match": "*" }), ', "", resultTests[5], "results.js"],
-  ["read-back comparison", 'if (!await verifiedBytes(existing, bytes.byteLength, sha256)) return refuse("part_conflict");',
+  ["read-back comparison", 'if (!await verifiedBytes(existing, bytes.byteLength, sha256, lease)) return refuse("part_conflict");',
     "", resultTests[6], "results.js"],
   ["debit before write", 'const debit = await ask(env, "debit", { ...attempt, kind: "upload", units: 1 });\n    if (!debit.ok) return debit;',
     "", resultTests[4], "results.js"],
@@ -97,8 +100,8 @@ const guards = [
   ["total check", 'if (total !== args.totalBytes) return refuse("incomplete_result");', "", resultTests[1]],
   ["publication on read", 'if (job.state !== "Published") return refuse("not_published");', "", resultTests[0]],
   ["owner on read", " || job.tenant !== args.tenant || job.principal !== args.principal", "", resultTests[0]],
-  ["checksum on read", "await verifiedBytes(object, part.size, part.sha256)",
-    "object.size === part.size ? await object.arrayBuffer() : null", resultTests[0], "results.js"],
+  ["checksum on read", "await verifiedBytes(object, part.size, part.sha256, lease)",
+    "object.size === part.size ? new Uint8Array(await object.arrayBuffer()) : null", resultTests[0], "results.js"],
   ["scan debit", 'const debit = await ask(env, "debit", { ...attempt, kind: "scan", units: 1 });\n  if (!debit.ok) return error(debit.error, 409);',
     "", "scan bytes, status and type survive without forwarding guest credentials", "gate.js"],
   ["metadata debit", 'const debit = await ask(env, "debit", { ...attempt, kind: "metadata", units: 1 });\n  if (!debit.ok) return error(debit.error, 409);',
@@ -108,9 +111,18 @@ const guards = [
   ["STOP for ended jobs", 'Boolean(!service.stopped && job && job.state === "Active" && job.boot !== null)',
     'Boolean(!service.stopped && job && job.boot !== null)',
     "cancel fences guest during scan"],
-  ["simultaneous upload limit", 'if (uploads >= 2) return refuse("busy");', "",
+  ["simultaneous upload limit", 'if (slots.size >= 2) return refuse("busy");', "",
     "third simultaneous upload is busy before debit or write", "results.js"],
-  ["price row", '    ["R2 reads", scan * 256 + upload, 0.36 / 1e6, R2, CHECKED],', "", priceTest, "../test/price.test.js"],
+  ["price row", '    ["R2 reads", scan * gets + upload, 0.36 / 1e6, R2, CHECKED],', "", priceTest, "../test/price.test.js"],
+  ["STOP call cap", "if (scan.checks >= maxChecks) return 503;", "",
+    "timed STOP checks serve 256 reads within the 16-call budget", "../test/worker.js"],
+  ["lease expiry", "if (lease.expires <= now) {", "if (false) {",
+    "two hung PUTs release their leases and a later upload succeeds", "results.js"],
+  ["footer range cap", "(!range || range.length > SCAN_BYTES)", "false",
+    "Parquet footer ranges stay inside the exact table root", "gate.js"],
+  ["list attributes", ".map(({ key, size, uploaded }) => ({ key, size, uploaded: uploaded.toISOString() }))",
+    ".map(({ key }) => ({ key }))", "metadata lists one page of at most one thousand names", "gate.js"],
+  ["pinned gate CPU", '"cpu_ms": 1000', '"cpu_ms": 30000', priceTest, "../config/wrangler.gate.example.json"],
 ];
 
 async function results(folder, name) {
@@ -145,6 +157,7 @@ try {
   await cp(join(root, "test"), join(folder, "test"), { recursive: true });
   await cp(join(root, "package.json"), join(folder, "package.json"));
   await symlink(join(root, "node_modules"), join(folder, "node_modules"), "dir");
+  await cp(join(root, "config"), join(folder, "config"), { recursive: true });
   await cp(join(root, "src"), join(folder, "src"), { recursive: true });
   for (const [guard, original, replacement, name, file = "authority.js"] of guards) {
     const path = join(folder, "src", file);

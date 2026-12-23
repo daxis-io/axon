@@ -31,7 +31,7 @@ function oneReservation(before, reply, input) {
       client_key: input.key, digest: input.digest, state: "Active", reason: null,
       token, boot: null, start_by: NOW + 30_000, deadline: NOW + input.duration,
       lifetime_end: NOW + input.duration + 120_000, ceiling: CEILING,
-      limits: JSON.stringify({ metadata: 100, scan: 256, upload: 160 }),
+      limits: JSON.stringify({ metadata: 512, scan: 256, upload: 160 }),
       counts: "{}", result: null, container_stopped: 0,
     }],
     alarm: NOW + 30_000,
