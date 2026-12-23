@@ -210,7 +210,7 @@ test("overview recovers the open generation and an unconfirmed job without token
   const f = await fixture(t);
   const overview = () => f.request("overview");
   assert.deepEqual(await overview(), {
-    ok: true, generation: 0, stopped: true, allowance: 0, reserved: 0, unconfirmedJobs: [],
+    ok: true, generation: 0, stopped: true, allowance: 0, reserved: 0, unconfirmedJobs: [], stuckJobs: [],
   });
   await open(f);
   const a = await submit(f);
@@ -219,7 +219,7 @@ test("overview recovers the open generation and an unconfirmed job without token
   const before = await f.snapshot();
   assert.deepEqual(await overview(), {
     ok: true, generation: 1, stopped: false, allowance: 10 * CEILING,
-    reserved: CEILING, unconfirmedJobs: [a.job],
+    reserved: CEILING, unconfirmedJobs: [a.job], stuckJobs: [],
   });
   assert.deepEqual(await f.snapshot(), before);
   await f.request("confirmStopped", { job: a.job });

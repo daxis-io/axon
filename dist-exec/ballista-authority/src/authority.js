@@ -3,6 +3,7 @@ import { checksum, partCount, partNumber, partSize, refuse, string, totalSize } 
 
 export { ResultReader } from "./results.js";
 export { GuestGate, Operator, Runner, StopStatus } from "./gate.js";
+export { BallistaJobRunner, RunnerReconciler } from "./runner.js";
 
 const SCHEMA_VERSION = 3;
 
@@ -32,15 +33,20 @@ const atMost = (max) => (value) => positive(value) && value <= max;
 const lowerDebits = (value) => record(value)
   && Object.entries(value).every(([key, units]) => kind(key) && uint(units) && units <= LIMITS.debits[key]);
 
+const submission = [
+  { ...owner, key: text, digest: text, duration: atMost(LIMITS.duration) },
+  { limits: lowerDebits },
+];
+
 const REQUESTS = {
   open: [{ generation: uint, allowance: uint }],
   overview: [{}],
   scanStatus: [{}],
+  runnerStatus: [{ job: text }, { token: text }],
   stop: [{ requestId: text, name: text, reason: text }],
-  submit: [
-    { ...owner, key: text, digest: text, duration: atMost(LIMITS.duration) },
-    { limits: lowerDebits },
-  ],
+  submit: submission, // Internal fixtures only. Launcher admission must arm the reconciler.
+  runnerSubmit: [{ ...submission[0], epoch: positive }, submission[1]],
+  runnerOverview: [{ through: uint }],
   bind: [bound],
   debit: [{ ...bound, kind, units: positive }],
   recordPart: [{ ...bound, number: partNumber, sha256: checksum, size: partSize }],
@@ -62,8 +68,7 @@ export class BallistaJobAuthority extends DurableObject {
     this.#storage = ctx.storage;
     this.#clock = clock;
     this.#storage.transactionSync(() => {
-      if (this.#row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'service'")) return;
-      this.#sql(`
+      if (!this.#row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'service'")) this.#sql(`
       CREATE TABLE IF NOT EXISTS service (
         generation INTEGER NOT NULL PRIMARY KEY, stopped INTEGER NOT NULL,
         allowance INTEGER NOT NULL, reserved INTEGER NOT NULL CHECK (reserved <= allowance),
@@ -90,6 +95,9 @@ export class BallistaJobAuthority extends DurableObject {
         sha256 TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (job, number)
       );
       `);
+      if (this.#row("SELECT * FROM service")?.schema_version === SCHEMA_VERSION) {
+        this.#sql("CREATE TABLE IF NOT EXISTS runner_fence (id INTEGER PRIMARY KEY, through INTEGER NOT NULL)");
+      }
     });
   }
 
@@ -179,12 +187,17 @@ export class BallistaJobAuthority extends DurableObject {
       const job = this.#latest();
       return { ok: true, allowed: Boolean(!service.stopped && job && job.state === "Active" && job.boot !== null) };
     }
-    if (op === "overview") {
-      const unconfirmedJobs = this.#sql("SELECT id FROM jobs WHERE container_stopped = 0 ORDER BY seq")
-        .toArray().map(({ id }) => id);
+    if (op === "overview" || op === "runnerOverview") {
+      const pending = this.#sql("SELECT id, lifetime_end FROM jobs WHERE container_stopped = 0 ORDER BY seq").toArray();
+      const unconfirmedJobs = pending.map(({ id }) => id);
+      const stuckJobs = pending.filter(({ lifetime_end }) => lifetime_end <= now).map(({ id }) => id);
+      if (op === "runnerOverview" && unconfirmedJobs.length === 0) {
+        this.#sql("INSERT INTO runner_fence VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET through = max(through, excluded.through)",
+          args.through);
+      }
       return {
         ok: true, generation: service.generation, stopped: Boolean(service.stopped),
-        allowance: service.allowance, reserved: service.reserved, unconfirmedJobs,
+        allowance: service.allowance, reserved: service.reserved, unconfirmedJobs, stuckJobs,
       };
     }
     if (op === "open") {
@@ -211,8 +224,17 @@ export class BallistaJobAuthority extends DurableObject {
       if (job?.state === "Active") this.#finish(job, "Stopped", "operator_stop");
       return { ok: true, generation };
     }
-    if (op === "submit") return this.#submit(args, service, now);
+    if (op === "submit" || op === "runnerSubmit") return this.#submit(args, service, now);
     const job = this.#row("SELECT * FROM jobs WHERE id = ?", args.job);
+    if (op === "runnerStatus") {
+      if (!job) return refuse("not_found");
+      if (args.token !== undefined && args.token !== job.token) return refuse("stale_attempt");
+      const active = !service.stopped && job.state === "Active";
+      return {
+        ok: true, active, bound: job.boot !== null, deadline: job.deadline, startBy: job.start_by,
+        mayStart: args.token !== undefined && active && job.boot === null && now < job.start_by,
+      };
+    }
     if (op === "status" || op === "cancel" || op === "manifest") {
       if (!job || job.tenant !== args.tenant || job.principal !== args.principal) return refuse("not_found");
       if (op === "manifest") {
@@ -241,6 +263,9 @@ export class BallistaJobAuthority extends DurableObject {
     if (existing) {
       if (existing.digest !== args.digest) return refuse("key_conflict");
       return { ok: true, job: this.#view(existing, now) };
+    }
+    if (args.epoch !== undefined && args.epoch <= (this.#row("SELECT through FROM runner_fence")?.through ?? 0)) {
+      return refuse("admission_superseded");
     }
     if (service.stopped) return refuse("stopped");
     if (this.#holdsSlot(this.#latest(), now)) return refuse("busy");

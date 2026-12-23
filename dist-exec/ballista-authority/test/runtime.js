@@ -17,8 +17,14 @@ const options = convertV4MiniflareOptions({
     { type: "ESModule", path: root + "src/authority.js" },
     { type: "ESModule", path: root + "src/results.js" },
     { type: "ESModule", path: root + "src/gate.js" },
+    { type: "ESModule", path: root + "src/runner.js" },
+    { type: "ESModule", path: root + "test/runner-worker.js" },
   ],
-  durableObjects: { AUTHORITY: { className: "TestAuthority", useSQLite: true } },
+  durableObjects: {
+    AUTHORITY: { className: "TestAuthority", useSQLite: true },
+    JOB_RUNNERS: { className: "TestJobRunner", useSQLite: true },
+    RUNNER_RECONCILER: { className: "TestReconciler", useSQLite: true },
+  },
   bindings: {
     CLOCK: process.argv[3], TABLE_PREFIX: "tables/table-a", STOP_ROOT: "r2://fake/scan-output",
     LEAF_SHARED_SECRET: "synthetic-scan-credential", ...scanProfile.vars,
@@ -28,6 +34,7 @@ const options = convertV4MiniflareOptions({
     STORE: { name: "authority-test", entrypoint: "TestResultStore" },
     READER: { name: "authority-test", entrypoint: "TestResultReader" },
     GATE: { name: "authority-test", entrypoint: "TestGuestGate" },
+    GUEST_GATE: { name: "authority-test", entrypoint: "TestGuestGate" },
     SCAN: { name: "authority-test", entrypoint: "FakeScan" },
     STOP_STATUS: { name: "authority-test", entrypoint: "StopStatus" },
     OPERATOR: { name: "authority-test", entrypoint: "Operator" },
@@ -46,10 +53,17 @@ const ns = await mf.getDurableObjectNamespace("AUTHORITY");
 let stub = ns.get(ns.idFromName("authority"));
 const bucket = await mf.getR2Bucket("RESULTS");
 const metadata = await mf.getR2Bucket("METADATA");
+const jobRunners = await mf.getDurableObjectNamespace("JOB_RUNNERS");
+const reconcilers = await mf.getDurableObjectNamespace("RUNNER_RECONCILER");
 process.on("message", async ({ id, method, args }) => {
   try {
     let value;
-    if (method === "reconnect") stub = ns.get(ns.idFromName("authority"));
+    if (method === "jobRunner") {
+      const [job, op, ...rest] = args;
+      value = await jobRunners.get(jobRunners.idFromName(job))[op](...rest);
+    } else if (method === "reconciler") {
+      value = await reconcilers.get(reconcilers.idFromName("reconcile"))[args[0]](...args.slice(1));
+    } else if (method === "reconnect") stub = ns.get(ns.idFromName("authority"));
     else if (method === "http") value = (await mf.dispatchFetch("http://127.0.0.1/")).status;
     else if (method === "seedMetadata") await metadata.put(...args);
     else if (method === "seedMetadataPage") {
