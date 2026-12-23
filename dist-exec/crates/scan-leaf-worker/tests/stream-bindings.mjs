@@ -9,10 +9,13 @@ export default {
         if (phase) {
             const failure = () => new Error("get: private-r2-error-canary " + suffix);
             const bucket = env.TABLES;
+            let reads = 0;
+            const at = Number(req.headers.get("x-test-r2-at") ?? "1");
             env = { ...env, TABLES: new Proxy(bucket, {
                 get(target, name) {
                     if (name !== "get") return Reflect.get(target, name);
                     return async (...args) => {
+                        if (++reads !== at) return bucket.get(...args);
                         if (phase === "get") throw failure();
                         const object = await bucket.get(...args);
                         return new Proxy(object, {

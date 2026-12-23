@@ -920,6 +920,22 @@ async fn worker_slice_caps_and_sql_surface() {
     rig.command("resume").await;
     rig.reset("normal").await;
     slices_and_surface(&rig).await;
+
+    rig.reset("read-cap").await;
+    TRACE_BATCHES.store(true, Ordering::Relaxed);
+    let before = rig.gets().await;
+    let query = start(rig.options(slow_spec(&rig), "SELECT id, payload FROM fact"));
+    let error = collect(query).await.unwrap_err();
+    assert!(error.contains("terminal scan runner failure"), "{error}");
+    let requests = rig.state().await.requests;
+    assert_eq!(requests.len(), 1, "Ballista retried a terminal read limit");
+    assert_eq!(requests[0].identity.task_attempt, 0);
+    assert_eq!(
+        *FAILURES.lock().unwrap(),
+        [(requests[0].identity.clone(), FailureCode::LimitExceeded)]
+    );
+    assert_eq!(rig.gets().await - before, 2);
+    println!("table_read_cap_is_terminal: two GETs, one request, no retry");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

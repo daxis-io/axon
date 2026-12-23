@@ -27,6 +27,7 @@ mod worker_impl {
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
     use std::cell::Cell;
+    use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::{ops::Range, rc::Rc};
     use worker::*;
@@ -306,6 +307,23 @@ mod worker_impl {
                 .set("Content-Type", "application/json")?;
             return Ok(response);
         }
+        let stream_limits = if let Some(started) = stream_started {
+            let cap = env
+                .var("MAX_TABLE_GETS_PER_SCAN")
+                .ok()
+                .map(|value| value.to_string())
+                .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|value| value.parse::<NonZeroU64>().ok());
+            let Some(cap) = cap else {
+                return error(503, "invalid_config");
+            };
+            Some(stream::Limits {
+                started,
+                max_table_gets: cap.get(),
+            })
+        } else {
+            None
+        };
         let count_reservation = env.var(COUNT_RESERVATION).ok().map(|v| v.to_string());
         if (path == V3_COUNT) != count_reservation.is_some() {
             return error(503, "count_reservation_not_configured");
@@ -391,11 +409,11 @@ mod worker_impl {
             Ok(json) => json,
             Err(_) => return error(400, "invalid_task_json"),
         };
-        if let Some(started) = stream_started {
+        if let Some(limits) = stream_limits {
             let Some(stop) = stop else {
                 return error(503, "output_not_configured");
             };
-            return stream::respond(json, started, &env, config, permit, counters, stop);
+            return stream::respond(json, limits, &env, config, permit, counters, stop);
         }
         if v3 {
             return v3_task(

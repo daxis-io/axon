@@ -28,9 +28,14 @@ use worker::{Bucket, Env, Response, Result};
 
 const RELEASE_GRACE_MS: u64 = 250;
 
+pub(super) struct Limits {
+    pub(super) started: u64,
+    pub(super) max_table_gets: u64,
+}
+
 pub(super) fn respond(
     json: &str,
-    started: u64,
+    limits: Limits,
     env: &Env,
     config: Config,
     permit: Permit,
@@ -55,7 +60,7 @@ pub(super) fn respond(
         }
         ScanTask::V2(task) => task,
     };
-    let deadline = started.saturating_add(
+    let deadline = limits.started.saturating_add(
         remaining_ms
             .min(config.lease_ms)
             .min(task.limits.deadline_ms),
@@ -112,6 +117,7 @@ pub(super) fn respond(
         counters,
         deadline,
         progress: progress.clone(),
+        reads_left: Cell::new(limits.max_table_gets),
         failure: Cell::new(None),
     };
     let mut work = Some(Box::pin(async move {
@@ -219,6 +225,7 @@ struct StreamReader {
     counters: Rc<Counters>,
     deadline: u64,
     progress: Rc<Progress>,
+    reads_left: Cell<u64>,
     failure: Cell<Option<FailureCode>>,
 }
 
@@ -258,6 +265,13 @@ impl StreamReader {
             .checked_sub(range.start)
             .filter(|len| *len > 0)
             .ok_or(FailureCode::InvalidTask)?;
+        // Reserve the read before either subrequest can start.
+        let left = self
+            .reads_left
+            .get()
+            .checked_sub(1)
+            .ok_or(FailureCode::LimitExceeded)?;
+        self.reads_left.set(left);
         self.check().await?;
         bump(&self.progress.table_gets);
         let bytes = self

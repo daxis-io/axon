@@ -109,6 +109,7 @@ jobs:
           AXON_STREAM_FIXTURES="$scratch" cargo test --locked -p axon-scan-coordinator --test plan export_workerd_stream_tasks -- --ignored --exact
           cd crates/scan-leaf-worker
           node tests/workerd-stream.mjs "$scratch" "$python"
+          node tests/workerd-stream.mjs "$scratch" "$python" read-cap
           node tests/workerd-stream.mjs "$scratch" "$python" leases
           node tests/workerd-stream.mjs "$scratch" "$python" lease-unread
           echo "AXON_STREAM_TEST_SCRATCH=$scratch" >> "$GITHUB_ENV"

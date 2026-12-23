@@ -79,6 +79,7 @@ async function startWorker(slots, memorySizes = []) {
                 bindings: {
                     TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
                     LEAF_SHARED_SECRET: secret, ENABLE_SCAN_STREAM: "1",
+                    MAX_TABLE_GETS_PER_SCAN: "256",
                     MAX_CONCURRENT_SCANS: String(slots),
                     MAX_BUFFERED_BYTES: String(slots * (64 << 20)),
                 }},
@@ -117,7 +118,7 @@ function choose(request) {
         previous.task_attempt === id.task_attempt && previous.slice !== id.slice
     );
     let next;
-    if (state.mode === "transient" || state.mode === "concurrency") {
+    if (["transient", "concurrency", "read-cap"].includes(state.mode)) {
         next = state.mode;
     } else if (state.requests.length === 0 && ["headers", "body", "proxy-body", "ignore-disconnect"].includes(state.mode)) {
         next = state.mode;

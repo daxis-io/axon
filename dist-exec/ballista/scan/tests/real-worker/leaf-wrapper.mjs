@@ -61,6 +61,7 @@ export default {
     async fetch(request, env, ctx) {
         const mode = request.headers.get("x-axon-stage-c");
         if (mode === "headers") await rendezvous(env, "headers");
+        if (mode === "read-cap") env = {...env, MAX_TABLE_GETS_PER_SCAN: "2"};
         if (mode === "transient" || mode === "concurrency") {
             let first = true;
             const bucket = env.TABLES;

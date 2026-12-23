@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -36,6 +37,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         ...worker, name: "leaf",
         bindings: {
             ...bindings, ENABLE_SCAN_STREAM: "1",
+            MAX_TABLE_GETS_PER_SCAN: suite === "read-cap" ? "4" : "256",
             ...(["leases", "lease-upload", "lease-first-read"].includes(suite)
                 && { MAX_SCAN_LEASE_MS: "1000" }),
         },
@@ -52,7 +54,11 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     }, ...(suite === "stream" ? [
         { ...worker, name: "disabled-missing", bindings },
         { ...worker, name: "disabled-zero", bindings: { ...bindings, ENABLE_SCAN_STREAM: "0" } },
-    ] : [])],
+    ] : []), ...(suite === "read-cap" ? [undefined, "0", "-1", "1.5", "", "18446744073709551616"].map(
+        (cap, i) => ({ ...worker, name: `bad-cap-${i}`, bindings: {
+            ...bindings, ENABLE_SCAN_STREAM: "1", ...(cap === undefined ? {} : { MAX_TABLE_GETS_PER_SCAN: cap }),
+        } }),
+    ) : [])],
 }));
 let control;
 try {
@@ -78,6 +84,26 @@ try {
                 await tables.put(`fixtures/${table}/${file}`, await readFile(join(source, file)));
             }
         }
+    }
+    if (suite === "read-cap") {
+        const [task] = cases.generated.tasks;
+        const headers = { "x-leaf-shared-secret": bindings.LEAF_SHARED_SECRET, "content-type": "application/json" };
+        for (let i = 0; i < 6; i++) {
+            const invalid = await mf.getWorker(`bad-cap-${i}`);
+            const response = await invalid.fetch("http://leaf/v1/scan-stream", {
+                method: "POST", headers, body: JSON.stringify({ task: task.v2 }),
+            });
+            assert.equal(response.status, 503);
+            assert.deepEqual(await response.json(), { error: "invalid_config" });
+            const metrics = await invalid.fetch("http://leaf/v1/metrics", { headers });
+            assert.equal((await metrics.json()).table_get, 0);
+            const legacy = await invalid.fetch("http://leaf/scan", {
+                method: "POST", headers, body: JSON.stringify(task.v1),
+            });
+            assert.equal(legacy.status, 200);
+            assert.ok((await legacy.json()).outcome.Ok.ArrowIpc);
+        }
+        console.log("stream_read_cap_required_only_on_stream_route");
     }
     control = createServer(async (req, res) => {
         try {

@@ -4,7 +4,9 @@
 Worker with a configured STOP authority. The trusted submitter sends
 `x-leaf-shared-secret` and a JSON body of at most 1 MiB. Keep the endpoint
 on a private listener or service binding. The credential belongs only in
-the header.
+the header. Set `MAX_TABLE_GETS_PER_SCAN` to a positive decimal integer.
+This route returns HTTP 503 `invalid_config` if the setting is missing or
+invalid.
 
 The body has three fields:
 
@@ -36,7 +38,7 @@ payload length, and exactly that many bytes. Lengths are at most
 | Tag | Payload |
 | --- | --- |
 | 1 | One complete Arrow IPC stream with the schema and no batches |
-| 2 | One complete Arrow IPC stream with the same schema and exactly one nonempty batch |
+| 2 | One complete Arrow IPC stream with the same schema and exactly one nonempty batch of at most 8,192 rows |
 | 3 | UTF-8 JSON with `identity`, `rows`, `batches`, and `metrics` |
 | 4 | UTF-8 JSON with `identity`, `code`, and `metrics` |
 
@@ -78,6 +80,12 @@ is ready. It is then released when the body finishes or is dropped, or
 becomes reclaimable at the scan deadline plus 250 ms. A poll at or after
 the scan deadline emits failure and starts no more reads. Reads already
 issued to R2 may settle after disconnect or expiry.
+
+A scan can issue up to `MAX_TABLE_GETS_PER_SCAN` ranged table GETs.
+It reserves each read before its STOP check. A read beyond the cap
+ends the stream with `limit_exceeded` without another STOP call or GET.
+Failed GETs consume their reservation. The final `table_gets` metric
+counts the GETs actually attempted, including failures.
 
 Each ranged table GET also makes a STOP call. Both count toward the
 Worker subrequest limit, along with the admission and final STOP checks.

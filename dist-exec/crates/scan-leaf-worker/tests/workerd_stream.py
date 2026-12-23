@@ -304,6 +304,39 @@ def storage_errors(worker, task):
         print(f"r2_numeric_errors_{phase}: retryable allowlist and redaction", flush=True)
 
 
+def table_read_cap(worker, task):
+    # The payload scan reads two footer ranges and one range per selected group.
+    for groups, gets, code in [(1, 3, None), (2, 4, None), (3, 4, "limit_exceeded")]:
+        selected = copy.deepcopy(task)
+        selected["files"][0]["row_groups"] = selected["files"][0]["row_groups"][:groups]
+        before = worker.metrics()
+        connection, response = worker.submit(request(selected))
+        with closing(connection), response:
+            _, rows, _, metrics = decode(response, expected_error=code)
+            assert metrics["table_gets"] == gets
+            if code is None:
+                assert rows == groups * 1024
+        after = worker.metrics()
+        assert after["table_get"] - before["table_get"] == gets
+        # Two admission checks and a final check on success. The refused
+        # fifth read can reach neither the STOP binding nor the table bucket.
+        assert after["output_get"] - before["output_get"] == 2 + gets + (code is None)
+        print(f"table_read_cap_{groups}_groups: {gets} GETs, {code or 'success'}", flush=True)
+
+    for phase in ("get", "body"):
+        before = worker.metrics()
+        connection, response = worker.submit(request(task), **{
+            "x-test-r2-phase": phase, "x-test-r2-suffix": "(10043)", "x-test-r2-at": "4",
+        })
+        with closing(connection), response:
+            _, _, _, metrics = decode(response, expected_error="storage_unavailable")
+            assert metrics["table_gets"] == 4
+        after = worker.metrics()
+        assert after["table_get"] - before["table_get"] == 4
+        assert after["output_get"] - before["output_get"] == 6
+        print(f"table_read_cap_counts_failed_{phase}", flush=True)
+
+
 def await_condition(predicate, failure, timeout=3):
     expires = time.monotonic() + timeout
     while time.monotonic() < expires:
@@ -391,6 +424,8 @@ if __name__ == "__main__":
             slow_stream(worker, large, small["v2"])
         if suite in {"stream", "storage"}:
             storage_errors(worker, small["v2"])
+        if suite == "read-cap":
+            table_read_cap(worker, large)
         if suite.startswith("lease"):
             lease_recovery(worker, small, large, suite)
         if suite == "hosted-stop":
