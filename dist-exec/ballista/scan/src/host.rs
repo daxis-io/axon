@@ -490,7 +490,9 @@ async fn run(
     let plan = tokio::select! {
         reason = cancel_reason(&mut cancelled) => return Err(host_error(reason)),
         result = timeout_at(deadline, async {
-            tracing::info!("Planning an admitted Ballista query");
+            if gate.is_none() {
+                tracing::info!("Planning an admitted Ballista query");
+            }
             for table in query.tables {
                 let name = table.name.clone();
                 let table = registry.admit(table).await?;

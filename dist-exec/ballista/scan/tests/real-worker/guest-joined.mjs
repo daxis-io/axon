@@ -124,6 +124,10 @@ export async function guestJoined(rig, selected, memory = false) {
                 const previous = job.parts.get(url.pathname);
                 assert.ok(previous === undefined || previous === sha, "upload retry changed encoded bytes");
                 job.parts.set(url.pathname, sha);
+                if (["put-before", "put-after"].includes(job.fault)) {
+                    if (job.firstBytes) assert.ok(job.firstBytes.equals(body), "upload retry changed encoded bytes");
+                    else job.firstBytes = body;
+                }
                 job.uploads++;
                 if (job.fault === "put-before" && job.uploads === 1) return response.destroy();
                 if (job.fault === "put-exhaust" && job.uploads <= 2) return response.writeHead(502).end();
