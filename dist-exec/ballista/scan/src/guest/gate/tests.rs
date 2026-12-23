@@ -40,6 +40,14 @@ impl Server {
                     input.push(socket.read_u8().await.unwrap());
                 }
                 let input = String::from_utf8(input).unwrap();
+                if let Some(length) = input
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                {
+                    let length = length.parse::<usize>().unwrap();
+                    let mut body = vec![0; length];
+                    socket.read_exact(&mut body).await.unwrap();
+                }
                 let mut call = input.lines().next().unwrap().to_owned();
                 for line in input.lines() {
                     if line.starts_with("range:") {
@@ -240,6 +248,120 @@ async fn charged_metadata_retries_ranges_and_unit_refusal() {
     assert_eq!(server.calls.lock().unwrap().len(), 4);
 }
 
+#[tokio::test]
+async fn log_refusals_are_fixed_before_any_scan() {
+    for (status, expected) in [
+        ("400 Bad Request", "guest_log_object_limit"),
+        ("404 Not Found", "guest_log_units"),
+    ] {
+        let server = Server::serve(move |_, index| {
+            Some(match index {
+                1 => bound(0, 10_000, 1, 256),
+                2 => response(status, "", b"private canary"),
+                _ => panic!("unexpected send"),
+            })
+        })
+        .await;
+        let (gate, _) = server
+            .credentials()
+            .bind(Instant::now() + Duration::from_secs(3))
+            .await
+            .unwrap();
+        let gate = Arc::new(gate);
+        let store = GateStore::new(gate.clone(), "fixture/".into());
+        for key in [
+            "fixture/_delta_log/0+0.json",
+            "fixture/_delta_log/other.json",
+        ] {
+            assert!(
+                store
+                    .get_opts(&ObjectPath::from(key), GetOptions::default())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(*gate.stopped.borrow(), Some(expected));
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].contains("%2B"));
+        assert!(calls.iter().all(|call| !call.contains("scan-stream")));
+    }
+}
+
+#[tokio::test]
+async fn scan_http_classifies_ambiguous_and_charged_busy_then_stops_on_conflict() {
+    use crate::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sends = Arc::new(AtomicUsize::new(0));
+    let seen = sends.clone();
+    let server = Server::serve(move |request, _| {
+        if request.starts_with("POST /v1/scan-stream") {
+            return Some(match seen.fetch_add(1, Ordering::Relaxed) {
+                0 => response("502 Bad Gateway", "", b""),
+                1 => response(
+                    "503 Service Unavailable",
+                    "x-axon-debited: 1\r\n",
+                    br#"{"error":"busy"}"#,
+                ),
+                2 => response("409 Conflict", "", b"private canary"),
+                _ => panic!("unexpected scan"),
+            });
+        }
+        table_request(request)
+    })
+    .await;
+    let (gate, _) = server
+        .credentials()
+        .bind(Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    let gate = Arc::new(gate);
+    let plan = plan(Arc::clone(&gate), "SELECT id FROM fact").await;
+    let mut scan = None;
+    plan.apply(|node| {
+        if let Some(node) = node.downcast_ref::<crate::scan::Scan>() {
+            scan = Some((
+                node.node.plan.tasks[0].clone(),
+                node.node.plan.schema.clone(),
+            ));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    let (task, schema) = scan.unwrap();
+    gate.reserve(1).unwrap();
+    let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
+    for (task_attempt, expected) in [
+        (0, ScanError::Transient),
+        (1, ScanError::Transient),
+        (2, ScanError::Terminal),
+    ] {
+        let mut task = task.clone();
+        task.set_attempt(task_attempt);
+        let result = runner
+            .scan(
+                ScanAttempt {
+                    job: "job".into(),
+                    stage: 0,
+                    stage_attempt: 0,
+                    task: 0,
+                    task_attempt,
+                    scan: 1,
+                    slice: 0,
+                },
+                task,
+                schema.clone(),
+            )
+            .await;
+        assert!(matches!(result, Err(error) if error == expected));
+    }
+    assert_eq!(sends.load(Ordering::Relaxed), 3);
+    assert_eq!(*gate.stopped.borrow(), Some("guest_gate_conflict"));
+    assert_eq!(gate.units.lock().unwrap().retries, 62);
+}
+
 fn table_request(request: &str) -> Option<Vec<u8>> {
     let uri = request
         .lines()
@@ -299,6 +421,41 @@ fn table_request(request: &str) -> Option<Vec<u8>> {
 
 use crate::guest::GateStore;
 
+async fn plan(gate: Arc<Gate>, sql: &str) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+    let registry = Arc::new(AdmissionRegistry::for_host(
+        PlanningBudget::new(gate.deadline),
+        Some(gate),
+    ));
+    let provider = registry
+        .admit(TableSpec {
+            name: "fact".into(),
+            root: "s3://tables/fixture/".into(),
+            snapshot_version: 1,
+            columns: Vec::new(),
+            target_task_bytes: SLICE_BYTES,
+            limits: TaskLimitsV2 {
+                max_buffered_bytes: ROW_GROUP_BYTES,
+                max_output_bytes: 1 << 30,
+                max_groups: 1024,
+                max_distinct_values: 1024,
+                deadline_ms: 75_000,
+            },
+        })
+        .await
+        .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("fact", provider).unwrap();
+    let logical = ctx
+        .sql_with_options(sql, read_only_sql_options())
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap();
+    let physical = ctx.state().create_physical_plan(&logical).await.unwrap();
+    assert!(registry.plans_built() >= 2);
+    physical
+}
+
 #[tokio::test]
 async fn self_join_and_plain_projection_send_the_same_delta_reads() {
     let mut counts = Vec::new();
@@ -312,37 +469,7 @@ async fn self_join_and_plain_projection_send_the_same_delta_reads() {
             .bind(Instant::now() + Duration::from_secs(3))
             .await
             .unwrap();
-        let registry = Arc::new(AdmissionRegistry::for_host(
-            PlanningBudget::new(gate.deadline),
-            Some(Arc::new(gate)),
-        ));
-        let provider = registry
-            .admit(TableSpec {
-                name: "fact".into(),
-                root: "s3://tables/fixture/".into(),
-                snapshot_version: 1,
-                columns: Vec::new(),
-                target_task_bytes: SLICE_BYTES,
-                limits: TaskLimitsV2 {
-                    max_buffered_bytes: ROW_GROUP_BYTES,
-                    max_output_bytes: 1 << 30,
-                    max_groups: 1024,
-                    max_distinct_values: 1024,
-                    deadline_ms: 75_000,
-                },
-            })
-            .await
-            .unwrap();
-        let ctx = SessionContext::new();
-        ctx.register_table("fact", provider).unwrap();
-        let plan = ctx
-            .sql_with_options(sql, read_only_sql_options())
-            .await
-            .unwrap()
-            .into_optimized_plan()
-            .unwrap();
-        ctx.state().create_physical_plan(&plan).await.unwrap();
-        assert!(registry.plans_built() >= 2);
+        plan(Arc::new(gate), sql).await;
         let mut calls = server.calls.lock().unwrap().clone();
         assert!(calls.len() > 2);
         calls.sort_unstable();

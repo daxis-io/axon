@@ -334,6 +334,7 @@ impl ObjectStore for GateStore {
         Ok(ListResult {
             common_prefixes: Vec::new(),
             objects: self.list_log(prefix).await?,
+            extensions: Default::default(),
         })
     }
 

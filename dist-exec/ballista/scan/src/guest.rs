@@ -111,6 +111,7 @@ pub fn run_guest(scratch: &Path) -> gate::Result<()> {
     let start = Instant::now();
     let env = |key: &str| std::env::var(key).ok();
     let remaining = env("BALLISTA_REMAINING_MS")
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|ms| (1..=900_000).contains(ms))
         .ok_or("guest_input_invalid")?;
