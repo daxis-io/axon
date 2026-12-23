@@ -1,0 +1,104 @@
+name: WebKit editor timing
+
+# Pull requests that change the timing reporter check it on synthetic pages, which needs no WASM. A manual run also
+# times the two local-folder editor cases on one exact WASM build that the caller names. CI keeps those
+# builds for 7 days, so nothing here may depend on one by default.
+# See apps/axon-web/tests/webkit-editor-timing/README.md.
+on:
+  workflow_dispatch:
+    # fetch_wasm.py reads and checks these from the event file. Do not use them in an expression, which
+    # would put unchecked text into the log or a script.
+    inputs:
+      wasm_artifact_url:
+        description: browser-qualification-wasm artifact, as .../actions/runs/RUN/artifacts/ARTIFACT
+        type: string
+        required: true
+      archive_sha256:
+        description: SHA-256 of the whole artifact ZIP, from a record you trust
+        type: string
+        required: true
+      wasm_sha256:
+        description: SHA-256 of axon_web_wasm_bg.wasm in that artifact
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/webkit-editor-timing.yml
+      - apps/axon-web/tests/support/webkit-editor-timing*.ts
+      - apps/axon-web/tests/webkit-editor-timing/**
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: apps/axon-web
+
+jobs:
+  controls:
+    name: Check the timing probe in WebKit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check the WASM download against harmless archives
+        run: python3 -I tests/webkit-editor-timing/test_fetch_wasm.py
+      - name: Install WebKit
+        run: |
+          npm ci
+          npx playwright install --with-deps webkit
+      - name: Check the reporter against forced failures
+        run: node tests/webkit-editor-timing/check.mjs webkit
+
+  replay:
+    name: Time the local-folder cases in WebKit
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read # Downloads the artifact.
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install the exact WASM build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I tests/webkit-editor-timing/fetch_wasm.py src/wasm
+      - name: Install WebKit
+        run: |
+          npm ci
+          npx playwright install --with-deps webkit
+      - name: Time the two editor cases
+        env:
+          AXON_EDITOR_TIMING: webkit
+          AXON_EDITOR_SMOKE_BROWSER: webkit
+          PLAYWRIGHT_BASE_URL: https://127.0.0.1:5175
+        run: |
+          npm run build:fixture
+          ./node_modules/.bin/vite --host 127.0.0.1 --port 5175 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" || true' EXIT
+          curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
+          kill -0 "$server_pid"
+          npx playwright test --config playwright.editor-smoke.config.ts \
+            --grep 'opens a local Kernel sidecar|keeps a local Delta folder open after refusing' \
+            --reporter=list,./tests/support/webkit-editor-timing-reporter.ts \
+            --output "$RUNNER_TEMP/webkit-editor-timing"
+      - name: Upload the timing evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-editor-timing
+          path: ${{ runner.temp }}/webkit-editor-timing/webkit-editor-timing.json
+          if-no-files-found: warn
+          retention-days: 7
