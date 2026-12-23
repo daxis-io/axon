@@ -1,0 +1,5 @@
+{
+  "name": "ballista-job-gate-example",
+  "compatibility_date": "2026-11-17",
+  "limits": { "cpu_ms": 1000 }
+}
