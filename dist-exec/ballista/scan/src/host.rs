@@ -425,9 +425,13 @@ async fn run(
             let mut rows = distributed.execute(0, ctx.task_ctx())?;
             output.send(QueryEvent::Schema(rows.schema())).await
                 .map_err(|_| host_error("query cancelled"))?;
-            while let Some(batch) = rows.try_next().await? {
-                output.send(QueryEvent::Batch(batch)).await
-                    .map_err(|_| host_error("query cancelled"))?;
+            loop {
+                // Apply channel backpressure before Flight decodes the next batch.
+                let slot = output.reserve().await.map_err(|_| host_error("query cancelled"))?;
+                let Some(batch) = rows.try_next().await? else {
+                    break;
+                };
+                slot.send(QueryEvent::Batch(batch));
             }
             Ok(())
         }) => result.unwrap_or_else(|_| Err(host_error("query deadline expired"))),
