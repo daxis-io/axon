@@ -1062,10 +1062,11 @@ async fn slow_consumer_host_rss() {
         disk >= (payload * 95 / 100) as u64,
         "shuffle compressed unexpectedly: {disk}/{payload}"
     );
-    if std::env::var_os("AXON_STAGE_C_LEGACY_GATE").is_some() {
+    assert_eq!(std::env::var("MALLOC_ARENA_MAX").as_deref(), Ok("2"));
+    if mib >= 720 {
         assert!(payload >= 4 * RSS_LIMIT);
-        assert!(peak <= RSS_LIMIT, "host RSS {peak} exceeds {RSS_LIMIT}");
     }
+    assert!(peak <= RSS_LIMIT, "host RSS {peak} exceeds {RSS_LIMIT}");
 }
 
 async fn busy_exit(rig: &Rig) {

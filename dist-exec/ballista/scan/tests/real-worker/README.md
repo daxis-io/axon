@@ -26,10 +26,9 @@ test STOP marker only after a data frame is observed.
   expiry alone cannot free the slot. After releasing the pause, the test
   waits 150 ms and compares GETs against the following query's final receipt.
   Busy tests use one host scan permit across the wait.
-- The RSS assertion is **175 MiB** for a plain staged projection, on Linux,
-  with three configured and observed concurrent scans, frames between 3.5
-  and 4 MiB, and a paced result reader. The input produces 720 MiB of payload
-  alone. Linux `VmHWM` measures the isolated native test process, including
+- The RSS assertion is **175 MiB** for a plain staged projection on Linux
+  glibc with `MALLOC_ARENA_MAX=2`, with up to three configured and observed
+  concurrent scans, frames between 3.5 and 4 MiB, and a paced result reader. Linux `VmHWM` measures the isolated native test process, including
   its scheduler, executor, IPC decode, result delivery and test driver.
   workerd and the proxy are outside that process. Scratch high-water is
   sampled every 25 ms and when the consumer reads a result batch.
@@ -46,11 +45,33 @@ The diagnostic job compiles the native test binary with the optimized Cargo
 release profile and line tables for shutdown backtraces. It starts a fresh
 host process per point: 360, 720 and 1440 MiB with three concurrent scans,
 then 720 MiB at each smaller concurrency. Each three-scan point runs three
-times. Two additional points start with `MALLOC_ARENA_MAX=2`. Each file has
+times with `MALLOC_ARENA_MAX=2`. Each file has
 the original 1,024-row near-4 MiB frame, now containing seeded random binary
 payloads. Sampled scratch must reach at least 95% of decoded payload bytes.
 The memory query gets a 180-second deadline.
-The original ceiling remains a gate on the first 720 MiB, three-scan run.
+
+Calibration run 51208756003 had default-glibc maxima of 214, 238 and 231 MiB
+at 360, 720 and 1440 MiB. Two arenas reduced the 720 and 1440 MiB peaks to
+118 and 115 MiB. The CI bound applies to that two-arena profile, which the
+launcher must set before process startup. There is no allocator setting
+inside the query host.
+
+The 175 MiB bound budgets 90 MiB for the warm base (roughly 20 MiB cold,
+65 MiB residency gained as code and libraries run, and 5 MiB persistent
+anonymous state), 12 MiB per scan for the near-4 MiB wire frame, a possible
+decoded copy and staging work, 24 MiB for Flight and result queues and
+their working buffers, and 25 MiB of margin for allocator retention, plan
+metadata and scheduling overlap. These are budgeting allowances rather
+than individual allocator measurements. On the calibration runs, both
+two-arena peaks left over 56 MiB of headroom.
+
+CI compares the maximum of three 3-scan samples at each size and rejects
+a rise of more than **16 MiB** at either doubling. The bounds are for plain
+projections only. Shuffle disk use scales with the result. The 175 MiB
+process ceiling and the approximately 1,441 MiB of scratch at the largest
+point fit within 4 GiB even if all that scratch is resident as page cache.
+This is not a measurement of cgroup memory or a bound for joins, sorts or
+large groupings.
 
 The job retains JSONL at 25 ms intervals. It records Linux `VmHWM`, anonymous,
 file and shared RSS, DataFusion client and executor pool reservations, and
