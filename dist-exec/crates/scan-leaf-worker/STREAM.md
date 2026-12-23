@@ -23,8 +23,7 @@ The body has three fields:
   `identity.task_attempt`. Aggregate and output partitioning must be
   null. Use at most 128 row groups across all files. File and DV
   locations must resolve strictly below the task root. The configured
-  TABLES prefix must contain that root. The Worker checks STOP again
-  before every table GET and before emitting success.
+  TABLES prefix must contain that root.
 
 ## Response
 
@@ -82,10 +81,23 @@ the scan deadline emits failure and starts no more reads. Reads already
 issued to R2 may settle after disconnect or expiry.
 
 A scan can issue up to `MAX_TABLE_GETS_PER_SCAN` ranged table GETs.
-It reserves each read before its STOP check. A read beyond the cap
-ends the stream with `limit_exceeded` without another STOP call or GET.
-Failed GETs consume their reservation. The final `table_gets` metric
-counts the GETs actually attempted, including failures.
+It reserves each read before checking whether a STOP refresh is due.
+A read beyond the cap ends the stream with `limit_exceeded` without
+another STOP call or GET. Failed GETs consume their reservation. The
+final `table_gets` metric counts the GETs actually attempted, including
+failures. The planned deployment sets the cap to 256.
 
-Each ranged table GET also makes a STOP call. Both count toward the
-Worker subrequest limit, along with the admission and final STOP checks.
+A scan has at most 16 STOP checks in total, including two at admission.
+It checks before the first read and refreshes before a subsequent read
+once 10 seconds have elapsed since the last read check started. The
+sixteenth check is reserved for the success frame, which always needs
+a fresh check. If a read needs a refresh and would use that reserved
+check, the scan fails with `stop_unknown`. A failed or slow STOP reply
+also fails closed. No new read starts once the scan deadline is reached.
+
+A running scan may start reads in the cached 10-second window after STOP.
+The Worker enforces that window at read boundaries using Cloudflare's
+I/O-updated clock, which does not account for CPU time since the last I/O.
+An already-issued GET may settle after the window. STOP service calls
+count toward Cloudflare's 32-invocation limit and its subrequest limit.
+R2 GETs count toward the subrequest limit.

@@ -270,15 +270,24 @@ def slow_stream(worker, task, small):
     assert settled - after["table_get"] < full_reads
     print("disconnect_stops_reads_and_releases_stream_permit", flush=True)
 
+    before = worker.metrics()["table_get"]
     connection, response = worker.submit(request(task))
     with closing(connection), response:
         worker.refuses(request(small), 503, "busy")
+        await_condition(lambda: worker.metrics()["table_get"] > before,
+                        "scan made no table GET before STOP")
         worker.stop(True)
         try:
+            # The idle reader lets the cached check expire before any further
+            # ranges needed by this stream can start.
+            time.sleep(10.1)
+            expired = worker.metrics()["table_get"]
+            assert expired < before + full_reads
             decode(response, expected_error="stopped")
+            assert worker.metrics()["table_get"] == expired
         finally:
             worker.stop(False)
-    print("stop_during_stream_has_failure_frame_and_eof", flush=True)
+    print("stop_during_stream_blocks_reads_after_ten_seconds", flush=True)
 
     connection, response = worker.submit(request(task, remaining_ms=1500))
     with closing(connection), response:
@@ -318,9 +327,8 @@ def table_read_cap(worker, task):
                 assert rows == groups * 1024
         after = worker.metrics()
         assert after["table_get"] - before["table_get"] == gets
-        # Two admission checks and a final check on success. The refused
-        # fifth read can reach neither the STOP binding nor the table bucket.
-        assert after["output_get"] - before["output_get"] == 2 + gets + (code is None)
+        # Two admission checks, one before the first range and one on success.
+        assert after["output_get"] - before["output_get"] == 3 + (code is None)
         print(f"table_read_cap_{groups}_groups: {gets} GETs, {code or 'success'}", flush=True)
 
     for phase in ("get", "body"):
@@ -333,7 +341,7 @@ def table_read_cap(worker, task):
             assert metrics["table_gets"] == 4
         after = worker.metrics()
         assert after["table_get"] - before["table_get"] == 4
-        assert after["output_get"] - before["output_get"] == 6
+        assert after["output_get"] - before["output_get"] == 3
         print(f"table_read_cap_counts_failed_{phase}", flush=True)
 
 
@@ -399,13 +407,19 @@ def lease_recovery(worker, tasks, large, suite):
 
 
 def hosted_stop(worker, task):
-    before = worker.metrics()["table_get"]
-    conn, response = worker.submit(request(task))
-    with closing(conn), response:
-        _, rows, _, metrics = decode(response, expected_error="stopped")
-        assert rows == 0 and metrics["table_gets"] == 0
-    assert worker.metrics()["table_get"] == before
-    print("hosted_stop_status_checked_before_get", flush=True)
+    for case, code, expected_rows, gets in [
+        ("before_first_read", "stopped", 0, 0),
+        ("before_success", "stopped", 8, 3),
+        ("service_error", "stop_unknown", 0, 0),
+        ("slow_reply", "stop_unknown", 0, 0),
+    ]:
+        before = worker.metrics()["table_get"]
+        conn, response = worker.submit(request(task))
+        with closing(conn), response:
+            _, rows, _, metrics = decode(response, expected_error=code)
+            assert rows == expected_rows and metrics["table_gets"] == gets
+        assert worker.metrics()["table_get"] - before == gets
+        print(f"hosted_stop_status_{case}: {code}, {gets} table GETs", flush=True)
 
 
 if __name__ == "__main__":

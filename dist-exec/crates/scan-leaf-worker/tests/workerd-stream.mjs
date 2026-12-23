@@ -41,13 +41,14 @@ const mf = new Miniflare(convertV4MiniflareOptions({
             ...(["leases", "lease-upload", "lease-first-read"].includes(suite)
                 && { MAX_SCAN_LEASE_MS: "1000" }),
         },
-        ...(hosted && { serviceBindings: { STOP_STATUS: (request) => {
+        ...(hosted && { serviceBindings: { STOP_STATUS: async (request) => {
             if (request.method !== "GET" || request.url !== "https://stop.internal/v1/status") {
                 return new Response(null, { status: 404 });
             }
-            stopCalls++;
+            const call = ++stopCalls;
+            if (call === 13) await new Promise(resolve => setTimeout(resolve, 1250));
             return new Response(null, {
-                status: stopCalls === 3 ? 423 : 204,
+                status: call === 3 || call === 7 ? 423 : call === 10 ? 503 : 204,
                 headers: { "x-axon-stop-root-v1": bindings.OUTPUT_URI_PREFIX },
             });
         } } }),
@@ -129,7 +130,7 @@ try {
         String(control.address().port), suite], { stdio: "inherit" });
     const [code] = await once(child, "exit");
     if (code !== 0) throw new Error(`workerd stream test exited with ${code}`);
-    if (hosted && stopCalls !== 3) throw new Error(`expected three STOP calls, got ${stopCalls}`);
+    if (hosted) assert.equal(stopCalls, 13, "unexpected hosted STOP count");
 } finally {
     if (control) {
         control.closeAllConnections();

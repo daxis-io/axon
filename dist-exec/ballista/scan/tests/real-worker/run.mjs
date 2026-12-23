@@ -34,6 +34,7 @@ const stopModules = [
 
 let mf, target, state, starting, concurrency;
 let loadedTables;
+let stopLimitViolations = 0;
 let waiters = new Map();
 const live = new Set();
 const common = {
@@ -52,6 +53,10 @@ function rendezvous(request) {
     const action = new URL(request.url).pathname.slice(1);
     state.barriers[action] = (state.barriers[action] ?? 0) + 1;
     if (action === "stopped") return new Response(null, {status: 204});
+    if (action === "stop-limit-exceeded") {
+        stopLimitViolations++;
+        return new Response(null, {status: 204});
+    }
     if (action === "concurrency") {
         const simultaneous = (waiters.get(action)?.length ?? 0) + 1;
         state.peakConcurrent = Math.max(state.peakConcurrent, simultaneous);
@@ -373,6 +378,7 @@ try {
             assert.ok(maxima[2] - maxima[1] <= allowance, "RSS grew by over 16 MiB from 720 to 1440 MiB");
         });
     }
+    assert.equal(stopLimitViolations, 0, "a scan exceeded 16 STOP service calls");
     if (failures.length) throw new AggregateError(failures, "local Worker proof failed");
 } finally {
     for (const listener of [proxy, control]) {

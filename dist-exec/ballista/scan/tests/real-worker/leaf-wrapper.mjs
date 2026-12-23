@@ -59,6 +59,20 @@ function firstBatchGate(response, env) {
 
 export default {
     async fetch(request, env, ctx) {
+        const stop = env.STOP_STATUS;
+        let checks = 0;
+        env = {...env, STOP_STATUS: new Proxy(stop, {
+            get(target, key) {
+                if (key !== "fetch") return Reflect.get(target, key);
+                return async (...args) => {
+                    if (++checks > 16) {
+                        await rendezvous(env, "stop-limit-exceeded");
+                        return new Response(null, {status: 503});
+                    }
+                    return stop.fetch(...args);
+                };
+            },
+        })};
         const mode = request.headers.get("x-axon-stage-c");
         if (mode === "headers") await rendezvous(env, "headers");
         if (mode === "read-cap") env = {...env, MAX_TABLE_GETS_PER_SCAN: "2"};

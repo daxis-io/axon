@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io::Write;
 use std::task::Poll;
@@ -17,7 +17,7 @@ use axon_scan_task::stream::{
 use axon_scan_task::{LeafErrorKindV1, LeafMetricsV1, ScanTask, TaskLimitsV2};
 use futures::stream;
 
-use super::super::pure::Permit;
+use super::super::pure::{Permit, StreamStopChecks};
 use super::{
     bump, error, Clock, Config, Counters, IoError, RangeFuture, RangeReader, StopAuthority,
     WallClock,
@@ -118,6 +118,7 @@ pub(super) fn respond(
         deadline,
         progress: progress.clone(),
         reads_left: Cell::new(limits.max_table_gets),
+        stop_checks: RefCell::new(StreamStopChecks::after_admission()),
         failure: Cell::new(None),
     };
     let mut work = Some(Box::pin(async move {
@@ -132,7 +133,7 @@ pub(super) fn respond(
         )
         .await
         {
-            Ok((_, rows, batches)) => match reader.check().await {
+            Ok((_, rows, batches)) => match reader.check_before_success().await {
                 Ok(()) => control(
                     SUCCESS,
                     &Success {
@@ -226,6 +227,7 @@ struct StreamReader {
     deadline: u64,
     progress: Rc<Progress>,
     reads_left: Cell<u64>,
+    stop_checks: RefCell<StreamStopChecks>,
     failure: Cell<Option<FailureCode>>,
 }
 
@@ -238,7 +240,14 @@ impl StreamReader {
         }
     }
 
-    async fn check(&self) -> std::result::Result<(), FailureCode> {
+    async fn check_before_success(&self) -> std::result::Result<(), FailureCode> {
+        if !self.stop_checks.borrow_mut().before_success() {
+            return Err(FailureCode::StopUnknown);
+        }
+        self.check_stop().await
+    }
+
+    async fn check_stop(&self) -> std::result::Result<(), FailureCode> {
         self.check_deadline()?;
         match self.stop.check().await {
             Ok(false) => self.check_deadline(),
@@ -272,7 +281,17 @@ impl StreamReader {
             .checked_sub(1)
             .ok_or(FailureCode::LimitExceeded)?;
         self.reads_left.set(left);
-        self.check().await?;
+        self.check_deadline()?;
+        // Workers advance Date.now() at I/O boundaries. Evaluate at every
+        // read so a slow reply or a resumed body cannot reuse expired status.
+        let due = self
+            .stop_checks
+            .borrow_mut()
+            .before_read(WallClock.now_ms())
+            .ok_or(FailureCode::StopUnknown)?;
+        if due {
+            self.check_stop().await?;
+        }
         bump(&self.progress.table_gets);
         let bytes = self
             .counters

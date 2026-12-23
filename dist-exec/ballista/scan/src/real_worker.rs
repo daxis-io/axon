@@ -806,9 +806,12 @@ async fn cancellation_and_stop(rig: &Rig) {
     let query = start(rig.options(slow_spec(rig), FULL));
     wait_batch(|_| true).await;
     assert!(rig.state().await.requests[0].frames > 0);
+    assert!(rig.gets().await - before < full_gets);
+    rig.command("stop").await;
+    // The next body poll crosses the production refresh interval.
+    sleep(Duration::from_millis(10_100)).await;
     let stopped_at = rig.gets().await;
     assert!(stopped_at > before && stopped_at - before < full_gets);
-    rig.command("stop").await;
     rig.command("release/body").await;
     let error = timeout(FINISH_LIMIT, collect(query))
         .await
@@ -829,7 +832,7 @@ async fn cancellation_and_stop(rig: &Rig) {
     rig.command("resume").await;
     follow(rig).await;
     println!(
-        "real_worker_stop: first batch decoded; stopped at {}/{full_gets} GETs with no retry",
+        "real_worker_stop: no GET after the ten-second window, {}/{full_gets} GETs with no retry",
         stopped_at - before
     );
 }
