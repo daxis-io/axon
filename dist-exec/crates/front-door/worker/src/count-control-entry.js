@@ -32,6 +32,11 @@ export class CountControlOperator extends CreateOnlyEntrypoint {
 
 export class CountControlCoordinator extends CreateOnlyEntrypoint {
   async admit(request) { return await authority(this.env)?.admit(request) ?? closed(); }
+  async bindDispatch(request) { return await authority(this.env)?.bindDispatch(request) ?? closed(); }
+}
+
+export class CountControlDispatch extends WorkerEntrypoint {
+  async spendDispatch(request) { return await authority(this.env)?.spendDispatch(request) ?? closed(); }
 }
 
 // The leaf's STOP_STATUS contract (stopStatus in lib.js): 204 clear, 423 stopped, 503 unknown.

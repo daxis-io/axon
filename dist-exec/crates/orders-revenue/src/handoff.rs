@@ -993,6 +993,16 @@ fn load_ingress(
         })
         .transpose()?;
     #[cfg(feature = "count-admission-qualification")]
+    let scoped = match deployment("AXON_COUNT_QUALIFICATION_BUDGET_DISPATCH").as_deref() {
+        None => scoped,
+        Some("1") if control => Some(
+            scoped
+                .ok_or("COUNT budget dispatch requires the CONTROL endpoint")?
+                .with_budget_dispatch(deployment, sha)?,
+        ),
+        Some(_) => return Err("invalid COUNT budget dispatch opt-in".into()),
+    };
+    #[cfg(feature = "count-admission-qualification")]
     let scoped = match deployment("AXON_COUNT_QUALIFICATION_EXECUTION").as_deref() {
         None => scoped,
         Some("exchange") if profile.binding.enforcement_owner.trim().is_empty() => {

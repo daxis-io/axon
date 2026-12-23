@@ -536,31 +536,38 @@ impl LeafClient {
         Err(ClientError::Deadline)
     }
 
+    /// Sign a pre-serialized COUNT request without changing its body.
+    pub fn sign_count_request(&self, request: &mut reqwest::Request) -> Result<(), ClientError> {
+        let count = self.count.as_ref().ok_or(ClientError::InvalidConfig)?;
+        let body = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .ok_or(ClientError::InvalidConfig)?;
+        let mut mac = ring::hmac::Context::with_key(&count.key);
+        mac.update(b"axon-count-dispatch-v1\n");
+        mac.update(count.owner_sha.as_bytes());
+        mac.update(b"\n");
+        mac.update(count.profile_sha.as_bytes());
+        mac.update(format!("\n{}\n", count.read_bytes).as_bytes());
+        mac.update(body);
+        let mut signature = reqwest::header::HeaderValue::from_str(&hex::encode(mac.sign()))
+            .map_err(|_| ClientError::InvalidConfig)?;
+        signature.set_sensitive(true);
+        let headers = request.headers_mut();
+        headers.insert("x-axon-count-signature-v1", signature);
+        headers.insert("x-axon-count-profile-sha256", count.profile_sha.clone());
+        headers.insert("x-axon-count-read-bytes", count.read_bytes.into());
+        Ok(())
+    }
+
     async fn receive_v3(
         &self,
         endpoint: &Endpoint,
         task: &TaskEnvelopeV3,
     ) -> Result<(reqwest::StatusCode, Option<u64>, Option<String>, Vec<u8>), ClientError> {
         let mut request = self.http.post(&endpoint.v3_url).json(task).build()?;
-        if let Some(count) = &self.count {
-            let body = request
-                .body()
-                .and_then(reqwest::Body::as_bytes)
-                .ok_or(ClientError::InvalidConfig)?;
-            let mut mac = ring::hmac::Context::with_key(&count.key);
-            mac.update(b"axon-count-dispatch-v1\n");
-            mac.update(count.owner_sha.as_bytes());
-            mac.update(b"\n");
-            mac.update(count.profile_sha.as_bytes());
-            mac.update(format!("\n{}\n", count.read_bytes).as_bytes());
-            mac.update(body);
-            let mut signature = reqwest::header::HeaderValue::from_str(&hex::encode(mac.sign()))
-                .map_err(|_| ClientError::InvalidConfig)?;
-            signature.set_sensitive(true);
-            let headers = request.headers_mut();
-            headers.insert("x-axon-count-signature-v1", signature);
-            headers.insert("x-axon-count-profile-sha256", count.profile_sha.clone());
-            headers.insert("x-axon-count-read-bytes", count.read_bytes.into());
+        if self.count.is_some() {
+            self.sign_count_request(&mut request)?;
         } else {
             request
                 .headers_mut()

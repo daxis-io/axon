@@ -19,6 +19,11 @@ const MAX_SCOPE_LENGTH = 1024;
 const MAX_KEY_LENGTH = 1024;
 export const STOP_READ_WAIT_MS = 750; // the wait of the existing stopStatus contract in lib.js
 const ADMISSION_FIELDS = "epoch,execution_id,generation,marker_key,owner,scope,slot_key";
+const BUDGET_FIELDS = "deadline_at_ms,leaf_read_bytes,owner_sha256,planning_read_bytes,profile_sha256,reserved_table_read_bytes";
+const DISPATCH_FIELDS = "deadline_at_ms,epoch,generation,identity,leaf_read_bytes,owner_sha256,profile_sha256,scope,task_bytes,task_sha256";
+const TASK_FIELDS = "execution_id,fence,invocation_id,plan_digest,stage_id,task_id".split(",");
+const PLANNING_BYTES = 16_384;
+const LEAF_BYTES = 16_932;
 const STOP_FIELDS = "epoch,reason,request_id,scope,stopped_by";
 const encoder = new TextEncoder();
 
@@ -92,6 +97,12 @@ export class CountControlAuthority extends DurableObject {
         generation INTEGER NOT NULL,
         granted INTEGER NOT NULL CHECK (granted IN (0, 1))
       )`);
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS control_dispatch (
+        id INTEGER PRIMARY KEY REFERENCES control_admission(id) CHECK (id = 1),
+        receipt TEXT NOT NULL,
+        task TEXT,
+        spent INTEGER NOT NULL DEFAULT 0 CHECK (spent IN (0, 1))
+      )`);
       // One row per object for the life of the authority: a primary key per kind is the one-time intent.
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS control_effects (
         kind TEXT PRIMARY KEY CHECK (kind IN ('stop', 'slot', 'marker')),
@@ -148,6 +159,14 @@ export class CountControlAuthority extends DurableObject {
     return reply.ok ? reply : { ...reply, admitted: false };
   }
 
+  bindDispatch(request) {
+    return this.#authorizeDispatch(request, false);
+  }
+
+  spendDispatch(request) {
+    return this.#authorizeDispatch(request, true);
+  }
+
   // Status first re-reads each held write. An exact match resolves it; nothing here writes to R2.
   async status() {
     const config = this.#config();
@@ -185,7 +204,9 @@ export class CountControlAuthority extends DurableObject {
     const config = this.#config();
     if (config === null) return refuse("count_control_disabled");
     if (!config.admission) return refuse("admission_disabled");
-    if (!shaped(request, ADMISSION_FIELDS) || !posInt(request.epoch) || !posInt(request.generation) ||
+    const budgetMode = this.env.COUNT_CONTROL_BUDGET_DISPATCH === "1";
+    const fields = budgetMode ? "budget," + ADMISSION_FIELDS : ADMISSION_FIELDS;
+    if (!shaped(request, fields) || !posInt(request.epoch) || !posInt(request.generation) ||
         [request.scope, request.execution_id, request.owner, request.slot_key, request.marker_key].some((v) => typeof v !== "string")) {
       return refuse("invalid_request");
     }
@@ -194,9 +215,21 @@ export class CountControlAuthority extends DurableObject {
     if (request.owner !== config.owner) return refuse("owner_mismatch");
     if (request.slot_key !== config.slot_key || request.marker_key !== config.marker_key) return refuse("key_mismatch");
 
+    let receipt = null;
+    if (budgetMode) {
+      const { budget } = request;
+      if (!shaped(budget, BUDGET_FIELDS) || !digest(budget.profile_sha256) ||
+          !posInt(budget.deadline_at_ms) || budget.planning_read_bytes !== PLANNING_BYTES ||
+          budget.leaf_read_bytes !== LEAF_BYTES || budget.reserved_table_read_bytes !== PLANNING_BYTES + LEAF_BYTES ||
+          !this.#withinDeploymentCap(budget.reserved_table_read_bytes) ||
+          budget.owner_sha256 !== await sha256(encoder.encode(config.owner))) return refuse("invalid_budget");
+      const { scope, execution_id, owner, epoch, generation } = request;
+      receipt = { scope, execution_id, owner, epoch, generation, ...budget };
+    }
+
     const early = this.#decided(config, request);
     if (early) return early;
-    const physical = await this.#physicalStop(config);
+    const physical = await this.#physicalStop(config, receipt?.deadline_at_ms);
     if (physical !== "running") return refuse(physical === "stopped" ? "stopped" : "stop_unknown");
     const { scope, execution_id, owner } = config;
     const marker = JSON.stringify({ version: 1, execution_id, execution_root: `${scope}x/${execution_id}/`, owner, at_ms: Date.now() });
@@ -206,22 +239,24 @@ export class CountControlAuthority extends DurableObject {
       key: config.marker_operation_key, record_sha256: await sha256(markerBytes), bytes: markerBytes.byteLength,
     };
 
-    const opened = this.#openAdmission(config, request, operation);
+    const opened = this.#openAdmission(config, request, operation, receipt);
     if (!opened.opened) return opened;
     if (!await this.#create("slot")) return this.#notAdmitted("slot");
     // The marker's intent exists only once the slot is proven. STOP is checked in the same transaction.
     const marked = this.ctx.storage.transactionSync(() => {
       if (this.#stopped()) return false;
+      if (receipt && Date.now() >= receipt.deadline_at_ms) return false;
       this.#intend("marker", config.marker_key, request.epoch, request.generation, marker);
       return true;
     });
-    if (!marked) return refuse("stopped");
+    if (!marked) return refuse(this.#stopped() ? "stopped" : "deadline");
     if (!await this.#create("marker")) return this.#notAdmitted("marker");
     // The lifecycle settles its operation from a fresh exact read of both objects.
     const { epoch, generation } = request;
     const settled = await this.#lifecycle.settleOperation({ epoch, generation, operation });
     return this.ctx.storage.transactionSync(() => {
       if (this.#stopped()) return refuse("stopped"); // grant
+      if (receipt && Date.now() >= receipt.deadline_at_ms) return refuse("deadline");
       if (settled.disposition !== "settled") return refuse("held", { effect: "admission", reason: settled.error ?? null });
       this.ctx.storage.sql.exec("UPDATE control_admission SET granted = 1 WHERE id = 1");
       return { ok: true, admitted: true, disposition: "admitted", epoch, generation };
@@ -244,11 +279,12 @@ export class CountControlAuthority extends DurableObject {
   }
 
   // One transaction: generation, lifecycle operation, admission and slot intent, or nothing.
-  #openAdmission(config, request, operation) {
+  #openAdmission(config, request, operation, receipt) {
     const { epoch, generation } = request;
     return this.#atomic(() => {
       const decided = this.#decided(config, request);
       if (decided) return decided;
+      if (receipt && Date.now() >= receipt.deadline_at_ms) return refuse("deadline");
       const acquired = this.#lifecycle.acquireGeneration({ epoch });
       if (!acquired.ok) return acquired;
       if (acquired.generation !== generation) return refuse("stale_generation");
@@ -256,8 +292,57 @@ export class CountControlAuthority extends DurableObject {
       if (registered.disposition !== "dispatch") return refuse(registered.error ?? "operation_not_new");
       this.ctx.storage.sql.exec("INSERT INTO control_admission (id, identity, epoch, generation, granted) VALUES (1, ?, ?, ?, 0)",
         this.#identity(config), epoch, generation);
+      if (receipt) this.ctx.storage.sql.exec("INSERT INTO control_dispatch (id, receipt) VALUES (1, ?)", JSON.stringify(receipt));
       this.#intend("slot", config.slot_key, epoch, generation, config.owner);
       return { ok: true, opened: true };
+    });
+  }
+
+  #dispatchRow() {
+    return this.ctx.storage.sql.exec("SELECT * FROM control_dispatch WHERE id = 1").toArray()[0];
+  }
+
+  #withinDeploymentCap(bytes) {
+    const cap = Number(this.env.COUNT_CONTROL_BUDGET_MAX_BYTES);
+    return posInt(cap) && String(cap) === this.env.COUNT_CONTROL_BUDGET_MAX_BYTES && bytes <= cap;
+  }
+
+  #authorizeDispatch(request, spend) {
+    const config = this.#config();
+    if (!config?.admission || this.env.COUNT_CONTROL_BUDGET_DISPATCH !== "1") return refuse("count_control_disabled");
+    if (!shaped(request, DISPATCH_FIELDS) || !shaped(request.identity, TASK_FIELDS.join(",")) ||
+        !digest(request.task_sha256) || !posInt(request.task_bytes) || request.task_bytes > 1024 * 1024 ||
+        !digest(request.identity.plan_digest) ||
+        ![request.identity.stage_id, request.identity.task_id].every(value =>
+          typeof value === "string" && value.length > 0 && encoder.encode(value).byteLength <= 128)) return refuse("invalid_dispatch");
+    return this.ctx.storage.transactionSync(() => {
+      if (this.#durableStop(config) !== "running") return refuse(this.#stopped() ? "stopped" : "stop_unknown");
+      const row = this.#dispatchRow();
+      const admission = this.#admission();
+      if (!row || admission?.granted !== 1 || admission.identity !== this.#identity(config)) return refuse("dispatch_missing");
+      const receipt = JSON.parse(row.receipt);
+      const { epoch, generation } = this.#lifecycle.status();
+      if (receipt.owner !== config.owner || receipt.execution_id !== config.execution_id ||
+          receipt.scope !== config.scope || receipt.epoch !== epoch || receipt.generation !== generation.active ||
+          admission.epoch !== epoch || admission.generation !== generation.active ||
+          request.identity.execution_id !== receipt.execution_id || request.identity.fence !== receipt.generation ||
+          request.identity.invocation_id !== `f${receipt.generation}-i1` ||
+          !["scope", "epoch", "generation", "owner_sha256", "profile_sha256", "deadline_at_ms", "leaf_read_bytes"]
+            .every(field => request[field] === receipt[field]) ||
+          !this.#withinDeploymentCap(receipt.reserved_table_read_bytes)) return refuse("dispatch_mismatch");
+      if (Date.now() >= receipt.deadline_at_ms) return refuse("deadline");
+      const task = JSON.stringify({
+        sha256: request.task_sha256, bytes: request.task_bytes,
+        identity: Object.fromEntries(TASK_FIELDS.map(field => [field, request.identity[field]])),
+      });
+      if (spend) {
+        if (row.spent || row.task !== task) return refuse("dispatch_unavailable");
+        this.ctx.storage.sql.exec("UPDATE control_dispatch SET spent = 1 WHERE id = 1");
+        return { ok: true, spent: true };
+      }
+      if (row.task !== null || row.spent) return refuse("dispatch_already_bound");
+      this.ctx.storage.sql.exec("UPDATE control_dispatch SET task = ? WHERE id = 1", task);
+      return { ok: true, bound: true };
     });
   }
 
@@ -293,12 +378,18 @@ export class CountControlAuthority extends DurableObject {
       this.#mark(kind, "undispatched", "refused_before_dispatch");
       return false;
     }
+    const deadline = kind === "stop" ? Infinity : this.#dispatchDeadline();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      this.#mark(kind, "undispatched", "deadline");
+      return false;
+    }
     let ack;
     try {
       ack = await bounded(this.env.CONTROL.put(row.object_key, encoder.encode(row.body), {
         onlyIf: { etagDoesNotMatch: "*" },
         customMetadata: { attempt: row.attempt_id },
-      }), R2_WAIT_MS);
+      }), Math.min(R2_WAIT_MS, remaining));
     } catch {
       this.#mark(kind, "held", "acknowledgement_lost");
       return false;
@@ -308,7 +399,7 @@ export class CountControlAuthority extends DurableObject {
       return false;
     }
     this.ctx.storage.sql.exec("UPDATE control_effects SET version = ?, etag = ? WHERE kind = ?", ack.version, ack.etag, kind);
-    const seen = await this.#observe(kind);
+    const seen = await this.#observe(kind, deadline);
     if (this.#resolve(kind, seen, "acknowledged")) return true;
     this.#mark(kind, "held", seen.reason);
     return false;
@@ -324,19 +415,26 @@ export class CountControlAuthority extends DurableObject {
 
   // Reads one object back and compares it with its row: exact bytes, acknowledged version and ETag
   // (when an acknowledgement arrived) and attempt. Returns { bytes, version, etag } or { reason }.
-  async #observe(kind) {
+  async #observe(kind, deadline = Infinity) {
     const row = this.#effect(kind);
     const expected = encoder.encode(row.body);
     let object;
     let bytes;
     try {
-      object = await bounded(this.env.CONTROL.get(row.object_key), R2_WAIT_MS);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { reason: "deadline" };
+      object = await bounded(this.env.CONTROL.get(row.object_key), Math.min(R2_WAIT_MS, remaining));
       if (object === null) return { reason: "absent" };
       if (object.size !== expected.byteLength) {
         await object.body?.cancel();
         return { reason: "bytes_mismatch" };
       }
-      bytes = new Uint8Array(await bounded(object.arrayBuffer(), R2_WAIT_MS));
+      const bodyRemaining = deadline - Date.now();
+      if (bodyRemaining <= 0) {
+        await object.body?.cancel();
+        return { reason: "deadline" };
+      }
+      bytes = new Uint8Array(await bounded(object.arrayBuffer(), Math.min(R2_WAIT_MS, bodyRemaining)));
     } catch {
       return { reason: "unreadable" };
     }
@@ -360,14 +458,17 @@ export class CountControlAuthority extends DurableObject {
 
   // The lifecycle's snapshot: both objects, each still exactly the one its row settled on.
   async #readPair() {
-    const slot = await this.#observe("slot");
-    const marker = await this.#observe("marker");
+    const deadline = this.#dispatchDeadline();
+    const slot = await this.#observe("slot", deadline);
+    const marker = await this.#observe("marker", deadline);
     return slot.reason || marker.reason ? null : { ownerSlot: slot.bytes, marker: marker.bytes };
   }
 
-  async #physicalStop(config) {
+  async #physicalStop(config, deadline = Infinity) {
     try {
-      return await bounded(this.env.CONTROL.head(config.stop_key), STOP_READ_WAIT_MS) === null ? "running" : "stopped";
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return "unknown";
+      return await bounded(this.env.CONTROL.head(config.stop_key), Math.min(STOP_READ_WAIT_MS, remaining)) === null ? "running" : "stopped";
     } catch {
       return "unknown"; // An access error is not evidence of absence.
     }
@@ -407,6 +508,11 @@ export class CountControlAuthority extends DurableObject {
 
   #admission() {
     return this.ctx.storage.sql.exec("SELECT * FROM control_admission WHERE id = 1").toArray()[0] ?? null;
+  }
+
+  #dispatchDeadline() {
+    const budget = this.#dispatchRow();
+    return budget ? JSON.parse(budget.receipt).deadline_at_ms : Infinity;
   }
 
   #effect(kind) {

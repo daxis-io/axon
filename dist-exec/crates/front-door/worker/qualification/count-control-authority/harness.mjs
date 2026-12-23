@@ -4,7 +4,7 @@
 // bucket binding and storage.sync() that this subclass hands to the production constructor.
 import { DurableObject } from "cloudflare:workers";
 import { controlConfig, CountControlAuthority as Production } from "../../src/count-control-authority.js";
-export { CountControlCoordinator, CountControlOperator, CountControlStop } from "../../src/count-control-entry.js";
+export { CountControlCoordinator, CountControlDispatch, CountControlOperator, CountControlStop } from "../../src/count-control-entry.js";
 
 let probe = null; // the live instance's probe, for the digest wrapper
 const digest = crypto.subtle.digest.bind(crypto.subtle);
@@ -120,6 +120,15 @@ export class CountControlAuthority extends Production {
   }
   testExec(query, ...args) { this.ctx.storage.sql.exec(query, ...args); }
   testAbort() { this.ctx.abort("injected restart"); }
+
+  async spendDispatch(request) {
+    const ack = super.spendDispatch(request);
+    if (ack.ok) {
+      await this.ctx.storage.sync();
+      await this.#probe.at("spent", "");
+    }
+    return ack;
+  }
 }
 
 // An R2 write that already left the authority. It outlives the authority instance that sent it.

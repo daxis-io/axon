@@ -1,6 +1,6 @@
 // The hosted qualification invokes this file explicitly with its native and WASM artifacts.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -27,6 +27,7 @@ const scope = "r2://exchange/" + root;
 const execution = "a".repeat(64);
 const owner = "local-count-control-owner";
 const bearer = "c".repeat(64);
+const dispatchKey = "d".repeat(64);
 const allowance = 33316;
 const slot = root + "_ops/owners/" + execution;
 const marker = root + "_ops/running/" + execution + "~" + owner;
@@ -95,7 +96,8 @@ async function serve(t, handler) {
   return "http://127.0.0.1:" + server.address().port;
 }
 
-async function boot(t, { admission = true } = {}) {
+async function boot(t, { admission = true, budget = false, profileCap = allowance,
+  deploymentCap = allowance, variants = {} } = {}) {
   const name = t.name;
   const dir = await mkdtemp(join(receipts, "state-" + name + "-"));
   const source = join(dir, "source");
@@ -104,7 +106,7 @@ async function boot(t, { admission = true } = {}) {
     writeFile(join(source, file), body)));
   const profile = JSON.stringify({
     port: 0, bearer_sha256: sha(bearer), source_directory: source, manifest_json: manifest,
-    binding, deadline_at_ms: Date.now() + 60_000, max_scan_bytes: allowance, max_arrow_ipc_bytes: 4096,
+    binding, deadline_at_ms: Date.now() + 60_000, max_scan_bytes: profileCap, max_arrow_ipc_bytes: 4096,
     hosted: { plan: "one_wasm_scan_one_native_count_reducer", planning_read_bytes: 16384,
       output_root: scope, control_bucket: "control" },
   });
@@ -116,16 +118,32 @@ async function boot(t, { admission = true } = {}) {
   const storeArrivals = [];
   const faults = {};
   const config = { modulesRoot: worker, compatibilityDate: "2026-11-01" };
+  const dispatchServices = {
+    COUNT_DISPATCH_AUTHORITY: service("authority", "CountControlDispatch"),
+    STOP_STATUS: service("authority", "CountControlStop"), COUNT_LEAF: service("leaf", "CountLeaf"),
+  };
+  const dispatcher = (name, { bindings, omit, stop } = {}) => ({
+    ...config, name,
+    modules: ["src/count-dispatch.js", "src/lib.js"].map(path => module(join(worker, path))),
+    bindings: { COUNT_DISPATCH_MODE: "authority-budget", OUTPUT_URI_PREFIX: scope,
+      COUNT_OWNER_SHA256: sha(owner), COUNT_DISPATCH_HMAC_KEY: dispatchKey, ...bindings },
+    serviceBindings: Object.fromEntries(Object.entries({ ...dispatchServices, ...(stop && { STOP_STATUS: stop }) })
+      .filter(([key]) => key !== omit)),
+  });
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false }, resourcePersistencePath: dir,
     workers: [{
-      ...config, name: "bridge", modules: [module(join(worker, qualify, "bridge.mjs"))],
+      ...config, name: "bridge", modules: [module(join(worker, qualify, budget ? "budget-bridge.mjs" : "bridge.mjs"))],
       serviceBindings: { COORDINATOR: service("authority", "CountControlCoordinator"),
-        STOP: service("authority", "CountControlStop"), LEAF: service("leaf", "CountLeaf") },
+        STOP: service("authority", "CountControlStop"),
+        ...(budget ? { DISPATCH: service("dispatch", "CountDispatch"), ...Object.fromEntries(
+          Object.keys(variants).map(name => ["TEST_" + name, service(name, "CountDispatch")])) }
+          : { LEAF: service("leaf", "CountLeaf") }) },
     }, {
       ...config, name: "authority", modules: controlModules,
       bindings: { COUNT_CONTROL_ENABLED: "1", COUNT_CONTROL_ADMISSION: admission ? "1" : "0",
-        COUNT_CONTROL_SCOPE: scope, COUNT_CONTROL_EXECUTION_ID: execution, COUNT_CONTROL_OWNER: owner },
+        COUNT_CONTROL_SCOPE: scope, COUNT_CONTROL_EXECUTION_ID: execution, COUNT_CONTROL_OWNER: owner,
+        ...(budget && { COUNT_CONTROL_BUDGET_DISPATCH: "1", COUNT_CONTROL_BUDGET_MAX_BYTES: String(deploymentCap) }) },
       durableObjects: { COUNT_CONTROL_AUTHORITY: { className: "CountControlAuthority", useSQLite: true } },
       r2Buckets: { CONTROL: "control" },
     }, {
@@ -140,12 +158,14 @@ async function boot(t, { admission = true } = {}) {
         TRACE: async request => {
           const kind = new URL(request.url).pathname.slice(1);
           trace.push({ kind, ...await request.json() });
+          if (kind === "invocation" && faults.stopAtClaim) await install();
+          if (kind === "invocation" && faults.unknownAtClaim) await inspect("testFault", { kind: "head-fails", key: stopKey });
           if (kind === "table" && faults.stopAfterClaim && trace.filter(e => e.kind === "table").length === 2) {
             await install();
           }
           return new Response(null, { status: 204 });
         } },
-    }],
+    }, ...(budget ? [dispatcher("dispatch"), ...Object.entries(variants).map(([name, options]) => dispatcher(name, options))] : [])],
   }));
   t.after(() => mf.dispose());
   const tables = await mf.getR2Bucket("TABLES", "leaf");
@@ -168,9 +188,14 @@ async function boot(t, { admission = true } = {}) {
     const response = await bridge.fetch("http://test.invalid/stop");
     return [response.status, response.headers.get("x-axon-stop-root-v1")];
   };
+  const taskHeaders = ["x-axon-count-signature-v1", "x-axon-count-profile-sha256", "x-axon-count-read-bytes",
+    "x-axon-count-epoch", "x-axon-count-generation"];
+  const sendDispatch = (body, headers, name = "dispatch") =>
+    bridge.fetch("http://test.invalid/" + name, { method: "POST", body, headers });
   const relay = await serve(t, async (req, res) => {
     const path = req.url;
-    if (!["/v1/control-qualification/admit", "/v1/control-qualification/leaf"].includes(path)) {
+    const routes = budget ? ["admit", "bind", "dispatch"] : ["admit", "leaf"];
+    if (!routes.some(route => path === "/v1/control-qualification/" + route)) {
       storeArrivals.push(path);
       res.writeHead(404).end();
       return;
@@ -190,8 +215,12 @@ async function boot(t, { admission = true } = {}) {
     entry.wire = body.toString();
     entry.body = JSON.parse(body);
     entry.sha256 = sha(body);
-    if (route === "admit") assert.deepEqual(entry.body, pin);
-    if (route === "leaf") {
+    if (route === "admit") {
+      const { budget: proposed, ...identity } = entry.body;
+      assert.deepEqual(identity, pin);
+      assert.equal(proposed !== undefined, budget);
+    }
+    if (route === "leaf" || route === "dispatch") {
       entry.planningBytes = Number(req.headers["x-axon-qualification-planning-bytes"]);
       assert.ok(Number.isSafeInteger(entry.planningBytes) && entry.planningBytes >= log.length + data.length &&
         entry.planningBytes <= 16384);
@@ -200,11 +229,22 @@ async function boot(t, { admission = true } = {}) {
     if (route === "leaf" && faults.unknownBeforeLeaf) {
       await inspect("testFault", { kind: "head-fails", key: stopKey });
     }
-    const reply = await bridge.fetch("http://test.invalid/" + route, { method: "POST", body });
+    let reply;
+    if (route === "dispatch") {
+      entry.headers = Object.fromEntries(taskHeaders.map(name => [name, req.headers[name]]));
+      assert.ok(Object.values(entry.headers).every(value => typeof value === "string"));
+      await faults.beforeDispatch?.(entry, sendDispatch);
+      reply = await sendDispatch(body, entry.headers, faults.dispatchTarget);
+    } else {
+      reply = await bridge.fetch("http://test.invalid/" + route, { method: "POST", body });
+    }
     entry.status = reply.status;
     entry.reply = await reply.json();
-    if (route === "leaf") return res.end(reply.status === 200 ? "observed" : reply.status === 503 && entry.reply.error === "stopped" ? "stopped" : "unknown");
-    if (faults.dropReply) return res.destroy();
+    if (route === "leaf" || route === "dispatch") {
+      if (faults.dropDispatchReply) return res.destroy();
+      return res.end(reply.status === 200 ? "observed" : reply.status === 503 && entry.reply.error === "stopped" ? "stopped" : "unknown");
+    }
+    if ((route === "admit" && faults.dropReply) || (route === "bind" && faults.dropBindReply)) return res.destroy();
     if (faults.timeoutReply) {
       await new Promise(resolve => res.once("close", resolve));
       return;
@@ -234,6 +274,8 @@ async function boot(t, { admission = true } = {}) {
       AWS_ENDPOINT_URL_S3: spies.endpoints.s3, CONTROL_AWS_ENDPOINT: controlEndpoint,
       OUTPUT_AWS_ENDPOINT: spies.endpoints.output, TABLE_AWS_ENDPOINT: spies.endpoints.table,
       LEAF_ENDPOINTS: spies.endpoints.leaf, NATIVE_ENDPOINTS: spies.endpoints.native,
+      ...(budget && { AXON_COUNT_QUALIFICATION_BUDGET_DISPATCH: "1",
+        LEAF_SHARED_SECRET: "fixture-only", COUNT_DISPATCH_HMAC_KEY: dispatchKey }),
       ...(useStock && {
         AWS_ACCESS_KEY_ID: "stock-fixture-key", AWS_SECRET_ACCESS_KEY: "stock-fixture-secret",
         AWS_REGION: "us-east-1", AWS_ALLOW_HTTP: "true", AWS_CONDITIONAL_PUT: "etag",
@@ -281,12 +323,16 @@ async function boot(t, { admission = true } = {}) {
     const state = await snapshot();
     results[name] = { ...details, calls, nativeAudits: audits, direct: { ...spies.counts, control: directControl }, storeArrivals, ...state };
   };
-  return { spawn, faults, calls, trace, inspect, install, stopStatus, snapshot, record, control, claims,
+  return { spawn, faults, calls, trace, inspect, install, stopStatus, snapshot, record, control, claims, sendDispatch,
+    profileSha: sha(profile), async bridgeLeaf() {
+      return (await bridge.fetch("http://test.invalid/leaf", { method: "POST", body: "{}" })).status;
+    },
     async replay() {
-      const sent = calls.find(call => call.route === "leaf");
+      const sent = calls.find(call => call.route === (budget ? "dispatch" : "leaf"));
       const body = sent.wire;
       assert.equal(sha(body), sent.sha256);
-      const reply = await bridge.fetch("http://test.invalid/leaf", { method: "POST", body });
+      const reply = budget ? await sendDispatch(body, sent.headers)
+        : await bridge.fetch("http://test.invalid/leaf", { method: "POST", body });
       return [reply.status, (await reply.json()).error];
     } };
 }
@@ -302,7 +348,7 @@ function puts(state, keys) {
 
 function noLeaf(s) {
   assert.deepEqual(s.trace, []);
-  assert.equal(s.calls.filter(call => call.route === "leaf").length, 0);
+  assert.equal(s.calls.filter(call => ["leaf", "dispatch"].includes(call.route)).length, 0);
 }
 
 test("budget-one-byte-short", async t => {
@@ -326,8 +372,8 @@ test("wrong-request-identity", async t => {
   await s.record({ status: [403, 409] });
 });
 
-test("unbound-clear-and-real-v0-leaf", async t => {
-  const s = await boot(t);
+async function realV0(t, budget, dropDispatchReply = false) {
+  const s = await boot(t, { budget });
   const { query } = await s.spawn();
   const before = await s.snapshot();
   const unbound = await s.stopStatus();
@@ -338,8 +384,9 @@ test("unbound-clear-and-real-v0-leaf", async t => {
   puts(afterUnbound, []);
   noLeaf(s);
   const deadline = Date.now() + 8500;
-  assert.deepEqual(await query({ deadline }), observed, JSON.stringify({ calls: s.calls, trace: s.trace }));
-  assert.deepEqual(s.calls.map(call => call.route), ["admit", "leaf"]);
+  s.faults.dropDispatchReply = dropDispatchReply;
+  assert.deepEqual(await query({ deadline }), dropDispatchReply ? unknown : observed, JSON.stringify({ calls: s.calls, trace: s.trace }));
+  assert.deepEqual(s.calls.map(call => call.route), budget ? ["admit", "bind", "dispatch"] : ["admit", "leaf"]);
   assert.deepEqual(s.calls[0].reply, fresh);
   const clear = await s.stopStatus();
   assert.deepEqual(clear, [204, scope]);
@@ -363,8 +410,9 @@ test("unbound-clear-and-real-v0-leaf", async t => {
   for (const refusal of refusals) assert.deepEqual(refusal, proposed);
   const wasm = s.trace.at(-1);
   assert.equal(wasm.kind, "wasm");
-  const task = s.calls[1].body;
-  const allocation = s.calls[1].sha256 + ":16932";
+  const dispatched = s.calls.at(-1);
+  const task = dispatched.body;
+  const allocation = dispatched.sha256 + ":16932";
   assert.deepEqual(invocation, { kind: "invocation", allocation, identity: task.identity, deadline });
   assert.equal(task.deadline_at_ms, deadline);
   assert.deepEqual(claimed, { kind: "claim", key: claim, body: allocation, created: true });
@@ -379,17 +427,37 @@ test("unbound-clear-and-real-v0-leaf", async t => {
   assert.deepEqual(wasm.body.identity, task.identity);
   assert.match(wasm.body.outcome.Err.message, /qualification_output_refused/);
 
+  if (budget) {
+    const [row] = state.rows.control_dispatch;
+    assert.deepEqual(JSON.parse(row.receipt), {
+      scope, execution_id: execution, owner, owner_sha256: sha(owner), epoch: 1, generation: 1,
+      profile_sha256: s.profileSha, deadline_at_ms: deadline, reserved_table_read_bytes: 33316,
+      planning_read_bytes: 16384, leaf_read_bytes: 16932,
+    });
+    assert.deepEqual([JSON.parse(row.task), row.spent], [{
+      sha256: dispatched.sha256, bytes: Buffer.byteLength(dispatched.wire), identity: task.identity,
+    }, 1]);
+    assert.equal(await s.bridgeLeaf(), 404);
+    await s.inspect("testAbort");
+  }
   assert.deepEqual(await query(), used);
   assert.deepEqual(s.calls.at(-1).reply, tracked(true));
-  assert.equal(s.calls.filter(call => call.route === "leaf").length, 1);
+  assert.equal(s.calls.filter(call => call.route === (budget ? "dispatch" : "leaf")).length, 1);
   const replayStart = s.trace.length;
   const replay = await s.replay();
-  assert.deepEqual(replay, [409, "count_read_already_claimed"]);
-  assert.deepEqual(s.trace.slice(replayStart).map(event => event.kind), ["invocation", "claim", "wasm"]);
-  assert.deepEqual(s.trace[replayStart + 1], { ...claimed, created: false });
+  if (budget) {
+    assert.deepEqual(replay, [403, "count_dispatch_refused"]);
+    assert.deepEqual(s.trace.slice(replayStart), []);
+  } else {
+    assert.deepEqual(replay, [409, "count_read_already_claimed"]);
+    assert.deepEqual(s.trace.slice(replayStart).map(event => event.kind), ["invocation", "claim", "wasm"]);
+    assert.deepEqual(s.trace[replayStart + 1], { ...claimed, created: false });
+  }
   assert.equal(await (await s.claims.get(claim)).text(), allocation);
   await s.record({ unbound, afterUnbound, clear, replay, deadline, countState: 10 }, { localTableOpens: true });
-});
+}
+
+test("unbound-clear-and-real-v0-leaf", t => realV0(t, false));
 
 async function untilPaused(s) {
   const deadline = Date.now() + 4000;
@@ -608,3 +676,221 @@ test("default-feature-negative", async t => {
   noLeaf(s);
   await s.record({ status: [413, 503] }, { stockControl: true });
 });
+
+if (process.env.COUNT_CONTROL_BUDGET_GATE === "1") {
+  for (const [name, options, cap, expected] of [
+    ["budget-dispatch-request-cap-and-v1", {}, 33315, [413, "read_limit_exceeded"]],
+    ["budget-dispatch-profile-cap", { profileCap: 33315 }, 33316, [413, "read_limit_exceeded"]],
+    ["budget-dispatch-deployment-cap", { deploymentCap: 33315 }, 33316, [503, "scoped_admission_refused"]],
+  ]) {
+    test(name, async t => {
+      const s = await boot(t, { budget: true, ...options });
+      const { query } = await s.spawn();
+      const before = await s.snapshot();
+      if (cap === 33315) {
+        assert.deepEqual(await query({ ask: { ...binding, delta_version: 1 } }), [409, "snapshot_mismatch"]);
+      }
+      assert.deepEqual(await query({ cap }), expected);
+      assert.deepEqual(await s.snapshot(), before);
+      assert.deepEqual(s.calls.map(call => call.route), options.deploymentCap ? ["admit"] : []);
+      await s.record({ cap, status: expected });
+    });
+  }
+
+  test("budget-dispatch-real-v0-and-restart", t => realV0(t, true));
+  test("budget-dispatch-native-reply-lost-after-leaf", t => realV0(t, true, true));
+
+  test("budget-dispatch-refuses-drift-and-missing-services", async t => {
+    const otherOwner = sha("another owner");
+    const s = await boot(t, { budget: true, variants: {
+      scope: { bindings: { OUTPUT_URI_PREFIX: "r2://exchange/foreign/" } },
+      owner: { bindings: { COUNT_OWNER_SHA256: otherOwner } },
+      "missing-authority": { omit: "COUNT_DISPATCH_AUTHORITY" },
+      "missing-stop": { omit: "STOP_STATUS" },
+      "missing-leaf": { omit: "COUNT_LEAF" },
+    } });
+    const { query } = await s.spawn();
+    const refusals = {};
+    s.faults.beforeDispatch = async (entry, send) => {
+      const resign = (body, headers = {}, ownerSha = sha(owner)) => {
+        const signed = { ...entry.headers, ...headers };
+        signed["x-axon-count-signature-v1"] = createHmac("sha256", Buffer.from(dispatchKey, "hex"))
+          .update(["axon-count-dispatch-v1", ownerSha, signed["x-axon-count-profile-sha256"],
+            signed["x-axon-count-read-bytes"], ""].join("\n")).update(body).digest("hex");
+        return signed;
+      };
+      const probe = async (name, expected, body = entry.wire, headers = entry.headers, worker) => {
+        const reply = await send(body, headers, worker);
+        const result = [reply.status, (await reply.json()).error];
+        assert.deepEqual(result, expected, name);
+        refusals[name] = result;
+      };
+      const denied = [403, "count_dispatch_refused"];
+      await probe("tampered", [401, "unauthorized"], entry.wire + " ");
+      await probe("resigned-same-json", denied, entry.wire + " ", resign(entry.wire + " "));
+      for (const [name, mutate] of [
+        ["different-execution", task => { task.identity.execution_id = "b".repeat(64); }],
+        ["different-plan", task => { task.identity.plan_digest = "e".repeat(64); }],
+        ["different-stage", task => { task.identity.stage_id += "b"; }],
+        ["different-task", task => { task.identity.task_id += "b"; }],
+        ["different-fence", task => { task.identity.fence++; }],
+        ["different-attempt", task => { task.identity.invocation_id = "f1-i2"; }],
+        ["different-deadline", task => { task.deadline_at_ms++; }],
+        ["v1", task => { task.task.ScanToObjects.scan.table.snapshot_version = 1; }],
+      ]) {
+        const task = structuredClone(entry.body);
+        mutate(task);
+        const body = JSON.stringify(task);
+        await probe(name, denied, body, resign(body));
+      }
+      for (const [name, header, value] of [
+        ["different-profile", "x-axon-count-profile-sha256", "e".repeat(64)],
+        ["different-cap", "x-axon-count-read-bytes", "16933"],
+        ["different-epoch", "x-axon-count-epoch", "2"],
+        ["different-generation", "x-axon-count-generation", "2"],
+      ]) {
+        await probe(name, denied, entry.wire, resign(entry.wire, { [header]: value }));
+      }
+      await probe("different-scope", denied, entry.wire, entry.headers, "scope");
+      await probe("different-owner", denied, entry.wire, resign(entry.wire, {}, otherOwner), "owner");
+      for (const worker of ["authority", "stop", "leaf"]) {
+        await probe("missing-" + worker, [503, "count_dispatch_not_configured"], entry.wire, entry.headers, "missing-" + worker);
+      }
+      assert.deepEqual(s.trace, []);
+      assert.equal((await s.snapshot()).rows.control_dispatch[0].spent, 0);
+    };
+    assert.deepEqual(await query(), observed);
+    assert.equal((await s.snapshot()).rows.control_dispatch[0].spent, 1);
+    assert.equal(s.trace.filter(event => event.kind === "claim").length, 1);
+    await s.record({ refusals }, { localTableOpens: true });
+  });
+
+  for (const [phase, fault] of [["admit", "dropReply"], ["bind", "dropBindReply"]]) {
+    test("budget-dispatch-lost-" + phase, async t => {
+      const s = await boot(t, { budget: true });
+      const { query } = await s.spawn();
+      s.faults[fault] = true;
+      assert.deepEqual(await query(), unknown);
+      assert.deepEqual(s.calls.map(call => call.route), phase === "admit" ? ["admit"] : ["admit", "bind"]);
+      const [receipt] = (await s.snapshot()).rows.control_dispatch;
+      assert.equal(receipt.spent, 0);
+      assert.equal(receipt.task === null, phase === "admit");
+      await s.inspect("testAbort");
+      s.faults[fault] = false;
+      assert.deepEqual(await query(), used);
+      noLeaf(s);
+      await s.record({ receipt }, { localTableOpens: phase === "bind" });
+    });
+  }
+
+  test("budget-dispatch-lost-spend-ack", async t => {
+    const s = await boot(t, { budget: true });
+    const { query } = await s.spawn();
+    await s.inspect("testArm", { op: "spent" });
+    const pending = query();
+    await untilPaused(s);
+    try {
+      assert.deepEqual(await pending, unknown);
+      assert.equal(s.calls.at(-1).reply.error, "count_dispatch_unknown");
+      assert.equal((await s.snapshot()).rows.control_dispatch[0].spent, 1);
+    } finally {
+      await s.inspect("testRelease");
+    }
+    await s.inspect("testAbort");
+    assert.deepEqual(await s.replay(), [403, "count_dispatch_refused"]);
+    assert.deepEqual(await query(), used);
+    assert.deepEqual(s.trace, []);
+    assert.deepEqual((await s.snapshot()).claims, []);
+    await s.record({}, { localTableOpens: true });
+  });
+
+  test("budget-dispatch-deadline-holds-sent-slot", async t => {
+    const s = await boot(t, { budget: true });
+    const { query } = await s.spawn();
+    await s.inspect("testArm", { op: "sent", key: slot });
+    const deadline = Date.now() + 2400;
+    const pending = query({ deadline });
+    await untilPaused(s);
+    let held;
+    try {
+      assert.deepEqual(await pending, unknown);
+      const ends = Date.now() + 2000;
+      do {
+        held = await s.snapshot();
+        assert.ok(Date.now() < ends, "the sent slot must be held after the original deadline");
+        if (held.rows.control_effects[0].state === "held") break;
+        await delay(10);
+      } while (true);
+      grants(held, [0]);
+      puts(held, [slot]);
+      assert.deepEqual(held.keys, []);
+    } finally {
+      await s.inspect("testRelease");
+    }
+    const ends = Date.now() + 2000;
+    while (!await s.control.head(slot)) {
+      assert.ok(Date.now() < ends, "the originally sent write must be able to land");
+      await delay(10);
+    }
+    await s.inspect("status");
+    assert.deepEqual(await query(), used);
+    const after = await s.snapshot();
+    grants(after, [0]);
+    puts(after, [slot]);
+    assert.deepEqual(after.keys, [slot]);
+    assert.equal(after.rows.control_effects[0].resolution, "readback");
+    assert.deepEqual(after.rows.control_dispatch, held.rows.control_dispatch);
+    noLeaf(s);
+    await s.record({ deadline, held });
+  });
+
+  for (const [name, fault, expected, spent, leaf] of [
+    ["durable-stop", s => s.install(), stopped, 0, false],
+    ["unknown-stop", s => s.inspect("testFault", { kind: "head-fails", key: stopKey }), unknown, 1, false],
+    ["stop-at-leaf", s => { s.faults.stopAtClaim = true; }, stopped, 1, true],
+    ["unknown-at-leaf", s => { s.faults.unknownAtClaim = true; }, unknown, 1, true],
+    ["foreign-stop-clear", s => { s.faults.dispatchTarget = "foreign-stop"; }, unknown, 1, false],
+  ]) {
+    test("budget-dispatch-" + name, async t => {
+      const s = await boot(t, { budget: true, variants: name === "foreign-stop-clear" ? {
+        "foreign-stop": { stop: () => new Response(null, {
+          status: 204, headers: { "x-axon-stop-root-v1": "r2://exchange/foreign/" },
+        }) },
+      } : {} });
+      const { query } = await s.spawn();
+      s.faults.beforeDispatch = () => fault(s);
+      assert.deepEqual(await query(), expected);
+      if (name === "foreign-stop-clear") {
+        assert.deepEqual([s.calls.at(-1).status, s.calls.at(-1).reply.error], [503, "stop_unknown"]);
+      }
+      const state = await s.snapshot();
+      assert.equal(state.rows.control_dispatch[0].spent, spent);
+      assert.deepEqual(state.claims, []);
+      assert.deepEqual(s.trace.map(event => event.kind), leaf ? ["invocation", "wasm"] : []);
+      await s.record({}, { localTableOpens: true });
+    });
+  }
+
+  for (const [part, key, keys] of [["slot", slot, [slot]], ["marker", marker, [slot, marker]]]) {
+    test("budget-dispatch-held-" + part, async t => {
+      const s = await boot(t, { budget: true });
+      const { query } = await s.spawn();
+      await s.inspect("testFault", { kind: "ack-lost", key });
+      assert.deepEqual(await query(), unknown);
+      const held = await s.snapshot();
+      grants(held, [0]);
+      puts(held, keys);
+      assert.equal(held.rows.control_effects.find(row => row.kind === part).state, "held");
+      await s.inspect("testAbort");
+      await s.inspect("status");
+      assert.deepEqual(await query(), used);
+      const after = await s.snapshot();
+      grants(after, [0]);
+      assert.equal(after.rows.control_effects.find(row => row.kind === part).resolution, "readback");
+      assert.deepEqual(after.rows.control_dispatch, held.rows.control_dispatch);
+      assert.equal(after.rows.control_dispatch[0].task, null);
+      noLeaf(s);
+      await s.record({ held });
+    });
+  }
+}

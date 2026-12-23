@@ -1,0 +1,200 @@
+name: COUNT budget dispatch qualification
+on:
+  pull_request:
+    branches: [polly/qualify-count-control-consumers]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/count-budget-dispatch.yml'
+      - 'dist-exec/**'
+
+permissions:
+  contents: read
+
+jobs:
+  budget-dispatch-loopback:
+    if: github.event.pull_request.head.ref == 'polly/qualify-count-budget-dispatch' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      REVIEWED_PARENT: d073a5ce753d211f256be06de3a7f15230d8f75d
+      REVIEWED_AUTHORITY: 813443da06b1b3cf2d54706a027626722823ad82
+      COUNT_CONTROL_BUDGET_GATE: "1"
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: dist-exec
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pin checkout, parent and source inputs
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-control-receipts"
+          mkdir -p "$receipts" "$RUNNER_TEMP/count-control-bins"
+          test "$HEAD_SHA" = "$(git rev-parse HEAD)"
+          test "$BASE_SHA" = "$REVIEWED_PARENT"
+          merge_base=$(git merge-base "$BASE_SHA" HEAD)
+          test "$merge_base" = "$REVIEWED_PARENT"
+          test -z "$(git status --porcelain)"
+          test "$(git merge-base "$REVIEWED_PARENT" "$REVIEWED_AUTHORITY")" = "$REVIEWED_AUTHORITY"
+          git diff --exit-code "$REVIEWED_PARENT" HEAD -- crates/scan-leaf-worker \
+            crates/front-door/worker/qualification/count-admission-authority \
+            crates/front-door/worker/test/count-receiver-admission.test.mjs
+          git -C .. diff --name-only "$REVIEWED_PARENT" HEAD -- . | while IFS= read -r path; do
+            case "$path" in
+              .github/workflows/count-budget-dispatch.yml) ;;
+              dist-exec/crates/front-door/worker/src/count-control-authority.js|dist-exec/crates/front-door/worker/src/count-control-entry.js) ;;
+              dist-exec/crates/front-door/worker/src/count-dispatch.js) ;;
+              dist-exec/crates/front-door/worker/qualification/count-control-authority/harness.mjs) ;;
+              dist-exec/crates/front-door/worker/qualification/count-control-consumers/qualify.mjs|dist-exec/crates/front-door/worker/qualification/count-control-consumers/budget-bridge.mjs) ;;
+              dist-exec/crates/leaf-client/src/lib.rs) ;;
+              dist-exec/crates/orders-revenue/src/handoff.rs|dist-exec/crates/orders-revenue/src/handoff/scoped_admission.rs) ;;
+              *) echo "Unexpected source change: $path"; exit 1 ;;
+            esac
+          done
+          git ls-files -z | xargs -0 sha256sum > "$receipts/dist-exec-source.sha256"
+          sha256sum ../.github/workflows/count-budget-dispatch.yml > "$receipts/workflow.sha256"
+          jq -n --arg head "$HEAD_SHA" --arg parent "$BASE_SHA" --arg base "$merge_base" \
+            --arg authority "$REVIEWED_AUTHORITY" --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{head:$head, parent:$parent, authority:$authority, mergeBase:$base, tree:$tree, run:$run, attempt:$attempt}' > "$receipts/lineage.json"
+          printf 'COUNT_CONTROL_RECEIPTS=%s\n' "$receipts" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build and check native receivers
+        run: |
+          set -euo pipefail
+          set -x
+          cargo fmt -p axon-orders-revenue -p axon-leaf-client --check
+          cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
+          cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff:: -- --test-threads=1 \
+            | tee "$COUNT_CONTROL_RECEIPTS/native-tests.txt"
+          grep -F 'test handoff::scoped_admission::tests::' "$COUNT_CONTROL_RECEIPTS/native-tests.txt"
+          grep -F 'test handoff::tests::' "$COUNT_CONTROL_RECEIPTS/native-tests.txt"
+          for variant in STOCK NATIVE; do
+            command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics)
+            feature=false
+            if [[ "$variant" == NATIVE ]]; then
+              command+=(--features count-admission-qualification)
+              feature=true
+            fi
+            printf '%s\n' "${command[*]}" > "$COUNT_CONTROL_RECEIPTS/$variant-command.txt"
+            if ! "${command[@]}" > "$RUNNER_TEMP/native.jsonl"; then
+              jq -r 'select(.reason == "compiler-message") | .message.rendered' "$RUNNER_TEMP/native.jsonl"
+              exit 1
+            fi
+            jq -es '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .target.kind == ["bin"])] | if length == 1 then .[0] else error("expected one receiver") end' \
+              "$RUNNER_TEMP/native.jsonl" > "$COUNT_CONTROL_RECEIPTS/$variant-artifact.json"
+            test "$(jq '.features | contains(["count-admission-qualification"])' "$COUNT_CONTROL_RECEIPTS/$variant-artifact.json")" = "$feature"
+            bin="$RUNNER_TEMP/count-control-bins/$variant"
+            cp "$(jq -er .executable "$COUNT_CONTROL_RECEIPTS/$variant-artifact.json")" "$bin"
+            sha256sum "$bin" >> "$COUNT_CONTROL_RECEIPTS/binaries.sha256"
+            printf 'COUNT_CONTROL_%s=%s\n' "$variant" "$bin" >> "$GITHUB_ENV"
+          done
+      - name: Build the stock Workerd WASM leaf
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: |
+          set -euo pipefail
+          npm ci
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
+          WASM_BINDGEN_BIN=$(command -v wasm-bindgen)
+          export WASM_BINDGEN_BIN
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/count-control-leaf-target"
+          out="$RUNNER_TEMP/count-control-leaf"
+          mkdir -p "$out"
+          command=(worker-build --out-dir "$out/build" --profile release-worker --no-opt -- --locked)
+          printf '%s\n' "${command[*]}" > "$COUNT_CONTROL_RECEIPTS/wasm-command.txt"
+          "${command[@]}" 2>&1 | tee "$COUNT_CONTROL_RECEIPTS/wasm-build.txt"
+          sha256sum "$out/build/index.js" "$out/build/index_bg.wasm" >> "$COUNT_CONTROL_RECEIPTS/binaries.sha256"
+          npm ls wrangler miniflare workerd --all --json > "$COUNT_CONTROL_RECEIPTS/runtime.json"
+          printf 'COUNT_CONTROL_LEAF_BUILD=%s\n' "$out" >> "$GITHUB_ENV"
+      - name: Run required cases in a loopback-only network namespace
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          receipts="$COUNT_CONTROL_RECEIPTS"
+          sha256sum -c "$receipts/dist-exec-source.sha256" --quiet
+          sha256sum -c "$receipts/binaries.sha256"
+          sudo --preserve-env=COUNT_CONTROL_RECEIPTS,COUNT_CONTROL_NATIVE,COUNT_CONTROL_STOCK,COUNT_CONTROL_LEAF_BUILD,COUNT_CONTROL_BUDGET_GATE \
+            unshare --net bash -euc 'ip link set lo up; ip -brief link; test "$(ip -o link show | cut -d: -f2 | xargs)" = lo; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test crates/front-door/worker/qualification/count-control-consumers/qualify.mjs' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$receipts/cases.tap"
+          cases=(
+            budget-one-byte-short wrong-request-identity unbound-clear-and-real-v0-leaf
+            concurrent-native-and-restart definite-admit-refusal timeout-during-slot-write
+            unknown-stop-at-admit physical-stop-before-admit stop-during-admit
+            ambiguous-slot-write lost-admit-reply malformed-admit-reply timeout-admit-reply
+            stop-before-leaf-claim unknown-stop-before-leaf-claim stop-after-claim-prevents-part-write
+            default-feature-negative
+            budget-dispatch-request-cap-and-v1 budget-dispatch-profile-cap budget-dispatch-deployment-cap
+            budget-dispatch-real-v0-and-restart budget-dispatch-native-reply-lost-after-leaf
+            budget-dispatch-refuses-drift-and-missing-services
+            budget-dispatch-lost-admit budget-dispatch-lost-bind budget-dispatch-lost-spend-ack
+            budget-dispatch-deadline-holds-sent-slot
+            budget-dispatch-durable-stop budget-dispatch-unknown-stop
+            budget-dispatch-stop-at-leaf budget-dispatch-unknown-at-leaf budget-dispatch-foreign-stop-clear
+            budget-dispatch-held-slot budget-dispatch-held-marker
+          )
+          for case_name in "${cases[@]}"; do
+            test "$(grep -Ec "^ok [0-9]+ - $case_name\$" "$receipts/cases.tap")" = 1
+            jq -e --arg name "$case_name" '.results | has($name)' "$receipts/cases.json" >/dev/null
+          done
+          grep -Fx "# tests ${#cases[@]}" "$receipts/cases.tap"
+          grep -Fx '# skipped 0' "$receipts/cases.tap"
+          grep -Fx '# fail 0' "$receipts/cases.tap"
+          test "$(jq '.results | length' "$receipts/cases.json")" = "${#cases[@]}"
+          test "$(jq -r .artifacts.native "$receipts/cases.json")" = "$(sha256sum "$COUNT_CONTROL_NATIVE" | cut -d ' ' -f1)"
+          test "$(jq -r .artifacts.stock "$receipts/cases.json")" = "$(sha256sum "$COUNT_CONTROL_STOCK" | cut -d ' ' -f1)"
+          test "$(jq -r .artifacts.wasm "$receipts/cases.json")" = "$(sha256sum "$COUNT_CONTROL_LEAF_BUILD/build/index_bg.wasm" | cut -d ' ' -f1)"
+          sha256sum -c "$receipts/dist-exec-source.sha256" --quiet
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Rerun the scoped Store and legacy signed COUNT receiver on loopback
+        if: ${{ !cancelled() && env.COUNT_CONTROL_LEAF_BUILD != '' }}
+        timeout-minutes: 6
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          receipts="$COUNT_CONTROL_RECEIPTS"
+          sha256sum -c "$receipts/binaries.sha256"
+          export AXON_COUNT_ADMISSION_RECEIVER_BIN="$COUNT_CONTROL_NATIVE"
+          export AXON_COUNT_ADMISSION_DEFAULT_BIN="$COUNT_CONTROL_STOCK"
+          export AXON_COUNT_ADMISSION_RECEIPT="$receipts/legacy-receiver.json"
+          export AXON_COUNT_JOINED_LEAF_BUILD="$COUNT_CONTROL_LEAF_BUILD"
+          sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_JOINED_LEAF_BUILD \
+            unshare --net bash -euc 'ip link set lo up; test "$(ip -o link show | cut -d: -f2 | xargs)" = lo; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
+            bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$receipts/legacy-receiver.tap"
+          grep -Fx '# skipped 0' "$receipts/legacy-receiver.tap"
+          grep -Fx '# fail 0' "$receipts/legacy-receiver.tap"
+          jq -e '.results as $r | ["normal", "refusals", "preflight-timeout", "create-timeout", "lost-ack", "capture-joined-leaf", "default"] | all(. as $case | $r | has($case))' \
+            "$AXON_COUNT_ADMISSION_RECEIPT"
+      - name: Hash all available receipts
+        if: always()
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/count-control-receipts"
+          find . -maxdepth 1 -type f ! -name receipts.checksums -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/count-budget-receipts.checksums"
+          mv "$RUNNER_TEMP/count-budget-receipts.checksums" receipts.checksums
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: count-budget-dispatch-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/count-control-receipts/*.json
+            ${{ runner.temp }}/count-control-receipts/*.tap
+            ${{ runner.temp }}/count-control-receipts/*.txt
+            ${{ runner.temp }}/count-control-receipts/*.sha256
+            ${{ runner.temp }}/count-control-receipts/receipts.checksums
+          if-no-files-found: error
