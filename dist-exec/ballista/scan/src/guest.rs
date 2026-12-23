@@ -107,7 +107,7 @@ impl Input {
 
 /// Boot the admitted guest and drain one query. Result publication is not
 /// enabled until the guest's Arrow part and publish path is installed.
-pub async fn run_guest(scratch: &Path) -> gate::Result<()> {
+pub fn run_guest(scratch: &Path) -> gate::Result<()> {
     let start = Instant::now();
     let env = |key: &str| std::env::var(key).ok();
     let remaining = env("BALLISTA_REMAINING_MS")
@@ -118,33 +118,41 @@ pub async fn run_guest(scratch: &Path) -> gate::Result<()> {
         .map_err(|_| "guest_watchdog_failed")?;
     let input = Input::parse(env)?;
     prepare_guest_process(scratch).map_err(|_| "guest_process_checks")?;
-    let query = input.bind(start + Duration::from_secs(5)).await?;
-    query.finish().await.map_err(|error| {
-        use datafusion::common::DataFusionError;
-        if let DataFusionError::Execution(code) = error {
-            return match code.as_str() {
-                "guest_metadata_limit" => "guest_metadata_limit",
-                "guest_log_units" => "guest_log_units",
-                "guest_footer_units" => "guest_footer_units",
-                "guest_log_object_limit" => "guest_log_object_limit",
-                "guest_metadata_range_invalid" => "guest_metadata_range_invalid",
-                "guest_metadata_refused" => "guest_metadata_refused",
-                "guest_metadata_protocol" => "guest_metadata_protocol",
-                "guest_metadata_scope" => "guest_metadata_scope",
-                "guest_scan_slice_count" => "guest_scan_slice_count",
-                "guest_scan_primary_units" => "guest_scan_primary_units",
-                "guest_scan_retries_exhausted" => "guest_scan_retries_exhausted",
-                "guest_scan_row_group_bytes" => "guest_scan_row_group_bytes",
-                "guest_scan_slice_bytes" => "guest_scan_slice_bytes",
-                "guest_scan_request_bytes" => "guest_scan_request_bytes",
-                "guest_gate_conflict" => "guest_gate_conflict",
-                "guest_gate_unavailable" => "guest_gate_unavailable",
-                "guest_scratch_limit" => "guest_scratch_limit",
-                "guest_scratch_low_space" => "guest_scratch_low_space",
-                "query deadline expired" => "guest_query_deadline",
-                _ => "guest_query_failed",
-            };
-        }
-        "guest_query_failed"
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "guest_runtime_failed")?;
+    runtime.block_on(async {
+        let query = input.bind(start + Duration::from_secs(5)).await?;
+        query.finish().await.map_err(query_failure)
     })
+}
+
+fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
+    use datafusion::common::DataFusionError;
+    if let DataFusionError::Execution(code) = error {
+        return match code.as_str() {
+            "guest_metadata_limit" => "guest_metadata_limit",
+            "guest_log_units" => "guest_log_units",
+            "guest_footer_units" => "guest_footer_units",
+            "guest_log_object_limit" => "guest_log_object_limit",
+            "guest_metadata_range_invalid" => "guest_metadata_range_invalid",
+            "guest_metadata_refused" => "guest_metadata_refused",
+            "guest_metadata_protocol" => "guest_metadata_protocol",
+            "guest_metadata_scope" => "guest_metadata_scope",
+            "guest_scan_slice_count" => "guest_scan_slice_count",
+            "guest_scan_primary_units" => "guest_scan_primary_units",
+            "guest_scan_retries_exhausted" => "guest_scan_retries_exhausted",
+            "guest_scan_row_group_bytes" => "guest_scan_row_group_bytes",
+            "guest_scan_slice_bytes" => "guest_scan_slice_bytes",
+            "guest_scan_request_bytes" => "guest_scan_request_bytes",
+            "guest_gate_conflict" => "guest_gate_conflict",
+            "guest_gate_unavailable" => "guest_gate_unavailable",
+            "guest_scratch_limit" => "guest_scratch_limit",
+            "guest_scratch_low_space" => "guest_scratch_low_space",
+            "query deadline expired" => "guest_query_deadline",
+            _ => "guest_query_failed",
+        };
+    }
+    "guest_query_failed"
 }

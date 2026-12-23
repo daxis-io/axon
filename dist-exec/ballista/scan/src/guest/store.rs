@@ -32,10 +32,12 @@ pub(crate) struct GateStore {
     cache: Arc<Mutex<Cache>>,
 }
 
+type CacheKey = (String, Option<(u64, u64)>);
+
 #[derive(Default)]
 struct Cache {
     bytes: usize,
-    replies: HashMap<(String, Option<(u64, u64)>), Reply>,
+    replies: HashMap<CacheKey, Reply>,
 }
 
 #[derive(Deserialize)]

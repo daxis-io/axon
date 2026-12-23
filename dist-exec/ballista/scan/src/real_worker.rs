@@ -1029,6 +1029,36 @@ fn scratch_bytes(path: &Path) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local Worker CPU measurement rig"]
+async fn cpu_slice_32_mib() {
+    let rig = Rig::open();
+    rig.reset("normal").await;
+    let mut table = rig.spec_with_columns("cpu32", 0, vec!["id".into(), "payload".into()]);
+    table.target_task_bytes = crate::guest::SLICE_BYTES;
+    table.limits.max_buffered_bytes = crate::guest::ROW_GROUP_BYTES;
+    let mut query = start(rig.options(table, "SELECT payload FROM fact"));
+    let mut rows = 0;
+    let mut payload = 0;
+    while let Some(event) = query.next_event().await {
+        if let QueryEvent::Batch(batch) = event {
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap();
+            rows += values.len();
+            payload += values.iter().flatten().map(<[u8]>::len).sum::<usize>();
+        }
+    }
+    query.finish().await.unwrap();
+    assert_eq!(rows, 8 * 1024);
+    assert_eq!(payload, rows * 4064);
+    let trace = rig.state().await;
+    assert_eq!(trace.requests.len(), 1);
+    println!("guest_cpu_slice rows={rows} payload_bytes={payload}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated Linux RSS and the local workerd rig"]
 async fn slow_consumer_host_rss() {
     let rig = Rig::open();

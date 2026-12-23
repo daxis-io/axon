@@ -84,6 +84,19 @@ for mib in (360, 720, 1440):
             destination.hardlink_to(parquet)
     delta_table(name, [("id", "long"), ("payload", "binary")], files)
 
+cpu = scratch / "cpu32"
+cpu.mkdir()
+cpu_rng = random.Random(0x32A80)
+cpu_table = pa.table({
+    "id": pa.array(range(rows), type=pa.int64()),
+    "payload": pa.array([cpu_rng.randbytes(4064) for _ in range(rows)], type=pa.binary()),
+})
+cpu_files = [(f"slice-{i:02}.parquet", rows) for i in range(8)]
+for name, _ in cpu_files:
+    pq.write_table(cpu_table, cpu / name, row_group_size=rows,
+                   compression="ZSTD", compression_level=3, use_dictionary=False)
+delta_table("cpu32", [("id", "long"), ("payload", "binary")], cpu_files)
+
 shutil.copytree(scratch / "slow", scratch / "private-stage-c-root-canary")
 partitioned = fixture_dir / "basic_partitioned"
 oversized = scratch / "oversized"

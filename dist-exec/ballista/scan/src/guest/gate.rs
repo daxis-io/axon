@@ -219,6 +219,9 @@ impl Bound {
         }
         let mut roots = Vec::new();
         for root in self.roots.values() {
+            if !(root.starts_with("s3://") || root.starts_with("r2://")) {
+                return Err("guest_bind_protocol");
+            }
             let root = TableRoot::parse(root).map_err(|_| "guest_bind_protocol")?;
             if root.object_prefix().is_empty()
                 || roots.iter().any(|other| root.physically_overlaps(other))
