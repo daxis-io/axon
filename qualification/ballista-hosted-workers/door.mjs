@@ -15,6 +15,7 @@ const READY_MS = 60_000;
 const QUERY_MS = 40_000;
 const POLL_MS = 400;
 const SHUTDOWN_MS = 6_000;
+const DESTROY_MS = 10_000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const failure = (reason) => ({ ok: false, reason });
 const imageFailures = new Set([
@@ -194,8 +195,9 @@ export class Door extends DurableObject {
         await this.save(outcome);
       } finally {
         this.running = false;
-        if (!this.expired && Date.now() < hardStopAt)
-          await this.shutdown("door");
+        if (!this.expired && Date.now() < hardStopAt) {
+          await this.stopWithRetry("door");
+        }
       }
     }
   }
@@ -401,7 +403,20 @@ export class Door extends DurableObject {
       });
       if (container?.running && !this.exited) {
         this.forcing = true;
-        await container.destroy();
+        let timer;
+        try {
+          await Promise.race([
+            container.destroy(),
+            new Promise((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("destroy_deadline")),
+                DESTROY_MS,
+              );
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
       if (container?.running) throw new Error("container_still_running");
       await mark((stop, run) => {
@@ -417,9 +432,18 @@ export class Door extends DurableObject {
     }
   }
 
+  async stopWithRetry(by) {
+    try {
+      await this.shutdown(by);
+    } catch {
+      // A failed reschedule rejects the event so the runtime retries an alarm.
+      await this.ctx.storage.setAlarm(Date.now() + SHUTDOWN_MS);
+    }
+  }
+
   async terminate(by, reason) {
     // Start the stop independently of the terminal receipt write.
-    const cleanup = this.shutdown(by);
+    const cleanup = this.stopWithRetry(by);
     const answer = this.remember((run) => {
       if (run.answer) return;
       run.answer = failure(reason);
@@ -427,9 +451,6 @@ export class Door extends DurableObject {
     });
     try {
       await cleanup;
-    } catch {
-      // A failed reschedule rejects the event so the runtime retries an alarm.
-      await this.ctx.storage.setAlarm(Date.now() + SHUTDOWN_MS);
     } finally {
       await answer;
     }

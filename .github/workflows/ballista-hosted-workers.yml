@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/ballista-hosted-workers.yml
       - qualification/ballista-hosted-workers/**
+      - qualification/ballista-operator-kit/**
       - qualification/ballista-one-container-image/**
       - qualification/ballista-noble-loader/**
       - qualification/ballista-noble-joined/ca.pem
@@ -121,8 +122,24 @@ jobs:
           jq -nc --arg seed "$CONST_RANDOM_SEED" --arg first "$first" --arg second "$second" \
             '{test:"seeded_scan_wasm_twice",seed:$seed,first:$first,second:$second,match:($first==$second)}' \
             | tee "$receipts/wasm-build.json"
+          test "$first" = "$second"
           "$ESBUILD_BIN" "$leaf/index.js" --format=esm --log-level=error \
             --outfile="$RUNNER_TEMP/ballista-leaf-syntax.mjs"
+
+      - name: Stage operator Worker bundles with the pinned esbuild
+        run: |
+          esbuild="$GITHUB_WORKSPACE/.rehearsal-leaf-source/dist-exec/crates/scan-leaf-worker/node_modules/@esbuild/linux-x64/bin/esbuild"
+          leaf="$GITHUB_WORKSPACE/qualification/ballista-hosted-workers/leaf-build"
+          expected_uid=$(id -u)
+          expected_gid=$(id -g)
+          for out in "$RUNNER_TEMP/operator-staged-first" "$RUNNER_TEMP/operator-staged-repeat"; do
+            sudo -n unshare --net -- setpriv --reuid "$expected_uid" --regid "$expected_gid" --init-groups \
+              env -i PATH=/usr/bin:/bin /usr/bin/python3 -B qualification/ballista-operator-kit/stage.py \
+              --scan-build "$leaf" --esbuild "$esbuild" --out "$out"
+          done
+          cmp "$RUNNER_TEMP/operator-staged-first/pins.json" "$RUNNER_TEMP/operator-staged-repeat/pins.json"
+          jq -e --arg commit "$(git rev-parse HEAD)" '.worker_commit == $commit' \
+            "$RUNNER_TEMP/operator-staged-first/pins.json"
 
       - name: Run the emulated query and fault cases
         working-directory: qualification/ballista-hosted-workers

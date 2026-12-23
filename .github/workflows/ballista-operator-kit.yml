@@ -1,0 +1,44 @@
+name: Ballista operator kit offline
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ballista-operator-kit.yml
+      - qualification/ballista-operator-kit/**
+      - qualification/ballista-hosted-workers/**
+      - qualification/ballista-width-one-bridge/setup/**
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.19.0
+
+      - name: Offline acceptance, private bridge and destroy retries
+        shell: bash
+        run: |
+          expected_uid=$(id -u)
+          expected_gid=$(id -g)
+          isolate() {
+            sudo -n unshare --net -- setpriv --reuid "$expected_uid" --regid "$expected_gid" --init-groups \
+              env -i PATH=/usr/bin:/bin TMPDIR="$RUNNER_TEMP" "$@"
+          }
+          isolate ip -brief link show > "$RUNNER_TEMP/ballista-offline-links"
+          test "$(wc -l < "$RUNNER_TEMP/ballista-offline-links")" -eq 1
+          grep -q '^lo ' "$RUNNER_TEMP/ballista-offline-links"
+          isolate "$(command -v python3)" -B -m unittest discover \
+            -s qualification/ballista-operator-kit -p 'test_*.py' -v
+          isolate "$(command -v node)" --test \
+            qualification/ballista-operator-kit/bridge.test.mjs \
+            qualification/ballista-hosted-workers/contract.test.mjs \
+            qualification/ballista-hosted-workers/lifecycle.test.mjs
