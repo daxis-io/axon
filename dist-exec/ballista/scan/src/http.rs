@@ -171,7 +171,22 @@ impl HttpScanRunner {
                 return Err(ScanError::Terminal);
             }
             match parts.status {
-                StatusCode::SERVICE_UNAVAILABLE if response.is_control_code("busy").await? => {
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    match response.control_code().await?.as_deref() {
+                        Some("busy")
+                            if matches!(self.target, Target::Loopback(..))
+                                || parts
+                                    .headers
+                                    .get("x-axon-debited")
+                                    .is_some_and(|value| value == "1") => {}
+                        Some("stopped" | "stop_unknown") => {
+                            if let Target::Gate(gate) = &self.target {
+                                gate.reject("guest_scan_stopped");
+                            }
+                            return Err(ScanError::Terminal);
+                        }
+                        _ => return Err(ScanError::Terminal),
+                    }
                     drop(response);
                     let delay = if let Target::Gate(gate) = &self.target {
                         let secs = busy_waits
@@ -197,7 +212,7 @@ impl HttpScanRunner {
                     return Err(ScanError::Terminal);
                 }
                 StatusCode::UNPROCESSABLE_ENTITY if matches!(self.target, Target::Gate(_)) => {
-                    if response.is_control_code("limit_exceeded").await?
+                    if response.control_code().await?.as_deref() == Some("limit_exceeded")
                         && let Target::Gate(gate) = &self.target
                     {
                         gate.reject("guest_scan_worker_limit");
@@ -501,7 +516,7 @@ impl Body {
         Ok(())
     }
 
-    async fn is_control_code(&mut self, expected: &str) -> ScanResult<bool> {
+    async fn control_code(&mut self) -> ScanResult<Option<String>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Refusal<'a> {
@@ -511,12 +526,14 @@ impl Body {
         let mut bytes = Vec::new();
         while self.available().await? {
             if self.pending.len() > MAX_CONTROL - bytes.len() {
-                return Ok(false);
+                return Ok(None);
             }
             bytes.extend_from_slice(&self.pending);
             self.pending = Bytes::new();
         }
-        Ok(serde_json::from_slice::<Refusal>(&bytes).is_ok_and(|reply| reply.error == expected))
+        Ok(serde_json::from_slice::<Refusal>(&bytes)
+            .ok()
+            .map(|reply| reply.error.to_owned()))
     }
 }
 

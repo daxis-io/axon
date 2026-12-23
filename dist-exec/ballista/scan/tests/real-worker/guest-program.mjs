@@ -11,7 +11,7 @@ const secret = "test-private-leaf-canary";
 const log = "_delta_log/";
 const tablesRoot = "s3://tables/fixtures/";
 
-export async function guestProgram(fixtures, worker, mutated) {
+export async function guestProgram(fixtures, worker, mutated, occupyWorker) {
     let job;
     const gate = createServer(async (request, response) => {
         try {
@@ -45,17 +45,26 @@ export async function guestProgram(fixtures, worker, mutated) {
                 response.setHeader("x-axon-debited", "1");
                 if (job.conflict) return response.writeHead(409).end("{}");
                 if (job.workerLimit) return response.writeHead(422).end('{"error":"limit_exceeded"}');
-                if (job.injectBusy && job.scans.length === 1) {
-                    return response.writeHead(503).end('{"error":"busy"}');
-                }
                 const abort = new AbortController();
                 response.on("close", () => abort.abort());
-                const upstream = await fetch(new URL(url.pathname, worker), {
-                    method: "POST", body: encoded, signal: abort.signal,
-                    headers: {"x-leaf-shared-secret": secret, "content-type": "application/json"},
-                });
-                response.writeHead(upstream.status, {"content-type": upstream.headers.get("content-type")});
-                await pipeline(Readable.fromWeb(upstream.body), response);
+                const send = async () => {
+                    const upstream = await fetch(new URL(url.pathname, worker), {
+                        method: "POST", body: encoded, signal: abort.signal,
+                        headers: {"x-leaf-shared-secret": secret, "content-type": "application/json"},
+                    });
+                    response.writeHead(upstream.status, {"content-type": upstream.headers.get("content-type")});
+                    if (job.occupy && job.scans.length === 1) {
+                        const busy = await upstream.text();
+                        assert.equal(upstream.status, 503, "one-slot Worker did not refuse the initial scan");
+                        assert.equal(JSON.parse(busy).error, "busy");
+                        job.busy++;
+                        response.end(busy);
+                        return;
+                    }
+                    await pipeline(Readable.fromWeb(upstream.body), response);
+                };
+                if (job.occupy && job.scans.length === 1) await occupyWorker(plan, send);
+                else await send();
                 return;
             }
 
@@ -114,7 +123,7 @@ export async function guestProgram(fixtures, worker, mutated) {
         tables: {fact: "guest-three"},
         sql: `SELECT CASE WHEN string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) = '${exact}'
                   THEN count(*) ELSE CAST(concat('bad-', count(*)) AS BIGINT) END FROM fact`,
-        scans: 4, code: "guest_publish_not_built", injectBusy: true,
+        scans: 4, code: "guest_publish_not_built", occupy: true,
     };
     const dim = {dim: "guest-dim"};
     const cross = "SELECT count(*) FROM dim d CROSS JOIN fact f";
@@ -139,14 +148,14 @@ export async function guestProgram(fixtures, worker, mutated) {
         refuse("guest_refuses_low_log_units", "guest-dim", "guest_log_units", {metadataLimit: 0}),
         refuse("guest_refuses_low_footer_units", "guest-dim", "guest_footer_units", {metadataLimit: 3}),
         refuse("guest_refuses_oversize_log", "guest-dim", "guest_log_object_limit", {logTooLarge: true}),
-        {...full, name: "guest_scan_409", scans: 1, code: "guest_gate_conflict", conflict: true, injectBusy: false},
-        {...full, name: "guest_scan_worker_limit", scans: 1, code: "guest_scan_worker_limit", workerLimit: true, injectBusy: false},
+        {...full, name: "guest_scan_409", scans: 1, code: "guest_gate_conflict", conflict: true, occupy: false},
+        {...full, name: "guest_scan_worker_limit", scans: 1, code: "guest_scan_worker_limit", workerLimit: true, occupy: false},
         {name: "guest_earlier_runner_deadline", tables: {fact: "guest-dim"}, sql: "SELECT id FROM fact",
             scans: 1, code: full.code, initialMillis: "5000"},
     ];
     try {
         for (const expected of mutated ? [full] : cases) {
-            job = {binds: 0, metadata: 0, scans: [], metadataLimit: 512, scanLimit: 256, ...expected, expectedScans: expected.scans};
+            job = {binds: 0, metadata: 0, busy: 0, scans: [], metadataLimit: 512, scanLimit: 256, ...expected, expectedScans: expected.scans};
             job.scans = [];
             const child = spawn(process.env.AXON_GUEST_BINARY, [], {
                 env: {...process.env, MALLOC_ARENA_MAX: "2", BALLISTA_GATE: "http://gate.internal",
@@ -168,6 +177,8 @@ export async function guestProgram(fixtures, worker, mutated) {
             assert.deepEqual(await readdir("/scratch"), [], "guest scratch leaked");
             if (expected === full) {
                 assert.equal(job.metadata, 68, expected.name);
+                assert.equal(job.busy, 1, expected.name);
+                assert.deepEqual(job.scans[0], job.scans[1], "busy resend changed identity");
                 assert.equal(new Set(job.scans.map(scan => scan.slice)).size, 3);
                 assert.ok(job.scans.every(scan => scan.task_attempt === 0));
             }

@@ -37,6 +37,7 @@ const stopModules = [
 let mf, target, state, starting, concurrency;
 let loadedTables;
 let stopLimitViolations = 0;
+let occupied;
 let waiters = new Map();
 const live = new Set();
 const common = {
@@ -71,6 +72,7 @@ function rendezvous(request) {
         const old = waiters.get(action) ?? [];
         old.push(() => resolve(new Response(null, {status: 204})));
         waiters.set(action, old);
+        if (action === "occupy") occupied?.();
     });
 }
 
@@ -355,7 +357,29 @@ try {
     const mode = process.argv[2];
     assert.ok(["functional", "memory", "full", "guest", "guest-mutation", "cpu-expanded"].includes(mode), "unknown Worker proof suite");
     if (mode.startsWith("guest")) {
-        await withWorker(1, ["guest-dim", "guest-three"], () => guestProgram(fixtures, target, mode === "guest-mutation"));
+        const occupyWorker = async (plan, send) => {
+            const barrier = Promise.withResolvers();
+            occupied = barrier.resolve;
+            const occupying = fetch(new URL("/v1/scan-stream", target), {
+                method: "POST", signal: AbortSignal.timeout(10_000),
+                headers: {"x-leaf-shared-secret": secret, "content-type": "application/json", "x-axon-stage-c": "occupy"},
+                body: JSON.stringify({...plan, identity: {...plan.identity, job: "guest-slot-control"},
+                    task: {...plan.task, files: plan.task.files.slice(0, 1)}}),
+            }).then(async reply => {
+                assert.equal(reply.status, 200, "slot control was not admitted");
+                for await (const chunk of reply.body) assert.ok(chunk.length > 0);
+            });
+            try {
+                await Promise.race([barrier.promise, occupying.then(() => assert.fail("slot control did not hold the first GET"))]);
+                await send();
+            } finally {
+                occupied = undefined;
+                release("occupy");
+                await occupying;
+            }
+        };
+        await withWorker(1, ["guest-dim", "guest-three"], () =>
+            guestProgram(fixtures, target, mode === "guest-mutation", occupyWorker));
     } else if (mode === "functional") {
         await attempt(() => withWorker(1, [], async () => {
             await attempt(() => runChild({name: "worker_", prefix: true}));
