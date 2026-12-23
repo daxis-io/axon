@@ -33,3 +33,28 @@ test STOP marker only after a data frame is observed.
   sampled every 25 ms and when the consumer reads a result batch.
 
 The hosted constructor and hosted deployment are separate work.
+
+## RSS diagnosis
+
+The original 175 MiB was a provisional CI ceiling introduced with the 720 MiB
+fixture. It made the payload over four times the ceiling. It was not a budget
+derived from the live allocations of the host or Ballista.
+
+The diagnostic job compiles the native test binary with the optimized Cargo
+release profile and line tables for shutdown backtraces. It starts a fresh
+host process per point: 360, 720 and 1440 MiB with three concurrent scans,
+then 720 MiB at each smaller concurrency. The 720 MiB, three-scan point runs
+three times. Two additional points start with `MALLOC_ARENA_MAX=2`. Each file
+has the original 1,024-row near-4 MiB frame; only the number of files changes.
+The original ceiling remains a gate on the first 720 MiB, three-scan run.
+
+The job retains JSONL at 25 ms intervals. It records Linux `VmHWM`, anonymous,
+file and shared RSS, DataFusion client and executor pool reservations, and
+scratch high-water. Idle, planned (before scheduler startup), first result,
+new high-water, and query-end samples also record `smaps_rollup` and glibc
+arena totals. Arena bytes minus free bytes plus allocator mmaps is an estimate
+that includes allocator overhead. The post-query `malloc_trim` sample isolates
+some retained free pages after the peak has already been recorded.
+
+A separate native test process exercises shutdown and the slice/SQL refusal
+cases 50 times, with forced backtraces for unexpected panics in any thread.

@@ -1,4 +1,5 @@
 //! The tests are started by the loopback workerd rig, one process per suite.
+pub(crate) mod rss;
 use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -199,7 +200,7 @@ impl Rig {
             "slow" | "generated" | "private-stage-c-root-canary" => {
                 &["id", "event_ts", "amount", "payload"]
             }
-            "memory" | "empty" => &["id", "payload"],
+            "memory360" | "memory720" | "memory1440" | "empty" => &["id", "payload"],
             _ => panic!("specify special columns from the oracle"),
         };
         self.spec_with_columns(table, pin, columns.iter().map(|n| (*n).into()).collect())
@@ -876,6 +877,37 @@ async fn worker_host_shutdown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local Worker shutdown stress rig"]
+async fn shutdown_stress() {
+    let rig = Rig::open();
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let counter = unexpected.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().downcast_ref::<&str>().is_some_and(|msg| {
+            matches!(
+                *msg,
+                "deterministic host shutdown test panic" | "deterministic scan task panic"
+            )
+        }) {
+            return;
+        }
+        counter.fetch_add(1, Ordering::Relaxed);
+        eprintln!("{info}\n{}", std::backtrace::Backtrace::force_capture());
+    }));
+    for iteration in 1..=50 {
+        host_shutdown(&rig).await;
+        // This was the last case logged when the detached Tokio panic appeared.
+        slices_and_surface(&rig).await;
+        println!("shutdown_iteration {iteration}/50");
+    }
+    assert_eq!(
+        unexpected.load(Ordering::Relaxed),
+        0,
+        "unexpected shutdown panic"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the local non-local-stop workerd rig"]
 async fn worker_production_logging() {
     let rig = Rig::open();
@@ -883,20 +915,6 @@ async fn worker_production_logging() {
     rig.reset("normal").await;
     TRACE_BATCHES.store(true, Ordering::Relaxed);
     logs(&rig).await;
-}
-
-fn peak_rss() -> usize {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse::<usize>()
-        .unwrap()
-        * 1024
 }
 
 fn scratch_bytes(path: &Path) -> u64 {
@@ -917,31 +935,39 @@ fn scratch_bytes(path: &Path) -> u64 {
 async fn slow_consumer_host_rss() {
     let rig = Rig::open();
     rig.reset("concurrency").await;
-    let mut input = rig.options(rig.spec("memory", 0), "SELECT payload FROM fact");
-    input.max_concurrent_scans = NonZeroUsize::new(SLOTS).unwrap();
+    let parameter = |name| std::env::var(name).unwrap().parse::<usize>().unwrap();
+    let mib = parameter("AXON_STAGE_C_MIB");
+    let slots = parameter("AXON_STAGE_C_SLOTS");
+    let name = format!("memory{mib}");
+    assert!([360, 720, 1440].contains(&mib) && (1..=SLOTS).contains(&slots));
+    let mut input = rig.options(rig.spec(&name, 0), "SELECT payload FROM fact");
+    input.max_concurrent_scans = NonZeroUsize::new(slots).unwrap();
     input.one_slice_per_task = true;
+    let trace = PathBuf::from(std::env::var_os("AXON_STAGE_C_TRACE").unwrap());
     let scratch = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
-    let disk = Arc::new(AtomicU64::new(0));
-    let sampler = tokio::spawn({
-        let disk = disk.clone();
-        let scratch = scratch.clone();
-        async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(25));
-            loop {
-                interval.tick().await;
-                disk.fetch_max(scratch_bytes(&scratch), Ordering::Relaxed);
+    rss::start(&trace, scratch);
+    rss::mark("idle");
+    let sampler = tokio::spawn(async {
+        let mut ticks = tokio::time::interval(Duration::from_millis(25));
+        let mut last = 0;
+        loop {
+            ticks.tick().await;
+            let sample = rss::sample("interval", false);
+            let peak = sample["peak_bytes"].as_u64().unwrap();
+            if peak >= last + (4 << 20) {
+                rss::mark("high_water");
+                last = peak;
             }
         }
     });
-    let baseline = peak_rss();
     let mut query = start(input);
     let mut payload = 0;
     let mut rows = 0;
-    let mut first_result_peak = None;
     while let Some(event) = query.next_event().await {
-        disk.fetch_max(scratch_bytes(&scratch), Ordering::Relaxed);
         if let QueryEvent::Batch(batch) = event {
-            first_result_peak.get_or_insert_with(peak_rss);
+            if rows == 0 {
+                rss::mark("first_result");
+            }
             let values = batch
                 .column(0)
                 .as_any()
@@ -949,29 +975,38 @@ async fn slow_consumer_host_rss() {
                 .unwrap();
             payload += values.iter().flatten().map(str::len).sum::<usize>();
             rows += values.len();
-            // Deliberate backpressure on the consumer, separate from the
-            // counter barriers used for timing-sensitive tests.
+            // Keep the same slow consumer as the original C8 proof.
             sleep(Duration::from_millis(8)).await;
         }
     }
     let outcome = query.finish().await;
     sampler.abort();
     let _ = sampler.await;
-    let disk = disk.load(Ordering::Relaxed);
-    let peak = peak_rss();
+    let ended = rss::sample("query_ended", true);
+    rss::trim();
+    rss::mark("after_trim");
+    let peak = ended["peak_bytes"].as_u64().unwrap() as usize;
+    let disk = ended["scratch_peak_bytes"].as_u64().unwrap();
     let frame = MAX_BATCH.load(Ordering::Relaxed);
     let state = rig.state().await;
     println!(
-        "host_rss_bytes={peak} limit_bytes={RSS_LIMIT} result_payload_bytes={payload} scratch_peak_bytes={disk} frame_bytes={frame} concurrent={SLOTS} baseline_bytes={baseline} first_result_high_water_bytes={first_result_peak:?}"
+        "c8_result {}",
+        serde_json::json!({
+            "mib": mib, "slots": slots, "peak_bytes": peak, "scratch_peak_bytes": disk,
+            "frame_bytes": frame, "payload_bytes": payload, "observed_concurrent": state.peak_concurrent,
+            "arena_max": std::env::var("MALLOC_ARENA_MAX").ok(), "limit_bytes": RSS_LIMIT
+        })
     );
     outcome.unwrap();
-    assert_eq!(state.peak_concurrent, SLOTS);
+    assert_eq!(state.peak_concurrent, slots);
     assert!((7 * MIB / 2..=4 * MIB).contains(&frame), "frame {frame}");
-    assert_eq!(rows, 192 * 1024);
-    assert!(payload >= 4 * RSS_LIMIT, "{payload} vs {RSS_LIMIT}");
-    assert!(peak <= RSS_LIMIT, "host RSS {peak} exceeds {RSS_LIMIT}");
+    assert_eq!(rows, (mib / 360) * 96 * 1024);
+    assert_eq!(payload, mib * MIB);
     assert!(disk > 0);
-    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+    if std::env::var_os("AXON_STAGE_C_LEGACY_GATE").is_some() {
+        assert!(payload >= 4 * RSS_LIMIT);
+        assert!(peak <= RSS_LIMIT, "host RSS {peak} exceeds {RSS_LIMIT}");
+    }
 }
 
 async fn busy_exit(rig: &Rig) {

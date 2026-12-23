@@ -33,6 +33,7 @@ const stopModules = [
 ];
 
 let mf, target, state, starting, concurrency;
+let loadedTables;
 let waiters = new Map();
 const live = new Set();
 const common = {
@@ -66,8 +67,9 @@ function rendezvous(request) {
     });
 }
 
-async function startWorker(slots) {
+async function startWorker(slots, memorySizes = []) {
     concurrency = slots;
+    loadedTables = memorySizes;
     mf = new Miniflare(convertV4MiniflareOptions({
         host: "127.0.0.1", port: 0, cf: false, telemetry: {enabled: false},
         workers: [
@@ -92,7 +94,7 @@ async function startWorker(slots) {
     target = await mf.ready;
     const tables = await mf.getR2Bucket("TABLES", "leaf");
     for (const table of await readdir(fixtures)) {
-        if (slots === 1 && table === "memory") continue;
+        if (table.startsWith("memory") && !memorySizes.includes(table)) continue;
         for (const file of await readdir(join(fixtures, table), {recursive: true})) {
             if (/\.(parquet|bin)$/.test(file)) {
                 await tables.put(`fixtures/${table}/${file}`, await readFile(join(fixtures, table, file)));
@@ -227,7 +229,7 @@ const control = createServer(async (req, res) => {
                 for (const connection of live) connection.destroy();
                 for (const action of waiters.keys()) release(action);
                 await mf.dispose();
-                await startWorker(1);
+                await startWorker(concurrency, loadedTables);
             })();
             await starting;
             starting = undefined;
@@ -244,22 +246,26 @@ const control = createServer(async (req, res) => {
     }
 });
 
-async function run(name, slots) {
+async function runChild({name, filter = name, env, prefix = false}) {
+    const tmp = join(process.env.AXON_STAGE_C, name);
+    await mkdir(tmp);
+    const child = spawn(process.env.AXON_STAGE_C_BINARY, ["--ignored",
+        ...(prefix ? [] : ["--exact"]),
+        `real_worker::${filter}`, "--nocapture", "--test-threads=1"], {
+        stdio: "inherit",
+        env: {...process.env, TMPDIR: tmp, AXON_STAGE_C_PROXY: String(proxy.address().port),
+            AXON_STAGE_C_CONTROL: String(control.address().port), ...env},
+    });
+    const [code] = await once(child, "exit");
+    assert.equal(code, 0, name);
+    assert.deepEqual(await readdir(tmp), [], "host scratch leaked");
+}
+
+async function withWorker(slots, memorySizes, tests) {
     reset("normal");
-    await startWorker(slots);
+    await startWorker(slots, memorySizes);
     try {
-        const tmp = join(process.env.AXON_STAGE_C, name);
-        await mkdir(tmp);
-        const child = spawn(process.env.AXON_STAGE_C_BINARY, ["--ignored",
-            ...(name.startsWith("slow") ? ["--exact"] : []),
-            `real_worker::${name}`, "--nocapture", "--test-threads=1"], {
-            stdio: "inherit",
-            env: {...process.env, TMPDIR: tmp, AXON_STAGE_C_PROXY: String(proxy.address().port),
-                AXON_STAGE_C_CONTROL: String(control.address().port)},
-        });
-        const [code] = await once(child, "exit");
-        assert.equal(code, 0, name);
-        assert.deepEqual(await readdir(tmp), [], "host scratch leaked");
+        return await tests();
     } finally {
         for (const action of waiters.keys()) release(action);
         await mf.dispose();
@@ -272,9 +278,39 @@ try {
         await once(listener, "listening");
     }
     const failures = [];
-    for (const [suite, slots] of [["worker_", 1], ["slow_consumer_host_rss", 3]]) {
-        try { await run(suite, slots); }
+    const attempt = async run => {
+        try { await run(); }
         catch (error) { failures.push(error); }
+    };
+    await attempt(() => withWorker(1, [], async () => {
+        await attempt(() => runChild({name: "worker_", prefix: true}));
+        await attempt(() => runChild({name: "shutdown_stress"}));
+    }));
+    const traces = join(process.env.AXON_STAGE_C, "rss");
+    await mkdir(traces);
+
+    // One fresh native process per point. Reuse workerd within a slot setting.
+    for (const slots of [1, 2, 3]) {
+        const sizes = slots === 3 ? [360, 720, 1440] : [720];
+        await attempt(() => withWorker(slots, sizes.map(mib => `memory${mib}`), async () => {
+            const memory = async (mib, label, arenas, gate = false) => {
+                const name = `rss-${mib}-s${slots}-${label}`;
+                console.log(`c8_case ${name}`);
+                await attempt(() => runChild({name, filter: "slow_consumer_host_rss", env: {
+                    AXON_STAGE_C_MIB: String(mib), AXON_STAGE_C_SLOTS: String(slots),
+                    AXON_STAGE_C_TRACE: join(traces, `${name}.jsonl`),
+                    MALLOC_ARENA_MAX: arenas,
+                    AXON_STAGE_C_LEGACY_GATE: gate ? "1" : undefined,
+                }}));
+            };
+            for (const mib of sizes) await memory(mib, "default1", undefined, mib === 720 && slots === 3);
+            if (slots === 3) {
+                await memory(720, "default2");
+                await memory(720, "default3");
+                await memory(720, "arena2", "2");
+                await memory(1440, "arena2", "2");
+            }
+        }));
     }
     if (failures.length) throw new AggregateError(failures, "local Worker proof failed");
 } finally {

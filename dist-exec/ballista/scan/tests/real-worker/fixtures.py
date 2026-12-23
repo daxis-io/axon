@@ -61,21 +61,24 @@ for index in range(130):
     files.append((name, 10))
 delta_table("many", [("id", "long"), ("value", "string")], files)
 
-memory = scratch / "memory"
-memory.mkdir()
 rows, width = 1024, 3840
 table = pa.table({
     "id": pa.array(range(rows), type=pa.int64()),
     "payload": pa.array([f"{i:04}".ljust(width, "x") for i in range(rows)]),
 })
-pq.write_table(table, memory / "part-000.parquet", row_group_size=rows,
-               compression="snappy", use_dictionary=False)
-files = [("part-000.parquet", rows)]
-for index in range(1, 192):
-    name = f"part-{index:03}.parquet"
-    shutil.copyfile(memory / "part-000.parquet", memory / name)
-    files.append((name, rows))
-delta_table("memory", schema, files)
+parquet = scratch / "memory360/part-000.parquet"
+parquet.parent.mkdir()
+pq.write_table(table, parquet, row_group_size=rows, compression="snappy", use_dictionary=False)
+for mib in (360, 720, 1440):
+    name = f"memory{mib}"
+    path = scratch / name
+    path.mkdir(exist_ok=True)
+    files = [(f"part-{i:03}.parquet", rows) for i in range(mib // 360 * 96)]
+    for file, _ in files:
+        destination = path / file
+        if destination != parquet:
+            destination.hardlink_to(parquet)
+    delta_table(name, schema, files)
 
 shutil.copytree(scratch / "slow", scratch / "private-stage-c-root-canary")
 partitioned = fixture_dir / "basic_partitioned"

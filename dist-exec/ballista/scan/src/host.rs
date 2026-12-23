@@ -256,6 +256,8 @@ async fn run(
             .with_default_features()
             .build(),
     );
+    #[cfg(test)]
+    crate::real_worker::rss::pool(&ctx.runtime_env().memory_pool);
     let plan = tokio::select! {
         _ = &mut cancelled => return Err(host_error("query cancelled")),
         result = timeout_at(deadline, async {
@@ -276,6 +278,9 @@ async fn run(
             Ok::<_, DataFusionError>(plan)
         }) => result.map_err(|_| host_error("query deadline expired"))??,
     };
+
+    #[cfg(test)]
+    crate::real_worker::rss::mark("planned");
 
     let (listener, address) = bind_loopback().await?;
     let (flight_listener, flight_addr) = bind_loopback().await?;
@@ -349,11 +354,12 @@ async fn run(
         metadata,
         scratch,
         Arc::new(move |_| {
-            Ok(Arc::new(
-                RuntimeEnvBuilder::new()
-                    .with_temp_file_path(work_dir.clone())
-                    .build()?,
-            ))
+            let runtime = RuntimeEnvBuilder::new()
+                .with_temp_file_path(work_dir.clone())
+                .build()?;
+            #[cfg(test)]
+            crate::real_worker::rss::pool(&runtime.memory_pool);
+            Ok(Arc::new(runtime))
         }),
         Arc::new(move || executor_config.clone()),
         VCORES,
