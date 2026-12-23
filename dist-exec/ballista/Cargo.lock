@@ -511,6 +511,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "object_store",
  "serde",
  "serde_json",

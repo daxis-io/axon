@@ -75,6 +75,160 @@ fn options(sql: &str, worker: &Worker) -> HostQuery {
     }
 }
 
+#[tokio::test]
+async fn start_refuses_before_process_checks() {
+    let worker = Worker::start(Mode::Normal).await;
+    let outcome = TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {});
+    assert!(
+        matches!(outcome, Err(DataFusionError::Execution(ref reason)) if reason == "guest_not_prepared")
+    );
+    assert!(worker.calls.lock().unwrap().ids.is_empty());
+}
+
+#[test]
+fn query_sessions_compete_for_one_memory_pool() {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
+    let scheduler = scheduler_session(host_config(false, false), runtime.clone()).unwrap();
+    let executor = MemoryConsumer::new("executor").register(&runtime.memory_pool);
+    let planner = MemoryConsumer::new("planner").register(&scheduler.runtime_env().memory_pool);
+    executor.try_grow(QUERY_BYTES - 1).unwrap();
+    planner.try_grow(1).unwrap();
+    assert!(planner.try_grow(1).is_err());
+    executor.free();
+    planner.try_grow(1).unwrap();
+}
+
+static GUEST_POOLS: Mutex<Option<[Option<usize>; 3]>> = Mutex::new(None);
+
+pub(super) fn observe_pool(index: usize, runtime: &RuntimeEnv) {
+    if let Some(pools) = GUEST_POOLS.lock().unwrap().as_mut() {
+        let pool = Arc::as_ptr(&runtime.memory_pool) as *const () as usize;
+        assert_eq!(*pools[index].get_or_insert(pool), pool);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn protected_guest_query_in_child_process() {
+    for scenario in [
+        "success",
+        "limit",
+        "allocator_wrong",
+        "allocator_missing",
+        "logging",
+        "tmpfs",
+        "non_empty",
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "host::tests::protected_guest_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("AXON_GUEST_TEST", scenario)
+            .env("MALLOC_ARENA_MAX", "2");
+        match scenario {
+            "allocator_wrong" => {
+                child.env("MALLOC_ARENA_MAX", "1");
+            }
+            "allocator_missing" => {
+                child.env_remove("MALLOC_ARENA_MAX");
+            }
+            _ => {}
+        }
+        let outcome = child.output().unwrap();
+        assert!(
+            outcome.status.success(),
+            "{scenario}: {} {}",
+            String::from_utf8_lossy(&outcome.stdout),
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("protected_guest_ok"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run only in an isolated process"]
+async fn protected_guest_child() {
+    use crate::{arm_guest_exit, prepare_guest_process};
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let scenario = std::env::var("AXON_GUEST_TEST").unwrap();
+    let root = tempdir().unwrap();
+    let scratch = root.path();
+    let refusal = match scenario.as_str() {
+        "allocator_wrong" | "allocator_missing" => Some("guest_allocator_invalid"),
+        "logging" => {
+            tracing_subscriber::registry().try_init().unwrap();
+            Some("guest_logging_unavailable")
+        }
+        "tmpfs" => Some("guest_scratch_memory_backed"),
+        "non_empty" => {
+            fs::write(scratch.join("existing"), b"existing").unwrap();
+            Some("guest_scratch_not_empty")
+        }
+        _ => None,
+    };
+    let prepared = prepare_guest_process(if scenario == "tmpfs" {
+        Path::new("/dev/shm")
+    } else {
+        scratch
+    });
+    if let Some(code) = refusal {
+        assert!(matches!(prepared, Err(DataFusionError::Execution(ref actual)) if actual == code));
+    } else {
+        prepared.unwrap();
+        let limit = scenario == "limit";
+        let worker = Worker::start(if limit { Mode::Stall } else { Mode::Normal }).await;
+        let sql = "SELECT id FROM fact ORDER BY id";
+        assert!(matches!(
+            TrustedQuery::start(options(sql, &worker), |_, _| {}),
+            Err(DataFusionError::Execution(ref code)) if code == "guest_timer_not_armed"
+        ));
+        let query = options(sql, &worker);
+        let deadline = query.deadline;
+        arm_guest_exit(deadline.into_std()).unwrap();
+        let mut too_late = options(sql, &worker);
+        too_late.deadline = deadline + Duration::from_secs(1);
+        assert!(matches!(
+            TrustedQuery::start(too_late, |_, _| {}),
+            Err(DataFusionError::Execution(ref code)) if code == "guest_timer_deadline_mismatch"
+        ));
+        *GUEST_POOLS.lock().unwrap() = Some([None; 3]);
+        let query = TrustedQuery::start(query, |_, _| {}).unwrap();
+        if limit {
+            timeout(Duration::from_secs(10), worker.accepted.notified())
+                .await
+                .unwrap();
+            let active = scratch.read_dir().unwrap().next().unwrap().unwrap().path();
+            crate::process::TEST_SCRATCH_CAP.store(4096, std::sync::atomic::Ordering::Relaxed);
+            fs::File::create(active.join("test-shuffle"))
+                .unwrap()
+                .set_len(4097)
+                .unwrap();
+            let outcome = timeout(Duration::from_secs(8), query.finish())
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, Err(DataFusionError::Execution(ref code)) if code == "guest_scratch_limit")
+            );
+        } else {
+            let (_, rows) = collect(query).await.unwrap();
+            assert_eq!(int_rows(&rows), expected_ids());
+            let pools = GUEST_POOLS.lock().unwrap().unwrap();
+            assert!(pools[0].is_some() && pools[0] == pools[1] && pools[1] == pools[2]);
+        }
+        assert!(scratch.read_dir().unwrap().next().is_none());
+    }
+    println!("protected_guest_ok");
+}
+
 fn fixture_copy(prefix: &str, adds: bool) -> TempDir {
     let target = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
     fs::create_dir(target.path().join("_delta_log")).unwrap();
@@ -400,7 +554,8 @@ async fn identical_sql_jobs_send_different_identities() {
     let expected = expected_ids();
     for _ in 0..2 {
         let (_, rows) = collect(
-            TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {}).unwrap(),
+            TrustedQuery::start_loopback_test(options("SELECT id FROM fact", &worker), |_, _| {})
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -423,7 +578,8 @@ async fn identical_sql_jobs_send_different_identities() {
 async fn transient_http_failure_has_four_ballista_attempts() {
     let worker = Worker::start(Mode::Transient).await;
     let failure = collect(
-        TrustedQuery::start(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {}).unwrap(),
+        TrustedQuery::start_loopback_test(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {})
+            .unwrap(),
     )
     .await
     .unwrap_err()
@@ -444,7 +600,8 @@ async fn transient_http_failure_has_four_ballista_attempts() {
 async fn busy_http_admission_keeps_the_ballista_attempt() {
     let worker = Worker::start(Mode::BusyFive).await;
     let (_, rows) = collect(
-        TrustedQuery::start(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {}).unwrap(),
+        TrustedQuery::start_loopback_test(options("SELECT COUNT(*) FROM fact", &worker), |_, _| {})
+            .unwrap(),
     )
     .await
     .unwrap();
@@ -458,10 +615,12 @@ async fn busy_http_admission_keeps_the_ballista_attempt() {
 #[tokio::test]
 async fn retry_after_partial_http_output_preserves_bundled_rows() {
     let worker = Worker::start(Mode::PartialBundle).await;
-    let (_, rows) =
-        collect(TrustedQuery::start(options("SELECT id FROM fact", &worker), |_, _| {}).unwrap())
-            .await
-            .unwrap();
+    let (_, rows) = collect(
+        TrustedQuery::start_loopback_test(options("SELECT id FROM fact", &worker), |_, _| {})
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(int_rows(&rows), expected_ids());
     let calls = worker.calls.lock().unwrap();
     assert_eq!(calls.partial, 1);
@@ -502,7 +661,7 @@ async fn count_over_130_files_uses_bounded_slices() {
     let fixture = many_files();
     let mut query = options("SELECT COUNT(*) FROM fact", &worker);
     query.tables = vec![spec("fact", fixture.path(), 0)];
-    let (_, rows) = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+    let (_, rows) = collect(TrustedQuery::start_loopback_test(query, |_, _| {}).unwrap())
         .await
         .unwrap();
     assert_eq!(int_rows(&rows), [1300]);
@@ -521,7 +680,7 @@ async fn empty_snapshot_keeps_its_schema_without_contacting_worker() {
     let root = fixture_copy("axon-empty-delta-", false);
     let mut query = options("SELECT id FROM fact", &worker);
     query.tables = vec![spec("fact", root.path(), 0)];
-    let (schema, rows) = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+    let (schema, rows) = collect(TrustedQuery::start_loopback_test(query, |_, _| {}).unwrap())
         .await
         .unwrap();
     assert_eq!(schema.field(0).name(), "id");
@@ -596,7 +755,7 @@ async fn a_late_native_or_oversize_scan_prevents_all_worker_calls() {
             &worker,
         );
         query.tables.push(blocked);
-        let failure = collect(TrustedQuery::start(query, |_, _| {}).unwrap())
+        let failure = collect(TrustedQuery::start_loopback_test(query, |_, _| {}).unwrap())
             .await
             .unwrap_err();
         assert!(
@@ -833,7 +992,7 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
     let mut explain = options("EXPLAIN SELECT id FROM fact", &worker);
     explain.tables = vec![spec("fact", root.path(), 0)];
     let delta_root = explain.tables[0].root.clone();
-    let (_, plan) = collect(TrustedQuery::start(explain, |_, _| {}).unwrap())
+    let (_, plan) = collect(TrustedQuery::start_loopback_test(explain, |_, _| {}).unwrap())
         .await
         .unwrap();
     let rendered = format!("{plan:?}");
@@ -841,7 +1000,7 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
 
     let mut scan = options("SELECT COUNT(*) FROM fact", &worker);
     scan.tables = vec![spec("fact", root.path(), 0)];
-    let (_, rows) = collect(TrustedQuery::start(scan, |_, _| {}).unwrap())
+    let (_, rows) = collect(TrustedQuery::start_loopback_test(scan, |_, _| {}).unwrap())
         .await
         .unwrap();
     assert_eq!(int_rows(&rows), [110]);
@@ -849,7 +1008,7 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
 
     let mut broken = options("SELECT id FROM fact", &worker);
     broken.tables = vec![spec("fact", root.path(), 77)];
-    let failure = collect(TrustedQuery::start(broken, |_, _| {}).unwrap())
+    let failure = collect(TrustedQuery::start_loopback_test(broken, |_, _| {}).unwrap())
         .await
         .unwrap_err()
         .to_string();
