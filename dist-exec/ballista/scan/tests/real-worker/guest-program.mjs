@@ -137,7 +137,7 @@ export async function guestProgram(fixtures, worker, mutated) {
         refuse("guest_refuses_too_many_slices", "guest-groups", "guest_scan_slice_count"),
         refuse("guest_refuses_low_primary_units", "guest-three", "guest_scan_primary_units", {scanLimit: 2}),
         refuse("guest_refuses_low_log_units", "guest-dim", "guest_log_units", {metadataLimit: 0}),
-        refuse("guest_refuses_low_footer_units", "guest-dim", "guest_footer_units", {metadataLimit: 2}),
+        refuse("guest_refuses_low_footer_units", "guest-dim", "guest_footer_units", {metadataLimit: 3}),
         refuse("guest_refuses_oversize_log", "guest-dim", "guest_log_object_limit", {logTooLarge: true}),
         {...full, name: "guest_scan_409", scans: 1, code: "guest_gate_conflict", conflict: true, injectBusy: false},
         {...full, name: "guest_scan_worker_limit", scans: 1, code: "guest_scan_worker_limit", workerLimit: true, injectBusy: false},

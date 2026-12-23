@@ -342,8 +342,8 @@ impl Gate {
             if index > 0 {
                 tokio::select! {
                     biased;
-                    _ = stopped.wait_for(Option::is_some) => {
-                        return Err((*stopped.borrow()).unwrap_or(AMBIGUOUS));
+                    reason = stopped.wait_for(Option::is_some) => {
+                        return Err(reason.ok().and_then(|value| *value).unwrap_or(AMBIGUOUS));
                     }
                     delayed = timeout_at(self.deadline, sleep(RETRY_DELAY)) => {
                         if delayed.is_err() {
