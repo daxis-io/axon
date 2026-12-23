@@ -9,18 +9,47 @@ use object_store::{
     CopyOptions, Error, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
     ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, watch};
 use tokio::time::{Instant, timeout_at};
 
 #[derive(Clone, Debug)]
 pub(crate) struct PlanningBudget {
     pub(crate) deadline: Instant,
-    pub(crate) stopped: watch::Receiver<bool>,
+    stopped: watch::Sender<bool>,
+    active: Arc<RwLock<()>>,
 }
 
 impl PlanningBudget {
+    pub(crate) fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            stopped: watch::channel(false).0,
+            active: Arc::new(RwLock::new(())),
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.stopped.subscribe()
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
+    pub(super) async fn enter(&self) -> Result<OwnedRwLockReadGuard<()>> {
+        let guard = self.active.clone().read_owned().await;
+        if *self.stopped.borrow() {
+            return Err(storage_error("planning cancelled"));
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn drain(&self) {
+        let _finished = self.active.write().await;
+    }
+
     async fn run<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
-        let mut stopped = self.stopped.clone();
+        let mut stopped = self.subscribe();
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => Err(storage_error("planning cancelled")),

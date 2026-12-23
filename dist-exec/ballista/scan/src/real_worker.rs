@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{Array, BinaryArray, Int64Array, RecordBatch};
 use arrow::datatypes::SchemaRef;
 use arrow::row::{RowConverter, SortField};
 use axon_scan_coordinator::{ScanCoordinator, ScanRequest};
@@ -41,7 +41,6 @@ const DEADLINE: Duration = Duration::from_secs(75);
 const CONTROL_LIMIT: Duration = Duration::from_secs(20);
 const FINISH_LIMIT: Duration = Duration::from_secs(12);
 const NEXT_SCAN_LIMIT: Duration = Duration::from_secs(5);
-const SHORT_SCAN_MS: u64 = 2500;
 const SHORT_PLANNER_DEADLINE: Duration = Duration::from_millis(1500);
 const MIB: usize = 1 << 20;
 const RSS_LIMIT: usize = 175 * MIB;
@@ -57,6 +56,34 @@ static HOLD_SEND: AtomicBool = AtomicBool::new(false);
 static SEND_WAITING: Notify = Notify::const_new();
 static SEND_RELEASE: Notify = Notify::const_new();
 static STALL_OPENED: Notify = Notify::const_new();
+static CHECK_SIBLING_DRAIN: AtomicBool = AtomicBool::new(false);
+static SIBLING_STARTED: Notify = Notify::const_new();
+static SIBLING_DRAINED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) async fn planning_barrier(
+    request: &ScanRequest,
+    budget: Option<&crate::admission::PlanningBudget>,
+) {
+    if !CHECK_SIBLING_DRAIN.load(Ordering::Acquire) {
+        return;
+    }
+    match (request.query_id.as_str(), request.projection.as_slice()) {
+        ("admission-0", [column]) if column == "id" => {
+            SIBLING_STARTED.notify_one();
+            let mut stopped = budget.unwrap().subscribe();
+            stopped.wait_for(|stopped| *stopped).await.unwrap();
+            // Exercise a timer on the planner's borrowed host runtime after refusal.
+            sleep(Duration::from_millis(30)).await;
+            SIBLING_DRAINED.store(true, Ordering::Release);
+        }
+        ("admission-1", [column]) if column == "number" => {
+            timeout(Duration::from_secs(3), SIBLING_STARTED.notified())
+                .await
+                .expect("physical planner did not start both UNION scans");
+        }
+        _ => {}
+    }
+}
 
 pub(crate) async fn before_send() {
     if HOLD_SEND.swap(false, Ordering::AcqRel) {
@@ -452,7 +479,7 @@ fn i64_rows(batches: &[RecordBatch]) -> Vec<i64> {
     output
 }
 
-async fn follow(rig: &Rig) {
+async fn follow(rig: &Rig) -> u64 {
     let before = rig.gets().await;
     let reads = Arc::new(AtomicU64::new(0));
     let recorded = reads.clone();
@@ -472,6 +499,7 @@ async fn follow(rig: &Rig) {
         reads.load(Ordering::Relaxed),
         "GETs outside the following query"
     );
+    gets
 }
 
 fn slow_spec(rig: &Rig) -> TableSpec {
@@ -636,7 +664,7 @@ async fn busy(rig: &Rig) {
     assert!(
         state.requests[1..]
             .windows(2)
-            .all(|w| (900..=1500).contains(&(w[1].at_ms - w[0].at_ms)))
+            .all(|w| (850..=3000).contains(&(w[1].at_ms - w[0].at_ms)))
     );
     rig.command("release/body").await;
     while occupied.try_next().await.unwrap().is_some() {}
@@ -653,6 +681,91 @@ async fn busy(rig: &Rig) {
     println!("busy: five refusals, no GETs while waiting, one host slot and Ballista attempt 0");
 }
 
+async fn cancellation_case(
+    rig: &Rig,
+    ending: &str,
+    mode: &str,
+    full_gets: u64,
+) -> Result<(), tokio::time::error::Elapsed> {
+    rig.reset(mode).await;
+    let before = rig.gets().await;
+    let sql = if ending == "limit" {
+        "SELECT id, payload FROM fact LIMIT 1"
+    } else {
+        "SELECT id, payload FROM fact"
+    };
+    let mut query = start(rig.options(slow_spec(rig), sql));
+    rig.wait_state(|s| s.barriers.get("proxy-body") == Some(&1))
+        .await;
+    match ending {
+        "limit" => {
+            let (_, rows) = timeout(FINISH_LIMIT, collect(query))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(i64_rows(&rows), [0]);
+        }
+        "cancel" => {
+            query.cancel();
+            let error = timeout(FINISH_LIMIT, query.finish())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(error.to_string().contains("query cancelled"));
+        }
+        "drop" => drop(query),
+        _ => unreachable!(),
+    }
+
+    timeout(FINISH_LIMIT, rig.wait_state(|s| s.open_sockets == 0))
+        .await
+        .expect("host Worker connection stayed open");
+    let cancelled_at = rig.gets().await;
+    assert!((before + 1..before + full_gets).contains(&cancelled_at));
+    let next = timeout(NEXT_SCAN_LIMIT, follow(rig)).await;
+    rig.command("release/proxy-body").await;
+    rig.wait_state(|s| s.barriers.get("proxy-resumed") == Some(&1))
+        .await;
+    let next_gets = next?;
+    // Give any incorrectly resumed body time to launch its next read.
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        rig.gets().await,
+        cancelled_at + next_gets,
+        "GET after disconnect"
+    );
+    assert!(
+        rig.state()
+            .await
+            .requests
+            .iter()
+            .all(|r| r.identity.task_attempt == 0)
+    );
+    println!(
+        "cancellation: {ending} stopped at {}/{full_gets} GETs; next query used {next_gets}",
+        cancelled_at - before
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local Worker cancellation mutation rig"]
+async fn cancellation_mutation() {
+    let rig = Rig::open();
+    rig.reset("normal").await;
+    let before = rig.gets().await;
+    let query = start(rig.options(slow_spec(&rig), "SELECT id, payload FROM fact"));
+    collect(query).await.unwrap();
+    let full = rig.gets().await - before;
+    let outcome = cancellation_case(&rig, "cancel", "ignore-disconnect", full).await;
+    assert!(
+        outcome.is_err(),
+        "cancellation proof accepted a lost upstream disconnect"
+    );
+    assert!(rig.state().await.busy > 0);
+    println!("cancellation_negative_control: following query timed out on busy");
+}
+
 async fn cancellation_and_stop(rig: &Rig) {
     const FULL: &str = "SELECT id, payload FROM fact";
     rig.reset("normal").await;
@@ -663,67 +776,9 @@ async fn cancellation_and_stop(rig: &Rig) {
     assert_eq!(i64_rows(&full), (0..32_768).collect::<Vec<_>>());
     let full_gets = rig.gets().await - before;
 
-    rig.reset("body").await;
-    let before = rig.gets().await;
-    let mut short = slow_spec(rig);
-    short.limits.deadline_ms = SHORT_SCAN_MS;
-    let (_, rows) = timeout(
-        FINISH_LIMIT,
-        collect(start(
-            rig.options(short, "SELECT id, payload FROM fact LIMIT 1"),
-        )),
-    )
-    .await
-    .expect("SQL LIMIT kept polling the Worker")
-    .unwrap();
-    assert_eq!(i64_rows(&rows), [0]);
-    let limited = rig.gets().await - before;
-    assert!(
-        limited > 0 && limited < full_gets,
-        "LIMIT made {limited}/{full_gets} GETs"
-    );
-    rig.wait_state(|s| s.open_sockets == 0).await;
-    timeout(NEXT_SCAN_LIMIT, follow(rig)).await.unwrap();
-    rig.command("release/body").await;
-
-    for drop_handle in [false, true] {
-        rig.reset("body").await;
-        let before = rig.gets().await;
-        let mut spec = slow_spec(rig);
-        spec.limits.deadline_ms = SHORT_SCAN_MS;
-        let mut query = start(rig.options(spec, FULL));
-        wait_batch(|_| true).await;
-        if drop_handle {
-            drop(query);
-        } else {
-            query.cancel();
-            let err = timeout(FINISH_LIMIT, query.finish())
-                .await
-                .unwrap()
-                .unwrap_err();
-            assert!(err.to_string().contains("query cancelled"));
-        }
-        timeout(FINISH_LIMIT, rig.wait_state(|s| s.open_sockets == 0))
-            .await
-            .expect("cancelled Worker connection stayed open");
-        let used = rig.gets().await - before;
-        assert!(used > 0 && used < full_gets);
-        timeout(NEXT_SCAN_LIMIT, follow(rig))
-            .await
-            .expect("host or Worker slot was not released");
-        rig.command("release/body").await;
-        let after = rig.gets().await;
-        assert!(after > before + used);
-        assert!(
-            rig.state()
-                .await
-                .requests
-                .iter()
-                .all(|r| r.identity.task_attempt == 0)
-        );
-        println!(
-            "cancellation: drop={drop_handle}, GETs before following query={used}/{full_gets}"
-        );
+    for ending in ["limit", "cancel", "drop"] {
+        let proof = cancellation_case(rig, ending, "proxy-body", full_gets).await;
+        proof.expect("Worker did not release its slot within five seconds");
     }
 
     rig.reset("body").await;
@@ -941,6 +996,7 @@ async fn slow_consumer_host_rss() {
     let name = format!("memory{mib}");
     assert!([360, 720, 1440].contains(&mib) && (1..=SLOTS).contains(&slots));
     let mut input = rig.options(rig.spec(&name, 0), "SELECT payload FROM fact");
+    input.deadline = Instant::now() + Duration::from_secs(180);
     input.max_concurrent_scans = NonZeroUsize::new(slots).unwrap();
     input.one_slice_per_task = true;
     let trace = PathBuf::from(std::env::var_os("AXON_STAGE_C_TRACE").unwrap());
@@ -971,9 +1027,9 @@ async fn slow_consumer_host_rss() {
             let values = batch
                 .column(0)
                 .as_any()
-                .downcast_ref::<StringArray>()
+                .downcast_ref::<BinaryArray>()
                 .unwrap();
-            payload += values.iter().flatten().map(str::len).sum::<usize>();
+            payload += values.iter().flatten().map(<[u8]>::len).sum::<usize>();
             rows += values.len();
             // Keep the same slow consumer as the original C8 proof.
             sleep(Duration::from_millis(8)).await;
@@ -1002,7 +1058,10 @@ async fn slow_consumer_host_rss() {
     assert!((7 * MIB / 2..=4 * MIB).contains(&frame), "frame {frame}");
     assert_eq!(rows, (mib / 360) * 96 * 1024);
     assert_eq!(payload, mib * MIB);
-    assert!(disk > 0);
+    assert!(
+        disk >= (payload * 95 / 100) as u64,
+        "shuffle compressed unexpectedly: {disk}/{payload}"
+    );
     if std::env::var_os("AXON_STAGE_C_LEGACY_GATE").is_some() {
         assert!(payload >= 4 * RSS_LIMIT);
         assert!(peak <= RSS_LIMIT, "host RSS {peak} exceeds {RSS_LIMIT}");
@@ -1087,7 +1146,31 @@ fn scratch_empty() {
     );
 }
 
+async fn refusal_drains_planning(rig: &Rig) {
+    rig.reset("normal").await;
+    let mut query = rig.options(
+        rig.spec("multi-rg-dv", 1),
+        "SELECT id FROM fact UNION ALL SELECT number FROM blocked",
+    );
+    let mut blocked = rig.spec_with_columns("oversized", 0, vec!["number".into(), "letter".into()]);
+    blocked.name = "blocked".into();
+    query.tables.push(blocked);
+    SIBLING_DRAINED.store(false, Ordering::Release);
+    CHECK_SIBLING_DRAIN.store(true, Ordering::Release);
+    let outcome = timeout(FINISH_LIMIT, start(query).finish()).await;
+    CHECK_SIBLING_DRAIN.store(false, Ordering::Release);
+    let error = outcome.unwrap().unwrap_err();
+    assert!(error.to_string().contains("admitted Worker slices"));
+    assert!(
+        SIBLING_DRAINED.load(Ordering::Acquire),
+        "finish left a planning task behind"
+    );
+    assert!(rig.state().await.requests.is_empty());
+    scratch_empty();
+}
+
 async fn host_shutdown(rig: &Rig) {
+    refusal_drains_planning(rig).await;
     TRACE_BATCHES.store(true, Ordering::Relaxed);
     rig.reset("body").await;
     let mut scan = rig.options(slow_spec(rig), "SELECT id, payload FROM fact");

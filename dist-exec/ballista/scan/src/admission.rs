@@ -235,8 +235,27 @@ impl AdmissionRegistry {
         // The planner's borrowing footer stream cannot cross the Send boundary of TableProvider::scan.
         let coordinator = Arc::clone(coordinator);
         let runtime = tokio::runtime::Handle::current();
+        let active = match &self.budget {
+            Some(budget) => Some(
+                budget
+                    .enter()
+                    .await
+                    .map_err(|_| "Delta planning cancelled")?,
+            ),
+            None => None,
+        };
+        #[cfg(test)]
+        let budget = self.budget.clone();
         let plan = tokio::task::spawn_blocking(move || {
-            without_storage_traces(|| runtime.block_on(coordinator.plan_scan(request)))
+            // Keep tracking the blocking planner if DataFusion drops the scan future.
+            let _active = active;
+            without_storage_traces(|| {
+                runtime.block_on(async {
+                    #[cfg(test)]
+                    crate::real_worker::planning_barrier(&request, budget.as_ref()).await;
+                    coordinator.plan_scan(request).await
+                })
+            })
         })
         .await
         .map_err(|_| "Delta planning task failed")?

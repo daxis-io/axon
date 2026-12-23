@@ -21,9 +21,11 @@ test STOP marker only after a data frame is observed.
   three-second query deadline. The stalled-planner case has a
   1.5-second query deadline and a four-second cleanup watchdog. The following
   query gets five seconds to acquire the host and Worker slots and finish.
-- Cancellation cases use a 2,500 ms Worker task limit. The finite Worker lease
-  adds 250 ms. A following query may also wait for the next one-second busy
-  probe. Busy tests use one host scan permit across the wait.
+- Cancellation cases use the normal 75-second Worker task limit and pause at
+  the loopback proxy. The following query has a five-second proof bound, so
+  expiry alone cannot free the slot. After releasing the pause, the test
+  waits 150 ms and compares GETs against the following query's final receipt.
+  Busy tests use one host scan permit across the wait.
 - The RSS assertion is **175 MiB** for a plain staged projection, on Linux,
   with three configured and observed concurrent scans, frames between 3.5
   and 4 MiB, and a paced result reader. The input produces 720 MiB of payload
@@ -43,9 +45,11 @@ derived from the live allocations of the host or Ballista.
 The diagnostic job compiles the native test binary with the optimized Cargo
 release profile and line tables for shutdown backtraces. It starts a fresh
 host process per point: 360, 720 and 1440 MiB with three concurrent scans,
-then 720 MiB at each smaller concurrency. The 720 MiB, three-scan point runs
-three times. Two additional points start with `MALLOC_ARENA_MAX=2`. Each file
-has the original 1,024-row near-4 MiB frame; only the number of files changes.
+then 720 MiB at each smaller concurrency. Each three-scan point runs three
+times. Two additional points start with `MALLOC_ARENA_MAX=2`. Each file has
+the original 1,024-row near-4 MiB frame, now containing seeded random binary
+payloads. Sampled scratch must reach at least 95% of decoded payload bytes.
+The memory query gets a 180-second deadline.
 The original ceiling remains a gate on the first 720 MiB, three-scan run.
 
 The job retains JSONL at 25 ms intervals. It records Linux `VmHWM`, anonymous,

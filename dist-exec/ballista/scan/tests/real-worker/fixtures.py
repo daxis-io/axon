@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import random
 import shutil
 import sys
 
@@ -62,13 +63,16 @@ for index in range(130):
 delta_table("many", [("id", "long"), ("value", "string")], files)
 
 rows, width = 1024, 3840
+rng = random.Random(0xA80)
+# Fresh full-byte entropy in every row keeps the Arrow shuffle incompressible.
 table = pa.table({
     "id": pa.array(range(rows), type=pa.int64()),
-    "payload": pa.array([f"{i:04}".ljust(width, "x") for i in range(rows)]),
+    "payload": pa.array([rng.randbytes(width) for _ in range(rows)], type=pa.binary()),
 })
 parquet = scratch / "memory360/part-000.parquet"
 parquet.parent.mkdir()
-pq.write_table(table, parquet, row_group_size=rows, compression="snappy", use_dictionary=False)
+pq.write_table(table, parquet, row_group_size=rows,
+               compression="NONE", use_dictionary=False)
 for mib in (360, 720, 1440):
     name = f"memory{mib}"
     path = scratch / name
@@ -78,7 +82,7 @@ for mib in (360, 720, 1440):
         destination = path / file
         if destination != parquet:
             destination.hardlink_to(parquet)
-    delta_table(name, schema, files)
+    delta_table(name, [("id", "long"), ("payload", "binary")], files)
 
 shutil.copytree(scratch / "slow", scratch / "private-stage-c-root-canary")
 partitioned = fixture_dir / "basic_partitioned"

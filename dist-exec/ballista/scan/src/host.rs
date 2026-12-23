@@ -130,6 +130,7 @@ impl TrustedQuery {
                         .path()
                         .to_str()
                         .ok_or_else(|| host_error("host work directory must be UTF-8"))?;
+                    let planning = PlanningBudget::new(query.deadline);
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         runtime.block_on(run(
                             query,
@@ -138,9 +139,14 @@ impl TrustedQuery {
                             send_events,
                             cancelled,
                             path,
+                            &planning,
                         ))
                     }))
                     .unwrap_or_else(|_| Err(host_error("host query panicked")));
+                    planning.stop();
+                    // A failed physical plan can drop siblings' join handles.
+                    // Their blocking work still depends on this runtime's I/O and timer drivers.
+                    runtime.block_on(planning.drain());
                     // The pinned scheduler has background tasks which outlive its gRPC server.
                     drop(runtime);
                     let cleaned = scratch
@@ -233,13 +239,11 @@ async fn run(
     output: mpsc::Sender<QueryEvent>,
     mut cancelled: oneshot::Receiver<()>,
     scratch: &str,
+    planning: &PlanningBudget,
 ) -> Result<()> {
     let deadline = query.deadline;
-    let (stop_scans, stopped) = watch::channel(false);
-    let registry = Arc::new(AdmissionRegistry::for_host(PlanningBudget {
-        deadline,
-        stopped: stopped.clone(),
-    }));
+    let stopped = planning.subscribe();
+    let registry = Arc::new(AdmissionRegistry::for_host(planning.clone()));
     let runner = Arc::new(HostRunner {
         http: HttpScanRunner::new(query.worker, &query.leaf_secret, deadline, record_metrics)
             .map_err(DataFusionError::from)?,
@@ -450,7 +454,7 @@ async fn run(
     };
 
     scheduler.start_draining();
-    let _ = stop_scans.send(true);
+    planning.stop();
     let cancel_job = outcome.is_err().then(|| distributed.job_id()).flatten();
     drop((distributed, ctx, registry));
     let drained = timeout(SHUTDOWN_LIMIT, async {

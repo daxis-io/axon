@@ -119,7 +119,7 @@ function choose(request) {
     let next;
     if (state.mode === "transient" || state.mode === "concurrency") {
         next = state.mode;
-    } else if (state.requests.length === 0 && ["headers", "body"].includes(state.mode)) {
+    } else if (state.requests.length === 0 && ["headers", "body", "proxy-body", "ignore-disconnect"].includes(state.mode)) {
         next = state.mode;
     } else if (state.mode === "bundle" && !state.selected && id.task_attempt === 0 &&
         state.requests.some(previous => same(previous.identity))) {
@@ -135,10 +135,10 @@ function choose(request) {
     return [next, trace];
 }
 
-function observeFrames(reply, trace) {
+function frames(trace) {
     const header = Buffer.alloc(5);
     let used = 0, tag = 0, left = 0;
-    reply.on("data", bytes => {
+    return bytes => {
         let offset = 0;
         while (offset < bytes.length) {
             if (!left) {
@@ -154,9 +154,28 @@ function observeFrames(reply, trace) {
             const count = Math.min(left, bytes.length - offset);
             offset += count;
             left -= count;
-            if (left === 0 && tag === 2) trace.frames++;
+            if (left === 0 && tag === 2) {
+                trace.frames++;
+                if (trace.frames === 1) return offset;
+            }
         }
-    });
+    };
+}
+
+async function gateInProxy(reply, res, trace) {
+    const advance = frames(trace);
+    // Only the network consumer stops here. The real Worker and its body
+    // receive the same disconnect that a production Worker would.
+    for await (const bytes of reply) {
+        const offset = trace.frames ? undefined : advance(bytes);
+        if (offset !== undefined) {
+            if (!res.destroyed) res.write(bytes.subarray(0, offset));
+            await rendezvous(new Request("http://barrier/proxy-body"));
+            state.barriers["proxy-resumed"] = 1;
+            if (!res.destroyed) res.write(bytes.subarray(offset));
+        } else if (!res.destroyed) res.write(bytes);
+    }
+    if (!res.destroyed) res.end();
 }
 
 const proxy = createServer(async (req, res) => {
@@ -171,9 +190,9 @@ const proxy = createServer(async (req, res) => {
         const [mode, trace] = choose(JSON.parse(body));
         if (starting) await starting;
         if (res.destroyed) return;
-        const headers = {"content-type": "application/json", "content-length": body.length,
-            "x-leaf-shared-secret": secret, connection: "close"};
-        if (mode) headers["x-axon-stage-c"] = mode;
+        const localGate = mode === "proxy-body" || mode === "ignore-disconnect";
+        const headers = {...req.headers};
+        if (mode && !localGate) headers["x-axon-stage-c"] = mode;
         const reqToWorker = upstream(new URL(req.url, target), {method: req.method, headers}, reply => {
             const headers = {...reply.headers};
             delete headers["transfer-encoding"];
@@ -191,13 +210,26 @@ const proxy = createServer(async (req, res) => {
                 });
             } else {
                 res.writeHead(reply.statusCode, headers);
-                if (reply.statusCode === 200) observeFrames(reply, trace);
-                reply.on("aborted", () => res.destroy());
-                reply.on("error", () => res.destroy());
-                reply.pipe(res);
+                if (localGate) {
+                    gateInProxy(reply, res, trace).catch(() => res.destroy());
+                } else {
+                    const advance = frames(trace);
+                    reply.on("data", bytes => {
+                        let pending = bytes;
+                        for (let offset; (offset = advance(pending)) !== undefined;) {
+                            pending = pending.subarray(offset);
+                        }
+                    });
+                    reply.on("aborted", () => res.destroy());
+                    reply.on("error", () => res.destroy());
+                    reply.pipe(res);
+                }
             }
         });
-        res.on("close", () => reqToWorker.destroy());
+        res.on("close", () => {
+            // Mutation control: model a Worker that never receives disconnect.
+            if (mode !== "ignore-disconnect") reqToWorker.destroy();
+        });
         reqToWorker.on("error", () => res.destroy());
         reqToWorker.end(body);
     } catch (err) {
@@ -249,9 +281,15 @@ const control = createServer(async (req, res) => {
 async function runChild({name, filter = name, env, prefix = false}) {
     const tmp = join(process.env.AXON_STAGE_C, name);
     await mkdir(tmp);
-    const child = spawn(process.env.AXON_STAGE_C_BINARY, ["--ignored",
-        ...(prefix ? [] : ["--exact"]),
-        `real_worker::${filter}`, "--nocapture", "--test-threads=1"], {
+    const args = ["--ignored", ...(prefix ? [] : ["--exact"]), `real_worker::${filter}`];
+    const listing = spawn(process.env.AXON_STAGE_C_BINARY, [...args, "--list"]);
+    const listed = once(listing, "close");
+    const discovered = [];
+    for await (const chunk of listing.stdout) discovered.push(chunk);
+    assert.equal((await listed)[0], 0, name);
+    assert.equal(Buffer.concat(discovered).toString().match(/: test$/gm)?.length,
+        prefix ? 7 : 1, `wrong test count for ${name}`);
+    const child = spawn(process.env.AXON_STAGE_C_BINARY, [...args, "--nocapture", "--test-threads=1"], {
         stdio: "inherit",
         env: {...process.env, TMPDIR: tmp, AXON_STAGE_C_PROXY: String(proxy.address().port),
             AXON_STAGE_C_CONTROL: String(control.address().port), ...env},
@@ -286,6 +324,7 @@ try {
         await attempt(() => runChild({name: "worker_", prefix: true}));
         await attempt(() => runChild({name: "shutdown_stress"}));
     }));
+    await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
     const traces = join(process.env.AXON_STAGE_C, "rss");
     await mkdir(traces);
 
@@ -303,10 +342,12 @@ try {
                     AXON_STAGE_C_LEGACY_GATE: gate ? "1" : undefined,
                 }}));
             };
-            for (const mib of sizes) await memory(mib, "default1", undefined, mib === 720 && slots === 3);
+            for (const mib of sizes) {
+                for (let run = 1; run <= (slots === 3 ? 3 : 1); run++) {
+                    await memory(mib, `default${run}`, undefined, mib === 720 && slots === 3 && run === 1);
+                }
+            }
             if (slots === 3) {
-                await memory(720, "default2");
-                await memory(720, "default3");
                 await memory(720, "arena2", "2");
                 await memory(1440, "arena2", "2");
             }
