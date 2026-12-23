@@ -15,7 +15,6 @@ use object_store::{
     PutResult, Result,
 };
 use serde::Deserialize;
-use tokio::sync::Mutex;
 use url::form_urlencoded;
 
 use super::gate::{Gate, Reply};
@@ -29,15 +28,21 @@ pub(crate) struct GateStore {
     gate: Arc<Gate>,
     prefix: String,
     log: String,
-    cache: Arc<Mutex<Cache>>,
 }
 
 type CacheKey = (String, Option<(u64, u64)>);
 
 #[derive(Default)]
-struct Cache {
+pub(super) struct Cache {
     bytes: usize,
     replies: HashMap<CacheKey, Reply>,
+}
+
+#[cfg(test)]
+impl Cache {
+    pub(super) fn leave_capacity(&mut self, bytes: usize) {
+        self.bytes = CACHE_BYTES - bytes;
+    }
 }
 
 #[derive(Deserialize)]
@@ -61,7 +66,6 @@ impl GateStore {
             gate,
             log: format!("{prefix}_delta_log/"),
             prefix,
-            cache: Arc::new(Mutex::new(Cache::default())),
         }
     }
 
@@ -69,7 +73,7 @@ impl GateStore {
         let key = (uri, range.as_ref().map(|r| (r.start, r.end)));
         // Serialize misses so identical concurrent requests share one send and
         // only one uncached reply can be buffered next to the cache.
-        let mut cache = self.cache.lock().await;
+        let mut cache = self.gate.cache.lock().await;
         if let Some(reply) = cache.replies.get(&key) {
             return Ok(reply.clone());
         }

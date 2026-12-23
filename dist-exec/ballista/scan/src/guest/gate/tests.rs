@@ -249,6 +249,45 @@ async fn charged_metadata_retries_ranges_and_unit_refusal() {
 }
 
 #[tokio::test]
+async fn two_tables_share_one_metadata_memory_cap() {
+    let server = Server::serve(|_, index| {
+        Some(match index {
+            1 => bound(0, 10_000, 10, 256),
+            2 => response(
+                "206 Partial Content",
+                "content-range: bytes 0-0/1\r\n",
+                &[1],
+            ),
+            _ => panic!("over-cap metadata reached the gate"),
+        })
+    })
+    .await;
+    let (gate, _) = server
+        .credentials()
+        .bind(Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    let gate = Arc::new(gate);
+    gate.cache.lock().await.leave_capacity(1_000);
+    let fact = GateStore::new(gate.clone(), "fixture/".into());
+    let dim = GateStore::new(gate.clone(), "dimension/".into());
+    let opts = || GetOptions {
+        range: Some(GetRange::Bounded(0..1)),
+        ..Default::default()
+    };
+    fact.get_opts(&ObjectPath::from("fixture/file"), opts())
+        .await
+        .unwrap();
+    assert!(
+        dim.get_opts(&ObjectPath::from("dimension/file"), opts())
+            .await
+            .is_err()
+    );
+    assert_eq!(*gate.stopped.borrow(), Some("guest_metadata_limit"));
+    assert_eq!(server.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn log_refusals_are_fixed_before_any_scan() {
     for (status, expected) in [
         ("400 Bad Request", "guest_log_object_limit"),

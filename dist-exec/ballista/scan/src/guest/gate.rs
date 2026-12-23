@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
+use super::store::Cache;
 use crate::process::request_cancel;
 
 pub(super) const ADDRESS: &str = "http://gate.internal";
@@ -247,6 +248,7 @@ pub(crate) struct Gate {
     pub(crate) deadline: Instant,
     pub(crate) stopped: watch::Sender<Option<&'static str>>,
     units: Mutex<Units>,
+    pub(super) cache: tokio::sync::Mutex<Cache>,
 }
 
 impl Gate {
@@ -256,6 +258,7 @@ impl Gate {
             credentials,
             deadline,
             stopped: watch::channel(None).0,
+            cache: tokio::sync::Mutex::new(Cache::default()),
             units: Mutex::new(Units {
                 metadata: limits.metadata,
                 retries,
