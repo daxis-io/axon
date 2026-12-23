@@ -45,6 +45,13 @@ pub fn prepare_guest_process(scratch: &Path) -> Result<()> {
         return Err(host_error("guest_scratch_not_empty"));
     }
 
+    install_guest_logging()?;
+    SCRATCH_ROOT
+        .set(scratch)
+        .map_err(|_| host_error("guest_already_prepared"))
+}
+
+fn install_guest_logging() -> Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -61,9 +68,7 @@ pub fn prepare_guest_process(scratch: &Path) -> Result<()> {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "guest_panicked");
     }));
-    SCRATCH_ROOT
-        .set(scratch)
-        .map_err(|_| host_error("guest_already_prepared"))
+    Ok(())
 }
 
 pub(crate) fn scratch_root() -> Result<&'static Path> {
@@ -353,6 +358,44 @@ mod tests {
         }
         assert!(tiny.add_part(1).is_err());
         assert_eq!(tiny.totals(), (128, 128));
+    }
+
+    #[test]
+    #[ignore = "run in the logging test's child process"]
+    fn private_logging_child() {
+        install_guest_logging().unwrap();
+        assert!(matches!(
+            install_guest_logging(),
+            Err(datafusion::common::DataFusionError::Execution(ref code))
+                if code == "guest_logging_unavailable"
+        ));
+        tracing::info!(target: "axon_ballista_scan::host", "guest-test-lifecycle");
+        let span =
+            tracing::info_span!(target: "delta_kernel", "planning", root = "guest-root-canary");
+        let _entered = span.enter();
+        tracing::error!(target: "delta_kernel", "guest-sql-canary");
+        let panic = std::panic::catch_unwind(|| panic!("guest-token-canary"));
+        assert!(panic.is_err());
+    }
+
+    #[test]
+    fn private_logging_excludes_storage_diagnostics_and_panic_payloads() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::private_logging_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let stderr = String::from_utf8(child.stderr).unwrap();
+        assert!(stderr.contains("guest-test-lifecycle"));
+        assert!(stderr.contains("guest_panicked"));
+        assert!(!stderr.contains("guest-root-canary"));
+        assert!(!stderr.contains("guest-sql-canary"));
+        assert!(!stderr.contains("guest-token-canary"));
     }
 
     #[test]

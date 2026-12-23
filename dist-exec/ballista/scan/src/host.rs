@@ -41,8 +41,8 @@ use ballista_scheduler::config::{SchedulerConfig, TaskDistributionPolicy};
 use ballista_scheduler::scheduler_process::create_scheduler;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::FairSpillPool;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
@@ -274,6 +274,24 @@ fn host_config(adaptive: bool, one_slice: bool) -> SessionConfig {
         )
 }
 
+fn query_runtime(scratch: &str) -> Result<Arc<RuntimeEnv>> {
+    RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(QUERY_BYTES)))
+        .with_temp_file_path(scratch)
+        .with_max_temp_directory_size(SCRATCH_BYTES)
+        .build_arc()
+        .map_err(|_| host_error("guest_query_runtime_failed"))
+}
+
+fn scheduler_session(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> Result<SessionState> {
+    let session = default_session_builder(config)?;
+    let id = session.session_id().to_owned();
+    Ok(SessionStateBuilder::new_from_existing(session)
+        .with_session_id(id)
+        .with_runtime_env(runtime)
+        .build())
+}
+
 async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -306,14 +324,7 @@ async fn run(
     let client_config = config
         .clone()
         .with_ballista_grpc_metadata([(SUBMITTER_HEADER.into(), submitter.clone())].into());
-    let runtime = Arc::new(
-        RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(QUERY_BYTES)))
-            .with_temp_file_path(scratch)
-            .with_max_temp_directory_size(SCRATCH_BYTES)
-            .build()
-            .map_err(|_| host_error("guest_query_runtime_failed"))?,
-    );
+    let runtime = query_runtime(scratch)?;
     let ctx = SessionContext::new_with_state(
         SessionStateBuilder::new()
             .with_config(client_config)
@@ -366,12 +377,7 @@ async fn run(
             override_physical_codec: Some(physical),
             override_config_producer: Some(Arc::new(move || session_config.clone())),
             override_session_builder: Some(Arc::new(move |config| {
-                let session = default_session_builder(config)?;
-                let id = session.session_id().to_owned();
-                Ok(SessionStateBuilder::new_from_existing(session)
-                    .with_session_id(id)
-                    .with_runtime_env(scheduler_runtime.clone())
-                    .build())
+                scheduler_session(config, scheduler_runtime.clone())
             })),
             ..SchedulerConfig::default()
         }

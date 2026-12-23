@@ -85,6 +85,22 @@ async fn start_refuses_before_process_checks() {
     assert!(worker.calls.lock().unwrap().ids.is_empty());
 }
 
+#[test]
+fn query_sessions_compete_for_one_memory_pool() {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
+    let scheduler = scheduler_session(host_config(false, false), runtime.clone()).unwrap();
+    let mut executor = MemoryConsumer::new("executor").register(&runtime.memory_pool);
+    let mut planner = MemoryConsumer::new("planner").register(&scheduler.runtime_env().memory_pool);
+    executor.try_grow(QUERY_BYTES - 1).unwrap();
+    planner.try_grow(1).unwrap();
+    assert!(planner.try_grow(1).is_err());
+    executor.free();
+    planner.try_grow(1).unwrap();
+}
+
 fn fixture_copy(prefix: &str, adds: bool) -> TempDir {
     let target = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
     fs::create_dir(target.path().join("_delta_log")).unwrap();
