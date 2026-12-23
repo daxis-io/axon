@@ -1,6 +1,70 @@
+const STREAM_STOP_INTERVAL_MS: u64 = 10_000;
+const STREAM_STOP_MAX_CHECKS: u8 = 16;
+
+pub(crate) struct StreamStopChecks {
+    used: u8,
+    last_read_check: Option<u64>,
+}
+
+impl StreamStopChecks {
+    /// The handler has already checked STOP twice on every admitted stream.
+    pub(crate) fn after_admission() -> Self {
+        Self {
+            used: 2,
+            last_read_check: None,
+        }
+    }
+
+    /// None means no current authority to read. Keep the last slot for success.
+    pub(crate) fn before_read(&mut self, now: u64) -> Option<bool> {
+        if self.used == STREAM_STOP_MAX_CHECKS {
+            return None;
+        }
+        if let Some(last) = self.last_read_check {
+            if now.checked_sub(last)? < STREAM_STOP_INTERVAL_MS {
+                return Some(false);
+            }
+        }
+        if self.used >= STREAM_STOP_MAX_CHECKS - 1 {
+            return None;
+        }
+        self.used += 1;
+        self.last_read_check = Some(now);
+        Some(true)
+    }
+
+    pub(crate) fn before_success(&mut self) -> bool {
+        if self.used >= STREAM_STOP_MAX_CHECKS {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stream_stop_checks_at_ten_seconds_and_keeps_the_last_check_for_success() {
+        let mut checks = StreamStopChecks::after_admission();
+        let first = 100;
+        assert_eq!(checks.before_read(first), Some(true));
+        assert_eq!(checks.before_read(first + 9_999), Some(false));
+        assert_eq!(checks.before_read(first - 1), None);
+        for period in 1..13 {
+            assert_eq!(checks.before_read(first + period * 10_000), Some(true));
+        }
+        assert_eq!(checks.used, 15);
+        assert_eq!(checks.before_read(first + 129_999), Some(false));
+        assert_eq!(checks.before_read(first + 130_000), None);
+        assert!(checks.before_success());
+        assert_eq!(checks.used, 16);
+        assert!(!checks.before_success());
+        assert_eq!(checks.before_read(first + 120_001), None);
+        assert_eq!(checks.before_read(first + 140_000), None);
+    }
+
     fn key(prefix: &str, location: &str) -> Option<String> {
         Prefix::parse(prefix)?.key(location).ok()
     }

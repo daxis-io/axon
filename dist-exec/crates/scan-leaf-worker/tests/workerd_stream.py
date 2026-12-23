@@ -25,8 +25,9 @@ IDENTITY = dict(job="workerd-test", stage=5, stage_attempt=2, task=19,
 
 
 def generate(root):
-    delta_types = ["long", "timestamp", "decimal(18,2)", "string"]
-    for name, rows, width in [("generated", 8, 16), ("slow", SLOW_ROWS, 1024)]:
+    for name, rows, width in [("generated", 8, 16), ("slow", SLOW_ROWS, 1024),
+                              ("parallel-stop", 8, 16)]:
+        delta_types = ["long", "timestamp", "decimal(18,2)", "string"]
         folder = root / name
         (folder / "_delta_log").mkdir(parents=True)
         payload = [None if i % 7 == 0 else str(i).ljust(width, "x") for i in range(rows)]
@@ -39,7 +40,13 @@ def generate(root):
             "payload": pa.array(payload, type=pa.string()),
         })
         data = folder / "data.parquet"
-        pq.write_table(arrow, data, row_group_size=1024, compression="snappy", use_dictionary=False)
+        if name == "parallel-stop":
+            # Keep the two projected column ranges over 32 KiB apart.
+            arrow = arrow.add_column(1, "gap", pa.array([bytes(8192)] * rows))
+            delta_types.insert(1, "binary")
+        pq.write_table(arrow, data, row_group_size=1024,
+                       compression="NONE" if name == "parallel-stop" else "snappy",
+                       use_dictionary=False)
         schema = dict(type="struct", fields=[
             dict(name=column, type=kind, nullable=True, metadata={})
             for column, kind in zip(arrow.column_names, delta_types, strict=True)
@@ -270,15 +277,24 @@ def slow_stream(worker, task, small):
     assert settled - after["table_get"] < full_reads
     print("disconnect_stops_reads_and_releases_stream_permit", flush=True)
 
+    before = worker.metrics()["table_get"]
     connection, response = worker.submit(request(task))
     with closing(connection), response:
         worker.refuses(request(small), 503, "busy")
+        await_condition(lambda: worker.metrics()["table_get"] > before,
+                        "scan made no table GET before STOP")
         worker.stop(True)
         try:
+            # The idle reader lets the cached check expire before any further
+            # ranges needed by this stream can start.
+            time.sleep(10.1)
+            expired = worker.metrics()["table_get"]
+            assert expired < before + full_reads
             decode(response, expected_error="stopped")
+            assert worker.metrics()["table_get"] == expired
         finally:
             worker.stop(False)
-    print("stop_during_stream_has_failure_frame_and_eof", flush=True)
+    print("stop_during_stream_blocks_reads_after_ten_seconds", flush=True)
 
     connection, response = worker.submit(request(task, remaining_ms=1500))
     with closing(connection), response:
@@ -302,6 +318,38 @@ def storage_errors(worker, task):
                 _, _, _, metrics = decode(response, expected_error=code)
                 assert metrics["table_gets"] == 1 and metrics["bytes_fetched"] == 0
         print(f"r2_numeric_errors_{phase}: retryable allowlist and redaction", flush=True)
+
+
+def table_read_cap(worker, task):
+    # The payload scan reads two footer ranges and one range per selected group.
+    for groups, gets, code in [(1, 3, None), (2, 4, None), (3, 4, "limit_exceeded")]:
+        selected = copy.deepcopy(task)
+        selected["files"][0]["row_groups"] = selected["files"][0]["row_groups"][:groups]
+        before = worker.metrics()
+        connection, response = worker.submit(request(selected))
+        with closing(connection), response:
+            _, rows, _, metrics = decode(response, expected_error=code)
+            assert metrics["table_gets"] == gets
+            if code is None:
+                assert rows == groups * 1024
+        after = worker.metrics()
+        assert after["table_get"] - before["table_get"] == gets
+        # Two admission checks, one before the first range and one on success.
+        assert after["output_get"] - before["output_get"] == 3 + (code is None)
+        print(f"table_read_cap_{groups}_groups: {gets} GETs, {code or 'success'}", flush=True)
+
+    for phase in ("get", "body"):
+        before = worker.metrics()
+        connection, response = worker.submit(request(task), **{
+            "x-test-r2-phase": phase, "x-test-r2-suffix": "(10043)", "x-test-r2-at": "4",
+        })
+        with closing(connection), response:
+            _, _, _, metrics = decode(response, expected_error="storage_unavailable")
+            assert metrics["table_gets"] == 4
+        after = worker.metrics()
+        assert after["table_get"] - before["table_get"] == 4
+        assert after["output_get"] - before["output_get"] == 3
+        print(f"table_read_cap_counts_failed_{phase}", flush=True)
 
 
 def await_condition(predicate, failure, timeout=3):
@@ -365,14 +413,34 @@ def lease_recovery(worker, tasks, large, suite):
             assert worker.metrics()["table_get"] == settled
 
 
-def hosted_stop(worker, task):
-    before = worker.metrics()["table_get"]
-    conn, response = worker.submit(request(task))
-    with closing(conn), response:
-        _, rows, _, metrics = decode(response, expected_error="stopped")
-        assert rows == 0 and metrics["table_gets"] == 0
-    assert worker.metrics()["table_get"] == before
-    print("hosted_stop_status_checked_before_get", flush=True)
+def hosted_stop(worker, task, large, parallel):
+    # The one-group payload projection uses exactly three GETs, as in table_read_cap.
+    one_group = copy.deepcopy(large)
+    one_group["files"][0]["row_groups"] = one_group["files"][0]["row_groups"][:1]
+    for case, scan, code, expected_rows, gets in [
+        ("before_first_read", task, "stopped", 0, 0),
+        ("before_success", one_group, "stopped", 1024, 3),
+        ("service_error", task, "stop_unknown", 0, 0),
+        ("slow_reply", task, "stop_unknown", 0, 0),
+    ]:
+        before = worker.metrics()["table_get"]
+        conn, response = worker.submit(request(scan))
+        with closing(conn), response:
+            _, rows, _, metrics = decode(response, expected_error=code)
+            assert (rows, metrics["table_gets"]) == (expected_rows, gets), (case, rows, metrics)
+        assert worker.metrics()["table_get"] - before == gets
+        print(f"hosted_stop_status_{case}: {code}, {gets} table GETs", flush=True)
+
+    # This fixture fits its footer in one tail read. The next two GETs
+    # are the separated projected column ranges in one buffered fetch.
+    for delay, rows, gets, error in [("1", 0, 1, "stopped"), ("0", 8, 3, None)]:
+        before = worker.metrics()["table_get"]
+        conn, response = worker.submit(request(parallel), **{"x-test-delay-footer": delay})
+        with closing(conn), response:
+            _, found_rows, _, metrics = decode(response, expected_error=error)
+            assert (found_rows, metrics["table_gets"]) == (rows, gets), (delay, found_rows, metrics)
+        assert worker.metrics()["table_get"] - before == gets
+    print("hosted_stop_refresh_blocks_both_parallel_ranges", flush=True)
 
 
 if __name__ == "__main__":
@@ -391,7 +459,9 @@ if __name__ == "__main__":
             slow_stream(worker, large, small["v2"])
         if suite in {"stream", "storage"}:
             storage_errors(worker, small["v2"])
+        if suite == "read-cap":
+            table_read_cap(worker, large)
         if suite.startswith("lease"):
             lease_recovery(worker, small, large, suite)
         if suite == "hosted-stop":
-            hosted_stop(worker, small["v2"])
+            hosted_stop(worker, small["v2"], large, cases["parallel-stop"]["tasks"][0]["v2"])

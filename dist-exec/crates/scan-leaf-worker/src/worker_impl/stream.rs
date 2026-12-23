@@ -15,9 +15,9 @@ use axon_scan_task::stream::{
     MAX_FRAME_BYTES, MAX_ROW_GROUPS, SCHEMA, SUCCESS,
 };
 use axon_scan_task::{LeafErrorKindV1, LeafMetricsV1, ScanTask, TaskLimitsV2};
-use futures::stream;
+use futures::{lock::Mutex, stream};
 
-use super::super::pure::Permit;
+use super::super::pure::{Permit, StreamStopChecks};
 use super::{
     bump, error, Clock, Config, Counters, IoError, RangeFuture, RangeReader, StopAuthority,
     WallClock,
@@ -28,9 +28,14 @@ use worker::{Bucket, Env, Response, Result};
 
 const RELEASE_GRACE_MS: u64 = 250;
 
+pub(super) struct Limits {
+    pub(super) started: u64,
+    pub(super) max_table_gets: u64,
+}
+
 pub(super) fn respond(
     json: &str,
-    started: u64,
+    limits: Limits,
     env: &Env,
     config: Config,
     permit: Permit,
@@ -55,7 +60,7 @@ pub(super) fn respond(
         }
         ScanTask::V2(task) => task,
     };
-    let deadline = started.saturating_add(
+    let deadline = limits.started.saturating_add(
         remaining_ms
             .min(config.lease_ms)
             .min(task.limits.deadline_ms),
@@ -112,6 +117,8 @@ pub(super) fn respond(
         counters,
         deadline,
         progress: progress.clone(),
+        reads_left: Cell::new(limits.max_table_gets),
+        stop_checks: Mutex::new(StreamStopChecks::after_admission()),
         failure: Cell::new(None),
     };
     let mut work = Some(Box::pin(async move {
@@ -126,7 +133,7 @@ pub(super) fn respond(
         )
         .await
         {
-            Ok((_, rows, batches)) => match reader.check().await {
+            Ok((_, rows, batches)) => match reader.check_before_success().await {
                 Ok(()) => control(
                     SUCCESS,
                     &Success {
@@ -219,6 +226,8 @@ struct StreamReader {
     counters: Rc<Counters>,
     deadline: u64,
     progress: Rc<Progress>,
+    reads_left: Cell<u64>,
+    stop_checks: Mutex<StreamStopChecks>,
     failure: Cell<Option<FailureCode>>,
 }
 
@@ -231,7 +240,36 @@ impl StreamReader {
         }
     }
 
-    async fn check(&self) -> std::result::Result<(), FailureCode> {
+    async fn check_before_success(&self) -> std::result::Result<(), FailureCode> {
+        if !self.stop_checks.lock().await.before_success() {
+            return Err(FailureCode::StopUnknown);
+        }
+        self.check_stop().await
+    }
+
+    async fn check_before_read(&self) -> std::result::Result<(), FailureCode> {
+        // Several range futures can be live. A sibling cannot use a refresh
+        // until STOP answers, or proceed after that refresh fails.
+        let mut checks = self.stop_checks.lock().await;
+        if let Some(code) = self.failure.get() {
+            return Err(code);
+        }
+        self.check_deadline()?;
+        // Workers advance Date.now() at I/O boundaries.
+        let due = checks
+            .before_read(WallClock.now_ms())
+            .ok_or(FailureCode::StopUnknown)?;
+        if due {
+            let result = self.check_stop().await;
+            if let Err(code) = result {
+                self.failure.set(Some(code));
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn check_stop(&self) -> std::result::Result<(), FailureCode> {
         self.check_deadline()?;
         match self.stop.check().await {
             Ok(false) => self.check_deadline(),
@@ -258,7 +296,14 @@ impl StreamReader {
             .checked_sub(range.start)
             .filter(|len| *len > 0)
             .ok_or(FailureCode::InvalidTask)?;
-        self.check().await?;
+        // Reserve the read before either subrequest can start.
+        let left = self
+            .reads_left
+            .get()
+            .checked_sub(1)
+            .ok_or(FailureCode::LimitExceeded)?;
+        self.reads_left.set(left);
+        self.check_before_read().await?;
         bump(&self.progress.table_gets);
         let bytes = self
             .counters
