@@ -171,20 +171,23 @@ def cpu_task(name, schema, group_rows, deleted=0):
     dv = None
     if deleted:
         # Portable RoaringTreemap with one high-32-bit key and a consecutive
-        # prefix of deleted rows. Containers use the portable no-run format.
+        # selection of evenly spaced deleted rows. Containers use the portable no-run format.
         chunks = []
         descriptors = []
-        for key, start in enumerate(range(0, deleted, 65536)):
-            count = min(65536, deleted - start)
+        containers = {}
+        for index in range(deleted):
+            key, value = divmod(index * (32 * group_rows) // deleted, 65536)
+            containers.setdefault(key, []).append(value)
+        for key, values in containers.items():
+            count = len(values)
             descriptors.append(struct.pack("<HH", key, count - 1))
             if count <= 4096:
-                chunks.append(struct.pack(f"<{count}H", *range(count)))
+                chunks.append(struct.pack(f"<{count}H", *values))
             else:
-                words, remainder = divmod(count, 64)
-                bitmap = b"\xff" * (words * 8)
-                if remainder:
-                    bitmap += struct.pack("<Q", (1 << remainder) - 1)
-                chunks.append(bitmap.ljust(8192, b"\0"))
+                bitmap = bytearray(8192)
+                for value in values:
+                    bitmap[value // 8] |= 1 << (value % 8)
+                chunks.append(bytes(bitmap))
         offset = 8 + 8 * len(chunks)
         offsets = []
         for chunk in chunks:

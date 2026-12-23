@@ -171,7 +171,7 @@ impl HttpScanRunner {
                 return Err(ScanError::Terminal);
             }
             match parts.status {
-                StatusCode::SERVICE_UNAVAILABLE if response.read_busy().await? => {
+                StatusCode::SERVICE_UNAVAILABLE if response.is_control_code("busy").await? => {
                     drop(response);
                     let delay = if let Target::Gate(gate) = &self.target {
                         let secs = busy_waits
@@ -193,6 +193,14 @@ impl HttpScanRunner {
                 StatusCode::CONFLICT => {
                     if let Target::Gate(gate) = &self.target {
                         gate.reject("guest_gate_conflict");
+                    }
+                    return Err(ScanError::Terminal);
+                }
+                StatusCode::UNPROCESSABLE_ENTITY if matches!(self.target, Target::Gate(_)) => {
+                    if response.is_control_code("limit_exceeded").await? {
+                        if let Target::Gate(gate) = &self.target {
+                            gate.reject("guest_scan_worker_limit");
+                        }
                     }
                     return Err(ScanError::Terminal);
                 }
@@ -493,7 +501,7 @@ impl Body {
         Ok(())
     }
 
-    async fn read_busy(&mut self) -> ScanResult<bool> {
+    async fn is_control_code(&mut self, expected: &str) -> ScanResult<bool> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Refusal<'a> {
@@ -508,7 +516,7 @@ impl Body {
             bytes.extend_from_slice(&self.pending);
             self.pending = Bytes::new();
         }
-        Ok(serde_json::from_slice::<Refusal>(&bytes).is_ok_and(|reply| reply.error == "busy"))
+        Ok(serde_json::from_slice::<Refusal>(&bytes).is_ok_and(|reply| reply.error == expected))
     }
 }
 

@@ -6,8 +6,8 @@
 //! uncompressed bytes exceed `max_buffered_bytes` cannot fit a leaf's memory floor, so it is
 //! isolated in its own task placed on a native worker.
 
-use crate::Placement;
 use crate::footer::RowGroupInfo;
+use crate::Placement;
 
 /// The row groups of one file assigned to one task, in file order.
 #[derive(Debug, Clone, PartialEq, Eq)]

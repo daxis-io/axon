@@ -11,9 +11,9 @@ use arrow_schema::{DataType as ArrowType, Field, Fields};
 use delta_kernel::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use parquet::DecodeResult;
-use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
+use parquet::arrow::{parquet_to_arrow_schema, PARQUET_FIELD_ID_META_KEY};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
+use parquet::DecodeResult;
 
 use crate::PlanError;
 

@@ -623,6 +623,74 @@ async fn charged_busy_retries_inside_the_same_scan_attempt() {
     assert_eq!(*gate.stopped.borrow(), Some("guest_gate_conflict"));
 }
 
+#[tokio::test]
+async fn charged_busy_waits_one_two_four_and_does_not_send_a_fifth_request() {
+    use crate::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let seen = times.clone();
+    let server = Server::serve(move |request, _| {
+        if request.starts_with("POST /v1/scan-stream") {
+            seen.lock().unwrap().push(Instant::now());
+            return Some(response(
+                "503 Service Unavailable",
+                "x-axon-debited: 1\r\n",
+                br#"{"error":"busy"}"#,
+            ));
+        }
+        table_request(request)
+    })
+    .await;
+    let gate = Arc::new(Gate::new(
+        server.credentials(),
+        Instant::now() + Duration::from_secs(15),
+        Limits {
+            metadata: 512,
+            scan: 256,
+            upload: 160,
+        },
+    ));
+    let physical = plan(gate.clone(), "SELECT id FROM fact").await;
+    let mut scan = None;
+    physical
+        .apply(|node| {
+            if let Some(node) = node.downcast_ref::<crate::scan::Scan>() {
+                scan = Some((
+                    node.node.plan.tasks[0].clone(),
+                    node.node.plan.schema.clone(),
+                ));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    let (task, schema) = scan.unwrap();
+    gate.reserve(1).unwrap();
+    let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
+    let result = runner
+        .scan(
+            ScanAttempt {
+                job: "job".into(),
+                stage: 0,
+                stage_attempt: 0,
+                task: 0,
+                task_attempt: 0,
+                scan: 1,
+                slice: 0,
+            },
+            task,
+            schema,
+        )
+        .await;
+    assert!(matches!(result, Err(ScanError::Terminal)));
+    assert_eq!(*gate.stopped.borrow(), Some("guest_scan_retries_exhausted"));
+    assert_eq!(gate.units.lock().unwrap().retries, 61);
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), 4);
+    for (pair, secs) in times.windows(2).zip([1, 2, 4]) {
+        assert!(pair[1] - pair[0] >= Duration::from_secs(secs));
+    }
+}
+
 fn join_table_request(request: &str) -> Option<Vec<u8>> {
     let uri = request
         .lines()

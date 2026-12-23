@@ -23,9 +23,9 @@ use std::collections::BTreeMap;
 
 use axon_scan_task::v3::TaskIdentityV3;
 use axon_scan_task::v3::{
-    CONTRACT_VERSION_V3, HashJoinSpecV3, JoinSideV3, MAX_PROBE_SPLITS_V3, MAX_STAGE_TASKS_V3,
-    ObjectRefV3, OperatorSpecV3, PlannedTaskV3, ProbeSplitV3, SealedInputRefV3, StagePlanV3,
-    TaskEnvelopeV3, TaskKindV3,
+    HashJoinSpecV3, JoinSideV3, ObjectRefV3, OperatorSpecV3, PlannedTaskV3, ProbeSplitV3,
+    SealedInputRefV3, StagePlanV3, TaskEnvelopeV3, TaskKindV3, CONTRACT_VERSION_V3,
+    MAX_PROBE_SPLITS_V3, MAX_STAGE_TASKS_V3,
 };
 
 use crate::{JoinPlan, PlanError};
@@ -298,7 +298,7 @@ fn fit_task_cap(wanted: &[u64], max: u64) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SkewSpec, fit_task_cap};
+    use super::{fit_task_cap, SkewSpec};
 
     #[test]
     fn at_most_sixteen_sub_tasks_per_partition() {

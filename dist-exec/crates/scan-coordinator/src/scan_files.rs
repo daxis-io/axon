@@ -21,14 +21,14 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use axon_scan_task::{DeletionVectorDescriptorV1, DvStorageTypeV1};
-use delta_kernel::KernelResult;
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData};
 use delta_kernel::expressions::ColumnName;
 use delta_kernel::expressions::Scalar;
-use delta_kernel::scan::ScanMetadata;
 use delta_kernel::scan::state::{DvInfo, ScanFile};
+use delta_kernel::scan::ScanMetadata;
 use delta_kernel::schema::{DataType, PrimitiveType};
+use delta_kernel::KernelResult;
 use serde::Deserialize;
 use serde_json::Value;
 

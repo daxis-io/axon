@@ -68,20 +68,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axon_scan_task::{
-    CONTRACT_VERSION, CONTRACT_VERSION_V2, ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1,
-    KeyHashV2, MAX_OUTPUT_PARTITIONS, OutputPartitioningV2, PartialAggSpecV1, PartialAggSpecV2,
-    RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2, TableRefV1, TaskLimitsV1, TaskLimitsV2,
-    ValidationError,
+    ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, KeyHashV2, OutputPartitioningV2,
+    PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2,
+    TableRefV1, TaskLimitsV1, TaskLimitsV2, ValidationError, CONTRACT_VERSION, CONTRACT_VERSION_V2,
+    MAX_OUTPUT_PARTITIONS,
 };
 use delta_kernel::schema::{DataType, PrimitiveType};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
-use delta_kernel_default_engine::DefaultEngineBuilder;
 use delta_kernel_default_engine::storage::store_from_url;
+use delta_kernel_default_engine::DefaultEngineBuilder;
 use futures::{StreamExt, TryStreamExt};
-use object_store::ObjectStore;
 use object_store::path::Path;
 use object_store::signer::Url;
+use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -92,34 +92,34 @@ use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 pub use axon_scan_task;
 pub use axon_scan_task::delta::SUPPORTED_READER_FEATURES;
 pub use broadcast::{
-    BROADCAST_STAGE_ID, BroadcastJoinPlan, BroadcastSpec, DEFAULT_BROADCAST_BUILD_BYTES,
-    DEFAULT_BROADCAST_REPLICATED_BYTES, EquiJoinPlan, JoinRoute, RouteChoice, RoutedPlan,
-    plan_equijoin,
+    plan_equijoin, BroadcastJoinPlan, BroadcastSpec, EquiJoinPlan, JoinRoute, RouteChoice,
+    RoutedPlan, BROADCAST_STAGE_ID, DEFAULT_BROADCAST_BUILD_BYTES,
+    DEFAULT_BROADCAST_REPLICATED_BYTES,
 };
 pub use export::{
-    EMPTY_TASK_ID, EXPORT_STAGE_ID, EmptyExportTask, ExportPlan, ExportSpec, ExportTask,
+    EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID,
 };
 pub use join::{
+    plan_join, ExchangeStage, ExchangeTask, JoinPlan, JoinSpec, JoinTask,
     DEFAULT_EXCHANGE_LEAF_BUFFERED_BYTES, DEFAULT_EXCHANGE_NATIVE_BUFFERED_BYTES,
     DEFAULT_JOIN_BATCH_ROWS, DEFAULT_JOIN_BUFFERED_BYTES, DEFAULT_JOIN_BUILD_BYTES,
     DEFAULT_JOIN_OUTPUT_BYTES, DEFAULT_JOIN_OUTPUT_ROWS, DEFAULT_JOIN_PART_BYTES,
-    DEFAULT_JOIN_POOL_BYTES, ExchangeStage, ExchangeTask, JOIN_STAGE_ID, JoinPlan, JoinSpec,
-    JoinTask, LEFT_STAGE_ID, RIGHT_STAGE_ID, plan_join,
+    DEFAULT_JOIN_POOL_BYTES, JOIN_STAGE_ID, LEFT_STAGE_ID, RIGHT_STAGE_ID,
 };
 pub use reduce::{
-    DEFAULT_REDUCER_BUFFERED_BYTES, DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
-    PartialTask, ReducePlan, ReduceSpec, ReducerTask,
+    PartialTask, ReducePlan, ReduceSpec, ReducerTask, DEFAULT_REDUCER_BUFFERED_BYTES,
+    DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
 };
 pub use skew::{
-    DEFAULT_SKEW_MAX_SPLITS, DEFAULT_SKEW_PROBE_BYTES, HotBuildPartition, JoinUnit, PartitionLoad,
-    SkewLayout, SkewSpec,
+    HotBuildPartition, JoinUnit, PartitionLoad, SkewLayout, SkewSpec, DEFAULT_SKEW_MAX_SPLITS,
+    DEFAULT_SKEW_PROBE_BYTES,
 };
 pub use sort::{
-    DEFAULT_MAX_TOP_K_ROWS, DEFAULT_MERGE_FAN_IN, DEFAULT_SORT_BATCH_ROWS,
-    DEFAULT_SORT_BUFFERED_BYTES, DEFAULT_SORT_PART_BYTES, DEFAULT_SORT_POOL_BYTES,
-    DEFAULT_SORT_SCRATCH_BYTES, MERGE_STAGE_PREFIX, MergePass, MergeTask, OrderBySpec,
-    RESULT_STAGE_ID, RowNumberSpec, SORT_SCAN_STAGE_ID, SORT_STAGE_ID, SortPlan, SortTask,
-    WINDOW_STAGE_ID, WindowPlan, WindowTask, default_sort_limits, plan_order_by, plan_row_number,
+    default_sort_limits, plan_order_by, plan_row_number, MergePass, MergeTask, OrderBySpec,
+    RowNumberSpec, SortPlan, SortTask, WindowPlan, WindowTask, DEFAULT_MAX_TOP_K_ROWS,
+    DEFAULT_MERGE_FAN_IN, DEFAULT_SORT_BATCH_ROWS, DEFAULT_SORT_BUFFERED_BYTES,
+    DEFAULT_SORT_PART_BYTES, DEFAULT_SORT_POOL_BYTES, DEFAULT_SORT_SCRATCH_BYTES,
+    MERGE_STAGE_PREFIX, RESULT_STAGE_ID, SORT_SCAN_STAGE_ID, SORT_STAGE_ID, WINDOW_STAGE_ID,
 };
 
 /// Default suffix length read to fetch a Parquet footer in one request.
@@ -743,11 +743,11 @@ fn resolve(
             )
         })
         .collect::<Result<Vec<_>, PlanError>>()?;
-    files.sort_by(|a, b| a.0.0.path.cmp(&b.0.0.path));
-    if let Some(pair) = files.windows(2).find(|w| w[0].0.0.path == w[1].0.0.path) {
+    files.sort_by(|a, b| a.0 .0.path.cmp(&b.0 .0.path));
+    if let Some(pair) = files.windows(2).find(|w| w[0].0 .0.path == w[1].0 .0.path) {
         return Err(PlanError::InvalidLog(format!(
             "file {} selected twice",
-            pair[0].0.0.path
+            pair[0].0 .0.path
         )));
     }
     let (files, local_keys): (Vec<_>, Vec<_>) = files.into_iter().unzip();
@@ -1457,11 +1457,9 @@ mod tests {
         ] {
             let ((file, _), keys) = resolve(log_file(uuid_dv(path), uuid_dv(path))).unwrap();
             assert_eq!(keys.len(), 2, "{path}");
-            assert!(
-                keys[1]
-                    .1
-                    .ends_with("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin")
-            );
+            assert!(keys[1]
+                .1
+                .ends_with("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"));
             assert_eq!(file.deletion_vector, Some(uuid_dv(path)));
         }
         // Kernel derives another object than Axon (a descriptor pair that disagrees).

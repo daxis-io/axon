@@ -22,22 +22,22 @@
 //! ([`JoinPlan::join_envelope`]). The plan digest covers all three stages; it never depends on
 //! a seal.
 use axon_scan_leaf::export::{
-    DEFAULT_PART_TARGET_BYTES_NATIVE, DEFAULT_PART_TARGET_BYTES_WORKER, join_output_schema,
-    row_exchange_spec,
+    join_output_schema, row_exchange_spec, DEFAULT_PART_TARGET_BYTES_NATIVE,
+    DEFAULT_PART_TARGET_BYTES_WORKER,
 };
 use axon_scan_task::v3::{
-    CONTRACT_VERSION_V3, ChecksumV3, HashJoinLimitsV3, HashJoinSpecV3, JoinSideV3, JoinTypeV3,
-    ObjectRefV3, OperatorSpecV3, OutputKindV3, OutputRootV3, PARTITIONING_VERSION_V3,
-    PartitionSchemeV3, PartitioningSpecV3, PlannedTaskV3, RowExchangeSpecV3, SealedInputRefV3,
-    SinkLimitsV3, SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, validate_id,
+    validate_id, ChecksumV3, HashJoinLimitsV3, HashJoinSpecV3, JoinSideV3, JoinTypeV3, ObjectRefV3,
+    OperatorSpecV3, OutputKindV3, OutputRootV3, PartitionSchemeV3, PartitioningSpecV3,
+    PlannedTaskV3, RowExchangeSpecV3, SealedInputRefV3, SinkLimitsV3, SinkSpecV3, StagePlanV3,
+    TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, CONTRACT_VERSION_V3, PARTITIONING_VERSION_V3,
 };
 use axon_scan_task::{
-    CONTRACT_VERSION_V2, KeyHashV2, LeafErrorKindV1, MAX_OUTPUT_PARTITIONS, ScanTask, ScanTaskV2,
+    KeyHashV2, LeafErrorKindV1, ScanTask, ScanTaskV2, CONTRACT_VERSION_V2, MAX_OUTPUT_PARTITIONS,
 };
 use sha2::{Digest, Sha256};
 
 use crate::broadcast::{BroadcastSpec, JoinRoute};
-use crate::export::{EMPTY_TASK_ID, EmptyExportTask};
+use crate::export::{EmptyExportTask, EMPTY_TASK_ID};
 use crate::skew::SkewSpec;
 use crate::{Placement, PlanError, PlanStats, ScanCoordinator, ScanRequest};
 

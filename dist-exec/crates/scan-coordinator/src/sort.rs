@@ -22,20 +22,20 @@
 //!
 //! An envelope that reads a stage names its seal, so it is built only once that stage is sealed.
 //! The plan digest covers every stage; it never depends on a seal.
-use axon_scan_leaf::export::{DEFAULT_PART_TARGET_BYTES_NATIVE, ordered_output, row_number_output};
-use axon_scan_task::MAX_OUTPUT_PARTITIONS;
+use axon_scan_leaf::export::{ordered_output, row_number_output, DEFAULT_PART_TARGET_BYTES_NATIVE};
 use axon_scan_task::v3::sort::MAX_SORT_INPUT_TASKS_V3;
 use axon_scan_task::v3::{
-    CONTRACT_VERSION_V3, ChecksumV3, JoinKeyTypeV3, MAX_MERGE_FAN_IN_V3, MAX_SORT_FETCH_ROWS_V3,
-    MergeRunsSpecV3, ObjectRefV3, OperatorSpecV3, OutputKindV3, OutputRootV3, PartitioningSpecV3,
-    PlannedTaskV3, RowExchangeSpecV3, RowNumberSpecV3, SealedInputRefV3, SinkLimitsV3, SinkSpecV3,
-    SortKeyV3, SortLimitsV3, SortRunSpecV3, SortedRunSpecV3, StagePlanV3, TaskEnvelopeV3,
-    TaskIdentityV3, TaskKindV3, validate_id,
+    validate_id, ChecksumV3, JoinKeyTypeV3, MergeRunsSpecV3, ObjectRefV3, OperatorSpecV3,
+    OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3, RowExchangeSpecV3,
+    RowNumberSpecV3, SealedInputRefV3, SinkLimitsV3, SinkSpecV3, SortKeyV3, SortLimitsV3,
+    SortRunSpecV3, SortedRunSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3,
+    CONTRACT_VERSION_V3, MAX_MERGE_FAN_IN_V3, MAX_SORT_FETCH_ROWS_V3,
 };
+use axon_scan_task::MAX_OUTPUT_PARTITIONS;
 use sha2::{Digest, Sha256};
 
 use crate::export::EmptyExportTask;
-use crate::join::{ExchangeStage, JoinSpec, consumer_part_target, exchange_stage, scan_side};
+use crate::join::{consumer_part_target, exchange_stage, scan_side, ExchangeStage, JoinSpec};
 use crate::{PlanError, ScanCoordinator, ScanRequest};
 
 /// The default stage of the row exchange.
@@ -1147,14 +1147,12 @@ pub async fn plan_row_number(
         }
         other => other,
     })?;
-    debug_assert!(
-        exchange
-            .spec
-            .routing
-            .key_types
-            .iter()
-            .all(|t| matches!(t, JoinKeyTypeV3::Int64 | JoinKeyTypeV3::Utf8))
-    );
+    debug_assert!(exchange
+        .spec
+        .routing
+        .key_types
+        .iter()
+        .all(|t| matches!(t, JoinKeyTypeV3::Int64 | JoinKeyTypeV3::Utf8)));
     let window_spec = RowNumberSpecV3 {
         input: exchange.spec.clone(),
         order: spec.order.clone(),
