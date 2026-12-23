@@ -294,7 +294,9 @@ Cancellation does not interrupt a GET already in flight. Reattaching after all b
 have cancelled starts a fresh scan on the next collection. Group cancellation is permanent.
 
 The task's `max_buffered_bytes` covers resident batches, branch filter scratch and copies,
-aggregation state and cached answers, including decimal SUM and AVG strings.
+aggregation state and cached answers. Before conversion the group reserves output space
+using the actual group and distinct counts. Cached answers are charged for their allocated
+vector and string capacities, including keys, nested distinct values and decimal text.
 `memory().bytes()` reports retained bytes. An answer returned by `result` shares the cache
 charge until eviction or group drop. The caller owns the cost of any surviving `Arc` after
 that point.

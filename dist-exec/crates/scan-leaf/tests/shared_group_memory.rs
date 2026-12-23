@@ -144,6 +144,8 @@ fn resident_batches_filter_and_aggregates_share_one_budget() {
         assert_eq!(memory.bytes(), 0);
     }
     // Keep both workloads in this single test so no other test allocates during measurement.
+    converted_scalar_storage();
+    many_distinct_values_in_few_groups();
     wide_decimal_results();
 }
 
@@ -247,9 +249,24 @@ fn wide_decimal_results() {
             })
             .collect(),
     };
+    let keys = PartialAggSpecV2 {
+        group_by: std::iter::once("id".to_owned())
+            .chain(std::iter::repeat_n("price".to_owned(), AGGS))
+            .collect(),
+        aggs: vec![AggSpecV2 {
+            func: AggFuncV2::CountStar,
+            column: None,
+            alias: "n".into(),
+        }],
+    };
     // The original table-only charge admitted all 12 branches at 54.5 MiB.
-    // A 1 MiB step brackets the actual conversion boundary for the last branch.
-    for budget in [57_147_392, 144 << 20, 145 << 20] {
+    for (spec, budget) in [
+        (&keys, 58_392_576),
+        (&keys, 160 << 20),
+        (&spec, 57_147_392),
+        (&spec, 136 << 20),
+        (&spec, 160 << 20),
+    ] {
         let (task, io) = fixture(&batch, schema.clone(), ROWS, budget);
         let mut g = SharedScanGroup::new(task).unwrap();
         for i in 0..BRANCHES {
@@ -259,19 +276,24 @@ fn wide_decimal_results() {
         let (result, peak) = high_water(|| futures::executor::block_on(g.collect(&io, &clock)));
         let bound = 2 * budget + (8 << 20);
         eprintln!(
-            "decimal budget={budget} heap={peak} bound={bound} retained={} result={result:?}",
-            g.memory().bytes()
+            "decimal keys={} budget={budget} heap={peak} bound={bound} retained={} result={result:?}",
+            spec.group_by.len(), g.memory().bytes()
         );
         assert!(peak <= bound);
-        if budget == 145 << 20 {
+        if budget == 160 << 20 {
             result.unwrap();
             for i in 0..BRANCHES {
                 assert_eq!(g.result(&i.to_string()).unwrap().len(), ROWS);
             }
-            // Each state contains the sign and 38 digits in a separate string.
-            let output = ROWS * AGGS * BRANCHES * (size_of::<AggStateV2>() + 39);
+            let slot = if spec.group_by.len() == 1 {
+                size_of::<AggStateV2>()
+            } else {
+                size_of::<ScalarV1>()
+            };
+            let output = ROWS * AGGS * BRANCHES * (slot + 39);
             assert!(g.memory().bytes() >= output as u64);
             assert!(g.memory().bytes() <= budget);
+            assert_cached_charge(&mut g, "0");
         } else {
             assert!(matches!(
                 result,
@@ -283,4 +305,192 @@ fn wide_decimal_results() {
             assert!(g.result("0").is_none());
         }
     }
+}
+
+fn many_distinct_values_in_few_groups() {
+    const ROWS: usize = 200_000;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int64Array::from_iter_values(
+                (0..ROWS as i64).map(|i| i % 10),
+            )) as ArrayRef,
+        ),
+        (
+            "price",
+            Arc::new(
+                Decimal128Array::from_value(1, ROWS)
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ),
+        ),
+        (
+            "item",
+            Arc::new(StringArray::from_iter_values(
+                (0..ROWS).map(|i| format!("{i:020}")),
+            )),
+        ),
+    ])
+    .unwrap();
+    let schema = json!({"type":"struct","fields":[
+        {"name":"id","type":"long","nullable":true,"metadata":{}},
+        {"name":"price","type":"decimal(38,0)","nullable":true,"metadata":{}},
+        {"name":"item","type":"string","nullable":true,"metadata":{}}
+    ]});
+    let budget = 40 << 20;
+    let (mut task, io) = fixture(&batch, schema, 10_000, budget);
+    task.limits.max_distinct_values = ROWS as u64;
+    let mut g = SharedScanGroup::new(task).unwrap();
+    let spec = PartialAggSpecV2 {
+        group_by: vec!["id".into()],
+        aggs: vec![
+            AggSpecV2 {
+                func: AggFuncV2::Avg,
+                column: Some("price".into()),
+                alias: "avg".into(),
+            },
+            AggSpecV2 {
+                func: AggFuncV2::CountDistinct,
+                column: Some("item".into()),
+                alias: "items".into(),
+            },
+        ],
+    };
+    g.set_branch("items", spec, None).unwrap();
+    let (result, peak) =
+        high_water(|| futures::executor::block_on(g.collect(&io, &ManualClock::default())));
+    eprintln!(
+        "distinct budget={budget} heap={peak} retained={} result={result:?}",
+        g.memory().bytes()
+    );
+    result.unwrap();
+    assert!(peak <= 2 * budget + (8 << 20));
+    let groups = g.result("items").unwrap();
+    assert_eq!(groups.len(), 10);
+    if let AggStateV2::CountDistinct { values } = &groups[0].states[1] {
+        eprintln!(
+            "distinct values={} capacity={} pair_bytes={}",
+            values.len(),
+            values.capacity(),
+            size_of::<(Vec<u8>, ScalarV1)>()
+        );
+    }
+    for group in groups.iter() {
+        assert!(matches!(
+            &group.states[..],
+            [AggStateV2::Avg {count:20_000,..},AggStateV2::CountDistinct { values }] if values.len()==20_000
+        ));
+    }
+    drop(groups);
+    assert_cached_charge(&mut g, "items");
+}
+
+fn converted_scalar_storage() {
+    use arrow_array::{
+        BinaryArray, BooleanArray, Date32Array, Float64Array, TimestampMicrosecondArray,
+    };
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        ("flag", Arc::new(BooleanArray::from(vec![true, false]))),
+        ("ratio", Arc::new(Float64Array::from(vec![1.0, 2.0]))),
+        (
+            "price",
+            Arc::new(
+                Decimal128Array::from_value(1 - 10i128.pow(38), 2)
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ),
+        ),
+        (
+            "label",
+            Arc::new(StringArray::from(vec![Some("abc"), None])),
+        ),
+        (
+            "bytes",
+            Arc::new(BinaryArray::from(vec![&[0u8][..], &[1; 64][..]])),
+        ),
+        ("day", Arc::new(Date32Array::from(vec![1, 2]))),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![1, 2]).with_timezone("UTC")),
+        ),
+        (
+            "local",
+            Arc::new(TimestampMicrosecondArray::from(vec![1, 2])),
+        ),
+    ])
+    .unwrap();
+    let types = [
+        "long",
+        "boolean",
+        "double",
+        "decimal(38,0)",
+        "string",
+        "binary",
+        "date",
+        "timestamp",
+        "timestamp_ntz",
+    ];
+    let mut spec = PartialAggSpecV2 {
+        group_by: vec![],
+        aggs: vec![],
+    };
+    let mut fields = vec![];
+    for (field, ty) in batch.schema().fields().iter().zip(types) {
+        let name = field.name();
+        fields.push(json!({"name":name,"type":ty,"nullable":true,"metadata":{}}));
+        spec.group_by.push(name.clone());
+        for func in [
+            AggFuncV2::Min,
+            AggFuncV2::Max,
+            AggFuncV2::CountDistinct,
+            AggFuncV2::Count,
+            AggFuncV2::Sum,
+            AggFuncV2::Avg,
+        ] {
+            if matches!(func, AggFuncV2::Sum | AggFuncV2::Avg)
+                && !matches!(name.as_str(), "id" | "ratio" | "price")
+            {
+                continue;
+            }
+            spec.aggs.push(AggSpecV2 {
+                func,
+                column: Some(name.clone()),
+                alias: format!("{name}_{func:?}"),
+            });
+        }
+    }
+    let (mut task, io) = fixture(&batch, json!({"type":"struct","fields":fields}), 2, 4 << 20);
+    task.limits.max_distinct_values = 20;
+    let mut g = SharedScanGroup::new(task).unwrap();
+    g.set_branch("all", spec, None).unwrap();
+    futures::executor::block_on(g.collect(&io, &ManualClock::default())).unwrap();
+    assert_cached_charge(&mut g, "all");
+}
+
+fn assert_cached_charge(g: &mut SharedScanGroup, name: &str) {
+    let result = g.result(name).unwrap();
+    let total = g.memory().bytes();
+    g.set_branch(
+        name,
+        PartialAggSpecV2 {
+            group_by: vec![],
+            aggs: vec![],
+        },
+        None,
+    )
+    .unwrap();
+    let charge = total - g.memory().bytes();
+    // The last Arc releases only the answer, including its nested vectors and strings.
+    let before = LIVE.load(Ordering::SeqCst);
+    drop(result);
+    let released = before - LIVE.load(Ordering::SeqCst);
+    eprintln!(
+        "{name} charge={charge} released={released} group={} scalar={} state={} sum={}",
+        size_of::<GroupStateV2>(),
+        size_of::<ScalarV1>(),
+        size_of::<AggStateV2>(),
+        size_of::<SumValueV2>()
+    );
+    assert_eq!(charge, released as u64);
 }

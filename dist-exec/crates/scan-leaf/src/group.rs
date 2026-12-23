@@ -8,12 +8,14 @@ use arrow_array::{new_null_array, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
 use axon_scan_task::{
-    AggFuncV2, AggStateV2, GroupStateV2, LeafMetricsV1, PartialAggSpecV2, ScanTaskV2, SumValueV2,
-    TaskLimitsV2, DECIMAL256_MAX_PRECISION,
+    AggFuncV2, AggStateV2, GroupStateV2, LeafMetricsV1, PartialAggSpecV2, ScalarV1, ScanTaskV2,
+    SumValueV2, TaskLimitsV2, DECIMAL256_MAX_PRECISION,
 };
 use serde_json::Value;
 
-use crate::agg::{AggPlan, Aggregator, Semantics, GROUP_BYTES, GROUP_SLOT_BYTES};
+use crate::agg::{
+    AggPlan, Aggregator, Semantics, DISTINCT_VALUE_BYTES, GROUP_BYTES, GROUP_SLOT_BYTES,
+};
 use crate::clock::Deadline;
 use crate::export::{scan_rows, RowConsumer, WriteFuture};
 use crate::filter::{self, Pred};
@@ -96,7 +98,6 @@ struct Branch {
     plan: AggPlan,
     filter: Option<Pred>,
     filter_json: Option<String>,
-    decimal_bytes_per_group: u64,
     cancel: ScanCancel,
     runs: u64,
     cached: Option<Cached>,
@@ -187,22 +188,6 @@ impl SharedScanGroup {
                 .map_err(|e| LeafError::invalid(e.to_string()))?;
             Ok((index, self.schema.field(index).data_type().clone()))
         })?;
-        // i128 formatting allocates up to 40 bytes. Wide AVG formats i256 in chunks,
-        // so allow string capacity to double while writing the signed 76 digits.
-        let mut decimal_bytes_per_group = 0;
-        for agg in &spec.aggs {
-            let Some(column) = &agg.column else { continue };
-            if matches!(
-                self.schema.field_with_name(column)?.data_type(),
-                DataType::Decimal128(..)
-            ) {
-                decimal_bytes_per_group += match agg.func {
-                    AggFuncV2::Sum => 40,
-                    AggFuncV2::Avg => 2 * (1 + u64::from(DECIMAL256_MAX_PRECISION)),
-                    _ => 0,
-                };
-            }
-        }
         if self.stopped() {
             self.resident = None;
         }
@@ -214,7 +199,6 @@ impl SharedScanGroup {
                 plan,
                 filter: predicate,
                 filter_json,
-                decimal_bytes_per_group,
                 cancel: cancel.clone(),
                 runs: old.map_or(0, |b| b.runs),
                 cached: None,
@@ -334,7 +318,7 @@ impl SharedScanGroup {
                 }
                 deadline.check(clock)
             };
-            let result = b.aggregate(resident, &self.task.limits, check);
+            let result = b.aggregate(resident, &self.schema, &self.task.limits, check);
             if !b.cancel.stopped() {
                 pending.push((name.clone(), result?));
             }
@@ -348,6 +332,7 @@ impl Branch {
     fn aggregate(
         &self,
         data: &Resident,
+        schema: &Schema,
         limits: &TaskLimitsV2,
         mut check: impl FnMut() -> Result<(), LeafError>,
     ) -> Result<Cached, LeafError> {
@@ -373,7 +358,6 @@ impl Branch {
             .filter_json
             .as_ref()
             .map_or(0, |v| 64 + 2 * v.len() as u64);
-        let mut input_rows = 0u64;
         for batch in &data.batches {
             check()?;
             let rows = batch.num_rows() as u64;
@@ -394,45 +378,19 @@ impl Branch {
             } else {
                 batch
             };
-            input_rows += input.num_rows() as u64;
             agg.update(input.columns(), input.num_rows())?;
         }
-        // The table proxy omits decimal text and can be smaller than a converted state.
-        // Each group costs at least the fixed charge, even when keys have variable width.
-        let table = agg.state_bytes();
-        let fixed = GROUP_BYTES
-            + GROUP_SLOT_BYTES * (self.spec.group_by.len() + self.spec.aggs.len()) as u64;
-        let groups_bound = if self.spec.group_by.is_empty() {
-            1
-        } else {
-            (table / fixed).min(input_rows).min(limits.max_groups)
-        };
-        let slots = (size_of::<AggStateV2>() as u64).saturating_sub(GROUP_SLOT_BYTES)
-            * self.spec.aggs.len() as u64;
-        let extra = groups_bound.saturating_mul(slots + self.decimal_bytes_per_group);
-        if extra > available - 2 * table {
+        // The table and the converted answer coexist during finish.
+        let reserved = self.result_bound(schema, &agg)?;
+        if reserved > available - agg.state_bytes() {
             return Err(limit());
         }
         let groups = Arc::new(agg.finish(&mut check)?);
-        let mut retained = table + groups.len() as u64 * slots;
-        if self.decimal_bytes_per_group != 0 {
-            for group in groups.iter() {
-                for state in &group.states {
-                    let sum = match state {
-                        AggStateV2::Sum(sum) | AggStateV2::Avg { sum, .. } => sum,
-                        _ => continue,
-                    };
-                    if let Some(
-                        SumValueV2::Decimal128 { value, .. } | SumValueV2::Decimal256 { value, .. },
-                    ) = sum
-                    {
-                        retained += value.capacity() as u64;
-                    }
-                }
-            }
-        }
-        if retained > available {
-            return Err(limit());
+        let retained = result_bytes(&groups);
+        if retained > reserved {
+            return Err(LeafError::limit(
+                "shared aggregate exceeded its conversion reservation",
+            ));
         }
         let mut charge = Charge::new(memory);
         charge.add(retained);
@@ -441,6 +399,100 @@ impl Branch {
             _charge: charge,
         })
     }
+
+    fn result_bound(&self, schema: &Schema, agg: &Aggregator) -> Result<u64, LeafError> {
+        let (groups, distinct) = agg.state_counts();
+        let keys = self.spec.group_by.len() as u64;
+        let states = self.spec.aggs.len() as u64;
+        // The V2 table charges raw strings and binary values in addition to its fixed
+        // slots (twice for keys). Keep those bytes separate from output cardinalities.
+        let fixed = GROUP_BYTES + GROUP_SLOT_BYTES * (keys + states);
+        let mut raw = agg.state_bytes() - groups * fixed - distinct * DISTINCT_VALUE_BYTES;
+        let mut per_group = size_of::<GroupStateV2>() as u64
+            + keys * size_of::<ScalarV1>() as u64
+            + states * size_of::<AggStateV2>() as u64;
+        let mut distinct_extra = 0;
+        let mut binary = false;
+        let mut scalar_extra = |ty: &DataType| match ty {
+            DataType::Decimal128(..) => 40, // i128 string capacity, including sign
+            DataType::Timestamp(_, Some(tz)) => tz.len() as u64,
+            DataType::Binary => {
+                binary = true;
+                3
+            } // base64 padding in addition to 4/3 expansion
+            _ => 0,
+        };
+        for name in &self.spec.group_by {
+            per_group += scalar_extra(schema.field_with_name(name)?.data_type());
+        }
+        for a in &self.spec.aggs {
+            let Some(name) = &a.column else { continue };
+            let ty = schema.field_with_name(name)?.data_type();
+            match a.func {
+                AggFuncV2::Count | AggFuncV2::CountStar => {}
+                AggFuncV2::CountDistinct => distinct_extra = distinct_extra.max(scalar_extra(ty)),
+                // Wide AVG formats i256 in chunks. Allow a capacity doubling.
+                AggFuncV2::Avg if matches!(ty, DataType::Decimal128(..)) => {
+                    per_group += 2 * (1 + u64::from(DECIMAL256_MAX_PRECISION))
+                }
+                AggFuncV2::Sum | AggFuncV2::Avg | AggFuncV2::Min | AggFuncV2::Max => {
+                    per_group += scalar_extra(ty)
+                }
+            }
+        }
+        if binary {
+            raw = raw.saturating_add(raw.div_ceil(3));
+        }
+        // sorted_distinct collects in place from (encoded key, scalar) pairs. Its
+        // output vector can retain the full allocation even after dropping the keys.
+        let distinct_slot = size_of::<(Vec<u8>, ScalarV1)>() as u64;
+        Ok(RESULT_HEADER
+            .saturating_add(raw)
+            .saturating_add(groups.saturating_mul(per_group))
+            .saturating_add(distinct.saturating_mul(distinct_slot + distinct_extra)))
+    }
+}
+
+// Arc holds the top-level Vec header and two reference counts.
+const RESULT_HEADER: u64 = (size_of::<Vec<GroupStateV2>>() + 2 * size_of::<usize>()) as u64;
+
+fn scalar_heap(value: &ScalarV1) -> usize {
+    match value {
+        ScalarV1::Utf8(s)
+        | ScalarV1::Binary(s)
+        | ScalarV1::Decimal128 { value: s, .. }
+        | ScalarV1::TimestampMicros { tz: Some(s), .. } => s.capacity(),
+        ScalarV1::Null
+        | ScalarV1::Boolean(_)
+        | ScalarV1::Int64(_)
+        | ScalarV1::Float64(_)
+        | ScalarV1::Date32(_)
+        | ScalarV1::TimestampMicros { tz: None, .. } => 0,
+    }
+}
+
+fn result_bytes(groups: &Vec<GroupStateV2>) -> u64 {
+    let scalars = |v: &Vec<ScalarV1>| {
+        v.capacity() * size_of::<ScalarV1>() + v.iter().map(scalar_heap).sum::<usize>()
+    };
+    let mut bytes = groups.capacity() * size_of::<GroupStateV2>();
+    for group in groups {
+        bytes += scalars(&group.keys) + group.states.capacity() * size_of::<AggStateV2>();
+        for state in &group.states {
+            bytes += match state {
+                AggStateV2::Count(_) => 0,
+                AggStateV2::CountDistinct { values } => scalars(values),
+                AggStateV2::Min(v) | AggStateV2::Max(v) => v.as_ref().map_or(0, scalar_heap),
+                AggStateV2::Sum(sum) | AggStateV2::Avg { sum, .. } => match sum {
+                    Some(
+                        SumValueV2::Decimal128 { value, .. } | SumValueV2::Decimal256 { value, .. },
+                    ) => value.capacity(),
+                    Some(SumValueV2::Int64(_) | SumValueV2::Float64(_)) | None => 0,
+                },
+            };
+        }
+    }
+    RESULT_HEADER + bytes as u64
 }
 
 struct Resident {

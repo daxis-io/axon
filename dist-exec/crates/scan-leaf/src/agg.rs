@@ -824,6 +824,11 @@ impl Aggregator {
         Ok(())
     }
 
+    /// Group and distinct-value counts before conversion to contract states.
+    pub(crate) fn state_counts(&self) -> (u64, u64) {
+        (self.groups.len() as u64, self.distinct_values)
+    }
+
     /// Bytes charged for held state (zero under version 1, which charges nothing).
     pub(crate) fn state_bytes(&self) -> u64 {
         self.charged
