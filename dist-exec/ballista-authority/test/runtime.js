@@ -31,7 +31,7 @@ process.on("message", async ({ id, method, args }) => {
     if (method === "reconnect") stub = ns.get(ns.idFromName("authority"));
     else if (method === "http") value = (await mf.dispatchFetch("http://127.0.0.1/")).status;
     else value = await stub[method === "alarm" ? "ring" : method](...args);
-    process.send({ id, value });
+    process.send({ id, value: value === undefined ? undefined : JSON.parse(JSON.stringify(value)) });
   } catch (error) {
     process.send({ id, error: error.message });
   }

@@ -32,10 +32,11 @@ const lowerDebits = (value) => record(value)
 
 const REQUESTS = {
   open: [{ generation: uint, allowance: uint }],
+  overview: [{}],
   stop: [{ requestId: text, name: text, reason: text }],
   submit: [
     { ...owner, key: text, digest: text, duration: atMost(LIMITS.duration) },
-    { ceiling: atMost(LIMITS.ceiling), limits: lowerDebits },
+    { limits: lowerDebits },
   ],
   bind: [bound],
   debit: [{ ...bound, kind, units: positive }],
@@ -73,7 +74,8 @@ export class BallistaJobAuthority extends DurableObject {
       CREATE INDEX IF NOT EXISTS unconfirmed_jobs ON jobs (container_stopped)
         WHERE container_stopped = 0;
       CREATE TABLE IF NOT EXISTS stops (
-        request_id TEXT PRIMARY KEY, name TEXT NOT NULL, reason TEXT NOT NULL
+        request_id TEXT PRIMARY KEY, name TEXT NOT NULL, reason TEXT NOT NULL,
+        superseded INTEGER NOT NULL DEFAULT 0
       );
     `));
   }
@@ -118,6 +120,7 @@ export class BallistaJobAuthority extends DurableObject {
       return result;
     });
     await alarmWrite;
+    await this.#storage.sync();
     return result;
   }
 
@@ -157,21 +160,33 @@ export class BallistaJobAuthority extends DurableObject {
 
   #operate(op, args, now) {
     const service = this.#row("SELECT * FROM service");
+    if (op === "overview") {
+      const unconfirmedJobs = this.#sql("SELECT id FROM jobs WHERE container_stopped = 0 ORDER BY rowid")
+        .toArray().map(({ id }) => id);
+      return {
+        ok: true, generation: service.generation, stopped: Boolean(service.stopped),
+        allowance: service.allowance, reserved: service.reserved, unconfirmedJobs,
+      };
+    }
     if (op === "open") {
       if (args.generation !== service.generation) return refuse("stale_generation");
       if (args.allowance < service.reserved) return refuse("allowance_below_reserved");
       const generation = service.generation + 1;
       if (!uint(generation) || generation === Number.MAX_SAFE_INTEGER) return refuse("invalid_request");
       this.#sql("UPDATE service SET generation = ?, stopped = 0, allowance = ?", generation, args.allowance);
+      this.#sql("UPDATE stops SET superseded = 1 WHERE superseded = 0");
       return { ok: true, generation };
     }
     if (op === "stop") {
-      if (this.#row("SELECT request_id FROM stops WHERE request_id = ?", args.requestId)) {
+      const previous = this.#row("SELECT * FROM stops WHERE request_id = ?", args.requestId);
+      if (previous) {
+        if (previous.name !== args.name || previous.reason !== args.reason) return refuse("stop_conflict");
+        if (previous.superseded || !service.stopped) return refuse("stop_superseded");
         return { ok: true, generation: service.generation };
       }
       const generation = service.generation + 1;
       if (!uint(generation)) return refuse("invalid_request");
-      this.#sql("INSERT INTO stops VALUES (?, ?, ?)", args.requestId, args.name, args.reason);
+      this.#sql("INSERT INTO stops (request_id, name, reason) VALUES (?, ?, ?)", args.requestId, args.name, args.reason);
       this.#sql("UPDATE service SET generation = ?, stopped = 1", generation);
       const job = this.#latest();
       if (job?.state === "Active") this.#finish(job, "Stopped", "operator_stop");
@@ -205,7 +220,7 @@ export class BallistaJobAuthority extends DurableObject {
     if (this.#holdsSlot(this.#latest(), now)) return refuse("busy");
     const { count } = this.#row("SELECT count(*) AS count FROM jobs WHERE container_stopped = 0");
     if (count >= LIMITS.unconfirmed) return refuse("unconfirmed_limit");
-    const ceiling = args.ceiling ?? LIMITS.ceiling;
+    const ceiling = LIMITS.ceiling;
     if (ceiling > service.allowance - service.reserved) return refuse("allowance_exhausted");
     const id = crypto.randomUUID();
     const token = crypto.randomUUID();

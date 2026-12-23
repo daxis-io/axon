@@ -1,8 +1,10 @@
 # Ballista job authority
 
 Call the SQLite Durable Object through private RPC using
-`stub.request({ protocol: 1, op, ...args })`. The caller supplies the verified
-tenant and principal. Restrict `open` and `stop` to operators, and
+`stub.request({ protocol: 1, op, ...args })`. Private-only access and role separation must be enforced by the integrating
+service. Anyone holding the binding can call any operation today. The caller
+supplies the verified tenant and principal. Restrict `open`, `stop` and
+`overview` to operators, allow the Runner to call `overview`, and
 `confirmStopped` to the Runner after it has proved the job cannot start or
 run again. The default HTTP handler returns 404.
 
@@ -10,7 +12,10 @@ A new instance with empty storage starts closed. `open` sets the total
 allowance in whole micro-dollars against the expected generation (initially
 zero). Reservations are permanent. The job limits are pilot values in
 `LIMITS`. A submission supplies a duration in milliseconds and may lower its
-ceiling and debit limits. Each successful debit authorizes one send. A repeated
+debit limits. Every job reserves the same fixed ceiling even when it lowers
+its limits. Before deployment, prove the ceiling covers every maximum debit
+kind together, including upload read-backs and retention, plus job overhead.
+No current price bound is established. Each successful debit authorizes one send. A repeated
 debit spends again. A debit beyond the remaining limit closes the job without
 granting the send.
 
@@ -31,5 +36,5 @@ after any storage restore.
 
 Run `npm ci --ignore-scripts --no-audit --no-fund`, `npm run lint`, and `npm test`
 in this directory. Tests run local workerd over loopback with isolated SQLite
-storage. The test runner checks the full named test manifest and verifies six
+storage. The test runner checks the full named test manifest and verifies nine
 guards by removing each check in a temporary copy.

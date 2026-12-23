@@ -6,11 +6,17 @@ export class TestAuthority extends BallistaJobAuthority {
   #time;
   #hold;
   #phase;
+  #syncCount = 0;
 
   constructor(ctx, env) {
     super(ctx, env, () => this.#time);
     this.#time = Number(env.CLOCK);
     const storage = ctx.storage;
+    const sync = storage.sync.bind(storage);
+    Object.defineProperty(storage, "sync", { value: () => {
+      this.#syncCount++;
+      return sync();
+    } });
     const transaction = storage.transactionSync.bind(storage);
     Object.defineProperty(storage, "transactionSync", {
       value: (run) => {
@@ -28,6 +34,10 @@ export class TestAuthority extends BallistaJobAuthority {
     });
   }
 
+  syncCount() {
+    return this.#syncCount;
+  }
+
   ring() {
     return this.alarm();
   }
@@ -39,7 +49,6 @@ export class TestAuthority extends BallistaJobAuthority {
   async request(input) {
     await this.#pause(input?.op, "before");
     const result = await super.request(input);
-    await this.ctx.storage.sync();
     await this.#pause(input?.op, "after");
     return result;
   }
@@ -47,7 +56,6 @@ export class TestAuthority extends BallistaJobAuthority {
   async alarm() {
     await this.#pause("alarm", "before");
     await super.alarm();
-    await this.ctx.storage.sync();
     await this.#pause("alarm", "after");
   }
 

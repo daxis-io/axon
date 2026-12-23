@@ -9,7 +9,8 @@ import { test } from "node:test";
 
 const NOW = 2_000_000_000_000;
 const OWNER = { tenant: "tenant", principal: "owner" };
-const START = { ...OWNER, key: "key", digest: "digest", duration: 60_000, ceiling: 10 };
+const START = { ...OWNER, key: "key", digest: "digest", duration: 60_000 };
+const CEILING = 50_000;
 const STOP = { requestId: "stop", name: "operator", reason: "maintenance" };
 const BOOT = { boot: "boot" };
 const deny = (error) => ({ ok: false, error });
@@ -27,6 +28,7 @@ async function fixture(t, initialTime = NOW) {
     child = fork(new URL("./runtime.js", import.meta.url), [folder, String(time)], {
       detached: true,
       execArgv: [],
+      serialization: "advanced",
       env: { ...process.env, DO_NOT_TRACK: "1", WRANGLER_SEND_METRICS: "false" },
     });
     const replies = pending;
@@ -87,7 +89,7 @@ async function refused(f, error, action, expectedChange = () => {}) {
   assert.deepEqual(await f.snapshot(), before);
 }
 
-async function open(f, allowance = 100, generation = 0) {
+async function open(f, allowance = 10 * CEILING, generation = 0) {
   assert.deepEqual(await f.request("open", { generation, allowance }), { ok: true, generation: generation + 1 });
 }
 
@@ -122,12 +124,12 @@ function oneReservation(before, reply, input) {
   const { job, token } = reply;
   return {
     ...before,
-    service: [{ ...before.service[0], reserved: input.ceiling }],
+    service: [{ ...before.service[0], reserved: CEILING }],
     jobs: [{
       id: job.id, tenant: input.tenant, principal: input.principal,
       client_key: input.key, digest: input.digest, state: "Active", reason: null,
       token, boot: null, start_by: NOW + 30_000, deadline: NOW + input.duration,
-      lifetime_end: NOW + input.duration + 120_000, ceiling: input.ceiling,
+      lifetime_end: NOW + input.duration + 120_000, ceiling: CEILING,
       limits: JSON.stringify({ metadata: 100, scan: 1000, upload: 1000 }),
       counts: "{}", result: null, container_stopped: 0,
     }],
@@ -172,7 +174,7 @@ test("one key with concurrent conflicting digests chooses one winner", async (t)
 
 test("single slot admits one of twenty different submissions", async (t) => {
   const f = await fixture(t);
-  await open(f, 1000);
+  await open(f);
   const before = await f.snapshot();
   const requests = Array.from({ length: 20 }, (_, i) => ({ ...START, key: "key" + i }));
   const replies = await Promise.all(requests.map((input) => f.request("submit", input)));
@@ -185,20 +187,21 @@ test("single slot admits one of twenty different submissions", async (t) => {
 
 test("allowance boundaries and generation fence", async (t) => {
   const f = await fixture(t);
-  await open(f, 9);
+  await open(f, CEILING - 1);
   await refused(f, "allowance_exhausted", () => f.request("submit", START));
-  await refused(f, "stale_generation", () => f.request("open", { generation: 0, allowance: 10 }));
-  await open(f, 10, 1);
+  await refused(f, "stale_generation", () => f.request("open", { generation: 0, allowance: CEILING }));
+  await open(f, CEILING, 1);
   const first = await submit(f);
   await f.request("confirmStopped", { job: first.job });
-  await refused(f, "allowance_below_reserved", () => f.request("open", { generation: 2, allowance: 9 }));
-  await refused(f, "allowance_exhausted", () => f.request("submit", { ...START, key: "extra", ceiling: 1 }));
-  await open(f, 12, 2);
-  const under = await submit(f, { key: "extra", ceiling: 1 });
-  assert.equal((await f.snapshot()).service[0].reserved, 11);
+  await refused(f, "allowance_below_reserved", () => f.request("open", { generation: 2, allowance: CEILING - 1 }));
+  await refused(f, "allowance_exhausted", () => f.request("submit", { ...START, key: "extra" }));
+  await open(f, 3 * CEILING + 1, 2);
+  const under = await submit(f, { key: "extra" });
+  assert.equal((await f.snapshot()).service[0].reserved, 2 * CEILING);
   await f.request("confirmStopped", { job: under.job });
-  await submit(f, { key: "exact", ceiling: 1 });
-  assert.equal((await f.snapshot()).service[0].reserved, 12);
+  await open(f, 3 * CEILING, 3);
+  await submit(f, { key: "exact" });
+  assert.equal((await f.snapshot()).service[0].reserved, 3 * CEILING);
 });
 
 test("only the attempt token, first boot and actual owner can act", async (t) => {
@@ -235,25 +238,91 @@ test("only the attempt token, first boot and actual owner can act", async (t) =>
     "container_stopped");
 });
 
-test("debits charge repeats, permit the exact limit and fail closed above it", async (t) => {
+test("debits charge the actual units against each kind's exact limit", async (t) => {
   const f = await fixture(t);
   await open(f);
-  for (const args of [{ ceiling: 50_001 }, { duration: 900_001 }, { limits: { scan: 1001 } }]) {
+  const limits = { metadata: 5, scan: 7, upload: 9 };
+  for (const [kind, limit] of Object.entries(limits)) {
+    const a = await submit(f, { key: kind, limits });
+    await bind(f, a);
+    const debit = (units) => f.request("debit", { ...a, kind, units });
+    const row = (snapshot) => snapshot.jobs.find(({ id }) => id === a.job);
+    for (const amount of [0, -1, 1.5, NaN, "2", 2 ** 53]) {
+      await refused(f, "invalid_request", () => debit(amount));
+    }
+    assert.deepEqual(await debit(limit - 3), { ok: true });
+    assert.deepEqual(await debit(2), { ok: true });
+    assert.deepEqual(JSON.parse(row(await f.snapshot()).counts), { [kind]: limit - 1 });
+    assert.deepEqual(await debit(1), { ok: true });
+    assert.deepEqual(JSON.parse(row(await f.snapshot()).counts), { [kind]: limit });
+    await refused(f, "limit_reached", () => debit(1), (before) => {
+      Object.assign(row(before), { state: "Failed", reason: "limit_reached" });
+      before.alarm = row(before).lifetime_end;
+    });
+    await refused(f, "not_active", () => debit(1));
+    await f.request("confirmStopped", { job: a.job });
+  }
+  assert.equal((await f.snapshot()).service[0].reserved, 3 * CEILING);
+});
+
+test("submit refuses a supplied ceiling and always reserves the fixed amount", async (t) => {
+  const f = await fixture(t);
+  await open(f);
+  for (const args of [{ ceiling: 1 }, { ceiling: CEILING }, { duration: 900_001 }, { limits: { scan: 1001 } }]) {
     await refused(f, "invalid_request", () => f.request("submit", { ...START, ...args }));
   }
-  const a = await submit(f, { limits: { scan: 2 } });
-  await bind(f, a);
-  const debit = () => f.request("debit", { ...a, kind: "scan", units: 1 });
-  for (const used of [1, 2]) {
-    assert.deepEqual(await debit(), { ok: true });
-    assert.deepEqual(JSON.parse((await f.snapshot()).jobs[0].counts), { scan: used });
+  await submit(f, { limits: { upload: 0 } });
+  assert.equal((await f.snapshot()).service[0].reserved, CEILING);
+});
+
+test("STOP replays refuse superseded IDs and conflicting operator details", async (t) => {
+  const f = await fixture(t);
+  await open(f);
+  assert.deepEqual(await f.request("stop", STOP), { ok: true, generation: 2 });
+  for (const args of [{ name: "other" }, { reason: "other" }]) {
+    await refused(f, "stop_conflict", () => f.request("stop", { ...STOP, ...args }));
   }
-  await refused(f, "limit_reached", debit, (before) => {
-    Object.assign(before.jobs[0], { state: "Failed", reason: "limit_reached" });
-    before.alarm = before.jobs[0].lifetime_end;
+  const stopped = await f.snapshot();
+  assert.deepEqual(await f.request("stop", STOP), { ok: true, generation: 2 });
+  assert.deepEqual(await f.snapshot(), stopped);
+  await open(f, 10 * CEILING, 2);
+  await refused(f, "stop_superseded", () => f.request("stop", STOP));
+  await f.request("stop", { ...STOP, requestId: "second" });
+  await refused(f, "stop_superseded", () => f.request("stop", STOP));
+});
+
+test("a production-synced reply survives immediate SIGKILL", async (t) => {
+  const f = await fixture(t);
+  await open(f);
+  const a = await submit(f);
+  await f.kill();
+  await f.start();
+  assert.equal((await status(f, a)).job.state, "Active");
+  const replay = await f.request("submit", START);
+  assert.equal(replay.job.id, a.job);
+  assert.equal(Object.hasOwn(replay, "token"), false);
+  assert.equal((await f.snapshot()).service[0].reserved, CEILING);
+  assert.equal(await f.call("syncCount"), 2);
+});
+
+test("overview recovers the open generation and an unconfirmed job without tokens", async (t) => {
+  const f = await fixture(t);
+  const overview = () => f.request("overview");
+  assert.deepEqual(await overview(), {
+    ok: true, generation: 0, stopped: true, allowance: 0, reserved: 0, unconfirmedJobs: [],
   });
-  await refused(f, "not_active", debit);
-  assert.equal((await f.snapshot()).service[0].reserved, 10);
+  await open(f);
+  const a = await submit(f);
+  await f.kill();
+  await f.start();
+  const before = await f.snapshot();
+  assert.deepEqual(await overview(), {
+    ok: true, generation: 1, stopped: false, allowance: 10 * CEILING,
+    reserved: CEILING, unconfirmedJobs: [a.job],
+  });
+  assert.deepEqual(await f.snapshot(), before);
+  await f.request("confirmStopped", { job: a.job });
+  assert.deepEqual((await overview()).unconfirmedJobs, []);
 });
 
 test("STOP blocks new submissions and beats a held publish", async (t) => {
@@ -274,9 +343,9 @@ test("STOP blocks new submissions and beats a held publish", async (t) => {
   await refused(f, "stopped", () => f.request("submit", { ...START, key: "new" }));
   await f.request("confirmStopped", { job: a.job });
   await refused(f, "stopped", () => f.request("submit", { ...START, key: "new" }));
-  await open(f, 100, 2);
+  await open(f, 10 * CEILING, 2);
   const reopened = await f.snapshot();
-  assert.deepEqual(await f.request("stop", STOP), { ok: true, generation: 3 });
+  assert.deepEqual(await f.request("stop", STOP), deny("stop_superseded"));
   assert.deepEqual(await f.snapshot(), reopened);
 });
 
@@ -443,7 +512,7 @@ test("fail uses the fixed reason and cannot change a finished job", async (t) =>
 });
 
 async function prepare(f, op) {
-  if (op === "open") return { generation: 0, allowance: 100 };
+  if (op === "open") return { generation: 0, allowance: 10 * CEILING };
   await open(f);
   if (op === "submit") return START;
   const a = await submit(f);
@@ -495,7 +564,7 @@ for (const op of crashOps) {
       switch (op) {
         case "submit":
           assert.equal(rows.jobs.length, 1);
-          assert.equal(rows.service[0].reserved, 10);
+          assert.equal(rows.service[0].reserved, CEILING);
           assert.equal(rows.alarm, NOW + 30_000);
           break;
         case "bind":
@@ -517,7 +586,7 @@ for (const op of crashOps) {
           break;
         case "open":
           assert.equal(rows.service[0].generation, 1);
-          assert.equal(rows.service[0].allowance, 100);
+          assert.equal(rows.service[0].allowance, 10 * CEILING);
           break;
         case "confirmStopped":
           assert.equal(rows.jobs[0].container_stopped, 1);
@@ -547,7 +616,7 @@ for (const phase of ["before", "after"]) {
     assert.equal(rows.jobs.length, phase === "before" ? 0 : 1);
     const retry = await f.request("submit", START);
     assert.equal(Object.hasOwn(retry, "token"), phase === "before");
-    assert.equal((await f.snapshot()).service[0].reserved, 10);
+    assert.equal((await f.snapshot()).service[0].reserved, CEILING);
   });
 }
 
