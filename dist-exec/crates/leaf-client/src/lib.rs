@@ -68,7 +68,13 @@ pub struct EndpointAttempt {
     pub wall: Duration,
 }
 
+#[cfg(feature = "count-admission-qualification")]
+type BindCount =
+    dyn Fn(&TaskEnvelopeV3, &[u8]) -> futures::future::BoxFuture<'static, bool> + Send + Sync;
+
 pub struct LeafClient {
+    #[cfg(feature = "count-admission-qualification")]
+    bind_count: Option<Box<BindCount>>,
     http: reqwest::Client,
     endpoints: Vec<Endpoint>,
     capacity: usize,
@@ -147,6 +153,12 @@ impl LeafClient {
         )
     }
 
+    // The run digest includes the driver's owner token. Only the final wire bytes can be bound.
+    #[cfg(feature = "count-admission-qualification")]
+    pub fn bind_before_count(&mut self, bind: Box<BindCount>) {
+        self.bind_count = Some(bind);
+    }
+
     pub fn count_read_bytes(&self) -> Option<u64> {
         self.count.as_ref().map(|count| count.read_bytes)
     }
@@ -205,6 +217,8 @@ impl LeafClient {
             http = http.no_proxy().http1_only();
         }
         Ok(Self {
+            #[cfg(feature = "count-admission-qualification")]
+            bind_count: None,
             http: http.build()?,
             endpoints: pool,
             capacity,
@@ -568,6 +582,22 @@ impl LeafClient {
         let mut request = self.http.post(&endpoint.v3_url).json(task).build()?;
         if self.count.is_some() {
             self.sign_count_request(&mut request)?;
+            #[cfg(feature = "count-admission-qualification")]
+            if let Some(bind) = &self.bind_count {
+                let bytes = request
+                    .body()
+                    .and_then(reqwest::Body::as_bytes)
+                    .ok_or(ClientError::InvalidConfig)?;
+                if !bind(task, bytes).await {
+                    return Err(ClientError::InvalidResult("COUNT grant not bound".into()));
+                }
+                request
+                    .headers_mut()
+                    .insert("x-axon-count-epoch", 1_u64.into());
+                request
+                    .headers_mut()
+                    .insert("x-axon-count-generation", 1_u64.into());
+            }
         } else {
             request
                 .headers_mut()

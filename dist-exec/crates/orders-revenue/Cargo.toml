@@ -37,7 +37,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 # directory and startup bound). Adds no dependency.
 gate-suite = []
 # Builds the fenced, loopback-only admission path for the hosted qualification job.
-count-admission-qualification = ["dep:axon-scan-coordinator"]
+count-admission-qualification = ["dep:axon-scan-coordinator", "axon-leaf-client/count-admission-qualification"]
 
 [[bin]]
 name = "axon-count-receiver-supervisor"

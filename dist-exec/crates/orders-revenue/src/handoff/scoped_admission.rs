@@ -188,6 +188,9 @@ impl ScopedAdmission {
         profile_sha: &str,
         mode: &str,
     ) -> Result<Self> {
+        if self.control_enabled() && self.budget_dispatch.is_some() {
+            self.capture_prefix.clone_from(&self.control_prefix);
+        }
         if !self.capture_enabled() {
             return Err("scoped COUNT execution probe requires capture".into());
         }
@@ -200,7 +203,7 @@ impl ScopedAdmission {
         let secret = deployment("LEAF_SHARED_SECRET").ok_or("missing task secret")?;
         let dispatch_key =
             deployment("COUNT_DISPATCH_HMAC_KEY").ok_or("missing COUNT dispatch key")?;
-        let leaf_pool = axon_leaf_client::LeafClient::count(
+        let mut leaf_pool = axon_leaf_client::LeafClient::count(
             format!("{origin}/probe-leaf"),
             secret.clone(),
             leaf_bytes,
@@ -208,6 +211,25 @@ impl ScopedAdmission {
             self.owner.clone(),
             profile_sha,
         )?;
+        if self.control_enabled() {
+            let admission = self.clone();
+            let profile = profile_sha.to_owned();
+            leaf_pool.bind_before_count(Box::new(move |task, bytes| {
+                let bind = admission.dispatch_binding(
+                    &profile,
+                    task.deadline_at_ms,
+                    &task.identity,
+                    bytes,
+                );
+                let admission = admission.clone();
+                let remaining = task.deadline_at_ms.saturating_sub(now_ms());
+                Box::pin(async move {
+                    let deadline =
+                        tokio::time::Instant::now() + super::Duration::from_millis(remaining);
+                    admission.bind_dispatch(bind, deadline).await.is_ok()
+                })
+            }));
+        }
         self.exchange = mode == "exchange";
         if self.exchange && (self.bytes != 33_316 || self.planning_cap != 16_384) {
             return Err("unexpected COUNT exchange fixture reservation".into());
@@ -251,30 +273,9 @@ impl ScopedAdmission {
             .control_prefix
             .as_deref()
             .ok_or(Rejection::ScopedAdmissionRefused)?;
-        let execution = self.scope.execution_id();
-        let key_root = self.root.object_prefix();
-        let mut admit = json!({
-            "scope": self.root.url(), "execution_id": execution, "owner": CONTROL_OWNER,
-            "epoch": 1, "generation": 1,
-            "slot_key": format!("{key_root}_ops/owners/{execution}"),
-            "marker_key": format!("{key_root}_ops/running/{execution}~{CONTROL_OWNER}"),
-        });
-        if self.budget_dispatch.is_some() {
-            admit["budget"] = json!({
-                "profile_sha256": ingress.profile_sha, "owner_sha256": self.owner,
-                "deadline_at_ms": deadline_at_ms, "reserved_table_read_bytes": self.bytes,
-                "planning_read_bytes": self.planning_cap, "leaf_read_bytes": CONTROL_LEAF_CAP,
-            });
-        }
-        // The receiver has already checked the combined cap. A fresh authority binds on admit.
-        let reply = self
-            .control_call("admit", admit.to_string().into_bytes(), deadline, None)
+        self.admit_control(ingress, deadline_at_ms, deadline)
             .await?;
-        control_grant(&reply)?;
-        if now_ms() >= deadline_at_ms || tokio::time::Instant::now() >= deadline {
-            return Err(Rejection::DeadlineExceeded);
-        }
-
+        let execution = self.scope.execution_id();
         let profile = &ingress.profile;
         let ops = Arc::new(TableOps::default());
         let memory = Arc::new(CountingObjectStore::bounded_capture(
@@ -337,25 +338,9 @@ impl ScopedAdmission {
             .await
             .map_err(|_| Rejection::DeadlineExceeded)??;
         let route = if self.budget_dispatch.is_some() {
-            let bind = json!({
-                "scope": self.root.url(), "epoch": 1, "generation": 1,
-                "owner_sha256": self.owner, "profile_sha256": ingress.profile_sha,
-                "deadline_at_ms": deadline_at_ms, "leaf_read_bytes": CONTROL_LEAF_CAP,
-                "task_sha256": sha256_hex(&task), "task_bytes": task.len(), "identity": identity,
-            });
-            let reply = self
-                .control_call("bind", bind.to_string().into_bytes(), deadline, None)
-                .await?;
-            match serde_json::from_slice::<serde_json::Value>(&reply) {
-                Ok(value) if value == json!({"ok":true,"bound":true}) => {}
-                Ok(value) if value == json!({"ok":false,"error":"stopped"}) => {
-                    return Err(Rejection::Stopped);
-                }
-                Ok(value) if value == json!({"ok":false,"error":"deadline"}) => {
-                    return Err(Rejection::DeadlineExceeded);
-                }
-                _ => return Err(Rejection::OutcomeUnknown),
-            }
+            let bind =
+                self.dispatch_binding(&ingress.profile_sha, deadline_at_ms, &identity, &task);
+            self.bind_dispatch(bind, deadline).await?;
             "dispatch"
         } else {
             "leaf"
@@ -368,6 +353,75 @@ impl ScopedAdmission {
             b"stopped" => Err(Rejection::Stopped),
             _ => Err(Rejection::OutcomeUnknown),
         }
+    }
+
+    async fn admit_control(
+        &self,
+        ingress: &Ingress,
+        deadline_at_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<(), Rejection> {
+        let execution = self.scope.execution_id();
+        let key_root = self.root.object_prefix();
+        let mut admit = json!({
+            "scope": self.root.url(), "execution_id": execution, "owner": CONTROL_OWNER,
+            "epoch": 1, "generation": 1,
+            "slot_key": format!("{key_root}_ops/owners/{execution}"),
+            "marker_key": format!("{key_root}_ops/running/{execution}~{CONTROL_OWNER}"),
+        });
+        if self.budget_dispatch.is_some() {
+            admit["budget"] = json!({
+                "profile_sha256": ingress.profile_sha, "owner_sha256": self.owner,
+                "deadline_at_ms": deadline_at_ms, "reserved_table_read_bytes": self.bytes,
+                "planning_read_bytes": self.planning_cap, "leaf_read_bytes": CONTROL_LEAF_CAP,
+            });
+        }
+        // The receiver has already checked the combined cap. A fresh authority binds on admit.
+        let reply = self
+            .control_call("admit", admit.to_string().into_bytes(), deadline, None)
+            .await?;
+        control_grant(&reply)?;
+        if now_ms() >= deadline_at_ms || tokio::time::Instant::now() >= deadline {
+            return Err(Rejection::DeadlineExceeded);
+        }
+
+        Ok(())
+    }
+
+    fn dispatch_binding(
+        &self,
+        profile_sha: &str,
+        deadline_at_ms: u64,
+        identity: &axon_scan_task::v3::TaskIdentityV3,
+        task: &[u8],
+    ) -> serde_json::Value {
+        json!({
+            "scope": self.root.url(), "epoch": 1, "generation": 1,
+            "owner_sha256": self.owner, "profile_sha256": profile_sha,
+            "deadline_at_ms": deadline_at_ms, "leaf_read_bytes": CONTROL_LEAF_CAP,
+            "task_sha256": sha256_hex(task), "task_bytes": task.len(), "identity": identity,
+        })
+    }
+
+    async fn bind_dispatch(
+        &self,
+        bind: serde_json::Value,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<(), Rejection> {
+        let reply = self
+            .control_call("bind", bind.to_string().into_bytes(), deadline, None)
+            .await?;
+        match serde_json::from_slice::<serde_json::Value>(&reply) {
+            Ok(value) if value == json!({"ok":true,"bound":true}) => {}
+            Ok(value) if value == json!({"ok":false,"error":"stopped"}) => {
+                return Err(Rejection::Stopped);
+            }
+            Ok(value) if value == json!({"ok":false,"error":"deadline"}) => {
+                return Err(Rejection::DeadlineExceeded);
+            }
+            _ => return Err(Rejection::OutcomeUnknown),
+        }
+        Ok(())
     }
 
     async fn control_call(
@@ -475,22 +529,15 @@ impl ScopedAdmission {
         self.capture_prefix.is_some()
     }
 
-    pub(super) async fn capture(
+    async fn begin_legacy_capture(
         &self,
         ingress: &Ingress,
         deadline_at_ms: u64,
         deadline: tokio::time::Instant,
-        ipc_cap: u64,
-        preview_cap: u64,
-    ) -> std::result::Result<Response, Rejection> {
-        let profile = &ingress.profile;
-        let binding = &profile.binding;
+        identity: &serde_json::Value,
+    ) -> std::result::Result<ScopeBinding, Rejection> {
         let owner = self
             .marker_owner
-            .as_deref()
-            .ok_or(Rejection::ScopedAdmissionRefused)?;
-        let prefix = self
-            .capture_prefix
             .as_deref()
             .ok_or(Rejection::ScopedAdmissionRefused)?;
         if self.exchange {
@@ -523,6 +570,48 @@ impl ScopedAdmission {
             &self.scope,
         )
         .map_err(|_| Rejection::ScopeMismatch)?;
+        tokio::time::timeout_at(deadline, self.mark(&store, owner))
+            .await
+            .map_err(|_| Rejection::OutcomeUnknown)??;
+        if tokio::time::Instant::now() >= deadline || now_ms() >= deadline_at_ms {
+            self.reconcile("capture_abandon", identity).await?;
+            self.reconcile("capture_release", identity).await?;
+            return Err(Rejection::DeadlineExceeded);
+        }
+        let begun =
+            match tokio::time::timeout_at(deadline, self.capture_phase("capture_begin", identity))
+                .await
+            {
+                Ok(Ok(begun)) => begun,
+                _ => {
+                    // Reconciliation may observe a durable refusal. An absent or pending row
+                    // cannot authorize release after an ambiguous begin.
+                    self.reconcile("capture_release", identity).await?;
+                    return Err(Rejection::ScopedAdmissionRefused);
+                }
+            };
+        if !begun {
+            self.reconcile("capture_release", identity).await?;
+            return Err(Rejection::ScopedAdmissionRefused);
+        }
+
+        Ok(bound)
+    }
+
+    pub(super) async fn capture(
+        &self,
+        ingress: &Ingress,
+        deadline_at_ms: u64,
+        deadline: tokio::time::Instant,
+        ipc_cap: u64,
+        preview_cap: u64,
+    ) -> std::result::Result<Response, Rejection> {
+        let profile = &ingress.profile;
+        let binding = &profile.binding;
+        let prefix = self
+            .capture_prefix
+            .as_deref()
+            .ok_or(Rejection::ScopedAdmissionRefused)?;
         let nonce = super::Uuid::new_v4().simple().to_string();
         let identity = json!({
             "nonce": nonce,
@@ -532,30 +621,20 @@ impl ScopedAdmission {
                 &ingress.profile_sha, deadline_at_ms, self.bytes, self.planning_cap,
             )?),
         });
-        tokio::time::timeout_at(deadline, self.mark(&store, owner))
-            .await
-            .map_err(|_| Rejection::OutcomeUnknown)??;
-        if tokio::time::Instant::now() >= deadline || now_ms() >= deadline_at_ms {
-            self.reconcile("capture_abandon", &identity).await?;
-            self.reconcile("capture_release", &identity).await?;
-            return Err(Rejection::DeadlineExceeded);
-        }
-        let begun =
-            match tokio::time::timeout_at(deadline, self.capture_phase("capture_begin", &identity))
+        let bound = if self.control_enabled() {
+            self.admit_control(ingress, deadline_at_ms, deadline)
+                .await?;
+            if !tokio::time::timeout_at(deadline, self.capture_phase("capture_begin", &identity))
                 .await
+                .map_err(|_| Rejection::OutcomeUnknown)??
             {
-                Ok(Ok(begun)) => begun,
-                _ => {
-                    // Reconciliation may observe a durable refusal. An absent or pending row
-                    // cannot authorize release after an ambiguous begin.
-                    self.reconcile("capture_release", &identity).await?;
-                    return Err(Rejection::ScopedAdmissionRefused);
-                }
-            };
-        if !begun {
-            self.reconcile("capture_release", &identity).await?;
-            return Err(Rejection::ScopedAdmissionRefused);
-        }
+                return Err(Rejection::OutcomeUnknown);
+            }
+            self.scope.clone()
+        } else {
+            self.begin_legacy_capture(ingress, deadline_at_ms, deadline, &identity)
+                .await?
+        };
 
         // The request can time out while this actor owns the grant. Join every read and planning
         // future before closing it, so a dropped HTTP future cannot release active work.
@@ -771,6 +850,21 @@ impl ScopedAdmission {
         // row. A pending row, foreign marker, STOP or ambiguous write still refuses release.
         if self.executor.is_some() && result.is_err() {
             return Err(Rejection::OutcomeUnknown);
+        }
+        if self.control_enabled() {
+            let count = completed.ok_or(Rejection::OutcomeUnknown)?;
+            let mut evidence = identity;
+            evidence["planning_read_bytes"] = result?["planning_read_bytes"].clone();
+            if !tokio::time::timeout_at(
+                deadline,
+                self.capture_phase("publication_verified", &evidence),
+            )
+            .await
+            .map_err(|_| Rejection::OutcomeUnknown)??
+            {
+                return Err(Rejection::OutcomeUnknown);
+            }
+            return super::count_response(profile, count, deadline_at_ms, ipc_cap, preview_cap);
         }
         let _ = self.reconcile("capture_finish", &identity).await;
         self.reconcile("capture_release", &identity).await?;
@@ -994,9 +1088,6 @@ impl ScopedTransport {
         if matches!(request, CountRequest::Get { key } if key == STOP_RELATIVE_KEY) {
             return true;
         }
-        let Some(owner) = &self.config.marker_owner else {
-            return false;
-        };
         let id = self.bound.execution_id();
         if let Some(probe) = &self.probe {
             if self.config.dispatch_secret.is_some() {
@@ -1064,6 +1155,9 @@ impl ScopedTransport {
                 _ => false,
             };
         }
+        let Some(owner) = &self.config.marker_owner else {
+            return false;
+        };
         let legacy = format!("_ops/running/{id}");
         let marker = format!("{legacy}~{owner}");
         let slot = format!("_ops/owners/{id}");
