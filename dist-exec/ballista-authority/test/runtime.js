@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const options = convertV4MiniflareOptions({
+  name: "authority-test",
   host: "127.0.0.1",
   port: 0,
   cf: false,
@@ -12,9 +13,16 @@ const options = convertV4MiniflareOptions({
   modules: [
     { type: "ESModule", path: root + "test/worker.js" },
     { type: "ESModule", path: root + "src/authority.js" },
+    { type: "ESModule", path: root + "src/results.js" },
   ],
   durableObjects: { AUTHORITY: { className: "TestAuthority", useSQLite: true } },
   bindings: { CLOCK: process.argv[3] },
+  r2Buckets: ["RESULTS"],
+  serviceBindings: {
+    STORE: { name: "authority-test", entrypoint: "TestResultStore" },
+    READER: { name: "authority-test", entrypoint: "TestResultReader" },
+    CONTROL: { name: "authority-test", entrypoint: "ResultControl" },
+  },
 });
 const mf = new Miniflare({
   ...options,
@@ -25,13 +33,28 @@ const mf = new Miniflare({
 });
 const ns = await mf.getDurableObjectNamespace("AUTHORITY");
 let stub = ns.get(ns.idFromName("authority"));
+const bucket = await mf.getR2Bucket("RESULTS");
 process.on("message", async ({ id, method, args }) => {
   try {
     let value;
     if (method === "reconnect") stub = ns.get(ns.idFromName("authority"));
     else if (method === "http") value = (await mf.dispatchFetch("http://127.0.0.1/")).status;
+    else if (["put", "publish", "read", "describe", "control"].includes(method)) {
+      if (method === "put") args[args.length - 1] = Buffer.from(args.at(-1)).toString("base64");
+      const response = await mf.dispatchFetch("http://127.0.0.1/test-results", {
+        method: "POST", body: JSON.stringify({ method, args }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      ({ value } = await response.json());
+    }
+    else if (method === "latePut") {
+      value = Boolean(await bucket.put(args[0], args[1], { onlyIf: new Headers({ "If-None-Match": "*" }), sha256: args[2] }));
+    } else if (method === "corrupt") await bucket.put(...args);
+    else if (method === "delete") await bucket.delete(...args);
     else value = await stub[method === "alarm" ? "ring" : method](...args);
-    process.send({ id, value: value === undefined ? undefined : JSON.parse(JSON.stringify(value)) });
+    if (method === "read" && value.ok) value = { ok: true, bytes: Uint8Array.from(Buffer.from(value.bytes, "base64")) };
+    else if (value !== undefined) value = JSON.parse(JSON.stringify(value));
+    process.send({ id, value });
   } catch (error) {
     process.send({ id, error: error.message });
   }

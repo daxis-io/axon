@@ -1,4 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
+import { checksum, partCount, partNumber, partSize, refuse, string, totalSize } from "./results.js";
+
+export { ResultReader, ResultStore } from "./results.js";
+
+const SCHEMA_VERSION = 1;
 
 const LIMITS = Object.freeze({
   ceiling: 50_000,
@@ -9,14 +14,10 @@ const LIMITS = Object.freeze({
   debits: Object.freeze({ metadata: 100, scan: 1000, upload: 1000 }),
 });
 
-const refuse = (error) => ({ ok: false, error });
 const uint = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => uint(value) && value > 0;
 const record = (value) => value !== null && typeof value === "object"
   && Object.getPrototypeOf(value) === Object.prototype;
-const string = (max) => (value) => typeof value === "string" && value.length > 0
-  && value.length <= max && value.isWellFormed() && !value.includes("\0")
-  && new TextEncoder().encode(value).length <= max;
 const text = string(256);
 const owner = { tenant: text, principal: text };
 const attempt = { job: text, token: text };
@@ -40,7 +41,9 @@ const REQUESTS = {
   ],
   bind: [bound],
   debit: [{ ...bound, kind, units: positive }],
-  publish: [{ ...bound, result: string(1024) }],
+  recordPart: [{ ...bound, number: partNumber, sha256: checksum, size: partSize }],
+  publish: [{ ...bound, count: partCount, totalBytes: totalSize }],
+  manifest: [{ ...owner, job: text }],
   fail: [{ ...attempt, reason: (value) => ["runner_failed", "launch_failed", "job_failed"].includes(value) },
     { boot: text }],
   cancel: [{ ...owner, job: text }],
@@ -56,14 +59,17 @@ export class BallistaJobAuthority extends DurableObject {
     super(ctx, env);
     this.#storage = ctx.storage;
     this.#clock = clock;
-    this.#storage.transactionSync(() => this.#sql(`
+    this.#storage.transactionSync(() => {
+      if (this.#row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'service'")) return;
+      this.#sql(`
       CREATE TABLE IF NOT EXISTS service (
         generation INTEGER NOT NULL PRIMARY KEY, stopped INTEGER NOT NULL,
-        allowance INTEGER NOT NULL, reserved INTEGER NOT NULL CHECK (reserved <= allowance)
+        allowance INTEGER NOT NULL, reserved INTEGER NOT NULL CHECK (reserved <= allowance),
+        schema_version INTEGER NOT NULL
       );
-      INSERT INTO service SELECT 0, 1, 0, 0 WHERE NOT EXISTS (SELECT 1 FROM service);
+      INSERT INTO service VALUES (0, 1, 0, 0, ${SCHEMA_VERSION});
       CREATE TABLE IF NOT EXISTS jobs (
-        id TEXT NOT NULL UNIQUE, tenant TEXT NOT NULL, principal TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, tenant TEXT NOT NULL, principal TEXT NOT NULL,
         client_key TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
         token TEXT NOT NULL, boot TEXT, start_by INTEGER NOT NULL,
         deadline INTEGER NOT NULL, lifetime_end INTEGER NOT NULL, ceiling INTEGER NOT NULL,
@@ -77,18 +83,23 @@ export class BallistaJobAuthority extends DurableObject {
         request_id TEXT PRIMARY KEY, name TEXT NOT NULL, reason TEXT NOT NULL,
         superseded INTEGER NOT NULL DEFAULT 0
       );
-    `));
+      CREATE TABLE IF NOT EXISTS parts (
+        job TEXT NOT NULL REFERENCES jobs(id), number INTEGER NOT NULL,
+        sha256 TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (job, number)
+      );
+      `);
+    });
   }
 
   request(input) {
     if (!record(input) || !Object.hasOwn(input, "protocol") || input.protocol !== 1) {
-      return refuse("invalid_request");
+      return this.#run(undefined);
     }
     const { protocol, op, ...args } = input;
     if (typeof op !== "string" || !Object.hasOwn(REQUESTS, op) || !shape(args, ...REQUESTS[op])) {
-      return refuse("invalid_request");
+      return this.#run(undefined);
     }
-    return this.#run((now) => this.#operate(op, args, now));
+    return this.#run((now, service) => this.#operate(op, args, now, service));
   }
 
   async alarm() {
@@ -102,6 +113,9 @@ export class BallistaJobAuthority extends DurableObject {
   async #run(operation) {
     let alarmWrite;
     const result = this.#storage.transactionSync(() => {
+      const service = this.#row("SELECT * FROM service");
+      if (service?.schema_version !== SCHEMA_VERSION) return refuse("unsupported_schema");
+      if (operation === undefined) return refuse("invalid_request");
       const now = this.#clock();
       const before = this.#alarmAt(now);
       const job = this.#latest();
@@ -112,7 +126,7 @@ export class BallistaJobAuthority extends DurableObject {
           this.#finish(job, "Expired", "deadline");
         }
       }
-      const result = operation?.(now);
+      const result = operation?.(now, service);
       const next = this.#alarmAt(now);
       if (!operation || next !== before) {
         alarmWrite = next === null ? this.#storage.deleteAlarm() : this.#storage.setAlarm(next);
@@ -133,7 +147,7 @@ export class BallistaJobAuthority extends DurableObject {
   }
 
   #latest() {
-    return this.#row("SELECT * FROM jobs ORDER BY rowid DESC LIMIT 1");
+    return this.#row("SELECT * FROM jobs ORDER BY seq DESC LIMIT 1");
   }
 
   #holdsSlot(job, now) {
@@ -152,16 +166,15 @@ export class BallistaJobAuthority extends DurableObject {
 
   #view(job, now) {
     return {
-      id: job.id, state: job.state, reason: job.reason, result: job.result,
+      id: job.id, state: job.state, reason: job.reason, result: JSON.parse(job.result),
       startBy: job.start_by, deadline: job.deadline, lifetimeEnd: job.lifetime_end,
       slotHeld: this.#holdsSlot(job, now) && this.#latest()?.id === job.id,
     };
   }
 
-  #operate(op, args, now) {
-    const service = this.#row("SELECT * FROM service");
+  #operate(op, args, now, service) {
     if (op === "overview") {
-      const unconfirmedJobs = this.#sql("SELECT id FROM jobs WHERE container_stopped = 0 ORDER BY rowid")
+      const unconfirmedJobs = this.#sql("SELECT id FROM jobs WHERE container_stopped = 0 ORDER BY seq")
         .toArray().map(({ id }) => id);
       return {
         ok: true, generation: service.generation, stopped: Boolean(service.stopped),
@@ -194,8 +207,15 @@ export class BallistaJobAuthority extends DurableObject {
     }
     if (op === "submit") return this.#submit(args, service, now);
     const job = this.#row("SELECT * FROM jobs WHERE id = ?", args.job);
-    if (op === "status" || op === "cancel") {
+    if (op === "status" || op === "cancel" || op === "manifest") {
       if (!job || job.tenant !== args.tenant || job.principal !== args.principal) return refuse("not_found");
+      if (op === "manifest") {
+        if (job.state !== "Published") return refuse("not_published");
+        return {
+          ok: true, ...JSON.parse(job.result),
+          parts: this.#sql("SELECT number, sha256, size FROM parts WHERE job = ? ORDER BY number", job.id).toArray(),
+        };
+      }
       if (op === "cancel" && job.state === "Active") this.#finish(job, "Cancelled", "owner_cancelled");
       return { ok: true, job: this.#view(this.#row("SELECT * FROM jobs WHERE id = ?", job.id), now) };
     }
@@ -242,13 +262,14 @@ export class BallistaJobAuthority extends DurableObject {
     if (op === "bind" && job.state === "Active" && job.boot !== null && job.boot !== args.boot) {
       return refuse("boot_conflict");
     }
-    if (op === "debit" || op === "publish" || op === "fail") {
+    if (op !== "bind") {
       const boot = args.boot ?? null;
       if (boot !== job.boot || (op !== "fail" && boot === null)) return refuse("stale_attempt");
     }
     if (op === "publish" && job.state === "Published") {
-      if (job.result !== args.result) return refuse("result_conflict");
-      return { ok: true, result: job.result };
+      const result = JSON.parse(job.result);
+      if (result.count !== args.count || result.totalBytes !== args.totalBytes) return refuse("result_conflict");
+      return { ok: true, result };
     }
     if (job.state !== "Active") return refuse("not_active");
     if (op === "bind") {
@@ -262,9 +283,20 @@ export class BallistaJobAuthority extends DurableObject {
       }
       counts[args.kind] = used + args.units;
       this.#sql("UPDATE jobs SET counts = ? WHERE id = ?", JSON.stringify(counts), job.id);
+    } else if (op === "recordPart") {
+      const part = this.#row("SELECT sha256, size FROM parts WHERE job = ? AND number = ?", job.id, args.number);
+      if (part && (part.sha256 !== args.sha256 || part.size !== args.size)) return refuse("part_conflict");
+      if (!part) this.#sql("INSERT INTO parts VALUES (?, ?, ?, ?)", job.id, args.number, args.sha256, args.size);
     } else if (op === "publish") {
-      this.#finish(job, "Published", null, args.result);
-      return { ok: true, result: args.result };
+      const { count, first, last, total } = this.#row(
+        "SELECT count(*) AS count, min(number) AS first, max(number) AS last, sum(size) AS total FROM parts WHERE job = ?",
+        job.id,
+      );
+      if (count !== args.count || first !== 0 || last !== count - 1) return refuse("incomplete_result");
+      if (total !== args.totalBytes) return refuse("incomplete_result");
+      const result = { count, totalBytes: total };
+      this.#finish(job, "Published", null, JSON.stringify(result));
+      return { ok: true, result };
     } else {
       this.#finish(job, "Failed", args.reason);
     }

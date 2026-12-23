@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "lint": "node --check src/authority.js && node --check test/worker.js && node --check test/runtime.js && node --check test/authority.test.js && node --check test/verify.js",
+    "lint": "node --check src/authority.js && node --check src/results.js && node --check test/harness.js && node --check test/results.test.js && node --check test/worker.js && node --check test/runtime.js && node --check test/authority.test.js && node --check test/verify.js",
     "test": "node test/verify.js"
   },
   "devDependencies": {

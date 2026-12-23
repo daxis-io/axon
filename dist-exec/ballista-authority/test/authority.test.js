@@ -1,112 +1,13 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
-import { once } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { NOW, OWNER, START, CEILING, STOP, BOOT, deny, fixture, refused, open, submit, bind, status } from "./harness.js";
 
-const NOW = 2_000_000_000_000;
-const OWNER = { tenant: "tenant", principal: "owner" };
-const START = { ...OWNER, key: "key", digest: "digest", duration: 60_000 };
-const CEILING = 50_000;
-const STOP = { requestId: "stop", name: "operator", reason: "maintenance" };
-const BOOT = { boot: "boot" };
-const deny = (error) => ({ ok: false, error });
+const RESULT = { count: 1, totalBytes: 1 };
 
-async function fixture(t, initialTime = NOW) {
-  const root = process.env.AUTHORITY_SCRATCH || tmpdir();
-  await mkdir(root, { recursive: true });
-  const folder = await mkdtemp(join(root, "authority-"));
-  let child;
-  let sequence = 0;
-  let pending = new Map();
-
-  async function start(time = NOW) {
-    pending = new Map();
-    child = fork(new URL("./runtime.js", import.meta.url), [folder, String(time)], {
-      detached: true,
-      execArgv: [],
-      serialization: "advanced",
-      env: { ...process.env, DO_NOT_TRACK: "1", WRANGLER_SEND_METRICS: "false" },
-    });
-    const replies = pending;
-    child.on("message", ({ id, value, error }) => {
-      const reply = replies.get(id);
-      if (!reply) return;
-      replies.delete(id);
-      if (error) reply.reject(new Error(error));
-      else reply.resolve(value);
-    });
-    child.on("exit", () => {
-      for (const { reject } of replies.values()) reject(new Error("runtime exited"));
-    });
-    await Promise.race([
-      once(child, "message", { signal: AbortSignal.timeout(15_000) }),
-      once(child, "exit").then(() => assert.fail("runtime exited before ready")),
-    ]);
-  }
-
-  async function kill() {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    const exit = once(child, "exit");
-    process.kill(-child.pid, "SIGKILL");
-    await exit;
-  }
-
-  t.after(async () => {
-    await kill();
-    await rm(folder, { recursive: true, force: true });
-  });
-  await start(initialTime);
-  function call(method, ...args) {
-    const id = ++sequence;
-    const reply = Promise.withResolvers();
-    pending.set(id, reply);
-    child.send({ id, method, args });
-    return reply.promise;
-  }
-  return {
-    call, start, kill,
-    request: (op, args = {}) => call("request", { protocol: 1, op, ...args }),
-    snapshot: () => call("snapshot"),
-    clock: (time) => call("clock", time),
-    async paused(phase) {
-      for (let i = 0; i < 300; i++) {
-        if (await call("phase") === phase) return;
-        await delay(10);
-      }
-      assert.fail(`operation never paused ${phase}`);
-    },
-  };
-}
-
-async function refused(f, error, action, expectedChange = () => {}) {
-  const before = await f.snapshot();
-  assert.deepEqual(await action(), deny(error));
-  expectedChange(before);
-  assert.deepEqual(await f.snapshot(), before);
-}
-
-async function open(f, allowance = 10 * CEILING, generation = 0) {
-  assert.deepEqual(await f.request("open", { generation, allowance }), { ok: true, generation: generation + 1 });
-}
-
-async function submit(f, args = {}) {
-  const reply = await f.request("submit", { ...START, ...args });
-  assert.equal(reply.ok, true, JSON.stringify(reply));
-  assert.equal(reply.job.state, "Active");
-  assert.equal(typeof reply.token, "string");
-  return { ...BOOT, token: reply.token, job: reply.job.id };
-}
-
-async function bind(f, attempt) {
-  assert.deepEqual(await f.request("bind", attempt), { ok: true });
-}
-
-function status(f, attempt) {
-  return f.request("status", { ...OWNER, job: attempt.job });
+async function record(f, attempt) {
+  assert.deepEqual(await f.request("recordPart", { ...attempt, number: 0, size: 1, sha256: "0".repeat(64) }),
+    { ok: true });
 }
 
 test("empty authority is closed and protocol is private", { timeout: 30_000 }, async (t) => {
@@ -126,7 +27,7 @@ function oneReservation(before, reply, input) {
     ...before,
     service: [{ ...before.service[0], reserved: CEILING }],
     jobs: [{
-      id: job.id, tenant: input.tenant, principal: input.principal,
+      seq: 1, id: job.id, tenant: input.tenant, principal: input.principal,
       client_key: input.key, digest: input.digest, state: "Active", reason: null,
       token, boot: null, start_by: NOW + 30_000, deadline: NOW + input.duration,
       lifetime_end: NOW + input.duration + 120_000, ceiling: CEILING,
@@ -209,7 +110,7 @@ test("only the attempt token, first boot and actual owner can act", async (t) =>
   await open(f);
   const a = await submit(f);
   await refused(f, "stale_attempt", () => f.request("bind", { ...a, token: "old" }));
-  await refused(f, "stale_attempt", () => f.request("publish", { ...a, result: "ref" }));
+  await refused(f, "stale_attempt", () => f.request("publish", { ...a, ...RESULT }));
   await refused(f, "stale_attempt", () => f.request("fail", { ...a, reason: "launch_failed" }));
   await bind(f, a);
   const rows = await f.snapshot();
@@ -229,7 +130,7 @@ test("only the attempt token, first boot and actual owner can act", async (t) =>
   assert.equal(cancelled.job.state, "Cancelled");
   await refused(f, "not_active", () => f.request("bind", a));
   await refused(f, "not_active", () => f.request("debit", { ...a, kind: "scan", units: 1 }));
-  await refused(f, "not_active", () => f.request("publish", { ...a, result: "ref" }));
+  await refused(f, "not_active", () => f.request("publish", { ...a, ...RESULT }));
   await f.request("confirmStopped", { job: a.job });
   const next = await submit(f, { principal: "other" });
   assert.notEqual(next.job, a.job);
@@ -331,7 +232,7 @@ test("STOP blocks new submissions and beats a held publish", async (t) => {
   const a = await submit(f);
   await bind(f, a);
   await f.call("hold", "publish", "before");
-  const publishing = f.request("publish", { ...a, result: "ref" });
+  const publishing = f.request("publish", { ...a, ...RESULT });
   await f.paused("before");
   assert.deepEqual(await f.request("stop", STOP), { ok: true, generation: 2 });
   const stopped = await f.snapshot();
@@ -354,10 +255,10 @@ test("first publication wins, survives STOP and rejects a conflicting reference"
   await open(f);
   const a = await submit(f);
   await bind(f, a);
-  await refused(f, "invalid_request", () => f.request("publish", { ...a, result: "é".repeat(513) }));
-  const result = "é".repeat(512);
+  await record(f, a);
+  const result = RESULT;
   await f.call("hold", "publish", "after");
-  const published = f.request("publish", { ...a, result });
+  const published = f.request("publish", { ...a, ...result });
   await f.paused("after");
   await f.request("stop", STOP);
   await f.call("release");
@@ -365,15 +266,15 @@ test("first publication wins, survives STOP and rejects a conflicting reference"
   assert.deepEqual(reply, { ok: true, result });
   const outcome = await status(f, a);
   assert.equal(outcome.job.state, "Published");
-  assert.equal(outcome.job.result, result);
+  assert.deepEqual(outcome.job.result, result);
   const rows = await f.snapshot();
-  assert.deepEqual(await f.request("publish", { ...a, result }), reply);
+  assert.deepEqual(await f.request("publish", { ...a, ...result }), reply);
   assert.deepEqual(await f.request("cancel", { ...OWNER, job: a.job }), outcome);
   assert.deepEqual(await f.snapshot(), rows);
-  await refused(f, "result_conflict", () => f.request("publish", { ...a, result: "conflict" }));
-  await refused(f, "stale_attempt", () => f.request("publish", { ...a, result, boot: "other" }));
+  await refused(f, "result_conflict", () => f.request("publish", { ...a, ...RESULT, totalBytes: 2 }));
+  await refused(f, "stale_attempt", () => f.request("publish", { ...a, ...result, boot: "other" }));
   await f.request("confirmStopped", { job: a.job });
-  assert.deepEqual(await f.request("publish", { ...a, result }), reply);
+  assert.deepEqual(await f.request("publish", { ...a, ...result }), reply);
 });
 
 test("publication before the deadline survives expiry", async (t) => {
@@ -381,15 +282,16 @@ test("publication before the deadline survives expiry", async (t) => {
   await open(f);
   const a = await submit(f);
   await bind(f, a);
+  await record(f, a);
   await f.clock(NOW + START.duration - 1);
   await f.call("hold", "publish", "after");
-  const published = f.request("publish", { ...a, result: "ref" });
+  const published = f.request("publish", { ...a, ...RESULT });
   await f.paused("after");
   await f.clock(NOW + START.duration);
   await f.call("alarm");
   await f.call("release");
-  assert.deepEqual(await published, { ok: true, result: "ref" });
-  assert.equal((await status(f, a)).job.result, "ref");
+  assert.deepEqual(await published, { ok: true, result: RESULT });
+  assert.deepEqual((await status(f, a)).job.result, RESULT);
 });
 
 test("deadline at and above cutoff wins without an alarm", async (t) => {
@@ -399,7 +301,7 @@ test("deadline at and above cutoff wins without an alarm", async (t) => {
   await bind(f, a);
   await f.call("timer", null);
   await f.call("hold", "publish", "before");
-  const publishing = f.request("publish", { ...a, result: "ref" });
+  const publishing = f.request("publish", { ...a, ...RESULT });
   await f.paused("before");
   const before = await f.snapshot();
   await f.clock(NOW + START.duration);
@@ -411,7 +313,7 @@ test("deadline at and above cutoff wins without an alarm", async (t) => {
     alarm: before.jobs[0].lifetime_end,
   });
   await f.clock(NOW + START.duration + 1);
-  await refused(f, "not_active", () => f.request("publish", { ...a, result: "ref" }));
+  await refused(f, "not_active", () => f.request("publish", { ...a, ...RESULT }));
   await refused(f, "not_active", () => f.request("bind", a));
   await refused(f, "not_active", () => f.request("debit", { ...a, kind: "scan", units: 1 }));
 });
@@ -525,7 +427,12 @@ async function prepare(f, op) {
   }
   await bind(f, a);
   if (op === "debit") return { ...a, kind: "scan", units: 1 };
-  if (op === "publish") return { ...a, result: "ref" };
+  if (op === "recordPart") return { ...a, number: 0, size: 1, sha256: "0".repeat(64) };
+  if (op === "manifest") return { ...OWNER, job: a.job };
+  if (op === "publish") {
+    await record(f, a);
+    return { ...a, ...RESULT };
+  }
   if (op === "fail") return { ...a, reason: "runner_failed" };
   assert.equal(op, "alarm");
   await f.clock(NOW + START.duration);
@@ -576,7 +483,7 @@ for (const op of crashOps) {
           break;
         case "publish":
           assert.equal(rows.jobs[0].state, "Published");
-          assert.equal(rows.jobs[0].result, "ref");
+          assert.equal(rows.jobs[0].result, JSON.stringify(RESULT));
           break;
         case "stop":
           assert.equal(rows.service[0].generation, 2);
@@ -620,7 +527,7 @@ for (const phase of ["before", "after"]) {
   });
 }
 
-for (const op of [...crashOps, "fail", "cancel", "status"]) {
+for (const op of [...crashOps, "fail", "cancel", "status", "recordPart", "manifest"]) {
   test(`transaction rollback preserves every row and alarm for ${op}`, async (t) => {
     const f = await fixture(t);
     const args = await prepare(f, op);
