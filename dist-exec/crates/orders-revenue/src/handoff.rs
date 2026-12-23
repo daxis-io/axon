@@ -539,6 +539,11 @@ async fn receive(
     let preview_cap = request.max_preview_string_bytes.unwrap_or(u64::MAX);
     #[cfg(feature = "count-admission-qualification")]
     if let Some(scoped) = &state.scoped {
+        if scoped.control_enabled() {
+            return scoped
+                .qualify_control(&state, deadline_at_ms, request_deadline)
+                .await;
+        }
         if scoped.capture_enabled() {
             let actor = tokio::spawn(async move {
                 let scoped = state
@@ -952,11 +957,25 @@ fn load_ingress(
     #[cfg(feature = "count-admission-qualification")]
     let scoped_endpoint = deployment("AXON_COUNT_QUALIFICATION_STORE_ENDPOINT");
     #[cfg(feature = "count-admission-qualification")]
+    let control_endpoint = deployment("AXON_COUNT_QUALIFICATION_CONTROL_ENDPOINT");
+    #[cfg(feature = "count-admission-qualification")]
+    if control_endpoint.is_some()
+        && (scoped_endpoint.is_some()
+            || capture
+            || deployment("AXON_COUNT_QUALIFICATION_MARKER_OWNER").is_some()
+            || deployment("AXON_COUNT_QUALIFICATION_EXECUTION").is_some())
+    {
+        return Err("COUNT CONTROL qualification requires an exclusive loopback endpoint".into());
+    }
+    #[cfg(feature = "count-admission-qualification")]
     if capture && scoped_endpoint.is_none() {
         return Err("scoped COUNT capture requires the scoped Store endpoint".into());
     }
     #[cfg(feature = "count-admission-qualification")]
+    let control = control_endpoint.is_some();
+    #[cfg(feature = "count-admission-qualification")]
     let scoped = scoped_endpoint
+        .or_else(|| control_endpoint.map(|origin| format!("{origin}/v1/count-store")))
         .map(|endpoint| {
             let hosted = profile
                 .hosted
@@ -969,6 +988,7 @@ fn load_ingress(
                 &endpoint,
                 deployment("AXON_COUNT_QUALIFICATION_MARKER_OWNER"),
                 capture,
+                control,
             )
         })
         .transpose()?;

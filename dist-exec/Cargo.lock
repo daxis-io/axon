@@ -721,6 +721,7 @@ dependencies = [
  "axon-leaf-client",
  "axon-native-executor",
  "axon-object-commit",
+ "axon-scan-coordinator",
  "axon-scan-leaf",
  "axon-scan-task",
  "axum",

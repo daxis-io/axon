@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 axon-front-door = { path = "../front-door" }
 axon-native-executor = { path = "../native-executor" }
+axon-scan-coordinator = { path = "../scan-coordinator", optional = true }
 axon-scan-task = { path = "../scan-task" }
 axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
 axon-object-commit = { path = "../object-commit" }
@@ -36,7 +37,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 # directory and startup bound). Adds no dependency.
 gate-suite = []
 # Builds the fenced, loopback-only admission path for the hosted qualification job.
-count-admission-qualification = []
+count-admission-qualification = ["dep:axon-scan-coordinator"]
 
 [[bin]]
 name = "axon-count-receiver-supervisor"
