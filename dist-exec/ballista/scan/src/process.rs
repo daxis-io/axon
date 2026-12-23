@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -147,35 +147,54 @@ impl Drop for GuardThread {
     }
 }
 
-/// Keeps an independent OS thread armed until the guest exits or orderly
-/// shutdown completes. `deadline` is the query deadline on a monotonic clock.
-pub struct GuestExitTimer {
-    _guard: GuardThread,
+static EXIT: Mutex<Option<Instant>> = Mutex::new(None);
+static EXIT_CHANGED: Condvar = Condvar::new();
+
+/// Arm process exit for 30 seconds after the monotonic query deadline.
+/// Later calls can shorten the deadline. The timer runs until the process exits.
+pub fn arm_guest_exit(deadline: Instant) -> Result<()> {
+    deadline
+        .checked_add(EXIT_GRACE)
+        .ok_or_else(|| host_error("guest_deadline_invalid"))?;
+    let mut current = EXIT.lock().unwrap();
+    if let Some(previous) = *current {
+        if deadline < previous {
+            *current = Some(deadline);
+            EXIT_CHANGED.notify_one();
+        }
+    } else {
+        thread::Builder::new()
+            .name("axon-guest-exit".into())
+            .spawn(exit_at_deadline)
+            .map_err(|_| host_error("guest_guard_thread_failed"))?;
+        *current = Some(deadline);
+    }
+    Ok(())
 }
 
-impl GuestExitTimer {
-    pub fn start(deadline: Instant) -> Result<Self> {
-        let expires = deadline
-            .checked_add(EXIT_GRACE)
-            .ok_or_else(|| host_error("guest_deadline_invalid"))?;
-        Self::at(expires)
+pub(crate) fn check_exit_deadline(deadline: Instant) -> Result<()> {
+    match *EXIT.lock().unwrap() {
+        None => Err(host_error("guest_timer_not_armed")),
+        Some(current) if deadline > current => Err(host_error("guest_timer_deadline_mismatch")),
+        Some(_) => Ok(()),
     }
+}
 
-    fn at(expires: Instant) -> Result<Self> {
-        let guard = GuardThread::start("axon-guest-exit", move |stop| {
-            if stop.recv_timeout(expires.saturating_duration_since(Instant::now()))
-                == Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                #[cfg(target_os = "linux")]
-                // SAFETY: _exit terminates all threads without running exit handlers.
-                unsafe {
-                    libc::_exit(EXIT_DEADLINE);
-                }
-                #[cfg(not(target_os = "linux"))]
-                std::process::exit(EXIT_DEADLINE);
+fn exit_at_deadline() -> ! {
+    let mut current = EXIT.lock().unwrap();
+    loop {
+        let expires = current.unwrap() + EXIT_GRACE;
+        let remaining = expires.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            #[cfg(target_os = "linux")]
+            // SAFETY: _exit terminates all threads without running exit handlers.
+            unsafe {
+                libc::_exit(EXIT_DEADLINE);
             }
-        })?;
-        Ok(Self { _guard: guard })
+            #[cfg(not(target_os = "linux"))]
+            std::process::exit(EXIT_DEADLINE);
+        }
+        (current, _) = EXIT_CHANGED.wait_timeout(current, remaining).unwrap();
     }
 }
 
@@ -190,11 +209,15 @@ impl ScratchMonitor {
     ) -> Result<Self> {
         check_usage(&path).map_err(host_error)?;
         let guard = GuardThread::start("axon-guest-scratch", move |stop| {
-            while stop.recv_timeout(DISK_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
-                if let Err(reason) = check_usage(&path) {
-                    request_cancel(&cancel, reason);
-                    break;
+            let outcome = std::panic::catch_unwind(|| {
+                while stop.recv_timeout(DISK_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    check_usage(&path)?;
                 }
+                Ok(())
+            })
+            .unwrap_or(Err("guest_scratch_monitor_failed"));
+            if let Err(reason) = outcome {
+                request_cancel(&cancel, reason);
             }
         })?;
         Ok(Self { _guard: guard })
@@ -219,8 +242,16 @@ pub(crate) fn check_usage(path: &Path) -> std::result::Result<(), &'static str> 
     if free < MIN_FREE {
         return Err("guest_scratch_low_space");
     }
-    directory_size(path, SCRATCH_BYTES).map(|_| ())
+    #[cfg(test)]
+    let limit = TEST_SCRATCH_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    let limit = SCRATCH_BYTES;
+    directory_size(path, limit).map(|_| ())
 }
+
+#[cfg(test)]
+pub(crate) static TEST_SCRATCH_CAP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(SCRATCH_BYTES);
 
 fn directory_size(path: &Path, limit: u64) -> std::result::Result<u64, &'static str> {
     let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
@@ -405,15 +436,23 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
-            let planning = tokio::task::spawn_blocking(|| {
-                loop {
-                    std::thread::park();
-                }
-            });
-            let _timer = GuestExitTimer::at(Instant::now() + Duration::from_millis(50)).unwrap();
-            let _ = planning.await;
+        let blocked = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready = blocked.clone();
+        runtime.spawn_blocking(move || {
+            ready.wait();
+            loop {
+                std::thread::park();
+            }
         });
+        blocked.wait();
+        let original = Instant::now() + Duration::from_secs(20);
+        arm_guest_exit(original).unwrap();
+        let sooner = Instant::now() + Duration::from_millis(200) - EXIT_GRACE;
+        arm_guest_exit(sooner).unwrap();
+        arm_guest_exit(original).unwrap();
+        assert!(check_exit_deadline(original).is_err());
+        assert!(check_exit_deadline(sooner).is_ok());
+        drop(runtime);
     }
 
     #[test]

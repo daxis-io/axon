@@ -1,3 +1,4 @@
+#[cfg(test)]
 pub(crate) mod logging;
 mod rpc;
 #[cfg(test)]
@@ -55,7 +56,8 @@ use uuid::Uuid;
 
 use crate::admission::PlanningBudget;
 use crate::process::{
-    QUERY_BYTES, SCRATCH_BYTES, ScratchMonitor, check_usage, request_cancel, scratch_root,
+    QUERY_BYTES, SCRATCH_BYTES, ScratchMonitor, check_exit_deadline, check_usage, request_cancel,
+    scratch_root,
 };
 use crate::{
     AdmissionRegistry, HttpScanRunner, ReadOnlyLogicalPlan, RejectClientPhysicalPlan, ScanAttempt,
@@ -96,17 +98,15 @@ pub struct TrustedQuery {
 }
 
 impl TrustedQuery {
-    /// Start after [crate::prepare_guest_process] has validated the host.
+    /// Start after [crate::prepare_guest_process] and [crate::arm_guest_exit].
+    /// The query deadline may not exceed the armed deadline.
     pub fn start(
         query: HostQuery,
         record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::launch_inner(
-            query,
-            record_metrics,
-            |_, _, _, _| {},
-            Some(scratch_root()?),
-        )
+        let scratch = scratch_root()?;
+        check_exit_deadline(query.deadline.into_std())?;
+        Self::launch_inner(query, record_metrics, |_, _, _, _| {}, Some(scratch))
     }
 
     #[cfg(test)]
@@ -223,6 +223,8 @@ impl TrustedQuery {
     }
 
     /// Waits for shutdown and returns the final query outcome.
+    /// Cancellation or a failed final scratch check during shutdown also
+    /// invalidates a result whose rows have already been delivered.
     pub async fn finish(mut self) -> Result<()> {
         while self.next_event().await.is_some() {}
         let outcome = (&mut self.result).await;
@@ -333,7 +335,10 @@ async fn run(
             .build(),
     );
     #[cfg(test)]
-    crate::real_worker::rss::pool(&ctx.runtime_env().memory_pool);
+    {
+        crate::real_worker::rss::pool(&ctx.runtime_env().memory_pool);
+        tests::observe_pool(0, &ctx.runtime_env());
+    }
     let plan = tokio::select! {
         reason = cancel_reason(&mut cancelled) => return Err(host_error(reason)),
         result = timeout_at(deadline, async {
@@ -377,7 +382,10 @@ async fn run(
             override_physical_codec: Some(physical),
             override_config_producer: Some(Arc::new(move || session_config.clone())),
             override_session_builder: Some(Arc::new(move |config| {
-                scheduler_session(config, scheduler_runtime.clone())
+                let session = scheduler_session(config, scheduler_runtime.clone())?;
+                #[cfg(test)]
+                tests::observe_pool(1, session.runtime_env());
+                Ok(session)
             })),
             ..SchedulerConfig::default()
         }
@@ -432,7 +440,11 @@ async fn run(
     let executor = Arc::new(Executor::new_basic(
         metadata,
         scratch,
-        Arc::new(move |_| Ok(runtime.clone())),
+        Arc::new(move |_| {
+            #[cfg(test)]
+            tests::observe_pool(2, &runtime);
+            Ok(runtime.clone())
+        }),
         Arc::new(move || executor_config.clone()),
         VCORES,
     ));
