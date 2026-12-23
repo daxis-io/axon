@@ -942,6 +942,27 @@ describe('browser OPFS spill storage', () => {
     });
   });
 
+  it('preserves a writer creation error reported after an earlier retirement failure', async () => {
+    const { execution, directory, version, scope } = await retirementExecution();
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.close(writer);
+    directory.removeError = new DOMException('retirement failed', 'UnknownError');
+    directory.getFileError = new DOMException('writer creation failed', 'NotReadableError');
+
+    execution.retireFile(file);
+    await expect(failedOperationKind(execution, execution.startCreateWriter(scope))).resolves.toBe(
+      32,
+    );
+    await expect(execution.finish()).rejects.toThrow(
+      'spill_storage/io_failure/delete_file/UnknownError',
+    );
+    expect(version.directories.has('retirement')).toBe(false);
+    expect(execution.accounting()).toMatchObject({
+      error_operation: 'create_writer',
+      error_name: 'NotReadableError',
+    });
+  });
+
   it('classifies create, write, flush, read, and delete failures without identifiers', async () => {
     const root = new FakeDirectory();
     const execution = await beginOpfsSpillExecution({

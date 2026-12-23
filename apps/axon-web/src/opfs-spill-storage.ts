@@ -157,11 +157,12 @@ export class OpfsSpillExecution {
   #mergePasses = 0;
   #errorOperation: string | undefined;
   #errorName: string | undefined;
+  #ioErrorRevision = 0;
   #finished = false;
   #finishPromise: Promise<void> | undefined;
   readonly #cleanupErrors = new Map<
     SpillFileState | undefined,
-    { operation: string; error: unknown }
+    { operation: string; error: unknown; ioErrorRevision: number }
   >();
   #cleanupSealed = false;
 
@@ -495,13 +496,14 @@ export class OpfsSpillExecution {
       this.#activeBytes = 0;
       const first = this.#cleanupErrors.entries().next().value;
       if (first) {
-        const [file, { operation, error }] = first;
+        const [file, { operation, error, ioErrorRevision }] = first;
         // A native rejection can arrive after the local wait timed out.
         const cause =
           error instanceof SpillCleanupTimeout && file?.deleteFailure
             ? file.deleteFailure.error
             : error;
-        this.#recordIoError(operation, cause);
+        // A later direct I/O failure already supplied the query diagnostic.
+        if (ioErrorRevision === this.#ioErrorRevision) this.#recordIoError(operation, cause);
         throw normalizeSyncIoError(cause, operation);
       }
     } finally {
@@ -579,10 +581,11 @@ export class OpfsSpillExecution {
 
   #recordCleanupError(operation: string, error: unknown, file?: SpillFileState): void {
     if (this.#cleanupSealed || this.#cleanupErrors.has(file)) return;
-    this.#cleanupErrors.set(file, { operation, error });
+    this.#cleanupErrors.set(file, { operation, error, ioErrorRevision: this.#ioErrorRevision });
   }
 
   #recordIoError(operation: string, error: unknown): void {
+    this.#ioErrorRevision += 1;
     this.#errorOperation = operation;
     this.#errorName = spillErrorName(error);
   }
