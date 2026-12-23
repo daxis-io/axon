@@ -6,6 +6,8 @@ import { createServer, request as upstream } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { guestProgram } from "./guest-program.mjs";
+import { cases, workerLoad } from "./worker-load.mjs";
 
 const crates = fileURLToPath(new URL("../../../../crates/", import.meta.url));
 const leafPath = join(crates, "scan-leaf-worker");
@@ -86,7 +88,7 @@ async function startWorker(slots, memorySizes = []) {
                     LEAF_SHARED_SECRET: secret, ENABLE_SCAN_STREAM: "1",
                     MAX_TABLE_GETS_PER_SCAN: "256",
                     MAX_CONCURRENT_SCANS: String(slots),
-                    MAX_BUFFERED_BYTES: String(slots * ((memorySizes.includes("cpu32") ? 16 : 64) << 20)),
+                    MAX_BUFFERED_BYTES: String(slots * ((memorySizes.some(name => name.startsWith("cpu") || name.startsWith("guest")) ? 16 : 64) << 20)),
                 }},
             {...common, name: "stop", modules: stopModules,
                 r2Buckets: {CONTROL: "control"}, serviceBindings: {TEST_CONTROL: rendezvous},
@@ -100,7 +102,9 @@ async function startWorker(slots, memorySizes = []) {
     target = await mf.ready;
     const tables = await mf.getR2Bucket("TABLES", "leaf");
     for (const table of await readdir(fixtures)) {
-        if ((table.startsWith("memory") || table === "cpu32") && !memorySizes.includes(table)) continue;
+        if (table.endsWith(".json")) continue;
+        if (["memory", "cpu", "guest"].some(prefix => table.startsWith(prefix))
+            && !memorySizes.includes(table)) continue;
         for (const file of await readdir(join(fixtures, table), {recursive: true})) {
             if (/\.(parquet|bin)$/.test(file)) {
                 await tables.put(`fixtures/${table}/${file}`, await readFile(join(fixtures, table, file)));
@@ -349,14 +353,19 @@ try {
         catch (error) { failures.push(error); }
     };
     const mode = process.argv[2];
-    assert.ok(["functional", "memory", "full"].includes(mode), "unknown Worker proof suite");
-    if (mode === "functional") {
+    assert.ok(["functional", "memory", "full", "guest", "guest-mutation"].includes(mode), "unknown Worker proof suite");
+    if (mode.startsWith("guest")) {
+        await withWorker(1, ["guest-dim", "guest-three"], () => guestProgram(fixtures, target, mode === "guest-mutation"));
+    } else if (mode === "functional") {
         await attempt(() => withWorker(1, [], async () => {
             await attempt(() => runChild({name: "worker_", prefix: true}));
             await attempt(() => runChild({name: "shutdown_stress", env: {AXON_STAGE_C_SHUTDOWN_RUNS: "10"}}));
         }));
         await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
         await attempt(() => withWorker(1, ["cpu32"], cpuSlices));
+        for (const name of cases) {
+            await attempt(() => withWorker(3, [name], () => workerLoad(fixtures, target, name, () => state.peakConcurrent, reset)));
+        }
     } else {
         const full = mode === "full";
         if (full) await attempt(() => withWorker(1, [], () =>

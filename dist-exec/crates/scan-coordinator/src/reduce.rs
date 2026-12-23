@@ -18,17 +18,17 @@
 //! ([`ReducePlan::final_envelope`]). The plan digest covers both stages; it never depends on
 //! the seal.
 use axon_scan_leaf::export::{
-    agg_state_spec, DEFAULT_PART_TARGET_BYTES_NATIVE, DEFAULT_PART_TARGET_BYTES_WORKER,
+    DEFAULT_PART_TARGET_BYTES_NATIVE, DEFAULT_PART_TARGET_BYTES_WORKER, agg_state_spec,
 };
 use axon_scan_task::v3::{
-    validate_id, AggStateSpecV3, FinalAggregateLimitsV3, ObjectRefV3, OperatorSpecV3, OutputKindV3,
-    OutputRootV3, PartitionSchemeV3, PartitioningSpecV3, PlannedTaskV3, SealedInputRefV3,
-    SinkLimitsV3, SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3,
-    CONTRACT_VERSION_V3, PARTITIONING_VERSION_V3,
+    AggStateSpecV3, CONTRACT_VERSION_V3, FinalAggregateLimitsV3, ObjectRefV3, OperatorSpecV3,
+    OutputKindV3, OutputRootV3, PARTITIONING_VERSION_V3, PartitionSchemeV3, PartitioningSpecV3,
+    PlannedTaskV3, SealedInputRefV3, SinkLimitsV3, SinkSpecV3, StagePlanV3, TaskEnvelopeV3,
+    TaskIdentityV3, TaskKindV3, validate_id,
 };
 use axon_scan_task::{
-    KeyHashV2, OutputPartitioningV2, ScanTask, ScanTaskV2, CONTRACT_VERSION_V2,
-    MAX_OUTPUT_PARTITIONS,
+    CONTRACT_VERSION_V2, KeyHashV2, MAX_OUTPUT_PARTITIONS, OutputPartitioningV2, ScanTask,
+    ScanTaskV2,
 };
 use sha2::{Digest, Sha256};
 

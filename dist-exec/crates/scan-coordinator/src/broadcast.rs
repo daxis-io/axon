@@ -31,19 +31,19 @@
 //! decoded cap and, times the number of probe tasks, within `max_replicated_bytes`; otherwise it
 //! is a typed `LimitExceeded` and nothing is published. Each join task checks the decoded cap again, from the manifest before reading and
 //! from the decoded batches while reading.
-use axon_scan_leaf::export::{join_output_schema, DEFAULT_PART_TARGET_BYTES_NATIVE};
-use axon_scan_task::v3::{
-    BroadcastJoinLimitsV3, ChecksumV3, HashJoinSpecV3, JoinSideV3, JoinTypeV3, ObjectRefV3,
-    OperatorSpecV3, OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3,
-    SealedInputRefV3, SinkLimitsV3, SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3,
-    TaskKindV3, CONTRACT_VERSION_V3,
-};
+use axon_scan_leaf::export::{DEFAULT_PART_TARGET_BYTES_NATIVE, join_output_schema};
 use axon_scan_task::ScanTaskV2;
+use axon_scan_task::v3::{
+    BroadcastJoinLimitsV3, CONTRACT_VERSION_V3, ChecksumV3, HashJoinSpecV3, JoinSideV3, JoinTypeV3,
+    ObjectRefV3, OperatorSpecV3, OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3,
+    SealedInputRefV3, SinkLimitsV3, SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3,
+    TaskKindV3,
+};
 use sha2::{Digest, Sha256};
 
-use crate::export::{EmptyExportTask, EMPTY_TASK_ID};
+use crate::export::{EMPTY_TASK_ID, EmptyExportTask};
 use crate::join::{
-    check_key_types, check_request, exchange_stage, hash_plan, output_names, scan_side, ScannedSide,
+    ScannedSide, check_key_types, check_request, exchange_stage, hash_plan, output_names, scan_side,
 };
 use crate::{
     ExchangeStage, JoinPlan, JoinSpec, PlanError, PlanStats, ScanCoordinator, ScanRequest,

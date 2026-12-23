@@ -13,7 +13,7 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use super::store::Cache;
 use crate::process::request_cancel;
@@ -26,6 +26,7 @@ pub(crate) const ROW_GROUPS: usize = 32;
 pub(crate) const ROW_GROUP_BYTES: u64 = 16 << 20;
 // Eight 1,024-byte object prefixes can more than double in size when URL-encoded.
 const BIND_BYTES: usize = 64 << 10;
+const RETRY_DELAY: Duration = Duration::from_millis(200);
 const AMBIGUOUS: &str = "guest_gate_unavailable";
 
 #[derive(Clone, Copy)]
@@ -126,7 +127,7 @@ impl Credentials {
             Ok(Reply {
                 status: parts.status,
                 headers: parts.headers,
-                body: body.freeze(),
+                body: Bytes::copy_from_slice(&body),
             })
         })
         .await
@@ -134,7 +135,10 @@ impl Credentials {
     }
 
     pub(super) async fn bind(self, startup: Instant) -> Result<(Gate, BTreeMap<String, String>)> {
-        for _ in 0..3 {
+        for index in 0..3 {
+            if index > 0 && timeout_at(startup, sleep(RETRY_DELAY)).await.is_err() {
+                break;
+            }
             let t0 = Instant::now();
             if t0 >= startup {
                 break;
@@ -248,6 +252,7 @@ struct Units {
 pub(crate) struct Gate {
     pub(super) credentials: Credentials,
     pub(crate) deadline: Instant,
+    pub(crate) upload_limit: usize,
     pub(crate) stopped: watch::Sender<Option<&'static str>>,
     units: Mutex<Units>,
     pub(super) cache: tokio::sync::Mutex<Cache>,
@@ -259,6 +264,7 @@ impl Gate {
         Self {
             credentials,
             deadline,
+            upload_limit: limits.upload,
             stopped: watch::channel(None).0,
             cache: tokio::sync::Mutex::new(Cache::default()),
             units: Mutex::new(Units {
@@ -312,6 +318,10 @@ impl Gate {
         Ok(())
     }
 
+    pub(crate) fn scan_sends(&self, identity: &Identity) -> u8 {
+        self.units.lock().unwrap().slices[&(identity.scan, identity.slice)]
+    }
+
     pub(crate) async fn connect(&self) -> std::io::Result<TcpStream> {
         self.credentials.door.connect().await
     }
@@ -327,7 +337,21 @@ impl Gate {
         log: bool,
         cap: usize,
     ) -> Result<Reply> {
+        let mut stopped = self.stopped.subscribe();
         for index in 0..3 {
+            if index > 0 {
+                tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(Option::is_some) => {
+                        return Err((*stopped.borrow()).unwrap_or(AMBIGUOUS));
+                    }
+                    delayed = timeout_at(self.deadline, sleep(RETRY_DELAY)) => {
+                        if delayed.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             if let Some(code) = *self.stopped.borrow() {
                 return Err(code);
             }

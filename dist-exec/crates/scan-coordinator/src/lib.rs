@@ -68,20 +68,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axon_scan_task::{
-    ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, KeyHashV2, OutputPartitioningV2,
-    PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2,
-    TableRefV1, TaskLimitsV1, TaskLimitsV2, ValidationError, CONTRACT_VERSION, CONTRACT_VERSION_V2,
-    MAX_OUTPUT_PARTITIONS,
+    CONTRACT_VERSION, CONTRACT_VERSION_V2, ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1,
+    KeyHashV2, MAX_OUTPUT_PARTITIONS, OutputPartitioningV2, PartialAggSpecV1, PartialAggSpecV2,
+    RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2, TableRefV1, TaskLimitsV1, TaskLimitsV2,
+    ValidationError,
 };
 use delta_kernel::schema::{DataType, PrimitiveType};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
-use delta_kernel_default_engine::storage::store_from_url;
 use delta_kernel_default_engine::DefaultEngineBuilder;
+use delta_kernel_default_engine::storage::store_from_url;
 use futures::{StreamExt, TryStreamExt};
+use object_store::ObjectStore;
 use object_store::path::Path;
 use object_store::signer::Url;
-use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -92,34 +92,34 @@ use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 pub use axon_scan_task;
 pub use axon_scan_task::delta::SUPPORTED_READER_FEATURES;
 pub use broadcast::{
-    plan_equijoin, BroadcastJoinPlan, BroadcastSpec, EquiJoinPlan, JoinRoute, RouteChoice,
-    RoutedPlan, BROADCAST_STAGE_ID, DEFAULT_BROADCAST_BUILD_BYTES,
-    DEFAULT_BROADCAST_REPLICATED_BYTES,
+    BROADCAST_STAGE_ID, BroadcastJoinPlan, BroadcastSpec, DEFAULT_BROADCAST_BUILD_BYTES,
+    DEFAULT_BROADCAST_REPLICATED_BYTES, EquiJoinPlan, JoinRoute, RouteChoice, RoutedPlan,
+    plan_equijoin,
 };
 pub use export::{
-    EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID,
+    EMPTY_TASK_ID, EXPORT_STAGE_ID, EmptyExportTask, ExportPlan, ExportSpec, ExportTask,
 };
 pub use join::{
-    plan_join, ExchangeStage, ExchangeTask, JoinPlan, JoinSpec, JoinTask,
     DEFAULT_EXCHANGE_LEAF_BUFFERED_BYTES, DEFAULT_EXCHANGE_NATIVE_BUFFERED_BYTES,
     DEFAULT_JOIN_BATCH_ROWS, DEFAULT_JOIN_BUFFERED_BYTES, DEFAULT_JOIN_BUILD_BYTES,
     DEFAULT_JOIN_OUTPUT_BYTES, DEFAULT_JOIN_OUTPUT_ROWS, DEFAULT_JOIN_PART_BYTES,
-    DEFAULT_JOIN_POOL_BYTES, JOIN_STAGE_ID, LEFT_STAGE_ID, RIGHT_STAGE_ID,
+    DEFAULT_JOIN_POOL_BYTES, ExchangeStage, ExchangeTask, JOIN_STAGE_ID, JoinPlan, JoinSpec,
+    JoinTask, LEFT_STAGE_ID, RIGHT_STAGE_ID, plan_join,
 };
 pub use reduce::{
-    PartialTask, ReducePlan, ReduceSpec, ReducerTask, DEFAULT_REDUCER_BUFFERED_BYTES,
-    DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
+    DEFAULT_REDUCER_BUFFERED_BYTES, DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
+    PartialTask, ReducePlan, ReduceSpec, ReducerTask,
 };
 pub use skew::{
-    HotBuildPartition, JoinUnit, PartitionLoad, SkewLayout, SkewSpec, DEFAULT_SKEW_MAX_SPLITS,
-    DEFAULT_SKEW_PROBE_BYTES,
+    DEFAULT_SKEW_MAX_SPLITS, DEFAULT_SKEW_PROBE_BYTES, HotBuildPartition, JoinUnit, PartitionLoad,
+    SkewLayout, SkewSpec,
 };
 pub use sort::{
-    default_sort_limits, plan_order_by, plan_row_number, MergePass, MergeTask, OrderBySpec,
-    RowNumberSpec, SortPlan, SortTask, WindowPlan, WindowTask, DEFAULT_MAX_TOP_K_ROWS,
-    DEFAULT_MERGE_FAN_IN, DEFAULT_SORT_BATCH_ROWS, DEFAULT_SORT_BUFFERED_BYTES,
-    DEFAULT_SORT_PART_BYTES, DEFAULT_SORT_POOL_BYTES, DEFAULT_SORT_SCRATCH_BYTES,
-    MERGE_STAGE_PREFIX, RESULT_STAGE_ID, SORT_SCAN_STAGE_ID, SORT_STAGE_ID, WINDOW_STAGE_ID,
+    DEFAULT_MAX_TOP_K_ROWS, DEFAULT_MERGE_FAN_IN, DEFAULT_SORT_BATCH_ROWS,
+    DEFAULT_SORT_BUFFERED_BYTES, DEFAULT_SORT_PART_BYTES, DEFAULT_SORT_POOL_BYTES,
+    DEFAULT_SORT_SCRATCH_BYTES, MERGE_STAGE_PREFIX, MergePass, MergeTask, OrderBySpec,
+    RESULT_STAGE_ID, RowNumberSpec, SORT_SCAN_STAGE_ID, SORT_STAGE_ID, SortPlan, SortTask,
+    WINDOW_STAGE_ID, WindowPlan, WindowTask, default_sort_limits, plan_order_by, plan_row_number,
 };
 
 /// Default suffix length read to fetch a Parquet footer in one request.
@@ -169,6 +169,7 @@ pub struct PlannedTask {
     pub projected_compressed_bytes: u64,
     pub projected_uncompressed_bytes: u64,
     pub max_row_group_uncompressed_bytes: u64,
+    pub worker_reads: usize,
 }
 
 /// Planning statistics.
@@ -339,6 +340,7 @@ pub struct ScanCoordinator {
     footer_concurrency: usize,
     extended_leaf_json: bool,
     max_row_groups_per_task: usize,
+    worker_budget: Option<(usize, u64)>,
 }
 
 impl std::fmt::Debug for ScanCoordinator {
@@ -383,6 +385,7 @@ impl ScanCoordinator {
             footer_concurrency: DEFAULT_FOOTER_CONCURRENCY,
             extended_leaf_json: false,
             max_row_groups_per_task: usize::MAX,
+            worker_budget: None,
         }
     }
 
@@ -395,6 +398,12 @@ impl ScanCoordinator {
     /// Number of footers read concurrently (at least 1).
     pub fn with_footer_concurrency(mut self, concurrency: usize) -> Self {
         self.footer_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Budget Worker reads and hold back bytes for file-level buffers when packing slices.
+    pub fn with_worker_budget(mut self, max_reads: usize, headroom: u64) -> Self {
+        self.worker_budget = Some((max_reads, headroom));
         self
     }
 
@@ -468,7 +477,13 @@ impl ScanCoordinator {
                 .try_collect()
                 .await?;
 
-        build_plan(&request, resolved, footers, self.max_row_groups_per_task)
+        build_plan(
+            &request,
+            resolved,
+            footers,
+            self.max_row_groups_per_task,
+            self.worker_budget,
+        )
     }
 }
 
@@ -728,11 +743,11 @@ fn resolve(
             )
         })
         .collect::<Result<Vec<_>, PlanError>>()?;
-    files.sort_by(|a, b| a.0 .0.path.cmp(&b.0 .0.path));
-    if let Some(pair) = files.windows(2).find(|w| w[0].0 .0.path == w[1].0 .0.path) {
+    files.sort_by(|a, b| a.0.0.path.cmp(&b.0.0.path));
+    if let Some(pair) = files.windows(2).find(|w| w[0].0.0.path == w[1].0.0.path) {
         return Err(PlanError::InvalidLog(format!(
             "file {} selected twice",
-            pair[0].0 .0.path
+            pair[0].0.0.path
         )));
     }
     let (files, local_keys): (Vec<_>, Vec<_>) = files.into_iter().unzip();
@@ -1080,6 +1095,7 @@ fn build_plan(
     resolved: Resolved,
     footers: Vec<FooterInfo>,
     max_row_groups_per_task: usize,
+    worker_budget: Option<(usize, u64)>,
 ) -> Result<ScanPlan, PlanError> {
     let mut stats = PlanStats {
         files: resolved.files.len() as u64,
@@ -1097,11 +1113,31 @@ fn build_plan(
     }
 
     let row_groups: Vec<_> = footers.iter().map(|f| f.row_groups.clone()).collect();
+    let file_reads =
+        worker_budget.map(|_| {
+            resolved
+                .files
+                .iter()
+                .map(|(file, _)| {
+                    // One suffix probe and one possible exact footer read. An on-disk
+                    // deletion vector can need a version-byte read and its own range.
+                    2 + 2 * usize::from(file.deletion_vector.as_ref().is_some_and(|dv| {
+                        dv.storage_type != axon_scan_task::DvStorageTypeV1::Inline
+                    }))
+                })
+                .collect::<Vec<_>>()
+        });
     let drafts = packing::pack(
         &row_groups,
         request.target_task_bytes,
-        request.limits.max_buffered_bytes,
+        request
+            .limits
+            .max_buffered_bytes
+            .saturating_sub(worker_budget.map_or(0, |(_, headroom)| headroom)),
         max_row_groups_per_task,
+        worker_budget
+            .zip(file_reads.as_deref())
+            .map(|((max_reads, _), overhead)| (max_reads, overhead)),
     );
 
     let table = TableRefV1 {
@@ -1196,6 +1232,7 @@ fn build_plan(
             projected_compressed_bytes: draft.projected_compressed_bytes,
             projected_uncompressed_bytes: draft.projected_uncompressed_bytes,
             max_row_group_uncompressed_bytes: draft.max_row_group_uncompressed_bytes,
+            worker_reads: draft.worker_reads,
         });
     }
     stats.tasks = tasks.len() as u64;
@@ -1420,9 +1457,11 @@ mod tests {
         ] {
             let ((file, _), keys) = resolve(log_file(uuid_dv(path), uuid_dv(path))).unwrap();
             assert_eq!(keys.len(), 2, "{path}");
-            assert!(keys[1]
-                .1
-                .ends_with("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"));
+            assert!(
+                keys[1]
+                    .1
+                    .ends_with("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin")
+            );
             assert_eq!(file.deletion_vector, Some(uuid_dv(path)));
         }
         // Kernel derives another object than Axon (a descriptor pair that disagrees).

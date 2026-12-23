@@ -108,9 +108,19 @@ impl ScanRunner for HttpScanRunner {
         task: ScanTask,
         schema: SchemaRef,
     ) -> ScanResult<BoxStream<'static, ScanResult<RecordBatch>>> {
-        let result = timeout_at(self.deadline, self.open(attempt, task, schema))
-            .await
-            .map_err(|_| ScanError::Terminal)?;
+        let open = timeout_at(self.deadline, self.open(attempt, task, schema));
+        let result = match &self.target {
+            Target::Gate(gate) => {
+                let mut stopped = gate.stopped.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(Option::is_some) => return Err(ScanError::Terminal),
+                    result = open => result,
+                }
+            }
+            Target::Loopback(..) => open.await,
+        }
+        .map_err(|_| ScanError::Terminal)?;
         delay_transient(self.deadline, result).await
     }
 }
@@ -154,6 +164,7 @@ impl HttpScanRunner {
         let mut body = RequestBody(Vec::new());
         encode_request(&request, &mut body)?;
 
+        let mut busy_waits = [1, 2, 4].into_iter();
         let (parts, body) = loop {
             let (parts, mut response) = self.request_once(&mut request, &mut body).await?;
             if parts.headers.contains_key(CONTENT_ENCODING) {
@@ -161,13 +172,20 @@ impl HttpScanRunner {
             }
             match parts.status {
                 StatusCode::SERVICE_UNAVAILABLE if response.read_busy().await? => {
-                    if matches!(self.target, Target::Gate(_)) {
-                        // The gate charges Worker busy responses. Let Ballista
-                        // retry the whole task and charge each rerun slice.
-                        return Err(ScanError::Transient);
-                    }
                     drop(response);
-                    sleep(BUSY_DELAY).await;
+                    let delay = if let Target::Gate(gate) = &self.target {
+                        let secs = busy_waits
+                            .next()
+                            .filter(|_| gate.scan_sends(&identity) < 4)
+                            .ok_or_else(|| {
+                                gate.reject("guest_scan_retries_exhausted");
+                                ScanError::Terminal
+                            })?;
+                        Duration::from_secs(secs)
+                    } else {
+                        BUSY_DELAY
+                    };
+                    sleep(delay).await;
                 }
                 StatusCode::BAD_GATEWAY if matches!(self.target, Target::Gate(_)) => {
                     return Err(ScanError::Transient);
@@ -198,6 +216,10 @@ impl HttpScanRunner {
             rows: 0,
             batches: 0,
             record_metrics: self.record_metrics.clone(),
+            gate: match &self.target {
+                Target::Gate(gate) => Some(gate.clone()),
+                Target::Loopback(..) => None,
+            },
         };
         let (kind, size) = scan.body.header().await?;
         if kind != SCHEMA {
@@ -498,6 +520,7 @@ struct Frames {
     rows: u64,
     batches: u64,
     record_metrics: Arc<RecordMetrics>,
+    gate: Option<Arc<Gate>>,
 }
 
 impl Frames {
@@ -547,7 +570,20 @@ impl Frames {
                 (self.record_metrics)(&self.identity, frame.metrics);
                 Err(match frame.code {
                     FailureCode::StorageUnavailable => ScanError::Transient,
-                    _ => ScanError::Terminal,
+                    code => {
+                        if let Some(gate) = &self.gate {
+                            match code {
+                                FailureCode::LimitExceeded => {
+                                    gate.reject("guest_scan_worker_limit");
+                                }
+                                FailureCode::Stopped | FailureCode::StopUnknown => {
+                                    gate.reject("guest_scan_stopped");
+                                }
+                                _ => {}
+                            }
+                        }
+                        ScanError::Terminal
+                    }
                 })
             }
             _ => Err(ScanError::Terminal),

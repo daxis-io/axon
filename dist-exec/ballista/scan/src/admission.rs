@@ -28,7 +28,7 @@ use tokio::sync::OnceCell;
 use tracing::instrument::WithSubscriber;
 use url::Url;
 
-use crate::guest::{Gate, GateStore, ROW_GROUPS, SLICE_BYTES};
+use crate::guest::{Gate, GateStore, ROW_GROUPS, SLICE_BYTES, WORKER_HEADROOM, WORKER_READS};
 use crate::http::preflight_request;
 use crate::rejected;
 use crate::scan::Scan;
@@ -77,6 +77,7 @@ pub(crate) struct Planned {
     pub tasks: Vec<ScanTask>,
     requires_native: bool,
     oversize: bool,
+    too_many_reads: bool,
 }
 
 type ProjectionCache = HashMap<Vec<usize>, Arc<OnceCell<Arc<Planned>>>>;
@@ -157,7 +158,9 @@ impl AdmissionRegistry {
             .await
             .map_err(|_| rejected("guest_table_schema"))??;
             spec.columns = columns;
-            coordinator.with_max_row_groups_per_task(ROW_GROUPS)
+            coordinator
+                .with_max_row_groups_per_task(ROW_GROUPS)
+                .with_worker_budget(WORKER_READS, WORKER_HEADROOM)
         } else {
             without_storage_traces(|| open_coordinator(&spec.root, self.budget.clone()))?
                 .with_max_row_groups_per_task(MAX_ROW_GROUPS)
@@ -221,6 +224,7 @@ impl AdmissionRegistry {
                     tasks,
                     requires_native: plan.requires_native,
                     oversize: plan.oversize,
+                    too_many_reads: plan.too_many_reads,
                 }))));
             }
         }
@@ -316,6 +320,11 @@ impl AdmissionRegistry {
                 .tasks
                 .iter()
                 .any(|task| task.projected_compressed_bytes > SLICE_BYTES);
+        let too_many_reads = self.guest.is_some()
+            && plan
+                .tasks
+                .iter()
+                .any(|task| task.worker_reads > WORKER_READS);
         let tasks = plan.tasks.into_iter().map(|task| task.task).collect();
         Ok((
             root_digest,
@@ -324,6 +333,7 @@ impl AdmissionRegistry {
                 tasks,
                 requires_native,
                 oversize,
+                too_many_reads,
             }),
         ))
     }
@@ -408,6 +418,10 @@ impl TableProvider for Provider {
         if plan.oversize {
             let gate = self.registry.guest.as_ref().unwrap();
             return Err(rejected(gate.reject("guest_scan_slice_bytes")));
+        }
+        if plan.too_many_reads {
+            let gate = self.registry.guest.as_ref().unwrap();
+            return Err(rejected(gate.reject("guest_scan_read_limit")));
         }
         for task in &plan.tasks {
             if !self.table.pin.matches_task(task) {

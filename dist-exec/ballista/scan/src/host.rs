@@ -125,6 +125,7 @@ pub struct TrustedQuery {
     result: oneshot::Receiver<Result<()>>,
     cancel: watch::Sender<Option<&'static str>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    upload_limit: Option<usize>,
 }
 
 impl TrustedQuery {
@@ -148,7 +149,7 @@ impl TrustedQuery {
                 tables,
                 deadline: gate.deadline,
                 backend: Backend::Gate(gate),
-                max_concurrent_scans: NonZeroUsize::new(VCORES).unwrap(),
+                max_concurrent_scans: NonZeroUsize::new(crate::guest::WORKER_CONCURRENCY).unwrap(),
                 adaptive: false,
                 one_slice_per_task: false,
             },
@@ -168,7 +169,7 @@ impl TrustedQuery {
                 tables,
                 deadline: gate.deadline,
                 backend: Backend::Gate(gate),
-                max_concurrent_scans: NonZeroUsize::new(VCORES).unwrap(),
+                max_concurrent_scans: NonZeroUsize::new(crate::guest::WORKER_CONCURRENCY).unwrap(),
                 adaptive: false,
                 one_slice_per_task: false,
             },
@@ -210,6 +211,10 @@ impl TrustedQuery {
         observe: impl FnOnce([SocketAddr; 3], &Arc<AdmissionRegistry>, &str, &str) + Send + 'static,
         root: Option<&'static Path>,
     ) -> Result<Self> {
+        let upload_limit = match &query.backend {
+            Backend::Loopback(..) => None,
+            Backend::Gate(gate) => Some(gate.upload_limit),
+        };
         let (send_events, events) = mpsc::channel(1);
         let (complete, result) = oneshot::channel();
         let cancel = match &query.backend {
@@ -293,7 +298,13 @@ impl TrustedQuery {
             result,
             cancel,
             thread: Some(thread),
+            upload_limit,
         })
+    }
+
+    /// The authority's upload allowance for a guest query.
+    pub fn guest_upload_limit(&self) -> Option<usize> {
+        self.upload_limit
     }
 
     pub async fn next_event(&mut self) -> Option<QueryEvent> {
@@ -386,6 +397,51 @@ async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
     Ok((listener, address))
 }
 
+fn guest_scan_count(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &datafusion::common::config::ConfigOptions,
+) -> Result<usize> {
+    use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
+    use datafusion::physical_expr::Distribution;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+
+    fn count(plan: &dyn ExecutionPlan, repeated: bool, multi_partition: bool) -> Result<usize> {
+        if let Some(scan) = plan.downcast_ref::<crate::scan::Scan>() {
+            return if repeated {
+                Err(host_error("guest_scan_repeated_build"))
+            } else {
+                Ok(scan.slices.len())
+            };
+        }
+        let whole = plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>();
+        let requirements = plan.input_distribution_requirements();
+        let mut slices = 0usize;
+        for (index, child) in plan.children().into_iter().enumerate() {
+            let collects = whole
+                || matches!(
+                    requirements.per_child_distributions().nth(index),
+                    Some(Distribution::SinglePartition)
+                );
+            let child_repeated = repeated || (multi_partition && collects);
+            slices = slices.saturating_add(count(child.as_ref(), child_repeated, multi_partition)?);
+        }
+        Ok(slices)
+    }
+
+    let mut planner = DefaultDistributedPlanner::new();
+    let stages = planner
+        .plan_query_stages(&"guest-preflight".to_owned().into(), plan, config)
+        .map_err(|_| host_error("guest_stage_planning"))?;
+    let mut slices = 0usize;
+    for stage in stages {
+        let plan = stage.children()[0];
+        let multi = plan.properties().output_partitioning().partition_count() > 1;
+        slices = slices.saturating_add(count(plan.as_ref(), false, multi)?);
+    }
+    Ok(slices)
+}
+
 async fn run(
     query: Query,
     record_metrics: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
@@ -446,14 +502,7 @@ async fn run(
             let physical = ctx.state().create_physical_plan(&plan).await
                 .map_err(|_| rejected("query cannot use the admitted Worker slices"))?;
             if let Some(gate) = &gate {
-                use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-                let mut slices = 0usize;
-                physical.apply(|plan| {
-                    if let Some(scan) = plan.downcast_ref::<crate::scan::Scan>() {
-                        slices = slices.saturating_add(scan.slices.len());
-                    }
-                    Ok(TreeNodeRecursion::Continue)
-                })?;
+                let slices = guest_scan_count(physical, config.options())?;
                 gate.reserve(slices).map_err(host_error)?;
             }
             Ok::<_, DataFusionError>(plan)

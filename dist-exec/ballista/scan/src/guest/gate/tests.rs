@@ -412,11 +412,7 @@ async fn scan_http_classifies_ambiguous_and_charged_busy_then_stops_on_conflict(
     let (task, schema) = scan.unwrap();
     gate.reserve(1).unwrap();
     let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
-    for (task_attempt, expected) in [
-        (0, ScanError::Transient),
-        (1, ScanError::Transient),
-        (2, ScanError::Terminal),
-    ] {
+    for (task_attempt, expected) in [(0, ScanError::Transient), (1, ScanError::Terminal)] {
         let mut task = task.clone();
         task.set_attempt(task_attempt);
         let result = runner
@@ -699,6 +695,7 @@ fn join_table_request(request: &str) -> Option<Vec<u8>> {
 async fn guest_rejects_repeated_cross_and_range_build_before_scanning() {
     use crate::TrustedQuery;
 
+    let mut mismatches = Vec::new();
     for sql in [
         "SELECT d.id, f.id FROM dim d CROSS JOIN fact f",
         "SELECT d.id, f.id FROM dim d JOIN fact f ON f.id BETWEEN d.id AND d.id + 2",
@@ -744,10 +741,11 @@ async fn guest_rejects_repeated_cross_and_range_build_before_scanning() {
             .iter()
             .filter(|call| call.contains("scan-stream"))
             .count();
-        assert!(
-            matches!(outcome, Err(datafusion::common::DataFusionError::Execution(ref code)) if code == "guest_scan_repeated_build"),
-            "{sql}: {outcome:?}; sent {scans} scan requests"
-        );
-        assert_eq!(scans, 0);
+        if !matches!(outcome, Err(datafusion::common::DataFusionError::Execution(ref code)) if code == "guest_scan_repeated_build")
+            || scans != 0
+        {
+            mismatches.push(format!("{sql}: {outcome:?}; sent {scans} scan requests"));
+        }
     }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
 }

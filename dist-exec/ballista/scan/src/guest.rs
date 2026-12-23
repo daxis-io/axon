@@ -11,6 +11,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 pub(crate) use gate::{Gate, ROW_GROUP_BYTES, ROW_GROUPS, SLICE_BYTES};
+pub(crate) const WORKER_CONCURRENCY: usize = 1;
+pub(crate) const WORKER_READS: usize = 256;
+pub(crate) const WORKER_HEADROOM: u64 = 2 << 20;
 pub(crate) use store::GateStore;
 
 use crate::{TableSpec, TrustedQuery, arm_guest_exit, prepare_guest_process};
@@ -71,14 +74,15 @@ impl Input {
         })
     }
 
-    async fn bind(self, cutoff: Instant) -> gate::Result<TrustedQuery> {
+    async fn bind(self, cutoff: Instant, initial_deadline: Instant) -> gate::Result<TrustedQuery> {
         // Refuse malformed versions before authenticating a bind.
         let pins = self
             .tables
             .into_iter()
             .map(|(name, version)| Ok((name, version.parse()?)))
             .collect::<gate::Result<Vec<_>>>()?;
-        let (gate, roots) = self.credentials.bind(cutoff).await?;
+        let (mut gate, roots) = self.credentials.bind(cutoff.min(initial_deadline)).await?;
+        gate.deadline = gate.deadline.min(initial_deadline);
         arm_guest_exit(gate.deadline.into_std()).map_err(|_| "guest_watchdog_failed")?;
         let tables = pins
             .into_iter()
@@ -115,17 +119,20 @@ pub fn run_guest(scratch: &Path) -> gate::Result<()> {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|ms| (1..=900_000).contains(ms))
         .ok_or("guest_input_invalid")?;
-    arm_guest_exit((start + Duration::from_millis(remaining)).into_std())
-        .map_err(|_| "guest_watchdog_failed")?;
+    let initial_deadline = start + Duration::from_millis(remaining);
+    arm_guest_exit(initial_deadline.into_std()).map_err(|_| "guest_watchdog_failed")?;
     let input = Input::parse(env)?;
-    prepare_guest_process(scratch).map_err(|_| "guest_process_checks")?;
+    prepare_guest_process(scratch).map_err(query_failure)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "guest_runtime_failed")?;
     runtime.block_on(async {
-        let query = input.bind(start + Duration::from_secs(5)).await?;
-        query.finish().await.map_err(query_failure)
+        let query = input
+            .bind(start + Duration::from_secs(5), initial_deadline)
+            .await?;
+        query.finish().await.map_err(query_failure)?;
+        Err("guest_publish_not_built")
     })
 }
 
@@ -138,6 +145,23 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
             "guest_footer_units" => "guest_footer_units",
             "guest_log_object_limit" => "guest_log_object_limit",
             "guest_metadata_range_invalid" => "guest_metadata_range_invalid",
+            "guest_metadata_range_required" => "guest_metadata_range_required",
+            "guest_gate_protocol" => "guest_gate_protocol",
+            "guest_scan_worker_limit" => "guest_scan_worker_limit",
+            "guest_scan_stopped" => "guest_scan_stopped",
+            "guest_scan_read_limit" => "guest_scan_read_limit",
+            "guest_scan_repeated_build" => "guest_scan_repeated_build",
+            "guest_stage_planning" => "guest_stage_planning",
+            "guest_scratch_invalid" => "guest_scratch_invalid",
+            "guest_scratch_memory_backed" => "guest_scratch_memory_backed",
+            "guest_scratch_unavailable" => "guest_scratch_unavailable",
+            "guest_scratch_not_empty" => "guest_scratch_not_empty",
+            "guest_scratch_unsupported_platform" => "guest_scratch_unsupported_platform",
+            "guest_scratch_monitor_failed" => "guest_scratch_monitor_failed",
+            "host scratch cleanup failed" => "guest_scratch_cleanup",
+            "host work directory failed" => "guest_scratch_create",
+            "guest_allocator_invalid" => "guest_allocator_invalid",
+            "guest_logging_unavailable" => "guest_logging_unavailable",
             "guest_metadata_refused" => "guest_metadata_refused",
             "guest_metadata_protocol" => "guest_metadata_protocol",
             "guest_metadata_scope" => "guest_metadata_scope",
@@ -156,4 +180,30 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
         };
     }
     "guest_query_failed"
+}
+
+#[cfg(test)]
+#[test]
+fn guest_worker_concurrency_matches_shipped_scan_example() {
+    let profile: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../ballista-authority/config/wrangler.scan.example.json"
+    ))
+    .unwrap();
+    let settings = &profile["vars"];
+    assert_eq!(
+        settings["MAX_CONCURRENT_SCANS"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        WORKER_CONCURRENCY
+    );
+    assert_eq!(
+        settings["MAX_BUFFERED_BYTES"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap(),
+        WORKER_CONCURRENCY as u64 * ROW_GROUP_BYTES
+    );
 }

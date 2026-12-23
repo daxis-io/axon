@@ -12,14 +12,14 @@
 //! The plan is bounded by tasks, never by output: the coordinator later holds one receipt
 //! reference per task and a seal, whatever the export writes.
 use axon_scan_leaf::export::{
-    check_export_partitioning, export_fingerprint, DEFAULT_PART_TARGET_BYTES_NATIVE,
-    DEFAULT_PART_TARGET_BYTES_WORKER,
+    DEFAULT_PART_TARGET_BYTES_NATIVE, DEFAULT_PART_TARGET_BYTES_WORKER, check_export_partitioning,
+    export_fingerprint,
 };
 use axon_scan_task::v3::{
-    validate_id, OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3, SinkLimitsV3,
-    SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, CONTRACT_VERSION_V3,
+    CONTRACT_VERSION_V3, OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3,
+    SinkLimitsV3, SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, validate_id,
 };
-use axon_scan_task::{ScanTask, ScanTaskV2, CONTRACT_VERSION_V2};
+use axon_scan_task::{CONTRACT_VERSION_V2, ScanTask, ScanTaskV2};
 use sha2::{Digest, Sha256};
 
 use crate::{Placement, PlanError, PlanStats, ScanCoordinator, ScanRequest};
@@ -269,7 +269,7 @@ impl ScanCoordinator {
                 ScanTask::V2(_) => {
                     return Err(PlanError::Internal(
                         "a row plan produced a version 2 task".into(),
-                    ))
+                    ));
                 }
             };
             let mut sink = sink_for(planned.placement);

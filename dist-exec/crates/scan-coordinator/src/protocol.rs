@@ -9,7 +9,7 @@ use axon_scan_task::delta::{self, UnsupportedReaderFeature};
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::Operation;
 
-use crate::{snapshot_error, PlanError};
+use crate::{PlanError, snapshot_error};
 
 /// Checks a resolved snapshot's protocol and returns the effective reader features (sorted and
 /// deduplicated: the explicit list for reader version 3, `columnMapping` for version 2 and

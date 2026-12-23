@@ -11,9 +11,9 @@ use arrow_schema::{DataType as ArrowType, Field, Fields};
 use delta_kernel::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use parquet::arrow::{parquet_to_arrow_schema, PARQUET_FIELD_ID_META_KEY};
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
 use parquet::DecodeResult;
+use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
 
 use crate::PlanError;
 
@@ -136,6 +136,7 @@ pub(crate) struct RowGroupInfo {
     pub num_rows: u64,
     pub projected_compressed_bytes: u64,
     pub projected_uncompressed_bytes: u64,
+    pub worker_reads: usize,
 }
 
 /// Footer-derived facts about one file, plus the I/O spent reading them.
@@ -207,7 +208,7 @@ pub(crate) async fn read_footer(
                 }
             }
             DecodeResult::Finished => {
-                return Err(footer_err("decoder finished without metadata".into()))
+                return Err(footer_err("decoder finished without metadata".into()));
             }
         }
     };
@@ -269,6 +270,7 @@ pub(crate) fn summarize(
         }
         let mut compressed = 0u64;
         let mut uncompressed = 0u64;
+        let mut worker_reads = 0;
         for (chunk, _) in rg
             .columns()
             .iter()
@@ -277,6 +279,14 @@ pub(crate) fn summarize(
         {
             compressed += non_negative(chunk.compressed_size(), index)?;
             uncompressed += non_negative(chunk.uncompressed_size(), index)?;
+            // Budget one range per column without assuming any coalescing.
+            // A dictionary fallback can fetch the dictionary page separately.
+            let dictionary_prefetch = chunk.dictionary_page_offset().is_some()
+                && !chunk.page_encoding_stats_mask().is_some_and(|mask| {
+                    mask.is_only(parquet::basic::Encoding::RLE_DICTIONARY)
+                        || mask.is_only(parquet::basic::Encoding::PLAIN_DICTIONARY)
+                });
+            worker_reads += 1 + usize::from(dictionary_prefetch);
         }
         row_groups.push(RowGroupInfo {
             index,
@@ -284,6 +294,7 @@ pub(crate) fn summarize(
             num_rows,
             projected_compressed_bytes: compressed,
             projected_uncompressed_bytes: uncompressed,
+            worker_reads,
         });
         next_row = next_row
             .checked_add(num_rows)
