@@ -23,18 +23,36 @@ different spend limits.
 
 ## Guest routes
 
+Set `TABLE_ROOTS` to a JSON map of one to eight table names to root URLs,
+as in [the gate example](config/wrangler.gate.example.json). Use the scan
+Worker's exact `TABLE_URI_PREFIX` in the gate and bind `METADATA` to that
+bucket. CI checks the two example prefixes and the example bucket name.
+The gate checks each root before bind and before spending a unit. Use
+lowercase `s3://` or `r2://`, a bare bucket and a trailing slash. Roots must
+be strictly below the prefix and disjoint after decoding path segments once.
+Invalid configuration returns `503 invalid_config`.
+
+All jobs in this deployment share these roots. **Before admitting a second
+tenant, store the authorized roots with each job at admission.**
+
 Send `x-axon-job`, `x-axon-attempt` and `x-axon-boot` on every request.
 
-- `POST /v1/bind` takes an empty body.
+- `POST /v1/bind` takes an empty body. Success returns `ok: true`, the
+  authority's `now` and `deadline` in Unix milliseconds, the job's own
+  `limits` and the gate's `roots` map. Use `deadline - now` for remaining
+  time. A same-boot retry refreshes `now` and preserves the deadline and
+  limits. A refusal returns only an error code.
 - `POST /v1/scan-stream` accepts up to 1 MiB of opaque bytes. The gate supplies
   the leaf secret. The upstream status, content type and stream are preserved.
   Upstream replies carry `x-axon-debited: 1`, including a busy reply from the
   scan Worker.
-- `GET /v1/metadata/object?key=...` reads a file in
-  the configured table root. Delta-log files may be read whole or in a closed
-  range up to 8 MiB. Other files require a closed range of at most 1 MiB.
+- `GET /v1/metadata/object?key=...` reads a file below a listed root.
+  Use object keys such as `tiny/fact/part.parquet`. Delta-log files may be
+  read whole or in a closed range up to 8 MiB. Other files require a closed
+  range of at most 1 MiB.
   An unsatisfiable range returns a final HTTP 400.
-- `GET /v1/metadata/list?prefix=...` lists that exact folder, at most 1,000
+- `GET /v1/metadata/list?prefix=...` accepts only a listed root's exact
+  `_delta_log/` folder (for example `tiny/dim/_delta_log/`). It lists at most 1,000
   direct objects in an `objects` array with `key`, `size`, and ISO-8601
   `uploaded`. Pass an optional
   `cursor` from the previous page.
@@ -135,18 +153,22 @@ The durable recheck is the start authorization boundary. STOP can commit
 while the recheck reply is in transit, and a provider can acknowledge a start
 before readiness. The gate fences the guest and the Runner reacts to the
 next alarm or status observation. The fake tests cover those races locally.
-The hosted trial must qualify container startup, routing and destruction
-under real runtime movement. It must verify that a fresh Runner sees a
-surviving container, that an in-flight start cannot materialize after a
-replacement observes absence, and that a replaced Runner cannot issue a
-start after another instance has sealed the job. Alarms can arrive after
-the inactivity timeout, which can fail a live job. The joined image and
-guest exit timer belong to PRs 4a and 4c.
+
+**Keep hosted runs blocked until the guest exit timer and exit on refused
+bind are merged and tested, and Stage C and PR 4c pass.** Three unproven
+assumptions depend on the guest exiting by deadline plus 30 seconds if
+the Runner loses track of a container. A replacement must see a survivor,
+an in-flight start must never appear after observed absence, and a replaced
+Runner must never start after sealing. The fourth assumption concerns alarm
+delivery before the inactivity timeout. A late alarm can fail a healthy job.
+Include a restart during startup in the hosted trial and check Cloudflare's
+container list after every job. A stray container after confirmation is
+invisible to `stuckJobs`.
 
 ## Cost gate
 
 `config/wrangler.gate.example.json` and `config/wrangler.scan.example.json`
-are non-deployed configuration examples with no entrypoints or bindings.
+are non-deployed examples with a placeholder metadata bucket and no entrypoints.
 The price test reads their CPU limits, 1,000 ms for the gate and 30,000 ms for
 the scan Worker, and the scan caps. The scan PR must adopt the corresponding
 settings before hosted use.
@@ -169,4 +191,4 @@ account Workers spending limit before the pilot.
 
 Run `npm ci --ignore-scripts --no-audit --no-fund`, `npm run lint`, and
 `npm test` in this directory. Tests use loopback Workerd, local R2 and SQLite,
-a full named case manifest, and 33 guard mutations.
+a full named case manifest, and 37 guard mutations.

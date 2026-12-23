@@ -101,7 +101,7 @@ export async function submit(f, args = {}) {
 }
 
 export async function bind(f, attempt) {
-  assert.deepEqual(await f.request("bind", attempt), { ok: true });
+  assert.equal((await f.request("bind", attempt)).ok, true);
 }
 
 export function status(f, attempt) {
