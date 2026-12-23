@@ -3,6 +3,9 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 scratch=$1 head=$2
+width=${3:-1}
+[[ "$width" == 1 || "$width" == 2 ]]
+tasks_max=$((128 * width))
 repo=$(git rev-parse --show-toplevel)
 test "$(git rev-parse HEAD)" = "$head"
 test -z "${PREP_ACTIONS_TOKEN+x}"
@@ -68,7 +71,7 @@ test ! -e "/sys/fs/cgroup/system.slice/$unit"
 owned=true
 rc=0
 # shellcheck disable=SC2024
-sudo -n /usr/bin/timeout --kill-after=5s 120s /usr/bin/systemd-run --quiet --wait --pipe --unit="$unit"     -p RuntimeMaxSec=90s -p TimeoutStopSec=10s -p KillMode=control-group     -p MemoryMax=3G -p TasksMax=128 -p CPUQuota=200% -p NoNewPrivileges=yes     -- /usr/bin/env -i PATH="$(dirname "$(command -v node)"):/usr/sbin:/usr/bin:/bin"     LC_ALL=C TZ=UTC HOME=/nonexistent TMPDIR="$stage/work"     /usr/bin/unshare --mount --net --pid --fork --kill-child --mount-proc     /bin/bash "$stage/src/qualification/ballista-noble-joined/namespace.sh"     "$stage" "$scratch/work" "$stage/report" "$head" "$(id -u)" "$(id -g)" "$unit"     2>&1 | awk '
+sudo -n /usr/bin/timeout --kill-after=5s 120s /usr/bin/systemd-run --quiet --wait --pipe --unit="$unit"     -p RuntimeMaxSec=90s -p TimeoutStopSec=10s -p KillMode=control-group     -p MemoryMax=3G -p TasksMax="$tasks_max" -p CPUQuota=200% -p NoNewPrivileges=yes     -- /usr/bin/env -i PATH="$(dirname "$(command -v node)"):/usr/sbin:/usr/bin:/bin"     LC_ALL=C TZ=UTC HOME=/nonexistent TMPDIR="$stage/work"     /usr/bin/unshare --mount --net --pid --fork --kill-child --mount-proc     /bin/bash "$stage/src/qualification/ballista-noble-joined/namespace.sh"     "$stage" "$scratch/work" "$stage/report" "$head" "$(id -u)" "$(id -g)" "$unit" "$width"     2>&1 | awk '
         /^(loopback_only_no_default_routes|immutable_native_root|resources_collected|no_remaining_tcp_or_udp_listeners|listener_probe_failed|listeners_remain)$/ {
             if (!seen[$0]++) print
             else unexpected = 1

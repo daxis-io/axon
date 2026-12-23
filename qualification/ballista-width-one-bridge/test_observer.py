@@ -1,8 +1,9 @@
 import copy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from relay_gate import Assignment, Denied
+from relay_gate import Assignment, Denied, Gate, Sample, canonical, NS
 from scheduler_observer import observe, submitted
 
 JOB = "038MGTVJA2000"
@@ -70,6 +71,29 @@ class ObserverTest(unittest.TestCase):
     def test_multiple_jobs_fail(self):
         with self.assertRaisesRegex(Denied, "multiple_submitted_jobs"):
             submitted([f"Job submitted: [{JOB}]", "Job submitted: [OtherJob]"])
+
+    def test_two_lanes_follow_launch_evidence_not_partition_order_or_post(self):
+        first = events(17)
+        second = [line.replace("ax-e1", "ax-e2") for line in events(29)]
+        view = stage(scan(17, 1), scan(29, 0))
+        lanes = [observe(first + second, JOB, view, set(), executor=f"ax-e{i}") for i in (1, 2)]
+        self.assertEqual([(lane.task, lane.partition) for lane in lanes], [(17, 1), (29, 0)])
+        self.assertIsNone(observe(first, JOB, view, set(), executor="ax-e1"))
+        with self.assertRaisesRegex(Denied, "collapsed_placement"):
+            observe(first + events(29), JOB, view, set(), executor="ax-e1")
+        with self.assertRaisesRegex(Denied, "scan_completed_before_overlap"):
+            observe(first + second, JOB, stage(scan(17, 1, "Successful"), scan(29, 0)),
+                    set(), executor="ax-e2")
+        with self.assertRaisesRegex(Denied, "reused_lane"):
+            observe(first + second, JOB, view, {1}, executor="ax-e1")
+        with TemporaryDirectory() as directory:
+            templates = [{"group": 0}, {"group": 1}]
+            wall = lanes[0].scheduled_ms * NS
+            gate = Gate(directory, templates, lanes[0].scheduled_ms + 20000, Sample(wall, 0, 0), 5)
+            wrong = canonical(dict(templates[0], query_id=JOB, attempt=0, task_id=lanes[1].task_id()))
+            with self.assertRaisesRegex(Denied, "request_mismatch"):
+                gate.permit(lanes[0], wrong, NS, lambda: Sample(wall + NS, NS, NS))
+            self.assertFalse((Path(directory) / "assignment.sha256").exists())
 
 
 if __name__ == "__main__":
