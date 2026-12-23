@@ -4,10 +4,13 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_array::{new_null_array, RecordBatch, RecordBatchOptions};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
-use axon_scan_task::{GroupStateV2, LeafMetricsV1, PartialAggSpecV2, ScanTaskV2, TaskLimitsV2};
+use axon_scan_task::{
+    AggFuncV2, AggStateV2, GroupStateV2, LeafMetricsV1, PartialAggSpecV2, ScanTaskV2, SumValueV2,
+    TaskLimitsV2, DECIMAL256_MAX_PRECISION,
+};
 use serde_json::Value;
 
 use crate::agg::{AggPlan, Aggregator, Semantics, GROUP_BYTES, GROUP_SLOT_BYTES};
@@ -92,10 +95,31 @@ struct Branch {
     spec: PartialAggSpecV2,
     plan: AggPlan,
     filter: Option<Pred>,
-    filter_row_bytes: u64,
+    filter_json: Option<String>,
+    decimal_bytes_per_group: u64,
     cancel: ScanCancel,
     runs: u64,
     cached: Option<Cached>,
+}
+
+// Cast literal operands even when the input is empty. A zero-length array skips the cast.
+fn validate_filter(predicate: &Pred, schema: &Schema) -> Result<(), LeafError> {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone().with_nullable(true));
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|f| new_null_array(f.data_type(), 1))
+        .collect();
+    let probe = RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields.collect::<Vec<_>>())),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    predicate.evaluate(&probe)?;
+    Ok(())
 }
 
 /// One immutable input task. Only completed collections publish answers.
@@ -118,7 +142,7 @@ impl SharedScanGroup {
             return Err(LeafError::invalid("a shared scan requires a row task"));
         };
         if let Some(predicate) = plan.filter {
-            predicate.evaluate(&RecordBatch::new_empty(plan.work_schema))?;
+            validate_filter(&predicate, &plan.work_schema)?;
         }
         Ok(Self {
             task,
@@ -139,15 +163,17 @@ impl SharedScanGroup {
         spec: PartialAggSpecV2,
         filter: Option<Value>,
     ) -> Result<ScanCancel, LeafError> {
-        let predicate = filter.as_ref().map(filter::parse).transpose()?;
+        // Kernel scalar equality conflates signed zeros. Arrow orders -0.0 before +0.0.
+        let filter_json = filter.as_ref().map(Value::to_string);
         let old = self.branches.get(name);
         if let Some(b) = old {
-            if b.spec == spec && b.filter == predicate && !b.cancel.stopped() {
+            if b.spec == spec && b.filter_json == filter_json && !b.cancel.stopped() {
                 return Ok(b.cancel.clone());
             }
         }
+        let predicate = filter.as_ref().map(filter::parse).transpose()?;
         if let Some(p) = &predicate {
-            p.evaluate(&RecordBatch::new_empty(self.schema.clone()))?;
+            validate_filter(p, &self.schema)?;
         }
         // Reuse the task's projection, alias and aggregate argument checks.
         self.task.aggregate = Some(spec);
@@ -161,9 +187,25 @@ impl SharedScanGroup {
                 .map_err(|e| LeafError::invalid(e.to_string()))?;
             Ok((index, self.schema.field(index).data_type().clone()))
         })?;
-        // Pred::evaluate expands literals into arrays. Bound their payload by the
-        // predicate JSON per row, with room for offsets, masks and numeric casts.
-        let filter_row_bytes = filter.map_or(0, |v| 64 + 2 * v.to_string().len() as u64);
+        // i128 formatting allocates up to 40 bytes. Wide AVG formats i256 in chunks,
+        // so allow string capacity to double while writing the signed 76 digits.
+        let mut decimal_bytes_per_group = 0;
+        for agg in &spec.aggs {
+            let Some(column) = &agg.column else { continue };
+            if matches!(
+                self.schema.field_with_name(column)?.data_type(),
+                DataType::Decimal128(..)
+            ) {
+                decimal_bytes_per_group += match agg.func {
+                    AggFuncV2::Sum => 40,
+                    AggFuncV2::Avg => 2 * (1 + u64::from(DECIMAL256_MAX_PRECISION)),
+                    _ => 0,
+                };
+            }
+        }
+        if self.stopped() {
+            self.resident = None;
+        }
         let cancel = ScanCancel::default();
         self.branches.insert(
             name.to_owned(),
@@ -171,7 +213,8 @@ impl SharedScanGroup {
                 spec,
                 plan,
                 filter: predicate,
-                filter_row_bytes,
+                filter_json,
+                decimal_bytes_per_group,
                 cancel: cancel.clone(),
                 runs: old.map_or(0, |b| b.runs),
                 cached: None,
@@ -212,12 +255,16 @@ impl SharedScanGroup {
         self.cancel.stopped() || self.branches.values().all(|b| b.cancel.stopped())
     }
 
-    /// Scan on the first collect, then run only branches without a cached answer.
+    /// With no branches this succeeds without I/O. Otherwise scan once and run
+    /// only branches without a cached answer.
     pub async fn collect(
         &mut self,
         io: &dyn RangeReader,
         clock: &dyn Clock,
     ) -> Result<(), GroupError> {
+        if self.branches.is_empty() {
+            return Ok(());
+        }
         let deadline = Deadline::start(clock, self.task.limits.deadline_ms);
         for b in self.branches.values_mut() {
             if b.cancel.stopped() {
@@ -232,7 +279,14 @@ impl SharedScanGroup {
             }
             return Err(GroupError::Cancelled);
         }
-        outcome.map_err(GroupError::Leaf)
+        for (name, result) in outcome.map_err(GroupError::Leaf)? {
+            let branch = self.branches.get_mut(&name).expect("registered branch");
+            if !branch.cancel.stopped() {
+                branch.cached = Some(result);
+                branch.runs += 1;
+            }
+        }
+        Ok(())
     }
 
     async fn collect_active(
@@ -240,9 +294,9 @@ impl SharedScanGroup {
         io: &dyn RangeReader,
         clock: &dyn Clock,
         deadline: Deadline,
-    ) -> Result<(), LeafError> {
+    ) -> Result<Vec<(String, Cached)>, LeafError> {
         if self.stopped() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if self.resident.is_none() {
             let reader = Producer { group: self, io };
@@ -270,7 +324,7 @@ impl SharedScanGroup {
         }
         let resident = self.resident.as_ref().expect("scan completed");
         let mut pending = Vec::new();
-        for b in self.branches.values_mut() {
+        for (name, b) in &self.branches {
             if b.cached.is_some() || b.cancel.stopped() {
                 continue;
             }
@@ -282,17 +336,11 @@ impl SharedScanGroup {
             };
             let result = b.aggregate(resident, &self.task.limits, check);
             if !b.cancel.stopped() {
-                pending.push((b, result?));
+                pending.push((name.clone(), result?));
             }
         }
         deadline.check(clock)?;
-        for (branch, result) in pending {
-            if !branch.cancel.stopped() {
-                branch.cached = Some(result);
-                branch.runs += 1;
-            }
-        }
-        Ok(())
+        Ok(pending)
     }
 }
 
@@ -320,11 +368,17 @@ impl Branch {
             limits.max_groups,
             limits.max_distinct_values,
         )?;
+        // Pred::evaluate expands literals into arrays alongside masks and numeric casts.
+        let filter_row_bytes = self
+            .filter_json
+            .as_ref()
+            .map_or(0, |v| 64 + 2 * v.len() as u64);
+        let mut input_rows = 0u64;
         for batch in &data.batches {
             check()?;
             let rows = batch.num_rows() as u64;
             // Row-to-group indices, predicate scratch and a full filtered copy.
-            let mut scratch = rows.saturating_mul(8 + self.filter_row_bytes);
+            let mut scratch = rows.saturating_mul(8 + filter_row_bytes);
             if self.filter.is_some() {
                 scratch = scratch.saturating_add(batch.get_array_memory_size() as u64);
             }
@@ -340,11 +394,48 @@ impl Branch {
             } else {
                 batch
             };
+            input_rows += input.num_rows() as u64;
             agg.update(input.columns(), input.num_rows())?;
         }
-        let mut charge = Charge::new(memory);
-        charge.add(agg.state_bytes());
+        // The table proxy omits decimal text and can be smaller than a converted state.
+        // Each group costs at least the fixed charge, even when keys have variable width.
+        let table = agg.state_bytes();
+        let fixed = GROUP_BYTES
+            + GROUP_SLOT_BYTES * (self.spec.group_by.len() + self.spec.aggs.len()) as u64;
+        let groups_bound = if self.spec.group_by.is_empty() {
+            1
+        } else {
+            (table / fixed).min(input_rows).min(limits.max_groups)
+        };
+        let slots = (size_of::<AggStateV2>() as u64).saturating_sub(GROUP_SLOT_BYTES)
+            * self.spec.aggs.len() as u64;
+        let extra = groups_bound.saturating_mul(slots + self.decimal_bytes_per_group);
+        if extra > available - 2 * table {
+            return Err(limit());
+        }
         let groups = Arc::new(agg.finish(&mut check)?);
+        let mut retained = table + groups.len() as u64 * slots;
+        if self.decimal_bytes_per_group != 0 {
+            for group in groups.iter() {
+                for state in &group.states {
+                    let sum = match state {
+                        AggStateV2::Sum(sum) | AggStateV2::Avg { sum, .. } => sum,
+                        _ => continue,
+                    };
+                    if let Some(
+                        SumValueV2::Decimal128 { value, .. } | SumValueV2::Decimal256 { value, .. },
+                    ) = sum
+                    {
+                        retained += value.capacity() as u64;
+                    }
+                }
+            }
+        }
+        if retained > available {
+            return Err(limit());
+        }
+        let mut charge = Charge::new(memory);
+        charge.add(retained);
         Ok(Cached {
             groups,
             _charge: charge,

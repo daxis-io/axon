@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use axon_scan_leaf::export::{scan_rows, RowConsumer, WriteFuture};
 use axon_scan_leaf::*;
 use axon_scan_task::*;
@@ -39,6 +39,15 @@ fn orders() -> (ScanTaskV2, Bytes) {
             "amount_cents",
             Arc::new(Int64Array::from(vec![1200, 800, 500, 300, 900])),
         ),
+        ("x", Arc::new(Float64Array::from(vec![0.0; 5]))),
+        (
+            "price",
+            Arc::new(
+                Decimal128Array::from(vec![1; 5])
+                    .with_precision_and_scale(38, 30)
+                    .unwrap(),
+            ),
+        ),
     ])
     .unwrap();
     // One row per group makes the third GET a deterministic mid-scan interruption.
@@ -52,7 +61,9 @@ fn orders() -> (ScanTaskV2, Bytes) {
         {"name":"region","type":"string","nullable":true,"metadata":{}},
         {"name":"product","type":"string","nullable":true,"metadata":{}},
         {"name":"status","type":"string","nullable":true,"metadata":{}},
-        {"name":"amount_cents","type":"long","nullable":true,"metadata":{}}
+        {"name":"amount_cents","type":"long","nullable":true,"metadata":{}},
+        {"name":"x","type":"double","nullable":false,"metadata":{}},
+        {"name":"price","type":"decimal(38,30)","nullable":false,"metadata":{}}
     ]});
     let task = ScanTaskV2 {
         contract_version: CONTRACT_VERSION_V2,
@@ -217,8 +228,126 @@ async fn invalid_branches_fail_before_io_and_preserve_cached_answers() {
     assert!(io.requests().is_empty());
     g.collect(&io, &ManualClock::default()).await.unwrap();
     let region = g.result("region").unwrap();
+    let product = g.result("product").unwrap();
+    let requests = io.requests();
     bad(&mut g);
-    assert!(Arc::ptr_eq(&region, &g.result("region").unwrap()));
+    let unchanged = |g: &SharedScanGroup| {
+        assert!(Arc::ptr_eq(&region, &g.result("region").unwrap()));
+        assert!(Arc::ptr_eq(&product, &g.result("product").unwrap()));
+        assert_eq!((g.runs("region"), g.runs("product")), (1, 1));
+    };
+    unchanged(&g);
+    g.collect(&io, &ManualClock::default()).await.unwrap();
+    unchanged(&g);
+    assert_eq!(io.requests(), requests);
+}
+
+#[tokio::test]
+async fn signed_zero_changes_the_branch_answer() {
+    let (mut task, bytes) = orders();
+    task.projection.push("x".into());
+    let io = reader(bytes);
+    let mut g = group(task);
+    for (threshold, runs) in [(0.0, 1), (-0.0, 2)] {
+        let filter = json!({"Binary":{"op":"GreaterThan","left":{"Column":{"path":["x"]}},
+            "right":{"Literal":{"Double":threshold}}}});
+        g.set_branch("region", sum("region"), Some(filter)).unwrap();
+        g.collect(&io, &ManualClock::default()).await.unwrap();
+        if runs == 1 {
+            totals(&g, "region", &[]);
+        } else {
+            totals(&g, "region", &[("East", 2000), ("West", 800)]);
+        }
+        assert_eq!(g.runs("region"), runs);
+        assert_eq!(g.runs("product"), 1);
+    }
+}
+
+fn overflowing_literal() -> Value {
+    json!({"Binary":{"op":"GreaterThan","left":{"Column":{"path":["price"]}},
+        "right":{"Literal":{"Long":1000000000}}}})
+}
+
+#[test]
+fn task_rejects_an_impossible_decimal_cast_before_io() {
+    let (mut task, bytes) = orders();
+    task.residual_filter = Some(overflowing_literal());
+    let io = reader(bytes);
+    assert!(matches!(
+        SharedScanGroup::new(task),
+        Err(LeafError {
+            kind: LeafErrorKindV1::UnsupportedFeature,
+            ..
+        })
+    ));
+    assert!(io.requests().is_empty());
+}
+
+#[tokio::test]
+async fn impossible_decimal_edit_preserves_the_answer() {
+    let (mut task, bytes) = orders();
+    task.projection.push("price".into());
+    let io = reader(bytes);
+    let mut g = group(task);
+    let clock = ManualClock::default();
+    g.collect(&io, &clock).await.unwrap();
+    let reads = io.requests();
+    let old = g.result("region").unwrap();
+    assert!(matches!(
+        g.set_branch("region", sum("region"), Some(overflowing_literal())),
+        Err(LeafError {
+            kind: LeafErrorKindV1::UnsupportedFeature,
+            ..
+        })
+    ));
+    g.collect(&io, &clock).await.unwrap();
+    assert!(Arc::ptr_eq(&old, &g.result("region").unwrap()));
+    assert_eq!(g.runs("region"), 1);
+    assert_eq!(io.requests(), reads);
+}
+
+#[tokio::test]
+async fn empty_collect_does_no_io() {
+    let (task, bytes) = orders();
+    let io = reader(bytes);
+    let mut g = SharedScanGroup::new(task).unwrap();
+    g.collect(&io, &ManualClock::default()).await.unwrap();
+    assert!(io.requests().is_empty());
+}
+
+#[tokio::test]
+async fn cancellation_at_the_final_deadline_check_does_not_count_runs() {
+    struct LastCheck {
+        ticks: AtomicUsize,
+        at: usize,
+        cancel: ScanCancel,
+    }
+    impl Clock for LastCheck {
+        fn now_ms(&self) -> u64 {
+            if self.ticks.fetch_add(1, Ordering::Relaxed) + 1 == self.at {
+                self.cancel.cancel();
+            }
+            0
+        }
+    }
+    // Replay the identical input, cancelling on the last clock read before publication.
+    let (task, bytes) = orders();
+    let mut g = group(task.clone());
+    let mut clock = LastCheck {
+        ticks: AtomicUsize::new(0),
+        at: usize::MAX,
+        cancel: g.cancel_handle(),
+    };
+    g.collect(&reader(bytes.clone()), &clock).await.unwrap();
+    clock.at = clock.ticks.swap(0, Ordering::Relaxed);
+    let mut g = group(task);
+    clock.cancel = g.cancel_handle();
+    assert_eq!(
+        g.collect(&reader(bytes), &clock).await,
+        Err(GroupError::Cancelled)
+    );
+    assert_eq!((g.runs("region"), g.runs("product")), (0, 0));
+    assert_eq!(g.memory().bytes(), 0);
 }
 
 #[tokio::test]
@@ -251,6 +380,36 @@ async fn later_branch_failure_publishes_nothing() {
         [AggStateV2::Sum(Some(SumValueV2::Int64(2800)))]
     );
     totals(&g, "region", &[("West", 800)]);
+}
+
+#[tokio::test]
+async fn dropping_a_pending_scan_releases_batches_and_retries_cleanly() {
+    struct Stall(MemoryRangeReader);
+    impl RangeReader for Stall {
+        fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
+            let read = self.0.get_range(location, range);
+            if self.0.requests().len() == 3 {
+                return Box::pin(futures::future::pending());
+            }
+            read
+        }
+    }
+    let (task, bytes) = orders();
+    let io = Stall(reader(bytes));
+    let clock = ManualClock::default();
+    let mut g = group(task);
+    let memory = g.memory();
+    {
+        let mut pending = std::pin::pin!(g.collect(&io, &clock));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(memory.bytes() > 0);
+    }
+    assert_eq!(memory.bytes(), 0);
+    assert!(g.result("region").is_none() && g.result("product").is_none());
+    g.collect(&io, &clock).await.unwrap();
+    assert_eq!(g.metrics().rows_after_filter, 4);
+    totals(&g, "region", &[("East", 2000), ("West", 800)]);
+    totals(&g, "product", &[("A", 1700), ("B", 1100)]);
 }
 
 struct Interrupt {
@@ -298,6 +457,23 @@ async fn detach_one_branch_then_stop_when_none_remain() {
             totals(&g, "product", &[("A", 1700), ("B", 1100)]);
         }
     }
+}
+
+#[tokio::test]
+async fn reattaching_after_the_last_branch_cancels_rescans() {
+    let (task, bytes) = orders();
+    let mut g = SharedScanGroup::new(task).unwrap();
+    let io = reader(bytes);
+    let clock = ManualClock::default();
+    let branch = g.set_branch("region", sum("region"), None).unwrap();
+    g.collect(&io, &clock).await.unwrap();
+    let reads = io.requests();
+    branch.cancel();
+    g.set_branch("region", sum("region"), None).unwrap();
+    g.collect(&io, &clock).await.unwrap();
+    assert_eq!(&io.requests()[reads.len()..], reads);
+    assert_eq!(g.runs("region"), 2);
+    totals(&g, "region", &[("East", 2000), ("West", 800)]);
 }
 
 #[tokio::test]

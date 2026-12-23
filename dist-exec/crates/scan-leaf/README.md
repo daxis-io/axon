@@ -282,17 +282,22 @@ These are the leaf's semantics. A DataFusion 56 oracle has to be configured or a
 ## Shared scan groups
 
 `SharedScanGroup::new` takes one V2 row task. Register named `PartialAggSpecV2` branches with
-`set_branch` and an optional kernel predicate over projected columns. The first `collect` runs
-`scan_rows` once and then aggregates the resident batches sequentially. Subsequent collections
-reuse the batches and unchanged answers. A failed scan discards all batches. A failed aggregate
+`set_branch` and an optional kernel predicate over projected columns. With no branches,
+`collect` succeeds without I/O. The first collection with active branches runs `scan_rows`
+once and then aggregates the resident batches sequentially. Subsequent collections reuse
+the batches and unchanged answers. A failed scan discards all batches. A failed aggregate
 publishes no new answers and leaves a complete scan available for another edit.
 
 Cancel the handle returned by `set_branch` to detach that branch. Cancelling the group handle
 or the last branch stops new requests and releases data when `collect` observes the signal.
+Cancellation does not interrupt a GET already in flight. Reattaching after all branches
+have cancelled starts a fresh scan on the next collection. Group cancellation is permanent.
+
 The task's `max_buffered_bytes` covers resident batches, branch filter scratch and copies,
-aggregation state and cached answers. `memory().bytes()` reports retained bytes. An answer
-returned by `result` shares the cache charge until eviction or group drop. The caller owns
-the cost of any surviving `Arc` after that point.
+aggregation state and cached answers, including decimal SUM and AVG strings.
+`memory().bytes()` reports retained bytes. An answer returned by `result` shares the cache
+charge until eviction or group drop. The caller owns the cost of any surviving `Arc` after
+that point.
 
 This is a process-local library API with no production caller. One scan excludes planner Delta
 log and footer reads and does not span plans split across multiple tasks.
