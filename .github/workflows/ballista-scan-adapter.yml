@@ -86,6 +86,8 @@ jobs:
       - name: Measure guest RSS with uploads enabled
         if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
         run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish-memory
+      - name: Prove the publishing tests catch regressions
+        run: bash dist-exec/ballista/scan/tests/real-worker/guest-publish-mutations.sh
       - name: Prove removing scan reservation breaks the guest test
         if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
         run: |

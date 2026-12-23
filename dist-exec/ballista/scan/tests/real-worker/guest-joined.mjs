@@ -253,7 +253,10 @@ export async function guestJoined(rig, selected, memory = false) {
             if (test.fault === "put-exhaust") assert.equal(job.uploads, 2);
             if (test.fault === "publish-after") assert.equal(job.publishes, 2);
             if (test.fault === "publish-all") assert.equal(job.publishes, 6);
-            if (test.fault === "scratch") assert.ok(job.uploads > 0 && job.mount);
+            if (test.fault === "scratch") {
+                assert.ok(job.uploads > 0 && job.mount);
+                assert.equal(job.publishes, 0, "published before finish succeeded");
+            }
             if (test.code && !job.publishes && ![ "guest_query_deadline", "guest_gate_conflict" ].includes(test.code)) assert.equal(job.fails, 1);
             else assert.equal(job.fails, 0);
             const query = new URLSearchParams({...owner, job: job.id});

@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -153,7 +154,10 @@ fn active(gate: &Gate) -> Result<()> {
 }
 
 async fn upload(gate: &Gate, units: &mut UploadUnits, number: usize, bytes: Bytes) -> Result<()> {
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(&bytes) {
+        write!(&mut digest, "{byte:02x}").expect("String writes cannot fail");
+    }
     let path = format!("/v1/parts/{number}");
     let mut failures = 0;
     let mut delay = 1;
