@@ -949,11 +949,16 @@ async fn shutdown_stress() {
         counter.fetch_add(1, Ordering::Relaxed);
         eprintln!("{info}\n{}", std::backtrace::Backtrace::force_capture());
     }));
-    for iteration in 1..=50 {
+    let runs = std::env::var("AXON_STAGE_C_SHUTDOWN_RUNS")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!([10, 50].contains(&runs));
+    for iteration in 1..=runs {
         host_shutdown(&rig).await;
         // This was the last case logged when the detached Tokio panic appeared.
         slices_and_surface(&rig).await;
-        println!("shutdown_iteration {iteration}/50");
+        println!("shutdown_iteration {iteration}/{runs}");
     }
     assert_eq!(
         unexpected.load(Ordering::Relaxed),

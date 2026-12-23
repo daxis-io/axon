@@ -9,6 +9,7 @@ on:
       - 'dist-exec/Cargo.toml'
       - 'dist-exec/Cargo.lock'
       - '.github/workflows/ballista-scan-adapter.yml'
+      - '.github/actions/ballista-worker-proof/**'
 
 permissions:
   contents: read
@@ -56,52 +57,22 @@ jobs:
 
   real-worker:
     runs-on: ubuntu-24.04
-    timeout-minutes: 42
+    timeout-minutes: 30
     env:
-      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
       CLOUDFLARE_CF_FETCH_ENABLED: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '25.4.0'
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
-        with:
-          python-version: '3.12'
-      - name: Install pinned build tools
-        run: |
-          echo "AXON_STAGE_C=$RUNNER_TEMP/axon-stage-c" >> "$GITHUB_ENV"
-          rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler clang
-          cargo +1.95.0 install worker-build --version 0.9.0 --locked
-          cargo +1.95.0 install wasm-bindgen-cli --version 0.2.130 --locked
-      - name: Build the hosted scan Worker and install local workerd
-        working-directory: dist-exec/crates/scan-leaf-worker
-        run: |
-          npm ci
-          RUSTUP_TOOLCHAIN=1.95.0 worker-build --profile release-worker --no-opt -- --locked
-          sha256sum build/index_bg.wasm
-      - name: Generate local Delta fixtures
-        run: |
-          python3 -m pip install --disable-pip-version-check --only-binary=:all: 'pyarrow==21.0.0'
-          mkdir -p "$AXON_STAGE_C/fixtures"
-          python3 -B dist-exec/ballista/scan/tests/real-worker/fixtures.py "$AXON_STAGE_C/fixtures"
-      - name: Build the optimized native proof binary
+      - uses: ./.github/actions/ballista-worker-proof
+      - name: Build the native proof binary
         working-directory: dist-exec/ballista
         run: |
-          cargo +1.95.0 test --release --locked -p axon-ballista-scan --lib --no-run --message-format=json-render-diagnostics > "$AXON_STAGE_C/build.json"
+          cargo +1.95.0 test --locked -p axon-ballista-scan --lib --no-run --message-format=json-render-diagnostics > "$AXON_STAGE_C/build.json"
           binary=$(jq -s -er '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon_ballista_scan" and .profile.test and .executable) | .executable] | if length == 1 then .[0] else error("expected one proof binary") end' "$AXON_STAGE_C/build.json")
           test -x "$binary"
           echo "AXON_STAGE_C_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Run SQL against the real local Worker
-        run: node dist-exec/ballista/scan/tests/real-worker/run.mjs
-      - name: Retain host RSS traces
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: stage-c-linux-release-rss
-          path: ${{ runner.temp }}/axon-stage-c/rss
-          retention-days: 14
+      - name: Run SQL, disconnect control and 10 shutdown repetitions
+        run: node dist-exec/ballista/scan/tests/real-worker/run.mjs functional

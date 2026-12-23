@@ -41,11 +41,11 @@ The original 175 MiB was a provisional CI ceiling introduced with the 720 MiB
 fixture. It made the payload over four times the ceiling. It was not a budget
 derived from the live allocations of the host or Ballista.
 
-The diagnostic job compiles the native test binary with the optimized Cargo
-release profile and line tables for shutdown backtraces. It starts a fresh
-host process per point: 360, 720 and 1440 MiB with three concurrent scans,
-then 720 MiB at each smaller concurrency. Each three-scan point runs three
-times with `MALLOC_ARENA_MAX=2`. Each file has
+The pull request memory job checks 360 and 1440 MiB with three concurrent
+scans. The on-demand workflow adds the 720 MiB concurrency sweep, runs each
+three-scan point three times, and checks growth. Both compile the native
+test binary with the optimized Cargo release profile and line tables, and
+start a fresh host process with `MALLOC_ARENA_MAX=2` at each point. Each file has
 the original 1,024-row near-4 MiB frame, now containing seeded random binary
 payloads. Sampled scratch must reach at least 95% of decoded payload bytes.
 The memory query gets a 180-second deadline.
@@ -65,7 +65,7 @@ metadata and scheduling overlap. These are budgeting allowances rather
 than individual allocator measurements. On the calibration runs, both
 two-arena peaks left over 56 MiB of headroom.
 
-CI compares the maximum of three 3-scan samples at each size and rejects
+The on-demand job compares the maximum of three 3-scan samples at each size and rejects
 a rise of more than **16 MiB** at either doubling. The bounds are for plain
 projections only. Shuffle disk use scales with the result. The 175 MiB
 process ceiling and the approximately 1,441 MiB of scratch at the largest
@@ -81,5 +81,8 @@ arena totals. Arena bytes minus free bytes plus allocator mmaps is an estimate
 that includes allocator overhead. The post-query `malloc_trim` sample isolates
 some retained free pages after the peak has already been recorded.
 
-A separate native test process exercises shutdown and the slice/SQL refusal
-cases 50 times, with forced backtraces for unexpected panics in any thread.
+The normal pull request job runs the seven main tests, the disconnect
+control and ten shutdown iterations. The on-demand job exercises the
+shutdown and slice/SQL refusal cases 50 times. Both capture backtraces
+for unexpected panics. The full proof passed on `a8a01258` in
+[run 51214762285](https://github.com/daxis-io/axon/actions/runs/51214762285).

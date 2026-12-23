@@ -1,0 +1,59 @@
+name: Ballista scan memory
+
+on:
+  pull_request:
+    paths:
+      - 'dist-exec/ballista/**'
+      - 'dist-exec/crates/scan-*/**'
+      - 'dist-exec/crates/object-commit/**'
+      - 'dist-exec/crates/front-door/worker/**'
+      - 'dist-exec/vendor/delta_kernel/**'
+      - 'dist-exec/Cargo.toml'
+      - 'dist-exec/Cargo.lock'
+      - '.github/actions/ballista-worker-proof/**'
+      - '.github/workflows/ballista-scan-memory.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  memory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+      CLOUDFLARE_CF_FETCH_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ballista-worker-proof
+      - name: Cache optimized native dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            dist-exec/ballista/target
+            ~/.cargo/git
+            ~/.cargo/registry
+          key: ballista-memory-${{ runner.os }}-${{ runner.arch }}-1.95.0-release-line-tables-${{ hashFiles('dist-exec/ballista/Cargo.lock', 'dist-exec/Cargo.lock') }}
+      - name: Build the optimized native proof binary
+        working-directory: dist-exec/ballista
+        run: |
+          cargo +1.95.0 test --release --locked -p axon-ballista-scan --lib --no-run --message-format=json-render-diagnostics > "$AXON_STAGE_C/build.json"
+          binary=$(jq -s -er '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon_ballista_scan" and .profile.test and .executable) | .executable] | if length == 1 then .[0] else error("expected one proof binary") end' "$AXON_STAGE_C/build.json")
+          test -x "$binary"
+          echo "AXON_STAGE_C_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Check the cap at 360 and 1440 MiB
+        if: github.event_name == 'pull_request'
+        run: node dist-exec/ballista/scan/tests/real-worker/run.mjs memory
+      - name: Run full memory matrix and 50 shutdown repetitions
+        if: github.event_name == 'workflow_dispatch'
+        run: node dist-exec/ballista/scan/tests/real-worker/run.mjs full
+      - name: Retain host RSS traces
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stage-c-linux-release-rss
+          path: ${{ runner.temp }}/axon-stage-c/rss
+          retention-days: 14

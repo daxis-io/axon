@@ -320,50 +320,58 @@ try {
         try { await run(); }
         catch (error) { failures.push(error); }
     };
-    await attempt(() => withWorker(1, [], async () => {
-        await attempt(() => runChild({name: "worker_", prefix: true}));
-        await attempt(() => runChild({name: "shutdown_stress"}));
-    }));
-    await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
-    const traces = join(process.env.AXON_STAGE_C, "rss");
-    await mkdir(traces);
-
-    // Compare the worst of three fresh processes at each full-concurrency size.
-    const peaks = new Map();
-    for (const slots of [1, 2, 3]) {
-        const sizes = slots === 3 ? [360, 720, 1440] : [720];
-        await attempt(() => withWorker(slots, sizes.map(mib => `memory${mib}`), async () => {
-            for (const mib of sizes) {
-                for (let run = 1; run <= (slots === 3 ? 3 : 1); run++) {
-                    await attempt(async () => {
-                        const name = `rss-${mib}-s${slots}-r${run}`;
-                        const trace = join(traces, `${name}.jsonl`);
-                        console.log(`c8_case ${name}`);
-                        await runChild({name, filter: "slow_consumer_host_rss", env: {
-                            AXON_STAGE_C_MIB: String(mib), AXON_STAGE_C_SLOTS: String(slots),
-                            AXON_STAGE_C_TRACE: trace, MALLOC_ARENA_MAX: "2",
-                        }});
-                        if (slots === 3) {
-                            const end = (await readFile(trace, "utf8")).trim().split("\n")
-                                .map(line => JSON.parse(line)).find(row => row.phase === "query_ended");
-                            peaks.set(mib, [...(peaks.get(mib) ?? []), end.peak_bytes]);
-                        }
-                    });
-                }
-            }
+    const mode = process.argv[2];
+    assert.ok(["functional", "memory", "full"].includes(mode), "unknown Worker proof suite");
+    if (mode === "functional") {
+        await attempt(() => withWorker(1, [], async () => {
+            await attempt(() => runChild({name: "worker_", prefix: true}));
+            await attempt(() => runChild({name: "shutdown_stress", env: {AXON_STAGE_C_SHUTDOWN_RUNS: "10"}}));
         }));
-    }
-    await attempt(() => {
-        const maxima = [360, 720, 1440].map(size => {
-            const samples = peaks.get(size);
-            assert.equal(samples?.length, 3, `missing RSS points for ${size} MiB`);
-            return Math.max(...samples);
+        await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
+    } else {
+        const full = mode === "full";
+        if (full) await attempt(() => withWorker(1, [], () =>
+            runChild({name: "shutdown_stress", env: {AXON_STAGE_C_SHUTDOWN_RUNS: "50"}})));
+        const traces = join(process.env.AXON_STAGE_C, "rss");
+        await mkdir(traces);
+
+        // Compare the worst of three fresh processes at each full-concurrency size.
+        const peaks = new Map();
+        for (const slots of full ? [1, 2, 3] : [3]) {
+            const sizes = slots === 3 ? (full ? [360, 720, 1440] : [360, 1440]) : [720];
+            await attempt(() => withWorker(slots, sizes.map(mib => `memory${mib}`), async () => {
+                for (const mib of sizes) {
+                    for (let run = 1; run <= (full && slots === 3 ? 3 : 1); run++) {
+                        await attempt(async () => {
+                            const name = `rss-${mib}-s${slots}-r${run}`;
+                            const trace = join(traces, `${name}.jsonl`);
+                            console.log(`c8_case ${name}`);
+                            await runChild({name, filter: "slow_consumer_host_rss", env: {
+                                AXON_STAGE_C_MIB: String(mib), AXON_STAGE_C_SLOTS: String(slots),
+                                AXON_STAGE_C_TRACE: trace, MALLOC_ARENA_MAX: "2",
+                            }});
+                            if (full && slots === 3) {
+                                const end = (await readFile(trace, "utf8")).trim().split("\n")
+                                    .map(line => JSON.parse(line)).find(row => row.phase === "query_ended");
+                                peaks.set(mib, [...(peaks.get(mib) ?? []), end.peak_bytes]);
+                            }
+                        });
+                    }
+                }
+            }));
+        }
+        if (full) await attempt(() => {
+            const maxima = [360, 720, 1440].map(size => {
+                const samples = peaks.get(size);
+                assert.equal(samples?.length, 3, `missing RSS points for ${size} MiB`);
+                return Math.max(...samples);
+            });
+            const allowance = 16 * (1 << 20);
+            console.log(`c8_doubling peak_bytes=${maxima.join(",")} allowance_bytes=${allowance}`);
+            assert.ok(maxima[1] - maxima[0] <= allowance, "RSS grew by over 16 MiB from 360 to 720 MiB");
+            assert.ok(maxima[2] - maxima[1] <= allowance, "RSS grew by over 16 MiB from 720 to 1440 MiB");
         });
-        const allowance = 16 * (1 << 20);
-        console.log(`c8_doubling peak_bytes=${maxima.join(",")} allowance_bytes=${allowance}`);
-        assert.ok(maxima[1] - maxima[0] <= allowance, "RSS grew by over 16 MiB from 360 to 720 MiB");
-        assert.ok(maxima[2] - maxima[1] <= allowance, "RSS grew by over 16 MiB from 720 to 1440 MiB");
-    });
+    }
     if (failures.length) throw new AggregateError(failures, "local Worker proof failed");
 } finally {
     for (const listener of [proxy, control]) {
