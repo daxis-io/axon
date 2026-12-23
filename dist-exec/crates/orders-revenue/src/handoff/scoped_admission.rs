@@ -853,9 +853,11 @@ impl ScopedAdmission {
         }
         if self.control_enabled() {
             let count = completed.ok_or(Rejection::OutcomeUnknown)?;
+            let mut evidence = identity;
+            evidence["planning_read_bytes"] = result?["planning_read_bytes"].clone();
             if !tokio::time::timeout_at(
                 deadline,
-                self.capture_phase("publication_verified", &identity),
+                self.capture_phase("publication_verified", &evidence),
             )
             .await
             .map_err(|_| Rejection::OutcomeUnknown)??

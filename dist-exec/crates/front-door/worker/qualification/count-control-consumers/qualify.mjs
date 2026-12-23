@@ -123,6 +123,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
   await writeFile(profilePath, profile, { mode: 0o600 });
   const service = (target, entrypoint) => ({ name: target, entrypoint });
   const reducerCaller = sha("local reducer " + name);
+  const denials = [];
   const nativeCalls = [];
   const storeCalls = [];
   const trace = [];
@@ -163,6 +164,10 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
           TABLE_URI: table, REDUCER_CALLER: reducerCaller, LEAF_SHARED_SECRET: "fixture-only" }),
         ...(budget && { COUNT_CONTROL_BUDGET_DISPATCH: "1", COUNT_CONTROL_BUDGET_MAX_BYTES: String(deploymentCap) }) },
       durableObjects: { COUNT_CONTROL_AUTHORITY: { className: "CountControlAuthority", useSQLite: true } },
+      ...(publication && { serviceBindings: { PROBES: async request => {
+        denials.push(await request.json());
+        return new Response(null, { status: 204 });
+      } } }),
       r2Buckets: { CONTROL: "control", ...(publication && { OUTPUT: "output" }) },
     }, {
       ...config, name: "operator", modules: [module(join(worker, controlHarness, "caller.mjs"))],
@@ -175,7 +180,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
         OUTPUT_URI_PREFIX: scope, QUALIFICATION_READS: JSON.stringify(reads) },
       r2Buckets: { TABLES: "tables", ...(!publication && { CLAIMS: "claims" }) },
       serviceBindings: { STOP_STATUS: service("authority", "CountControlStop"),
-        ...(publication && { AUTHORITY: service("authority", "PublicationLeaf") }),
+        ...(publication && { AUTHORITY: service("authority", name === "publication-sealed-v0" ? "ProbedPublicationLeaf" : "PublicationLeaf") }),
         TRACE: async request => {
           const kind = new URL(request.url).pathname.slice(1);
           trace.push({ kind, ...await request.json() });
@@ -228,6 +233,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
     const headers = Object.fromEntries(Object.entries(req.headers)
       .filter(([key]) => key === "x-leaf-shared-secret" || key.startsWith("x-axon-count-")));
     const entry = { route, op: wire.op, key: wire.args.key, task: headers["x-axon-count-reducer-task"] };
+    if (wire.op === "publication_verified") entry.planningBytes = wire.args.planning_read_bytes;
     storeCalls.push(entry);
     if (faults.stopBeforePublish && wire.op === "cas" && wire.args.key.endsWith("/_execution.json") &&
         JSON.parse(Buffer.from(wire.args.body_hex, "hex")).state.Published) await install();
@@ -417,7 +423,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
     const state = await snapshot();
     results[name] = { ...details, calls, nativeAudits: audits, direct: { ...spies.counts, control: directControl }, storeArrivals, ...state };
   };
-  return { spawn, faults, calls, trace, inspect, install, nativeCalls, storeCalls, authorize, source, stopStatus, snapshot, record, control, claims, sendDispatch,
+  return { spawn, faults, calls, trace, inspect, install, denials, nativeCalls, storeCalls, authorize, source, stopStatus, snapshot, record, control, claims, sendDispatch,
     profileSha: sha(profile), async bridgeLeaf() {
       return (await bridge.fetch("http://test.invalid/leaf", { method: "POST", body: "{}" })).status;
     },
@@ -1023,7 +1029,7 @@ if (reducerBin) {
       const { rows } = before;
       const journal = { execution: rows.execution_effects, exchange: rows.joined_exchange[0],
         reads: rows.joined_table_reads, exchangeReads: rows.joined_exchange_reads };
-      const proof = { journal, nativeCalls: s.nativeCalls, status: response[0], headers: response[2],
+      const proof = { journal, denials: s.denials, nativeCalls: s.nativeCalls, status: response[0], headers: response[2],
         transport: s.storeCalls, calls: s.calls, trace: s.trace, stderr: child.stderrText() };
       await writeFile(join(receipts, "publication-" + name + ".json"), JSON.stringify(proof, null, 2));
       const history = journal.execution;
@@ -1084,6 +1090,14 @@ if (reducerBin) {
       if (!fault) {
         const [status, arrow, headers] = response;
         assert.equal(status, 200);
+        const denied = reason => ({ status: "rejected", reason });
+        assert.deepEqual(s.denials, [{
+          attempt: denied("exchange_key_or_size"), allocation: denied("leaf_write_scope"),
+          overwrite: denied("leaf_write_scope"), size: denied("exchange_key_or_size"),
+        }]);
+        const verified = s.storeCalls.at(-1);
+        assert.deepEqual([verified.op, verified.status], ["publication_verified", "ok"]);
+        assert.ok(verified.planningBytes >= log.length + data.length && verified.planningBytes <= 16384);
         assert.equal(headers["content-type"], "application/vnd.apache.arrow.stream");
         for (const [field, expected] of Object.entries({ "snapshot-version": "0", "scan-bytes": "33316",
           "snapshot-files": "1", "leaf-invocations": "1", "native-invocations": "1",

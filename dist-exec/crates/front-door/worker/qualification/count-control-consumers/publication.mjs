@@ -21,6 +21,22 @@ export class PublicationLeaf extends WorkerEntrypoint {
   put(key, body, options, allocation) { return stub(this.env).putPart(key, body, options, allocation); }
 }
 
+// Exercise refusals with the real part bytes while its grant is live, before the valid create.
+export class ProbedPublicationLeaf extends PublicationLeaf {
+  async put(key, body, options, allocation) {
+    if (key.endsWith(".aggstate")) {
+      const denials = {
+        attempt: await super.put(key.replace("/f1-i1/", "/f1-i2/"), body, options, allocation),
+        allocation: await super.put(key, body, options, allocation + "0"),
+        overwrite: await super.put(key, body, { onlyIf: { etagMatches: "*" } }, allocation),
+        size: await super.put(key, new Uint8Array(65537), options, allocation),
+      };
+      await this.env.PROBES.fetch("http://trace/refusals", { method: "POST", body: JSON.stringify(denials) });
+    }
+    return super.put(key, body, options, allocation);
+  }
+}
+
 function scoped(env, headers) {
   return headers.get("x-axon-count-root") === env.COUNT_STORE_ROOT &&
     headers.get("x-axon-count-execution") === env.COUNT_CONTROL_EXECUTION_ID;
@@ -119,7 +135,11 @@ export class CountControlAuthority extends Harness {
     const { op, args } = wire;
     const { deadline_at_ms, leaf_read_bytes, planning_read_bytes, profile_sha256, reserved_table_read_bytes } = JSON.parse(row.receipt);
     const receipt = JSON.stringify({ deadline_at_ms, leaf_read_bytes, planning_read_bytes, profile_sha256, reserved_table_read_bytes });
+    const verified = op === "publication_verified";
+    if (verified && (!Number.isSafeInteger(args?.planning_read_bytes) ||
+        args.planning_read_bytes <= 0 || args.planning_read_bytes > planning_read_bytes)) return refused();
     if (!/^[0-9a-f]{32}$/.test(args?.nonce) || !same(args, {
+      ...(verified && { planning_read_bytes: args.planning_read_bytes }),
       nonce: args.nonce, deadline_at_ms, manifest_sha256: this.env.MANIFEST, receipt_sha256: await sha256Hex(encode(receipt)),
     })) return refused();
     if (op === "capture_begin") {
@@ -131,7 +151,7 @@ export class CountControlAuthority extends Harness {
     }
     const grant = this.#grant();
     if (!grant || grant.nonce !== args.nonce || !await this.#gate(grant).check()) return refused();
-    if (op === "publication_verified") {
+    if (verified) {
       if (!row.spent || !await exchangeComplete(this.ctx, this.env, this.#scope, grant, this.#gate(grant))) return refused();
     } else if (!["capture_begin", "capture_check"].includes(op) || row.spent) return refused();
     return { status: "ok", phase: op, identity: args };

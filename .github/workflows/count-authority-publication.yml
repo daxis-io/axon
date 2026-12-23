@@ -89,6 +89,8 @@ jobs:
             | tee "$COUNT_CONTROL_RECEIPTS/native-tests.txt"
           cargo test --locked -p axon-native-executor --lib --features count-exchange-qualification -- --test-threads=1 \
             | tee "$COUNT_CONTROL_RECEIPTS/reducer-tests.txt"
+          cargo test --locked -p axon-leaf-client --lib --features count-admission-qualification -- --test-threads=1 \
+            | tee "$COUNT_CONTROL_RECEIPTS/client-tests.txt"
           require_tests() {
             local log=$1
             shift
@@ -97,6 +99,7 @@ jobs:
             done
             grep -F "test result: ok. $# passed; 0 failed; 0 ignored; 0 measured;" "$log"
           }
+          require_tests "$COUNT_CONTROL_RECEIPTS/client-tests.txt" tests::retry_after_is_capped_by_30_seconds_and_remaining_budget
           require_tests "$COUNT_CONTROL_RECEIPTS/native-tests.txt" \
             handoff::scoped_admission::tests::requires_exact_fresh_control_grant \
             handoff::scoped_admission::tests::requires_one_exact_typed_stage_refusal_and_failing_driver \
@@ -217,6 +220,7 @@ jobs:
           sudo --preserve-env=AXON_COUNT_ADMISSION_RECEIVER_BIN,AXON_COUNT_ADMISSION_DEFAULT_BIN,AXON_COUNT_ADMISSION_RECEIPT,AXON_COUNT_JOINED_LEAF_BUILD \
             unshare --net bash -euc 'ip link set lo up; test "$(ip -o link show | cut -d: -f2 | xargs)" = lo; exec setpriv --reuid "$1" --regid "$2" --init-groups "$3" --test test/count-admission-authority.test.mjs test/count-lifecycle.test.mjs test/count-receiver-admission.test.mjs' \
             bash "$(id -u)" "$(id -g)" "$(command -v node)" | tee "$receipts/legacy-receiver.tap"
+          grep -Fx '# tests 107' "$receipts/legacy-receiver.tap"
           grep -Fx '# skipped 0' "$receipts/legacy-receiver.tap"
           grep -Fx '# fail 0' "$receipts/legacy-receiver.tap"
           jq -e '.results as $r | ["normal", "refusals", "preflight-timeout", "create-timeout", "lost-ack", "capture-joined-leaf", "default"] | all(. as $case | $r | has($case))' \
