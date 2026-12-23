@@ -1,0 +1,38 @@
+# Offline sentinels.
+name = "axon-signed-count-refusal-dry-caller"
+main = "probe.mjs"
+compatibility_date = "2026-11-01"
+account_id = "00000000000000000000000000000000"
+workers_dev = false
+preview_urls = false
+routes = []
+send_metrics = false
+logpush = false
+
+[exports.SignedCountRefusal]
+type = "workflow"
+name = "axon-signed-count-refusal-dry-definition"
+
+[secrets]
+required = ["FIXTURE_COUNT_HMAC_KEY"]
+
+[[services]]
+binding = "COUNT_DISPATCH"
+service = "axon-signed-count-refusal-dry-dispatch"
+entrypoint = "CountDispatch"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+persist = true
+invocation_logs = false
+head_sampling_rate = 1
+destinations = []
+
+[observability.traces]
+enabled = true
+persist = true
+head_sampling_rate = 1
+destinations = []

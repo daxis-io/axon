@@ -1,6 +1,5 @@
 import { WorkflowEntrypoint } from "cloudflare:workers";
-
-const EXPECTED_BODY = '{"error":"not_found"}';
+import { expectRefusal } from "./expect-refusal.mjs";
 
 /** @extends {WorkflowEntrypoint<Env>} */
 export class PrivateCountProbe extends WorkflowEntrypoint {
@@ -19,22 +18,7 @@ export class PrivateCountProbe extends WorkflowEntrypoint {
         "http://axon-count-dispatch.invalid/v3/count",
         { method: "GET", redirect: "manual" },
       );
-      if (response.status !== 404 || !response.body ||
-          response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
-        throw new Error("unexpected_dispatch_response");
-      }
-
-      // Compare the pinned bytes without buffering an arbitrary reply.
-      let offset = 0;
-      for await (const chunk of response.body) {
-        for (const byte of chunk) {
-          if (offset === EXPECTED_BODY.length || byte !== EXPECTED_BODY.charCodeAt(offset++)) {
-            throw new Error("unexpected_dispatch_response");
-          }
-        }
-      }
-      if (offset !== EXPECTED_BODY.length) throw new Error("unexpected_dispatch_response");
-      return /** @type {const} */ ({ status: 404, error: "not_found" });
+      return expectRefusal(response, /** @type {const} */ ({ status: 404, error: "not_found" }));
     });
   }
 }
