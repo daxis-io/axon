@@ -197,10 +197,10 @@ impl HttpScanRunner {
                     return Err(ScanError::Terminal);
                 }
                 StatusCode::UNPROCESSABLE_ENTITY if matches!(self.target, Target::Gate(_)) => {
-                    if response.is_control_code("limit_exceeded").await? {
-                        if let Target::Gate(gate) = &self.target {
-                            gate.reject("guest_scan_worker_limit");
-                        }
+                    if response.is_control_code("limit_exceeded").await?
+                        && let Target::Gate(gate) = &self.target
+                    {
+                        gate.reject("guest_scan_worker_limit");
                     }
                     return Err(ScanError::Terminal);
                 }

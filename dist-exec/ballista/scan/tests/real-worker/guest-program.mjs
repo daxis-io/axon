@@ -80,7 +80,7 @@ export async function guestProgram(fixtures, worker, mutated) {
                 return response.end(JSON.stringify({objects}));
             }
             assert.equal(url.pathname, "/v1/metadata/object");
-            if (job.logTooLarge && relative.startsWith(log) && !request.headers.range) {
+            if (job.logTooLarge && /^_delta_log\/\d{20}\.json$/.test(relative) && !request.headers.range) {
                 return response.writeHead(400).end("{}");
             }
             const full = await readFile(join(folder, relative)).catch(error => {

@@ -76,9 +76,6 @@ jobs:
           echo "AXON_STAGE_C_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Run SQL, disconnect control and 10 shutdown repetitions
         run: node dist-exec/ballista/scan/tests/real-worker/run.mjs functional
-      - name: Measure wide, dictionary and deletion-vector Worker scans
-        timeout-minutes: 10
-        run: node dist-exec/ballista/scan/tests/real-worker/run.mjs cpu-expanded
       - name: Build the guest executable
         working-directory: dist-exec/ballista
         run: cargo +1.95.0 build --locked -p axon-ballista-scan --bin axon-ballista-guest
@@ -99,3 +96,7 @@ jobs:
           cat "$AXON_STAGE_C/reserve-control.log"
           grep -q 'guest_three_slices_one_slot' "$AXON_STAGE_C/reserve-control.log"
           grep -q 'guest_scan_primary_units' "$AXON_STAGE_C/reserve-control.log"
+      - name: Measure wide, dictionary and deletion-vector Worker scans
+        if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
+        timeout-minutes: 10
+        run: node dist-exec/ballista/scan/tests/real-worker/run.mjs cpu-expanded
