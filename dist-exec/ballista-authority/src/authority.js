@@ -44,7 +44,7 @@ const REQUESTS = {
   scanStatus: [{}],
   runnerStatus: [{ job: text }, { token: text }],
   stop: [{ requestId: text, name: text, reason: text }],
-  submit: submission,
+  submit: submission, // Internal fixtures only. Launcher admission must arm the reconciler.
   runnerSubmit: [{ ...submission[0], epoch: positive }, submission[1]],
   runnerOverview: [{ through: uint }],
   bind: [bound],
@@ -188,15 +188,16 @@ export class BallistaJobAuthority extends DurableObject {
       return { ok: true, allowed: Boolean(!service.stopped && job && job.state === "Active" && job.boot !== null) };
     }
     if (op === "overview" || op === "runnerOverview") {
-      const unconfirmedJobs = this.#sql("SELECT id FROM jobs WHERE container_stopped = 0 ORDER BY seq")
-        .toArray().map(({ id }) => id);
+      const pending = this.#sql("SELECT id, lifetime_end FROM jobs WHERE container_stopped = 0 ORDER BY seq").toArray();
+      const unconfirmedJobs = pending.map(({ id }) => id);
+      const stuckJobs = pending.filter(({ lifetime_end }) => lifetime_end <= now).map(({ id }) => id);
       if (op === "runnerOverview" && unconfirmedJobs.length === 0) {
         this.#sql("INSERT INTO runner_fence VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET through = max(through, excluded.through)",
           args.through);
       }
       return {
         ok: true, generation: service.generation, stopped: Boolean(service.stopped),
-        allowance: service.allowance, reserved: service.reserved, unconfirmedJobs,
+        allowance: service.allowance, reserved: service.reserved, unconfirmedJobs, stuckJobs,
       };
     }
     if (op === "open") {

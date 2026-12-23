@@ -87,6 +87,42 @@ test("a surviving container retries failed routing and inactivity setup after re
   assert.deepEqual([repaired.intercept_calls, repaired.inactivity_calls], [3, 3]);
 });
 
+test("the launcher cannot confirm a running container or open a second slot", async (t) => {
+  const r = await setup(t);
+  await r.launch();
+  assert.deepEqual(await r.f.call("role", "RUNNER", "confirmStopped", r.a.job), { denied: true });
+  await r.confirmed(false);
+  const second = await r.f.call("role", "RUNNER", "submit", { ...START, key: "second" });
+  assert.deepEqual(second.result, deny("busy"));
+  assert.equal((await r.box()).state, "running");
+});
+
+test("initial routing failure prevents container start", async (t) => {
+  const r = await setup(t);
+  await r.actor("resetSetup");
+  assert.deepEqual(await r.issue(), deny("unavailable"));
+  assert.equal((await r.box()).starts, 0);
+  assert.deepEqual(await r.issue(), deny("start_refused"));
+});
+
+test("a stale authority reply cannot start an already confirmed runner", async (t) => {
+  const r = await setup(t);
+  await r.actor("hold", "saved-starting");
+  const pending = r.issue();
+  await r.paused("saved-starting");
+  await r.f.call("hold", "runnerStatus", "after", true);
+  await r.actor("release");
+  await r.f.paused("after");
+  await r.end("STOP");
+  await r.actor("ring");
+  assert.equal(await r.stage(), "confirmed");
+  await r.confirmed(true);
+  await r.f.call("release");
+  const reply = await pending;
+  assert.equal((await r.box()).starts, 0);
+  assert.deepEqual(reply, deny("start_refused"));
+});
+
 for (const phase of ["before starting", "after starting", "after start"]) {
   test(`runner SIGKILL ${phase} preserves at most one start`, async (t) => {
     const r = await setup(t);
@@ -253,6 +289,21 @@ test("idle reconciliation fences delayed admissions and rearms for a new submiss
   assert.ok(await f.call("reconciler", "deadline"));
 });
 
+test("a stale empty overview cannot disarm a newer admission", async (t) => {
+  const f = await fixture(t);
+  await open(f);
+  await f.call("hold", "runnerOverview", "after");
+  const pending = f.call("reconciler", "ring");
+  await f.paused("after");
+  const fresh = (await f.call("role", "RUNNER", "submit", START)).result;
+  assert.equal(fresh.ok, true);
+  const alarm = await f.call("reconciler", "deadline");
+  assert.ok(alarm);
+  await f.call("release");
+  await pending;
+  assert.equal(await f.call("reconciler", "deadline"), alarm);
+});
+
 test("lost status and confirmation replies leave a retryable sealed runner", async (t) => {
   const r = await setup(t);
   await r.launch();
@@ -278,6 +329,59 @@ test("runner exit triggers cleanup without trusting the exit code", async (t) =>
   assert.equal(await r.stage(), "confirmed");
   await r.confirmed(true);
   assert.equal((await status(r.f, r.a)).job.state, "Failed");
+});
+
+test("lost container monitoring seals and restarts before destroying", async (t) => {
+  const r = await setup(t);
+  await r.launch();
+  await r.actor("disconnect");
+  for (let i = 0; i < 100; i++) {
+    const { box, launch } = await r.actor("snapshot");
+    if (box.monitors === 2 || launch[0]?.phase === "confirmed") break;
+    await delay(10);
+  }
+  assert.equal(await r.stage(), "sealed");
+  const { box, alarm } = await r.actor("snapshot");
+  assert.deepEqual([box.monitors, box.state, box.destroys, alarm], [2, "running", 0, NOW + 10_000]);
+  await r.confirmed(false);
+  await r.actor("ring");
+  assert.deepEqual(await r.box().then(({ starts, destroys, state }) => [starts, destroys, state]), [1, 1, "absent"]);
+  await r.confirmed(true);
+});
+
+test("overdue cleanup backs off and stays visible until confirmed", async (t) => {
+  const r = await setup(t);
+  await r.launch();
+  await r.actor("mode", "fail");
+  const reopened = hardStop + 60_000;
+  await r.f.clock(reopened - 1);
+  await r.actor("clock", reopened - 1);
+  const overview = async () => (await r.f.call("role", "OPERATOR", "overview")).result;
+  await r.actor("ring");
+  assert.deepEqual((await overview()).stuckJobs, []);
+  assert.equal((await r.actor("snapshot")).alarm, reopened);
+  await r.f.clock(reopened);
+  await r.actor("clock", reopened);
+  await r.actor("ring");
+  assert.deepEqual((await overview()).stuckJobs, [r.a.job]);
+  const { alarm, box } = await r.actor("snapshot");
+  assert.equal(alarm, reopened + 60_000);
+  await r.actor("reconcile", r.a.job);
+  assert.equal((await r.box()).destroys, box.destroys);
+  await r.f.call("reconciler", "ring");
+  assert.ok((await r.f.call("reconciler", "deadline")) - Date.now() > 50_000);
+  await r.actor("clock", alarm);
+  await r.actor("ring");
+  assert.equal((await r.box()).destroys, box.destroys + 1);
+  await r.confirmed(false);
+  await r.actor("mode", null);
+  await r.actor("clock", alarm + 60_000);
+  await r.actor("ring");
+  await r.confirmed(true);
+  assert.deepEqual((await overview()).stuckJobs, []);
+  assert.equal((await r.actor("snapshot")).alarm, null);
+  await r.f.call("reconciler", "ring");
+  assert.equal(await r.f.call("reconciler", "deadline"), null);
 });
 
 test("two unconfirmed containers block admission and a published result stays readable", async (t) => {

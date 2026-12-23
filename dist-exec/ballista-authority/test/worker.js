@@ -107,9 +107,9 @@ export class TestAuthority extends BallistaJobAuthority {
   }
 
   async request(input) {
-    await this.#pause(input?.op, "before");
+    await this.#pause(input?.op, "before", input?.token);
     const result = await super.request(input);
-    await this.#pause(input?.op, "after");
+    await this.#pause(input?.op, "after", input?.token);
     if (this.#lose === input?.op && this.#lose !== undefined) {
       this.#lose = undefined;
       throw new Error("fake lost authority reply");
@@ -123,15 +123,16 @@ export class TestAuthority extends BallistaJobAuthority {
     await this.#pause("alarm", "after");
   }
 
-  async #pause(op, phase) {
-    if (op !== this.#hold?.op || phase !== this.#hold?.phase) return;
+  async #pause(op, phase, token) {
+    if (op !== this.#hold?.op || phase !== this.#hold?.phase || (this.#hold.tokenOnly && !token)) return;
     this.#phase = phase;
     await Promise.race([this.#hold.promise, scheduler.wait(30_000)]);
   }
 
-  hold(op, phase) {
+  hold(op, phase, tokenOnly = false) {
     const { promise, resolve } = Promise.withResolvers();
-    this.#hold = { op, phase, promise, resolve };
+    this.#phase = undefined;
+    this.#hold = { op, phase, promise, resolve, tokenOnly };
   }
 
   loseNext(op) { this.#lose = op; }

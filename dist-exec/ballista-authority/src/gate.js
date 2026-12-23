@@ -40,7 +40,6 @@ export class Runner extends WorkerEntrypoint {
   fail(job, token, reason, boot) {
     return ask(this.env, "fail", { job, token, reason, ...(boot === undefined ? {} : { boot }) });
   }
-  confirmStopped(job) { return ask(this.env, "confirmStopped", { job }); }
   overview() { return ask(this.env, "overview"); }
 }
 

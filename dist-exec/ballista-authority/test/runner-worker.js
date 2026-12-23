@@ -5,6 +5,7 @@ class FakeContainer {
   #storage;
   #pause;
   #listeners = new Set();
+  #disconnected = false;
 
   constructor(storage, pause) {
     this.#storage = storage;
@@ -26,7 +27,7 @@ class FakeContainer {
   }
 
   get running() {
-    return this.snapshot().state !== "absent";
+    return !this.#disconnected && this.snapshot().state !== "absent";
   }
 
   mode(value) {
@@ -77,9 +78,16 @@ class FakeContainer {
   exit(failure = false) {
     this.#storage.sql.exec("UPDATE fake_container SET state = 'absent'");
     for (const listener of this.#listeners) {
-      if (failure) listener.reject(new Error("fake process exit"));
+      if (failure) listener.reject(Object.assign(new Error("fake process exit"), { exitCode: 1 }));
       else listener.resolve();
     }
+    this.#listeners.clear();
+  }
+
+  disconnect() {
+    // Workerd clears local running on a monitor rejection without stopping the container.
+    this.#disconnected = true;
+    for (const listener of this.#listeners) listener.reject(new Error("fake container connection lost"));
     this.#listeners.clear();
   }
 
@@ -88,6 +96,7 @@ class FakeContainer {
   }
 
   async destroy() {
+    if (!this.running) return;
     this.#storage.sql.exec("UPDATE fake_container SET destroys = destroys + 1");
     await this.#pause("destroy");
     const { mode } = this.snapshot();
@@ -135,6 +144,7 @@ export class TestJobRunner extends BallistaJobRunner {
   ring() { return this.alarm(); }
   mode(value) { this.#fake.mode(value); }
   exit(failure) { this.#fake.exit(failure); }
+  disconnect() { this.#fake.disconnect(); }
   completeStart() { this.#fake.completeStart(); }
   resetSetup() { this.#fake.resetSetup(); }
   async snapshot() {

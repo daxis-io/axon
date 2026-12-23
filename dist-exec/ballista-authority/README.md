@@ -9,7 +9,7 @@ authority's Durable Object. The Worker carrying these entrypoints owns
 | --- | --- | --- |
 | GuestGate | Query container | Bound job routes below |
 | Operator | Verified operator | open, stop, overview |
-| Runner | Trusted launcher | submit, launch, status, cancel, fail, confirmStopped, overview |
+| Runner | Trusted launcher | submit, launch, status, cancel, fail, overview |
 | ResultReader | Download service | describe, read |
 | StopStatus | Scan Worker | GET https://stop.internal/v1/status |
 
@@ -111,18 +111,37 @@ authority after saving it and invokes start without another await. A restart
 reattaches monitoring and restores the inactivity timeout. The Runner
 polls every 10 seconds and attempts destroy by deadline plus 60 seconds even
 when authority lookup fails. It durably seals the job before checking for
-absence and rechecks the runtime running flag after destroy before
-confirmation. A failed, hung or ambiguous destroy remains retryable. The
-reconciler waits for the launch window to close before sealing an unclaimed
-job, since an operator may still hold the original launch token.
+absence. Only the per-job Runner object can confirm a stop, after checking
+the runtime running flag following destroy. A failed, hung or ambiguous
+destroy remains retryable. The reconciler waits for the 30-second launch
+window to close before sealing an unclaimed job, since an operator may
+still hold the original launch token. The window includes cold startup
+and guest bind. The internal authority's raw `submit` is for local fixtures.
+
+If monitoring rejects without a numeric integer exit code, the Runner
+seals and syncs the job, then resets itself with cleanup already scheduled.
+This matters because Workerd clears its local running flag on a monitor
+error and skips the destroy request when that flag is false. The replacement
+Runner uses a fresh container observation before it can confirm.
+[Workerd container implementation](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.c%2B%2B)
+
+At slot reopen (deadline plus 120 seconds), the per-job cleanup backs off to
+once per minute and continues until confirmed. The reconciler also backs off
+when only overdue jobs remain. Operator `overview.stuckJobs` lists the IDs
+still unconfirmed at that point and can drive an alert. It contains no
+attempt tokens.
 
 The durable recheck is the start authorization boundary. STOP can commit
 while the recheck reply is in transit, and a provider can acknowledge a start
 before readiness. The gate fences the guest and the Runner reacts to the
 next alarm or status observation. The fake tests cover those races locally.
 The hosted trial must qualify container startup, routing and destruction
-under real runtime movement. The joined image and guest exit timer belong
-to PRs 4a and 4c.
+under real runtime movement. It must verify that a fresh Runner sees a
+surviving container, that an in-flight start cannot materialize after a
+replacement observes absence, and that a replaced Runner cannot issue a
+start after another instance has sealed the job. Alarms can arrive after
+the inactivity timeout, which can fail a live job. The joined image and
+guest exit timer belong to PRs 4a and 4c.
 
 ## Cost gate
 

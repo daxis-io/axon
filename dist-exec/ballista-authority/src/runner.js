@@ -1,9 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
+import { LIMITS } from "./authority.js";
 import { refuse, string } from "./results.js";
 
 export const POLL_MS = 10_000;
 export const HARD_STOP_MS = 60_000;
 export const RUNNER_INSTANCE = "standard-1";
+const STUCK_POLL_MS = 60_000;
 const IO_MS = 2000;
 const GATE_HOST = "gate.internal";
 const id = string(256);
@@ -43,6 +45,7 @@ export class BallistaJobRunner extends DurableObject {
   #clock;
   #box;
   #watching = false;
+  #lostContact = false;
   #routed = false;
   #timeoutSet = false;
 
@@ -60,6 +63,14 @@ export class BallistaJobRunner extends DurableObject {
 
   #row() {
     return this.ctx.storage.sql.exec("SELECT * FROM launch").toArray()[0];
+  }
+
+  #arm(deadline) {
+    const now = this.#clock();
+    const hard = deadline + HARD_STOP_MS;
+    const reopen = deadline + LIMITS.tail;
+    const next = now >= reopen ? now + STUCK_POLL_MS : Math.min(now + POLL_MS, reopen);
+    return this.ctx.storage.setAlarm(now < hard ? Math.min(next, hard) : next);
   }
 
   #owns(job) {
@@ -83,7 +94,7 @@ export class BallistaJobRunner extends DurableObject {
     const claimed = storage.transactionSync(() => {
       if (this.#row()) return false;
       storage.sql.exec("INSERT INTO launch VALUES (?, ?, 'starting', 1)", job, before.deadline);
-      alarmWrite = storage.setAlarm(Math.min(this.#clock() + POLL_MS, before.deadline + HARD_STOP_MS));
+      alarmWrite = this.#arm(before.deadline);
       return true;
     });
     if (!claimed) return refuse("start_refused");
@@ -129,17 +140,23 @@ export class BallistaJobRunner extends DurableObject {
     if (!this.#box?.running) return;
     if (!this.#watching) {
       this.#watching = true;
-      const ended = async () => {
+      const ended = async (knownExit) => {
+        if (!knownExit) this.#lostContact = true;
         this.#watching = false;
         const row = this.#row();
-        if (row?.phase === "starting" && this.#box.running === false) {
+        if (!knownExit && row && row.phase !== "confirmed") {
+          await this.#stop(row.job, row.deadline);
+        } else if (row?.phase === "starting" && this.#box.running === false) {
           await this.#tick(row.job, true);
         }
       };
       try {
-        this.ctx.waitUntil(this.#box.monitor().then(ended, ended).catch(() => {}));
+        this.ctx.waitUntil(this.#box.monitor().then(
+          () => ended(true), (error) => ended(Number.isInteger(error?.exitCode)),
+        ).catch(() => {}));
       } catch {
-        this.#watching = false;
+        await ended(false);
+        return;
       }
     }
     // Monitor, routing, and inactivity setup each recover independently.
@@ -154,6 +171,9 @@ export class BallistaJobRunner extends DurableObject {
 
   async reconcile(job) {
     if (!this.#owns(job)) return refuse("invalid_request");
+    const row = this.#row();
+    if (row && this.#clock() >= row.deadline + LIMITS.tail
+      && (await this.ctx.storage.getAlarm()) > this.#clock()) return { ok: true };
     return this.#tick(job);
   }
 
@@ -162,11 +182,8 @@ export class BallistaJobRunner extends DurableObject {
     if (row && row.job !== job) return refuse("invalid_request");
     if (row?.phase === "confirmed") return { ok: true };
 
-    const now = this.#clock();
     const hard = row && row.deadline + HARD_STOP_MS;
-    if (row) {
-      await this.ctx.storage.setAlarm(hard > now ? Math.min(now + POLL_MS, hard) : now + POLL_MS);
-    }
+    if (row) await this.#arm(row.deadline);
     const hardDue = () => Boolean(row && this.#clock() >= hard);
     if (row?.phase === "sealed" || hardDue()) {
       return this.#stop(job, row.deadline);
@@ -192,15 +209,17 @@ export class BallistaJobRunner extends DurableObject {
       storage.sql.exec(`INSERT INTO launch VALUES (?, ?, 'sealed', 0)
         ON CONFLICT(job) DO UPDATE SET phase = 'sealed'`, job, deadline);
     });
-    await storage.setAlarm(this.#clock() + POLL_MS);
+    await this.#arm(deadline);
     await storage.sync();
     const sealed = this.#row();
     if (sealed?.phase !== "sealed") return refuse("unavailable");
+    this.#resetIfDisconnected();
     // A later alarm may retry the same sealed container while a prior destroy is hung.
     if (sealed.attempted || this.#box.running) {
       const destroyed = await bounded(async () => { await this.#box.destroy(); return true; });
       if (!destroyed) return refuse("unavailable");
     }
+    this.#resetIfDisconnected();
     if (this.#box.running !== false) return refuse("unavailable");
     const confirmed = await bounded(() => ask(this.env, "confirmStopped", { job }));
     if (!confirmed?.ok) return confirmed ?? refuse("unavailable");
@@ -208,6 +227,13 @@ export class BallistaJobRunner extends DurableObject {
     await storage.sync();
     await storage.deleteAlarm();
     return { ok: true };
+  }
+
+  #resetIfDisconnected() {
+    // Workerd can clear running before the monitor rejection reaches this object.
+    if (this.#lostContact || (this.#watching && this.#box.running === false)) {
+      this.ctx.abort("Container monitoring lost", { retryAlarm: false });
+    }
   }
 }
 
@@ -245,14 +271,15 @@ export class RunnerReconciler extends DurableObject {
     await storage.setAlarm(Date.now() + POLL_MS);
     const overview = await bounded(() => ask(this.env, "runnerOverview", { through }));
     if (!overview?.ok) return;
-    if (overview.unconfirmedJobs.length === 0) {
-      // The authority has closed every epoch seen by this pass before we go idle.
-      let deletion;
+    if (overview.unconfirmedJobs.length === overview.stuckJobs.length) {
+      // Do not overwrite an alarm armed by an admission during the overview request.
+      let alarmWrite;
       storage.transactionSync(() => {
-        if (this.#epoch() === through) deletion = storage.deleteAlarm();
+        if (this.#epoch() !== through) return;
+        alarmWrite = overview.stuckJobs.length
+          ? storage.setAlarm(Date.now() + STUCK_POLL_MS) : storage.deleteAlarm();
       });
-      await deletion;
-      return;
+      await alarmWrite;
     }
     await Promise.all(overview.unconfirmedJobs.map((job) =>
       bounded(() => this.env.JOB_RUNNERS.getByName(job).reconcile(job))));
