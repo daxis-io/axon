@@ -8,7 +8,7 @@ Supply the Worker secret `LEAF_SHARED_SECRET` in the `x-leaf-shared-secret` head
 
 Cancelled requests and memory: the runtime can leave a disconnected request suspended with its body, buffered ranges, and partial state until the future resumes, is dropped, or the isolate is discarded. Admission can reclaim its expired lease while those allocations remain. Budget `MAX_BUFFERED_BYTES` and `MAX_CONCURRENT_SCANS` for that overlap.
 
-The [private row stream](STREAM.md) uses the normal lease during admission and request upload. Once the response is ready, its slot is held until the body finishes or is dropped, with a backstop at the scan deadline plus 250 ms. A poll at or after the scan deadline stops issuing reads. Each table GET also checks STOP through a service subrequest in the hosted build. Both calls count toward the Worker subrequest limit.
+The [private row stream](STREAM.md) uses the normal lease during admission and request upload. Once the response is ready, its slot is held until the body finishes or is dropped, with a backstop at the scan deadline plus 250 ms. A poll at or after the scan deadline stops issuing reads. The stream contract specifies the table GET cap and timed STOP refreshes. R2 GETs and hosted STOP calls both count toward the Worker subrequest limit.
 
 The gate relies on worker-build's default panic recovery to replace a trapped WASM instance and reset its state. Disabling that recovery with `--no-panic-recovery` or a custom shim breaks that assumption; do not use either without another reset mechanism.
 
