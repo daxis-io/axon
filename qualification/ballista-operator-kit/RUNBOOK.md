@@ -57,9 +57,11 @@ decisions and actions the owner must do personally.
     ```
 
 11. **Owner reads the allowances.** Record the dashboard's Workers, R2 and
-    Containers allowances and confirm spending restrictions. These readings
+    Containers allowances and confirm spending restrictions. Confirm that the
+    account is already on the Workers Paid plan. These readings
     expire **ten minutes after observation**. Take them after all staging and
-    immediately before approving the run.
+    immediately before approving the run. Step 15 needs a five-minute wait
+    inside the same ten minutes.
 12. **Owner approves the hosted run.** Approve the exact manifest digest,
     three private Workers, one standard-1 Container app, one image copy, three
     temporary buckets, the private bridge, token policy, diagnostic setting,
@@ -78,7 +80,14 @@ decisions and actions the owner must do personally.
     confirmation. If the snapshot has expired by then, the kit refuses the
     query and tears down. Another run requires a new approval and run ID.
 15. **Owner personally types the exact confirmation.** Wait for the STOP
-    proof to pass. Typing the phrase releases STOP and authorizes the query.
+    proof to pass. **Then wait until at least five minutes after the kit
+    recorded `app-ready`,** and check that the dashboard shows no error for the
+    app. Cloudflare says a first Container deployment needs several minutes
+    before requests succeed, and gives no exact time. Neither the kit nor the
+    STOP proof starts a Container, so confirming early could use up the only
+    attempt. The ten-minute cutoff starts at confirmation, so waiting does not
+    shorten it. Typing the phrase releases STOP and authorizes the query.
+    [Container setup](https://developers.cloudflare.com/containers/get-started/)
 16. **Owner watches the result and alerts.** Keep the terminal open and do not
     press Ctrl-C while the query runs. Use the dashboard for an emergency stop.
     Exit 1 alone is no reason to start a second run. Check `query`, `shutdown`,
