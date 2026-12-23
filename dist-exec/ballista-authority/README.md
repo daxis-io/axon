@@ -9,7 +9,7 @@ authority's Durable Object. The Worker carrying these entrypoints owns
 | --- | --- | --- |
 | GuestGate | Query container | Bound job routes below |
 | Operator | Verified operator | open, stop, overview |
-| Runner | Trusted launcher | submit, status, cancel, fail, confirmStopped, overview |
+| Runner | Trusted launcher | submit, launch, status, cancel, fail, confirmStopped, overview |
 | ResultReader | Download service | describe, read |
 | StopStatus | Scan Worker | GET https://stop.internal/v1/status |
 
@@ -85,6 +85,45 @@ The host treats `409` as final, backs off from debited `503 busy` with at most
 four tries per scan, and may retry `502` or a lost connection against the job
 budget. An unmarked gate `503 busy` has spent no unit.
 
+## Runner lifecycle
+
+Keep `JOB_RUNNERS` (one container-enabled Durable Object per job) and
+`RUNNER_RECONCILER` (one alarm-only Durable Object) internal. The Runner
+entrypoint journals an admission epoch and arms reconciliation before asking
+the authority to submit, so an admitted job can be found even when the reply
+and token are lost. An empty authority snapshot fences the observed epochs.
+The reconciler disarms only if its epoch still matches that snapshot. A caller
+can retry an overtaken admission with the same client key.
+
+After a successful first submission the trusted launcher calls
+`launch(job, token, sql, tables)`. The table argument is a map from table name
+to a pinned nonnegative version (number or decimal string). Configure an
+image named `guest` under the Durable Object scheduling policy and bind
+`GUEST_GATE` to the private GuestGate entrypoint. The container uses the
+standard-1 profile, Internet disabled, and a single outbound intercept at
+`gate.internal`. The guest receives `BALLISTA_JOB`, `BALLISTA_ATTEMPT`,
+`BALLISTA_SQL`, `BALLISTA_TABLES`, `BALLISTA_GATE` and
+`BALLISTA_REMAINING_MS`. The Runner persists only the launch phase, job id
+and deadline. The guest creates and binds its own boot id.
+
+A durably synced starting mark is irreversible. The Runner rechecks the
+authority after saving it and invokes start without another await. A restart
+reattaches monitoring and restores the inactivity timeout. The Runner
+polls every 10 seconds and attempts destroy by deadline plus 60 seconds even
+when authority lookup fails. It durably seals the job before checking for
+absence and rechecks the runtime running flag after destroy before
+confirmation. A failed, hung or ambiguous destroy remains retryable. The
+reconciler waits for the launch window to close before sealing an unclaimed
+job, since an operator may still hold the original launch token.
+
+The durable recheck is the start authorization boundary. STOP can commit
+while the recheck reply is in transit, and a provider can acknowledge a start
+before readiness. The gate fences the guest and the Runner reacts to the
+next alarm or status observation. The fake tests cover those races locally.
+The hosted trial must qualify container startup, routing and destruction
+under real runtime movement. The joined image and guest exit timer belong
+to PRs 4a and 4c.
+
 ## Cost gate
 
 `config/wrangler.gate.example.json` and `config/wrangler.scan.example.json`
@@ -93,8 +132,10 @@ The price test reads their CPU limits, 1,000 ms for the gate and 30,000 ms for
 the scan Worker, and the scan caps. The scan PR must adopt the corresponding
 settings before hosted use.
 
-The price test requires 413,306 micro-dollars ($0.413306) for the modeled
-workload at public marginal rates. The job reservation is 500,000
+The price test requires 415,829 micro-dollars ($0.415829) with the Runner enabled,
+up from 413,306 micro-dollars for the gate alone. The delta adds 96 job
+polls and 102 reconciliation passes, their modeled requests and SQLite
+rows, and the reconciler duration at public marginal rates. The job reservation is 500,000
 micro-dollars ($0.50). The model includes a standard-1 container for up to
 1,020 seconds, Standard R2, and one month of result retention. It prices all
 modeled CPU, including STOP. Before approval, verify that result deletion fits
@@ -103,9 +144,10 @@ fits the one-second limit.
 
 This is a reservation, not a guaranteed maximum bill. Cloudflare applies
 CPU limits approximately. Invalid traffic, download traffic, account rounding,
-retention past the priced month, and leaked containers can add costs. Set the
+retention past the priced month, and cleanup past the modeled lifetime can
+add costs. Set the
 account Workers spending limit before the pilot.
 
 Run `npm ci --ignore-scripts --no-audit --no-fund`, `npm run lint`, and
 `npm test` in this directory. Tests use loopback Workerd, local R2 and SQLite,
-a full named case manifest, and 23 guard mutations.
+a full named case manifest, and 33 guard mutations.

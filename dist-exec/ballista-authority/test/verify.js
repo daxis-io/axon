@@ -76,9 +76,25 @@ const gateTests = [
   "private role entrypoints reject every other role operation",
   "recordPart refuses conflicting metadata directly",
 ];
+const runnerTests = [
+  "runner saves and syncs one private start and reattaches after hard restart",
+  "a surviving container retries failed routing and inactivity setup after restart",
+  ...["before starting", "after starting", "after start"].map((phase) => `runner SIGKILL ${phase} preserves at most one start`),
+  ...["STOP", "cancel", "deadline"].flatMap((cause) => ["before start", "during start", "while running"]
+    .map((phase) => `${cause} reaches the runner ${phase}`)),
+  ...["fail", "hang", "lie"].map((mode) => `runner retries a destroy that can ${mode} without confirming a running container`),
+  "hard stop destroys at deadline plus 60 seconds even without an authority reply",
+  ...["before sealing", "after sealing", "before confirmation save", "after confirmation save"]
+    .map((phase) => `runner SIGKILL ${phase} resumes cleanup idempotently`),
+  "reconciler seals a lost submission before confirmation and leaves a running one alone",
+  "idle reconciliation fences delayed admissions and rearms for a new submission",
+  "lost status and confirmation replies leave a retryable sealed runner",
+  "runner exit triggers cleanup without trusting the exit code",
+  "two unconfirmed containers block admission and a published result stays readable",
+];
 const priceTest = "priced job envelope fits the fixed reservation";
 const suites = new Map([
-  ["authority.test.js", expected], ["results.test.js", resultTests], ["gate.test.js", gateTests], ["price.test.js", [priceTest]],
+  ["authority.test.js", expected], ["results.test.js", resultTests], ["gate.test.js", gateTests], ["price.test.js", [priceTest]], ["runner.test.js", runnerTests],
 ]);
 
 const guards = [
@@ -123,6 +139,16 @@ const guards = [
   ["list attributes", ".map(({ key, size, uploaded }) => ({ key, size, uploaded: uploaded.toISOString() }))",
     ".map(({ key }) => ({ key }))", "metadata lists one page of at most one thousand names", "gate.js"],
   ["pinned gate CPU", '"cpu_ms": 1000', '"cpu_ms": 30000', priceTest, "../config/wrangler.gate.example.json"],
+  ["durable starting mark", 'storage.sql.exec("INSERT INTO launch VALUES (?, ?, \'starting\', 1)", job, before.deadline);',
+    "", "runner saves and syncs one private start and reattaches after hard restart", "runner.js"],
+  ["authority re-check", 'const current = await bounded(() => ask(this.env, "runnerStatus", { job, token }));',
+    "const current = before;", "STOP reaches the runner before start", "runner.js"],
+  ["never-start mark", "storage.sql.exec(`INSERT INTO launch VALUES (?, ?, 'sealed', 0)\n        ON CONFLICT(job) DO UPDATE SET phase = 'sealed'`, job, deadline);",
+    "", "reconciler seals a lost submission before confirmation and leaves a running one alone", "runner.js"],
+  ["running check", 'if (this.#box.running !== false) return refuse("unavailable");',
+    "", "runner retries a destroy that can lie without confirming a running container", "runner.js"],
+  ["hard stop", "Boolean(row && this.#clock() >= hard)", "false",
+    "hard stop destroys at deadline plus 60 seconds even without an authority reply", "runner.js"],
 ];
 
 async function results(folder, name) {

@@ -22,10 +22,18 @@ export class Operator extends WorkerEntrypoint {
 }
 
 export class Runner extends WorkerEntrypoint {
-  submit(args) {
+  async submit(args) {
     if (!args || Object.getPrototypeOf(args) !== Object.prototype || Object.hasOwn(args, "op")
       || Object.hasOwn(args, "protocol")) return { ok: false, error: "invalid_request" };
-    return ask(this.env, "submit", args);
+    try {
+      return await this.env.RUNNER_RECONCILER.getByName("reconcile").submit(args);
+    } catch {
+      return { ok: false, error: "unavailable" };
+    }
+  }
+  launch(job, token, sql, tables) {
+    if (!id(job) || !id(token)) return { ok: false, error: "invalid_request" };
+    return this.env.JOB_RUNNERS.getByName(job).launch(job, token, sql, tables);
   }
   status(tenant, principal, job) { return ask(this.env, "status", { tenant, principal, job }); }
   cancel(tenant, principal, job) { return ask(this.env, "cancel", { tenant, principal, job }); }

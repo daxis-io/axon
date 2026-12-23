@@ -20,8 +20,9 @@ test("priced job envelope fits the fixed reservation", async (t) => {
     [1000, 30_000, 256, 16, 10_000]);
   assert.ok(gateProfile.compatibility_date >= "2026-11-17");
   const f = await fixture(t);
-  const { ceiling, duration, tail, debits, MAX_PART_BYTES, MAX_PARTS, SCAN_BYTES } =
+  const { ceiling, duration, tail, debits, MAX_PART_BYTES, MAX_PARTS, SCAN_BYTES, HARD_STOP_MS, POLL_MS, RUNNER_INSTANCE } =
     await f.call("control", "priceLimits");
+  assert.equal(RUNNER_INSTANCE, "standard-1");
   const { scan, metadata, upload } = debits;
   const lifetime = (duration + tail) / 1000;
   const stopChecks = scan * checks;
@@ -29,7 +30,9 @@ test("priced job envelope fits the fixed reservation", async (t) => {
   const controlRequests = 32;
   const gateCalls = gateRequests + stopChecks + controlRequests;
   const workers = gateCalls + scan;
-  const authority = gateRequests + 2 * upload + stopChecks + controlRequests;
+  const runnerTicks = Math.ceil((duration + HARD_STOP_MS) / POLL_MS);
+  const reconcileTicks = Math.ceil((duration + tail) / POLL_MS);
+  const authority = gateRequests + 2 * upload + stopChecks + controlRequests + 2 * runnerTicks + 4 * reconcileTicks;
 
   // Charge every unit at the public marginal rate, before any included usage.
   const prices = [
@@ -40,9 +43,9 @@ test("priced job envelope fits the fixed reservation", async (t) => {
     ["Scan CPU milliseconds", scan * scanCpu, 0.02 / 1e6, WORKERS, CHECKED],
     ["Gate CPU milliseconds", gateCalls * gateCpu, 0.02 / 1e6, WORKERS, CHECKED],
     ["Authority requests", authority, 0.15 / 1e6, DO, CHECKED],
-    ["Authority and Runner GB-seconds", lifetime * 0.128 * 2, 12.50 / 1e6, DO, CHECKED],
+    ["Authority, Runner and reconciler GB-seconds", lifetime * 0.128 * 3, 12.50 / 1e6, DO, CHECKED],
     ["Authority SQLite rows read", authority * 16, 0.001 / 1e6, DO, CHECKED],
-    ["Authority SQLite rows written", (gateRequests + upload + controlRequests) * 4, 1.00 / 1e6, DO, CHECKED],
+    ["Authority SQLite rows written", (gateRequests + upload + controlRequests + runnerTicks + reconcileTicks) * 4, 1.00 / 1e6, DO, CHECKED],
     ["Authority SQLite GB-month", 1024 ** 2 / 1e9, 0.20, DO, CHECKED],
     ["Container vCPU-seconds", lifetime * 0.5, 0.000020, CONTAINERS, CHECKED],
     ["Container GiB-seconds", lifetime * 4, 0.0000025, CONTAINERS, CHECKED],
@@ -51,7 +54,7 @@ test("priced job envelope fits the fixed reservation", async (t) => {
   ];
   assert.deepEqual(prices.map(([name]) => name), [
     "R2 reads", "R2 writes and metadata lists", "R2 retention GB-month", "Worker requests", "Scan CPU milliseconds", "Gate CPU milliseconds",
-    "Authority requests", "Authority and Runner GB-seconds", "Authority SQLite rows read", "Authority SQLite rows written",
+    "Authority requests", "Authority, Runner and reconciler GB-seconds", "Authority SQLite rows read", "Authority SQLite rows written",
     "Authority SQLite GB-month", "Container vCPU-seconds", "Container GiB-seconds", "Container disk GB-seconds",
     "Container egress GB",
   ]);

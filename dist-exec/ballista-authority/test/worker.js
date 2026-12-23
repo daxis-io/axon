@@ -1,5 +1,8 @@
+export { TestJobRunner, TestReconciler } from "./runner-worker.js";
+
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { MAX_PART_BYTES, MAX_PARTS, ResultReader, storePart, withUpload } from "../src/results.js";
+import { HARD_STOP_MS, POLL_MS, RUNNER_INSTANCE } from "../src/runner.js";
 import { GuestGate, SCAN_BYTES } from "../src/gate.js";
 import { BallistaJobAuthority, LIMITS, default as handler } from "../src/authority.js";
 
@@ -63,6 +66,7 @@ export class TestAuthority extends BallistaJobAuthority {
   #hold;
   #phase;
   #syncCount = 0;
+  #lose;
 
   constructor(ctx, env) {
     super(ctx, env, () => this.#time);
@@ -106,6 +110,10 @@ export class TestAuthority extends BallistaJobAuthority {
     await this.#pause(input?.op, "before");
     const result = await super.request(input);
     await this.#pause(input?.op, "after");
+    if (this.#lose === input?.op && this.#lose !== undefined) {
+      this.#lose = undefined;
+      throw new Error("fake lost authority reply");
+    }
     return result;
   }
 
@@ -125,6 +133,8 @@ export class TestAuthority extends BallistaJobAuthority {
     const { promise, resolve } = Promise.withResolvers();
     this.#hold = { op, phase, promise, resolve };
   }
+
+  loseNext(op) { this.#lose = op; }
 
   phase() {
     return this.#phase ?? null;
@@ -155,6 +165,7 @@ export class TestAuthority extends BallistaJobAuthority {
       service: rows("service"),
       jobs: rows("jobs"),
       stops: rows("stops"),
+      runnerFence: rows("runner_fence"),
       parts: rows("parts"),
       alarm: await storage.getAlarm(),
     };
@@ -214,7 +225,7 @@ export class ResultControl extends WorkerEntrypoint {
 
   scanMode(mode) { scanMode = mode; }
 
-  priceLimits() { return { ...LIMITS, MAX_PART_BYTES, MAX_PARTS, SCAN_BYTES }; }
+  priceLimits() { return { ...LIMITS, MAX_PART_BYTES, MAX_PARTS, SCAN_BYTES, HARD_STOP_MS, POLL_MS, RUNNER_INSTANCE }; }
 
   calls() {
     return { puts: [...puts], gets: [...gets], scans: [...scans], metadata: [...metadata], tableReads, cancelled };
