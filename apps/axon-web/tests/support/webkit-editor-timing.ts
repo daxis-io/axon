@@ -1,12 +1,15 @@
 import type { Page, TestInfo, test as playwrightTest } from '@playwright/test';
 
-// Opt-in timing for the two local-folder cases that time out in WebKit while the dialog already shows
-// the expected text. AXON_EDITOR_TIMING=webkit turns it on; without it no hook is registered.
+// Opt-in timing for the two local-folder cases that time out in WebKit while the dialog already
+// contains the expected text. AXON_EDITOR_TIMING=webkit turns it on; without it no hook is registered.
 //
 // The page keeps its own notes: a 500 ms timer, folder selections and when known dialog texts came and
 // went. It sends nothing while the case runs, because any command could wake a stalled page and hide
 // the stall. A failed case is read once, after its outcome is settled and before the page closes.
 // webkit-editor-timing-reporter.ts adds durations and writes the evidence file.
+//
+// A `-present` or `-absent` mark says whether a dialog's DOM text contains a phrase. It does not say
+// that the phrase was visible.
 //
 // Only fixed labels and numbers leave the page. The timer itself could keep an idle page awake, so a
 // case that passes with this on does not show that the stall is gone.
@@ -22,6 +25,8 @@ export const timedEngine = () =>
 
 const MAX_MARKS = 40;
 const READ_TIMEOUT_MS = 1_500;
+// Taken from the case's own time, so it is short. Setup normally takes a few milliseconds.
+const SETUP_TIMEOUT_MS = 1_000;
 const DIALOG_TEXTS = {
   parsed: 'Delta log parsed',
   malformed: 'malformed task response',
@@ -29,7 +34,7 @@ const DIALOG_TEXTS = {
 };
 const MARKS = [
   'folder-selected',
-  ...Object.keys(DIALOG_TEXTS).flatMap((text) => [`${text}-shown`, `${text}-gone`]),
+  ...Object.keys(DIALOG_TEXTS).flatMap((text) => [`${text}-present`, `${text}-absent`]),
 ];
 const PAGE_OPTIONS = {
   key: '__axonEditorTiming',
@@ -42,7 +47,7 @@ const PAGE_OPTIONS = {
 function observePage({ key, heartbeatMs, maxMarks, texts }: typeof PAGE_OPTIONS) {
   if (window !== window.top) return;
   const marks: { mark: string; selection: number; at_ms: number }[] = [];
-  const shown = new Set<string>();
+  const present = new Set<string>();
   let selection = 0;
   let dropped = 0;
   let ticks = 0;
@@ -81,11 +86,11 @@ function observePage({ key, heartbeatMs, maxMarks, texts }: typeof PAGE_OPTIONS)
     const dialogs = [...document.querySelectorAll('[role="dialog"]')];
     const content = dialogs.map((dialog) => dialog.textContent).join('\n');
     for (const [name, text] of texts) {
-      if (content.includes(text!) === shown.has(name!)) continue;
-      if (shown.delete(name!)) mark(`${name}-gone`);
+      if (content.includes(text!) === present.has(name!)) continue;
+      if (present.delete(name!)) mark(`${name}-absent`);
       else {
-        shown.add(name!);
-        mark(`${name}-shown`);
+        present.add(name!);
+        mark(`${name}-present`);
       }
     }
   }).observe(document, { childList: true, subtree: true, characterData: true });
@@ -121,10 +126,29 @@ type PageState = {
   marks_dropped: number;
 };
 
+type Setup = 'ready' | 'timed-out' | 'failed';
+
+/** Never rejects. What `action` does after the limit is ignored. */
+async function bounded<T>(action: () => Promise<T>, timeoutMs: number) {
+  let timer: NodeJS.Timeout | undefined;
+  const settled = (async () => action())().then(
+    (value) => ({ status: 'done' as const, value }),
+    () => ({ status: 'failed' as const }),
+  );
+  const limit = new Promise<{ status: 'timed-out' }>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs, { status: 'timed-out' });
+  });
+  const outcome = await Promise.race([settled, limit]);
+  clearTimeout(timer);
+  return outcome;
+}
+
 const count = (value: unknown) => (Number.isFinite(value) ? Math.round(value as number) : null);
 
 /** Every *_at_ms and start_ms is wall-clock time, so that the reporter can put it on the case's clock. */
 export type PageObservation = {
+  /** Whether the observer was in place before the case began. */
+  setup?: Setup;
   status: 'captured' | 'not-installed' | 'timed-out' | 'failed' | 'no-page';
   read_ms?: number;
   page_read_at_ms?: number | null;
@@ -165,7 +189,6 @@ export async function capturePage(
 ): Promise<PageObservation> {
   if (!page) return { status: 'no-page' };
   const startedAt = performance.now();
-  let timer: NodeJS.Timeout | undefined;
   const read = async (): Promise<PageObservation> => {
     const state = await page.evaluate(
       (key) => (window as unknown as Record<string, (() => PageState) | undefined>)[key]?.(),
@@ -173,39 +196,41 @@ export async function capturePage(
     );
     return state ? reduce(state) : { status: 'not-installed' };
   };
-  const observation = await Promise.race([
-    read().catch((): PageObservation => ({ status: 'failed' })),
-    new Promise<PageObservation>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs, { status: 'timed-out' });
-    }),
-  ]);
-  clearTimeout(timer);
+  const outcome = await bounded(read, timeoutMs);
+  const observation = outcome.status === 'done' ? outcome.value : outcome;
   return { ...observation, read_ms: count(performance.now() - startedAt)! };
 }
 
 /** Nothing in these hooks may change whether a case runs or how it ends. */
 export function registerEditorTiming(
   test: Pick<typeof playwrightTest, 'beforeEach' | 'afterEach'>,
+  setupTimeoutMs = SETUP_TIMEOUT_MS,
 ): void {
   const engine = timedEngine();
   if (!engine) return;
   const isTimed = ({ title, project }: TestInfo) =>
     project.name === engine && CASE_TITLES.includes(title);
   let page: Page | undefined;
+  let setup: Setup | undefined;
 
   test.beforeEach(async ({ context }, testInfo) => {
     page = undefined;
+    setup = undefined;
     if (!isTimed(testInfo)) return;
     context.once('page', (opened) => {
       page = opened;
     });
-    await context.addInitScript(observePage, PAGE_OPTIONS).catch(() => {});
+    const { status } = await bounded(
+      () => context.addInitScript(observePage, PAGE_OPTIONS),
+      setupTimeoutMs,
+    );
+    setup = status === 'done' ? 'ready' : status;
   });
 
   // eslint-disable-next-line no-empty-pattern
   test.afterEach(async ({}, testInfo) => {
     if (!isTimed(testInfo) || testInfo.status === testInfo.expectedStatus) return;
-    const body = JSON.stringify(await capturePage(page));
+    const body = JSON.stringify({ setup, ...(await capturePage(page)) });
     await testInfo
       .attach(PAGE_ATTACHMENT, { body, contentType: 'application/json' })
       .catch(() => {});

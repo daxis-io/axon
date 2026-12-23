@@ -56,6 +56,46 @@ test.describe('page that is gone', () => {
   });
 });
 
+// The case must run and end on its own, whatever becomes of the probe's setup.
+const setups: [string, () => Promise<never>][] = [
+  ['setup that never answers', () => new Promise(() => {})],
+  [
+    'setup that fails late',
+    () =>
+      new Promise((_resolve, reject) => {
+        setTimeout(reject, 1_200, new Error('late setup SENTINEL_SECRET'));
+      }),
+  ],
+  [
+    'setup that throws',
+    () => {
+      throw new Error('setup SENTINEL_SECRET');
+    },
+  ],
+];
+for (const [name, addInitScript] of setups) {
+  test.describe(name, () => {
+    test.use({
+      context: async ({ context }, use) => {
+        context.addInitScript = addInitScript;
+        await use(context);
+      },
+    });
+
+    test(REFUSED, async ({ page }) => {
+      await openDialog(page, `show('Delta log parsed');`);
+      await expect(page.locator('p')).toHaveText('Delta log parsed');
+      // Outlasts the late failure.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+
+    test(SIDECAR, async ({ page }) => {
+      await openDialog(page, '');
+      throw new Error(`original failure: ${name}`);
+    });
+  });
+}
+
 test.describe('passing case', () => {
   test(REFUSED, async ({ page }) => {
     await openDialog(page, `show('Delta log parsed');`);

@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { afterEach, expect, test, vi } from 'vitest';
 
@@ -9,6 +11,8 @@ import {
   registerEditorTiming,
 } from '../tests/support/webkit-editor-timing.ts';
 import EditorTimingReporter from '../tests/support/webkit-editor-timing-reporter.ts';
+// @ts-expect-error Plain JavaScript, so that check.mjs runs on Node without type stripping.
+import { runForced } from '../tests/webkit-editor-timing/forced-run.mjs';
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -25,7 +29,7 @@ const pageState = {
   visibility: 'visible',
   marks: [
     { mark: 'folder-selected', selection: 1, at_ms: 1_900 },
-    { mark: 'malformed-shown', selection: 1, at_ms: 6_010 },
+    { mark: 'malformed-present', selection: 1, at_ms: 6_010 },
   ],
   marks_dropped: 0,
 };
@@ -53,7 +57,7 @@ test('converts page times to the wall clock and keeps only known fields', async 
       marks: [
         { ...pageState.marks[0], text: SECRET },
         { mark: SECRET, selection: 1, at_ms: 1 },
-        { mark: 'malformed-shown', selection: SECRET, at_ms: 2 },
+        { mark: 'malformed-present', selection: SECRET, at_ms: 2 },
       ],
     }),
   } as never);
@@ -88,6 +92,90 @@ test.each([
 
 test('says there was no page to read', async () => {
   expect(await capturePage(undefined)).toMatchObject({ status: 'no-page' });
+});
+
+/** Runs the hooks around a failed case, with the given reply to addInitScript. */
+async function runHooks(addInitScript: () => unknown) {
+  vi.stubEnv('AXON_EDITOR_TIMING', 'webkit');
+  const hooks = { beforeEach: vi.fn(), afterEach: vi.fn() };
+  registerEditorTiming(hooks as never, 20);
+  const attach = vi.fn<(name: string, options: { body: string }) => Promise<void>>(async () => {});
+  const setTimeout = vi.fn();
+  const testInfo = {
+    title: CASE_TITLES[0],
+    project: { name: 'webkit' },
+    status: 'failed',
+    expectedStatus: 'passed',
+    attach,
+    setTimeout,
+  };
+  const startedAt = Date.now();
+  await hooks.beforeEach.mock.calls[0]![0](
+    { context: { once: () => {}, addInitScript } },
+    testInfo,
+  );
+  await hooks.afterEach.mock.calls[0]![0]({}, testInfo);
+  expect(Date.now() - startedAt).toBeLessThan(1_000);
+  expect(testInfo.status).toBe('failed');
+  expect(setTimeout).not.toHaveBeenCalled();
+  const { body } = attach.mock.calls[0]![1];
+  expect(body).not.toContain(SECRET);
+  return JSON.parse(body).setup;
+}
+
+test.each([
+  ['answers', async () => {}, 'ready'],
+  ['never answers', () => new Promise(() => {}), 'timed-out'],
+  ['rejects', () => Promise.reject(new Error(SECRET)), 'failed'],
+  [
+    'throws at once',
+    () => {
+      throw new Error(SECRET);
+    },
+    'failed',
+  ],
+])('lets the case go on when its setup %s', async (_name, addInitScript, setup) => {
+  expect(await runHooks(addInitScript)).toBe(setup);
+});
+
+test('ignores a setup and a page read that fail after their limit', async () => {
+  const unhandled = vi.fn();
+  process.on('unhandledRejection', unhandled);
+  try {
+    const late = () => new Promise((_resolve, reject) => setTimeout(reject, 60, new Error(SECRET)));
+    expect(await runHooks(late)).toBe('timed-out');
+    expect(await capturePage({ evaluate: late } as never, 20)).toMatchObject({
+      status: 'timed-out',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(unhandled).not.toHaveBeenCalled();
+  } finally {
+    process.off('unhandledRejection', unhandled);
+  }
+});
+
+test.each([
+  ['exits as expected', 'process.exit(1)', undefined],
+  ['passes although it must fail', 'process.exit(0)', /exited with 0, not 1/],
+  ['exits with another code', 'process.exit(2)', /exited with 2, not 1/],
+  ['is killed', "process.kill(process.pid, 'SIGKILL')", /ended by SIGKILL/],
+  ['never ends', 'setInterval(() => {}, 1000)', /could not run to its end: ETIMEDOUT/],
+])('checks how a forced run ended, even if it left its report, when it %s', (_name, end, error) => {
+  const directory = mkdtempSync(join(tmpdir(), 'forced-run-'));
+  try {
+    const report = join(directory, 'report.json');
+    const script = `require('fs').writeFileSync(${JSON.stringify(report)}, '{}'); ${end}`;
+    const run = () => runForced(process.execPath, ['-e', script], { timeout: 2_000 }, 1);
+    if (error) expect(run).toThrow(error);
+    else expect(run()).toMatchObject({ status: 1 });
+    expect(existsSync(report)).toBe(true);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('says when a forced run could not start', () => {
+  expect(() => runForced('/nonexistent/node', [], {}, 1)).toThrow(/ENOENT/);
 });
 
 function reporterCase({ status = 'timedOut', attachments = [] as object[], project = 'webkit' }) {
@@ -175,7 +263,7 @@ test('reports the case, its slow and unfinished steps, and the page on one clock
       status: 'captured',
       page_read_at_ms: 9_000,
       longest_gap: { start_ms: 2_000, duration_ms: 4_000 },
-      marks: [{ at_ms: 1_900 }, { mark: 'malformed-shown', at_ms: 6_010 }],
+      marks: [{ at_ms: 1_900 }, { mark: 'malformed-present', at_ms: 6_010 }],
     },
   });
   expect(logged).toHaveLength(1);

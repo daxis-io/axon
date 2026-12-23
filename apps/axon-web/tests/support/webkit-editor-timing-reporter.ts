@@ -168,7 +168,8 @@ export default class EditorTimingReporter implements Reporter {
 
   private write() {
     const evidence = {
-      schema_version: 1,
+      // 1 called the text marks `-shown` and `-gone`.
+      schema_version: 2,
       commit: /^[0-9a-f]{40}$/.exec(process.env.GITHUB_SHA ?? '')?.[0] ?? null,
       wasm: {
         // The local build that the dev server should serve. Nothing here observes the loaded bytes.

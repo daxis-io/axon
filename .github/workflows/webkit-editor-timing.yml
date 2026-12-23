@@ -6,9 +6,15 @@ name: WebKit editor timing
 # See apps/axon-web/tests/webkit-editor-timing/README.md.
 on:
   workflow_dispatch:
+    # fetch_wasm.py reads and checks these from the event file. Do not use them in an expression, which
+    # would put unchecked text into the log or a script.
     inputs:
       wasm_artifact_url:
         description: browser-qualification-wasm artifact, as .../actions/runs/RUN/artifacts/ARTIFACT
+        type: string
+        required: true
+      archive_sha256:
+        description: SHA-256 of the whole artifact ZIP, from a record you trust
         type: string
         required: true
       wasm_sha256:
@@ -22,40 +28,59 @@ on:
       - apps/axon-web/tests/webkit-editor-timing/**
 
 permissions:
-  actions: read
   contents: read
 
+defaults:
+  run:
+    working-directory: apps/axon-web
+
 jobs:
-  timing:
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Time the local-folder cases in WebKit' || 'Check the timing probe in WebKit' }}
+  controls:
+    name: Check the timing probe in WebKit
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: apps/axon-web
-    env:
-      AXON_EDITOR_TIMING: webkit
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Download the exact WASM build
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WASM_ARTIFACT_URL: ${{ inputs.wasm_artifact_url }}
-          WASM_SHA256: ${{ inputs.wasm_sha256 }}
-        run: tests/webkit-editor-timing/fetch-wasm.sh "$WASM_ARTIFACT_URL" "$WASM_SHA256" src/wasm
+      - name: Check the WASM download against harmless archives
+        run: python3 -I tests/webkit-editor-timing/test_fetch_wasm.py
       - name: Install WebKit
         run: |
           npm ci
           npx playwright install --with-deps webkit
       - name: Check the probe against forced failures
         run: node tests/webkit-editor-timing/check.mjs webkit
-      - name: Time the two editor cases
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+
+  replay:
+    name: Time the local-folder cases in WebKit
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read # Downloads the artifact.
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install the exact WASM build
         env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I tests/webkit-editor-timing/fetch_wasm.py src/wasm
+      - name: Install WebKit
+        run: |
+          npm ci
+          npx playwright install --with-deps webkit
+      - name: Time the two editor cases
+        env:
+          AXON_EDITOR_TIMING: webkit
           AXON_EDITOR_SMOKE_BROWSER: webkit
           PLAYWRIGHT_BASE_URL: https://127.0.0.1:5175
         run: |
@@ -70,7 +95,7 @@ jobs:
             --reporter=list,./tests/support/webkit-editor-timing-reporter.ts \
             --output "$RUNNER_TEMP/webkit-editor-timing"
       - name: Upload the timing evidence
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: webkit-editor-timing
