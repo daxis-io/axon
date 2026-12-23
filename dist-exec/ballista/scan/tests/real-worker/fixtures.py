@@ -115,7 +115,7 @@ addition["add"]["partitionValues"]["letter"] = "x" * (1 << 20)
 # Whole-program guest fixtures. Keep the large refused layouts metadata-only in workerd.
 ids = pq.read_table(single)["id"].to_pylist()
 (scratch / "guest-row-ids.json").write_text(json.dumps(ids))
-for name, count in [("guest-dim", 1), ("guest-three", 65)]:
+for name, count in [("guest-dim", 1), ("guest-one", 1), ("guest-three", 65)]:
     folder = scratch / name
     folder.mkdir()
     files = [(f"p-{i:03}.parquet", len(ids)) for i in range(count)]

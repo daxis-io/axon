@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
-import {readFile} from "node:fs/promises";
+import {readFile, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 
 export const cases = ["cpu-mixed-snappy", "cpu-mixed-zstd", "cpu-dictionary", "cpu-dv1", "cpu-dv30"];
@@ -73,6 +73,7 @@ export async function workerLoad(fixtures, target, name, peakConcurrency, reset)
     for (let sample = 1; sample <= 10; sample++) {
         const width = sample === 10 ? 3 : 1;
         reset("normal");
+        await writeFile(`/proc/${pid}/clear_refs`, "5");
         const base = await rss("VmRSS");
         const before = await cpu();
         const wire = (await Promise.all(Array.from({length: width}, (_, i) => scan(i, width === 3))))

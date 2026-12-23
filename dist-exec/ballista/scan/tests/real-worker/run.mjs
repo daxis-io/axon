@@ -378,7 +378,7 @@ try {
                 await occupying;
             }
         };
-        await withWorker(1, ["guest-dim", "guest-three"], () =>
+        await withWorker(1, ["guest-dim", "guest-one", "guest-three"], () =>
             guestProgram(fixtures, target, mode === "guest-mutation", occupyWorker));
     } else if (mode === "functional") {
         await attempt(() => withWorker(1, [], async () => {
