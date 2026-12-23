@@ -1,6 +1,6 @@
 import { defineConfig } from '@playwright/test';
 
-import { timedEngine } from '../support/webkit-editor-timing.ts';
+import { timedEngine } from '../support/webkit-editor-timing-reporter.ts';
 
 const engine = timedEngine();
 if (!engine) throw new Error('Set AXON_EDITOR_TIMING to webkit or chromium');

@@ -1,6 +1,6 @@
 name: WebKit editor timing
 
-# Pull requests that change the probe check it on synthetic pages, which needs no WASM. A manual run also
+# Pull requests that change the timing reporter check it on synthetic pages, which needs no WASM. A manual run also
 # times the two local-folder editor cases on one exact WASM build that the caller names. CI keeps those
 # builds for 7 days, so nothing here may depend on one by default.
 # See apps/axon-web/tests/webkit-editor-timing/README.md.
@@ -52,7 +52,7 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps webkit
-      - name: Check the probe against forced failures
+      - name: Check the reporter against forced failures
         run: node tests/webkit-editor-timing/check.mjs webkit
 
   replay:

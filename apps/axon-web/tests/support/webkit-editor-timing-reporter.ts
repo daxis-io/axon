@@ -12,16 +12,21 @@ import type {
   TestStep,
 } from '@playwright/test/reporter';
 
-import {
-  CASE_TITLES,
-  PAGE_ATTACHMENT,
-  timedEngine,
-  type PageObservation,
-} from './webkit-editor-timing.ts';
+// Opt-in timing for the two local-folder cases that time out in WebKit. Turn it on with
+// AXON_EDITOR_TIMING=webkit and `--reporter=list,./tests/support/webkit-editor-timing-reporter.ts`.
+//
+// It runs outside the test worker and only reads what Playwright already reports. It adds no hook,
+// fixture or page script, so it cannot use a case's time or change how the case runs or ends. The README
+// in tests/webkit-editor-timing says why it does not look into the page. For each timed case it prints
+// one line and rewrites webkit-editor-timing.json in the output directory. It states times, not causes.
 
-// Add with `--reporter=list,./tests/support/webkit-editor-timing-reporter.ts`. It runs outside the
-// test worker and only reads what Playwright already reports. For each timed case it prints one line
-// and rewrites webkit-editor-timing.json in the output directory. It states times, not causes.
+export const CASE_TITLES = [
+  'opens a local Kernel sidecar snapshot through the editor',
+  'keeps a local Delta folder open after refusing another folder',
+];
+
+export const timedEngine = () =>
+  ['webkit', 'chromium'].find((engine) => engine === process.env.AXON_EDITOR_TIMING);
 
 const BUILD_WASM_PATH = fileURLToPath(
   new URL('../../src/wasm/axon_web_wasm_bg.wasm', import.meta.url),
@@ -83,23 +88,6 @@ function reduceSteps(steps: TestStep[], origin: number) {
   return { steps: kept.slice(0, MAX_STEPS), steps_dropped: Math.max(0, kept.length - MAX_STEPS) };
 }
 
-function readPage(result: TestResult, expected: boolean, origin: number) {
-  if (expected) return { status: 'not-requested' };
-  const body = result.attachments.find(({ name }) => name === PAGE_ATTACHMENT)?.body;
-  if (!body) return { status: 'missing' };
-  const page = JSON.parse(body.toString('utf8')) as PageObservation;
-  const relative = (value?: number | null) => (value == null ? null : value - origin);
-  if (page.status !== 'captured') return page;
-  return {
-    ...page,
-    page_read_at_ms: relative(page.page_read_at_ms),
-    first_tick_at_ms: relative(page.first_tick_at_ms),
-    last_tick_at_ms: relative(page.last_tick_at_ms),
-    longest_gap: { ...page.longest_gap, start_ms: relative(page.longest_gap?.start_ms) },
-    marks: page.marks?.map((mark) => ({ ...mark, at_ms: relative(mark.at_ms) })),
-  };
-}
-
 type After = { until: 'next-case' | 'run-end'; duration_ms: number };
 
 export default class EditorTimingReporter implements Reporter {
@@ -144,9 +132,6 @@ export default class EditorTimingReporter implements Reporter {
       wall_ms: endedAt - origin,
       after: null,
       ...attempt(() => reduceSteps(result.steps, origin)),
-      page: attempt(() => readPage(result, result.status === test.expectedStatus, origin)) ?? {
-        status: 'missing',
-      },
       runner: { load_1m: Number(loadavg()[0]!.toFixed(2)), cpus: cpus().length },
     };
     this.waiting = { index: this.cases.push(evidence) - 1, endedAt };
@@ -168,8 +153,8 @@ export default class EditorTimingReporter implements Reporter {
 
   private write() {
     const evidence = {
-      // 1 called the text marks `-shown` and `-gone`.
-      schema_version: 2,
+      // Earlier versions also held notes from inside the page.
+      schema_version: 3,
       commit: /^[0-9a-f]{40}$/.exec(process.env.GITHUB_SHA ?? '')?.[0] ?? null,
       wasm: {
         // The local build that the dev server should serve. Nothing here observes the loaded bytes.
