@@ -1,10 +1,33 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { ResultReader, ResultStore } from "../src/results.js";
-import { BallistaJobAuthority, default as handler } from "../src/authority.js";
+import { MAX_PART_BYTES, MAX_PARTS, ResultReader, storePart, withUpload } from "../src/results.js";
+import { GuestGate, SCAN_BYTES } from "../src/gate.js";
+import { BallistaJobAuthority, LIMITS, default as handler } from "../src/authority.js";
 
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname !== "/test-results") return handler.fetch();
+    const url = new URL(request.url);
+    if (url.pathname === "/test-gate") {
+      const headers = new Headers(request.headers);
+      headers.delete("x-test-route");
+      headers.delete("x-test-method");
+      const target = request.headers.get("x-test-route");
+      if (target === "disconnect") {
+        const reply = await env.GATE.fetch("https://guest.internal/v1/scan-stream", {
+          method: "POST", headers, body: new Uint8Array(await request.arrayBuffer()),
+        });
+        const reader = reply.body.getReader();
+        const first = await reader.read();
+        await reader.cancel();
+        return Response.json({ status: reply.status, first: first.value.toBase64() });
+      }
+      const reply = await env.GATE.fetch("https://guest.internal" + target, {
+        method: request.headers.get("x-test-method"), headers,
+        body: request.body ? new Uint8Array(await request.arrayBuffer()) : undefined,
+      });
+      await pause("gateReply");
+      return reply;
+    }
+    if (url.pathname !== "/test-results") return handler.fetch();
     const { method, args } = await request.json();
     let value;
     if (method === "put") value = await env.STORE.put(...args.slice(0, -1), Uint8Array.fromBase64(args.at(-1)));
@@ -14,6 +37,23 @@ export default {
       value = await env.READER.read(...args);
       if (value.ok) value = { ok: true, bytes: new Uint8Array(value.bytes).toBase64() };
     } else if (method === "control") value = await env.CONTROL[args[0]](...args.slice(1));
+    else if (method === "stopStatus") {
+      const reply = await env.STOP_STATUS.fetch(args[0], { method: args[1] });
+      value = { status: reply.status, root: reply.headers.get("x-axon-stop-root-v1"), cache: reply.headers.get("cache-control") };
+    } else if (method === "roleProperty") {
+      try {
+        await env[args[0]][args[1]];
+        value = { denied: false };
+      } catch {
+        value = { denied: true };
+      }
+    } else if (method === "role") {
+      try {
+        value = { result: await env[args[0]][args[1]](...args.slice(2)) };
+      } catch {
+        value = { denied: true };
+      }
+    }
     return Response.json({ value });
   },
 };
@@ -136,6 +176,11 @@ export class TestAuthority extends BallistaJobAuthority {
 
 const puts = [];
 const gets = [];
+const scans = [];
+const metadata = [];
+let tableReads = 0;
+let cancelled = 0;
+let scanMode;
 let hold;
 let phase;
 let putMode;
@@ -167,8 +212,12 @@ export class ResultControl extends WorkerEntrypoint {
     readFails = failRead;
   }
 
+  scanMode(mode) { scanMode = mode; }
+
+  priceLimits() { return { ...LIMITS, MAX_PART_BYTES, MAX_PARTS, SCAN_BYTES }; }
+
   calls() {
-    return { puts: [...puts], gets: [...gets] };
+    return { puts: [...puts], gets: [...gets], scans: [...scans], metadata: [...metadata], tableReads, cancelled };
   }
 }
 
@@ -177,6 +226,7 @@ function wrappedBucket(bucket) {
     async put(key, bytes, options) {
       await pause("beforeWrite");
       puts.push(key);
+      if (puts.length <= 2) await pause("firstTwoUploads");
       await pause("inFlight");
       if (putMode === "never") await scheduler.wait(40_000);
       if (putMode === "fail") throw new Error("test put failure");
@@ -187,15 +237,21 @@ function wrappedBucket(bucket) {
     },
     async get(key) {
       gets.push(key);
+      await pause("resultRead");
       if (readFails) throw new Error("test read failure");
       return bucket.get(key);
     },
   };
 }
 
-export class TestResultStore extends ResultStore {
-  constructor(ctx, env) {
-    super(ctx, { ...env, RESULTS: wrappedBucket(env.RESULTS) });
+export class TestResultStore extends WorkerEntrypoint {
+  put(job, token, boot, number, sha256, bytes) {
+    const env = { ...this.env, RESULTS: wrappedBucket(this.env.RESULTS) };
+    return withUpload((track) => storePart(env, { job, token, boot }, number, sha256, bytes, track));
+  }
+
+  publish(job, token, boot, count, totalBytes) {
+    return this.env.AUTHORITY.getByName("authority").request({ protocol: 1, op: "publish", job, token, boot, count, totalBytes });
   }
 }
 
@@ -204,3 +260,46 @@ export class TestResultReader extends ResultReader {
     super(ctx, { ...env, RESULTS: wrappedBucket(env.RESULTS) });
   }
 }
+
+export class TestGuestGate extends GuestGate {
+  constructor(ctx, env) {
+    super(ctx, { ...env, RESULTS: wrappedBucket(env.RESULTS), METADATA: {
+      get(key, opts) {
+        metadata.push("get");
+        return env.METADATA.get(key, opts);
+      },
+      list(opts) {
+        metadata.push("list");
+        return env.METADATA.list(opts);
+      },
+    } });
+  }
+}
+
+export class FakeScan extends WorkerEntrypoint {
+  async fetch(request) {
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    scans.push({
+      bytes: bytes.toBase64(),
+      headers: Object.fromEntries(request.headers),
+    });
+    if (scanMode === "lost") throw new Error("private transport failure");
+    const check = () => this.env.STOP_STATUS.fetch("https://stop.internal/v1/status");
+    if ((await check()).status !== 204) return new Response(null, { status: 423 });
+    tableReads++;
+    await pause("scan");
+    if ((await check()).status !== 204) return new Response(null, { status: 423 });
+    tableReads++;
+    if (scanMode === "stream") {
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(bytes); },
+        cancel() { cancelled++; },
+      }));
+    }
+    return new Response(bytes, {
+      status: scanMode === "busy" ? 503 : 207,
+      headers: { "content-type": "application/x-test-scan", "x-hidden": this.env.LEAF_SHARED_SECRET },
+    });
+  }
+}
+export { Operator, Runner, StopStatus } from "../src/gate.js";

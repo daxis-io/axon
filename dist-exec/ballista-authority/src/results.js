@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const MAX_PARTS = 1000;
-const MAX_PART_BYTES = 8 * 1024 * 1024;
+export const MAX_PARTS = 128;
+export const MAX_PART_BYTES = 8 * 1024 * 1024;
 
 export const refuse = (error) => ({ ok: false, error });
 export const string = (max) => (value) => typeof value === "string" && value.length > 0
@@ -17,13 +17,15 @@ export const checksum = (value) => typeof value === "string" && value.length ===
 
 const partKey = (job, number) => `results/${job}/${String(number).padStart(6, "0")}`;
 const sha256Of = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
-const ask = (env, op, args) => env.AUTHORITY.getByName("authority").request({ protocol: 1, op, ...args });
+const ask = (env, op, args) => env.AUTHORITY.getByName("authority").request({ ...args, protocol: 1, op });
 
-async function create(bucket, key, bytes, sha256) {
+async function create(bucket, key, bytes, sha256, track) {
   let timeout;
   try {
+    const pending = bucket.put(key, bytes, { onlyIf: new Headers({ "If-None-Match": "*" }), sha256 });
+    track(pending);
     return await Promise.race([
-      bucket.put(key, bytes, { onlyIf: new Headers({ "If-None-Match": "*" }), sha256 }),
+      pending,
       new Promise((resolve) => { timeout = setTimeout(() => resolve(null), 30_000); }),
     ]);
   } catch {
@@ -39,39 +41,47 @@ async function verifiedBytes(object, size, sha256) {
   return bytes.byteLength === size && await sha256Of(bytes) === sha256 ? bytes : null;
 }
 
-export class ResultStore extends WorkerEntrypoint {
-  async put(job, token, boot, number, sha256, input) {
-    if (![job, token, boot].every(id) || !partNumber(number) || !checksum(sha256)
-      || !(input instanceof ArrayBuffer || input instanceof Uint8Array) || !partSize(input.byteLength)) {
-      return refuse("invalid_request");
-    }
-    const bytes = input.slice(0);
-    if (await sha256Of(bytes) !== sha256) return refuse("invalid_request");
-    const attempt = { job, token, boot };
-    try {
-      const debit = await ask(this.env, "debit", { ...attempt, kind: "upload", units: 1 });
-      if (!debit.ok) return debit;
+let uploads = 0;
+let reads = 0;
 
-      // The debit authorizes this send. Recording checks the fence again after R2 I/O.
-      const key = partKey(job, number);
-      const bucket = this.env.RESULTS;
-      const written = await create(bucket, key, bytes, sha256);
-      if (!written) {
-        const existing = await bucket.get(key);
-        if (!existing) return refuse("unknown");
-        if (!await verifiedBytes(existing, bytes.byteLength, sha256)) return refuse("part_conflict");
-      }
-      return await ask(this.env, "recordPart", { ...attempt, number, sha256, size: bytes.byteLength });
-    } catch {
-      return refuse("unknown");
-    }
+export async function withUpload(run) {
+  if (uploads >= 2) return refuse("busy");
+  uploads++;
+  let pending;
+  const release = () => { uploads--; };
+  try {
+    return await run((send) => { pending = send; });
+  } finally {
+    // A timed-out PUT can still retain the uploaded bytes.
+    if (pending) void pending.then(release, release);
+    else release();
   }
+}
 
-  publish(job, token, boot, count, totalBytes) {
-    if (![job, token, boot].every(id) || !partCount(count) || !totalSize(totalBytes)) {
-      return refuse("invalid_request");
+export async function storePart(env, attempt, number, sha256, bytes, track) {
+  if (!partNumber(number) || !checksum(sha256)
+    || !(bytes instanceof ArrayBuffer || bytes instanceof Uint8Array) || !partSize(bytes.byteLength)) {
+    return refuse("invalid_request");
+  }
+  if (await sha256Of(bytes) !== sha256) return refuse("invalid_request");
+  try {
+    const debit = await ask(env, "debit", { ...attempt, kind: "upload", units: 1 });
+    if (!debit.ok) return debit;
+
+    // The debit authorizes this send. Recording checks the fence again after R2 I/O.
+    const key = partKey(attempt.job, number);
+    const bucket = env.RESULTS;
+    const written = await create(bucket, key, bytes, sha256, track);
+    if (!written) {
+      const active = await ask(env, "bind", attempt);
+      if (!active.ok) return active;
+      const existing = await bucket.get(key);
+      if (!existing) return refuse("unknown");
+      if (!await verifiedBytes(existing, bytes.byteLength, sha256)) return refuse("part_conflict");
     }
-    return ask(this.env, "publish", { job, token, boot, count, totalBytes });
+    return await ask(env, "recordPart", { ...attempt, number, sha256, size: bytes.byteLength });
+  } catch {
+    return refuse("unknown");
   }
 }
 
@@ -86,17 +96,21 @@ export class ResultReader extends WorkerEntrypoint {
   }
 
   async read(tenant, principal, job, number) {
-    const manifest = await this.describe(tenant, principal, job);
-    if (!manifest.ok) return manifest;
-    if (!partNumber(number) || number >= manifest.parts.length) return refuse("no_such_part");
-    const part = manifest.parts[number];
+    if (reads >= 4) return refuse("busy");
+    reads++;
     try {
+      const manifest = await this.describe(tenant, principal, job);
+      if (!manifest.ok) return manifest;
+      if (!partNumber(number) || number >= manifest.parts.length) return refuse("no_such_part");
+      const part = manifest.parts[number];
       const object = await this.env.RESULTS.get(partKey(job, part.number));
       if (!object) return refuse("part_missing");
       const bytes = await verifiedBytes(object, part.size, part.sha256);
       return bytes ? { ok: true, bytes } : refuse("part_corrupt");
     } catch {
       return refuse("unavailable");
+    } finally {
+      reads--;
     }
   }
 }

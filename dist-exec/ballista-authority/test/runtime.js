@@ -14,13 +14,22 @@ const options = convertV4MiniflareOptions({
     { type: "ESModule", path: root + "test/worker.js" },
     { type: "ESModule", path: root + "src/authority.js" },
     { type: "ESModule", path: root + "src/results.js" },
+    { type: "ESModule", path: root + "src/gate.js" },
   ],
   durableObjects: { AUTHORITY: { className: "TestAuthority", useSQLite: true } },
-  bindings: { CLOCK: process.argv[3] },
-  r2Buckets: ["RESULTS"],
+  bindings: {
+    CLOCK: process.argv[3], TABLE_PREFIX: "tables/t", STOP_ROOT: "r2://fake/scan-output",
+    LEAF_SHARED_SECRET: "synthetic-scan-credential",
+  },
+  r2Buckets: ["RESULTS", "METADATA"],
   serviceBindings: {
     STORE: { name: "authority-test", entrypoint: "TestResultStore" },
     READER: { name: "authority-test", entrypoint: "TestResultReader" },
+    GATE: { name: "authority-test", entrypoint: "TestGuestGate" },
+    SCAN: { name: "authority-test", entrypoint: "FakeScan" },
+    STOP_STATUS: { name: "authority-test", entrypoint: "StopStatus" },
+    OPERATOR: { name: "authority-test", entrypoint: "Operator" },
+    RUNNER: { name: "authority-test", entrypoint: "Runner" },
     CONTROL: { name: "authority-test", entrypoint: "ResultControl" },
   },
 });
@@ -34,12 +43,28 @@ const mf = new Miniflare({
 const ns = await mf.getDurableObjectNamespace("AUTHORITY");
 let stub = ns.get(ns.idFromName("authority"));
 const bucket = await mf.getR2Bucket("RESULTS");
+const metadata = await mf.getR2Bucket("METADATA");
 process.on("message", async ({ id, method, args }) => {
   try {
     let value;
     if (method === "reconnect") stub = ns.get(ns.idFromName("authority"));
     else if (method === "http") value = (await mf.dispatchFetch("http://127.0.0.1/")).status;
-    else if (["put", "publish", "read", "describe", "control"].includes(method)) {
+    else if (method === "seedMetadata") await metadata.put(...args);
+    else if (method === "seedMetadataPage") {
+      for (let offset = 0; offset < 1001; offset += 25) {
+        await Promise.all(Array.from({ length: Math.min(25, 1001 - offset) }, (_, i) =>
+          metadata.put(args[0] + String(offset + i).padStart(4, "0") + ".json", "test")));
+      }
+    }
+    else if (method === "gate") {
+      const [path, verb, guestHeaders, bytes] = args;
+      const response = await mf.dispatchFetch("http://127.0.0.1/test-gate", {
+        method: bytes === undefined ? "GET" : "POST", body: bytes,
+        headers: { ...guestHeaders, "x-test-route": path, "x-test-method": verb },
+      });
+      const bytesOut = new Uint8Array(await response.arrayBuffer());
+      value = { status: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(bytesOut).toString("base64") };
+    } else if (["put", "publish", "read", "describe", "control", "stopStatus", "role", "roleProperty"].includes(method)) {
       if (method === "put") args[args.length - 1] = Buffer.from(args.at(-1)).toString("base64");
       const response = await mf.dispatchFetch("http://127.0.0.1/test-results", {
         method: "POST", body: JSON.stringify({ method, args }),
