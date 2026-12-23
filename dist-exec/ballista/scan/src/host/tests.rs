@@ -92,8 +92,8 @@ fn query_sessions_compete_for_one_memory_pool() {
     let scratch = tempfile::tempdir().unwrap();
     let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
     let scheduler = scheduler_session(host_config(false, false), runtime.clone()).unwrap();
-    let mut executor = MemoryConsumer::new("executor").register(&runtime.memory_pool);
-    let mut planner = MemoryConsumer::new("planner").register(&scheduler.runtime_env().memory_pool);
+    let executor = MemoryConsumer::new("executor").register(&runtime.memory_pool);
+    let planner = MemoryConsumer::new("planner").register(&scheduler.runtime_env().memory_pool);
     executor.try_grow(QUERY_BYTES - 1).unwrap();
     planner.try_grow(1).unwrap();
     assert!(planner.try_grow(1).is_err());
