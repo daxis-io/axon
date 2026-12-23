@@ -253,7 +253,7 @@ export class BallistaJobAuthority extends DurableObject {
       if (job.state === "Active") this.#finish(job, "Failed", "container_stopped");
       return { ok: true };
     }
-    return this.#act(op, args, job);
+    return this.#act(op, args, job, now);
   }
 
   #submit(args, service, now) {
@@ -287,7 +287,7 @@ export class BallistaJobAuthority extends DurableObject {
     return { ok: true, job: this.#view(this.#latest(), now), token };
   }
 
-  #act(op, args, job) {
+  #act(op, args, job, now) {
     if (!job) return refuse("not_active");
     if (job.token !== args.token) return refuse("stale_attempt");
     if (op === "bind" && job.state === "Active" && job.boot !== null && job.boot !== args.boot) {
@@ -305,7 +305,9 @@ export class BallistaJobAuthority extends DurableObject {
     if (job.state !== "Active") return refuse("not_active");
     if (op === "bind") {
       if (job.boot === null) this.#sql("UPDATE jobs SET boot = ? WHERE id = ?", args.boot, job.id);
-    } else if (op === "debit") {
+      return { ok: true, now, deadline: job.deadline, limits: JSON.parse(job.limits) };
+    }
+    if (op === "debit") {
       const counts = JSON.parse(job.counts);
       const used = counts[args.kind] ?? 0;
       if (args.units > JSON.parse(job.limits)[args.kind] - used) {

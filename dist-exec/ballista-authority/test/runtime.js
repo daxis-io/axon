@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const scanProfile = JSON.parse(readFileSync(new URL("../config/wrangler.scan.example.json", import.meta.url)));
+const gateProfile = JSON.parse(readFileSync(new URL("../config/wrangler.gate.example.json", import.meta.url)));
 const options = convertV4MiniflareOptions({
   name: "authority-test",
   host: "127.0.0.1",
@@ -26,8 +27,8 @@ const options = convertV4MiniflareOptions({
     RUNNER_RECONCILER: { className: "TestReconciler", useSQLite: true },
   },
   bindings: {
-    CLOCK: process.argv[3], TABLE_PREFIX: "tables/table-a", STOP_ROOT: "r2://fake/scan-output",
-    LEAF_SHARED_SECRET: "synthetic-scan-credential", ...scanProfile.vars,
+    CLOCK: process.argv[3], STOP_ROOT: "r2://fake/scan-output",
+    LEAF_SHARED_SECRET: "synthetic-scan-credential", ...scanProfile.vars, ...gateProfile.vars,
   },
   r2Buckets: ["RESULTS", "METADATA"],
   serviceBindings: {

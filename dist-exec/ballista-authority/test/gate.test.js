@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { NOW, OWNER, START, STOP, bind, deny, fixture, open, submit } from "./harness.js";
@@ -7,7 +8,7 @@ import { NOW, OWNER, START, STOP, bind, deny, fixture, open, submit } from "./ha
 const scanPath = "/v1/scan-stream";
 const root = "r2://fake/scan-output";
 const stopUrl = "https://stop.internal/v1/status";
-const folder = "tables/table-a/_delta_log/";
+const folder = "tiny/fact/_delta_log/";
 const key = folder + "0001.json";
 const payload = Buffer.from('{"number":18446744073709551615}\n');
 const part = Uint8Array.of(1, 2, 3);
@@ -61,6 +62,110 @@ async function setup(t, { start = true, bound = true, limits } = {}) {
   };
 }
 
+test("gate and scan examples agree on the metadata bucket and prefix", () => {
+  const gate = JSON.parse(readFileSync(new URL("../config/wrangler.gate.example.json", import.meta.url)));
+  const scan = JSON.parse(readFileSync(new URL("../config/wrangler.scan.example.json", import.meta.url)));
+  assert.equal(gate.vars.TABLE_URI_PREFIX, scan.vars.TABLE_URI_PREFIX);
+  const metadata = gate.r2_buckets.find(({ binding }) => binding === "METADATA");
+  assert.equal(metadata.bucket_name, new URL(gate.vars.TABLE_URI_PREFIX).host);
+});
+
+test("bind returns job limits and roots and refreshes only the authority time on retry", async (t) => {
+  const limits = { metadata: 0, scan: 3, upload: 2 };
+  const g = await setup(t, { bound: false, limits });
+  const expected = {
+    ok: true, now: NOW, deadline: NOW + START.duration, limits,
+    roots: { fact: "s3://bench/tiny/fact/", dim: "s3://bench/tiny/dim/" },
+  };
+  const bindGuest = (extra) => g.gate("/v1/bind", "POST", undefined, extra);
+  assert.deepEqual(message(await bindGuest()), expected);
+  await g.f.call("loseNext", "bind");
+  assert.equal((await bindGuest()).status, 502);
+  await g.f.clock(NOW + 31_000);
+  assert.deepEqual(message(await bindGuest()), { ...expected, now: NOW + 31_000 });
+  const refused = await bindGuest({ "x-axon-boot": "other" });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(message(refused), { error: "boot_conflict" });
+  await g.f.clock(expected.deadline);
+  assert.deepEqual(message(await bindGuest()), { error: "not_active" });
+});
+
+test("invalid table config prevents binding and spending", async (t) => {
+  const g = await setup(t, { bound: false });
+  const fact = "s3://bench/tiny/fact/";
+  const eight = Object.fromEntries(Array.from({ length: 8 }, (_, i) => ["t" + i, "s3://bench/tiny/t" + i + "/"]));
+  const invalid = [
+    null, {}, [fact], { "": fact }, { ...eight, fact }, { fact, dim: 1 },
+    { fact, alias: fact }, { fact, alias: "s3://bench/tiny/%66act/" },
+    { fact, dim: fact + "dim/" }, { dim: fact + "dim/", fact },
+    ...["s3://bench/tiny/", "s3://bench/tiny2/dim/", "s3://other/tiny/dim/", "r2://bench/tiny/dim/",
+      "s3://user@bench/tiny/dim/", "s3://bench:80/tiny/dim/", "s3://bench/tiny/dim",
+      "s3://bench/tiny//dim/", "s3://bench/tiny/../dim/", "s3://bench/tiny/%2e/",
+      "s3://bench/tiny/a%2Fb/", "s3://bench/tiny/%5c/", "s3://bench/tiny/%3f/",
+      "s3://bench/tiny/a#b/", "s3://bench/tiny/%FF/", "s3://bench/tiny/%/"].map((dim) => ({ fact, dim })),
+  ];
+  for (const TABLE_ROOTS of invalid) {
+    await g.ctl("configureTables", { TABLE_ROOTS });
+    const reply = await g.gate("/v1/bind", "POST");
+    assert.equal(reply.status, 503, JSON.stringify(TABLE_ROOTS));
+    assert.deepEqual(message(reply), { error: "invalid_config" });
+  }
+  assert.equal((await g.f.snapshot()).jobs[0].boot, null);
+  await g.ctl("configureTables", { TABLE_ROOTS: eight });
+  assert.equal((await g.gate("/v1/bind", "POST")).status, 200);
+  await g.ctl("configureTables", { TABLE_ROOTS: { fact, nested: fact + "dim/" } });
+  for (const reply of [await g.metadata(), await g.metadata(listRoute(folder)), await g.scan(), await g.upload()]) {
+    assert.equal(reply.status, 503);
+    assert.deepEqual(message(reply), { error: "invalid_config" });
+  }
+  await g.account({ scan: 0, metadata: 0, upload: 0 });
+});
+
+test("object reads stay under listed table roots", async (t) => {
+  const g = await setup(t);
+  for (const prefix of ["tiny/other/", "tiny/fact2/"]) {
+    assert.equal((await g.metadata(objectRoute(prefix + "data"), { range: "bytes=0-1" })).status, 400);
+  }
+  assert.deepEqual((await g.calls()).metadata, []);
+  await g.account({ metadata: 0 });
+  for (const prefix of ["tiny/fact/", "tiny/dim/"]) {
+    const file = prefix + "_delta_log/0001.json";
+    await g.f.call("seedMetadata", file, prefix);
+    const reply = await g.metadata(objectRoute(file));
+    assert.equal(Buffer.from(reply.body, "base64").toString(), prefix);
+  }
+  await g.account({ metadata: 2 });
+});
+
+test("lists require the exact log folder of a listed table", async (t) => {
+  const g = await setup(t);
+  for (const prefix of ["tiny/other/_delta_log/", "tiny/fact2/_delta_log/", "tiny/dim/",
+    folder + "nested/", "tiny/dim/sub/_delta_log/"]) {
+    assert.equal((await g.metadata(listRoute(prefix))).status, 400);
+  }
+  assert.deepEqual((await g.calls()).metadata, []);
+  await g.account({ metadata: 0 });
+  for (const prefix of ["tiny/fact/", "tiny/dim/"]) {
+    const log = prefix + "_delta_log/";
+    const file = log + "0001.json";
+    await g.f.call("seedMetadata", file, prefix);
+    const page = message(await g.metadata(listRoute(log)));
+    assert.deepEqual(page.objects.map(({ key }) => key), [file]);
+  }
+  await g.account({ metadata: 2 });
+});
+
+test("R2 root paths decode once into metadata keys", async (t) => {
+  const g = await setup(t, { bound: false });
+  const roots = { dim: "r2://bench/tiny/dim%20%C3%A9%2520/" };
+  await g.ctl("configureTables", { TABLE_URI_PREFIX: "r2://bench/tiny/", TABLE_ROOTS: roots });
+  assert.deepEqual(message(await g.gate("/v1/bind", "POST")).roots, roots);
+  const file = "tiny/dim é%20/_delta_log/0001.json";
+  await g.f.call("seedMetadata", file, "data");
+  assert.equal((await g.metadata(objectRoute(file))).status, 200);
+  await g.account({ metadata: 1 });
+});
+
 test("scan bytes, status and type survive without forwarding guest credentials", async (t) => {
   const g = await setup(t, { bound: false });
   assert.equal((await g.gate("/v1/bind", "POST")).status, 200);
@@ -109,12 +214,12 @@ test("guest disconnect cancels the upstream scan stream", async (t) => {
 test("metadata scopes and ranges are checked before one charged R2 operation", async (t) => {
   const g = await setup(t);
   await g.f.call("seedMetadata", key, "abcd");
-  await g.f.call("seedMetadata", "tables/other/_delta_log/secret", "secret");
+  await g.f.call("seedMetadata", "tiny/other/_delta_log/secret", "secret");
   await g.f.call("seedMetadata", folder + "_sidecars/data", "sidecar");
   const refused = [
-    objectRoute("tables/other/_delta_log/secret"), objectRoute("tables/table-a/data.parquet"),
-    objectRoute("tables/table-ab/_delta_log/secret"), objectRoute(folder + "../escape"),
-    listRoute("tables/table-a"),
+    objectRoute("tiny/other/_delta_log/secret"), objectRoute("tiny/fact/data.parquet"),
+    objectRoute("tiny/fact2/_delta_log/secret"), objectRoute(folder + "../escape"),
+    listRoute("tiny/fact"),
     objectRoute(key) + "&key=" + encodeURIComponent(key),
   ];
   for (const path of refused) {
@@ -147,19 +252,19 @@ test("metadata scopes and ranges are checked before one charged R2 operation", a
 
 test("Parquet footer ranges stay inside the exact table root", async (t) => {
   const g = await setup(t);
-  const name = "tables/table-a/part-été.parquet";
+  const name = "tiny/fact/part-été.parquet";
   await g.f.call("seedMetadata", name, "abcd");
-  await g.f.call("seedMetadata", "tables/table-ab/hidden.parquet", "private");
+  await g.f.call("seedMetadata", "tiny/fact2/hidden.parquet", "private");
   for (const path of [
-    objectRoute("tables/table-ab/hidden.parquet"),
-    objectRoute("tables/table-a/../table-ab/hidden.parquet"),
-    objectRoute("tables/table-a/%2e%2e/table-ab/hidden.parquet"),
-    objectRoute("tables/table-a/%252e%252e/table-ab/hidden.parquet"),
-    objectRoute("tables/table-a/．．/table-ab/hidden.parquet"),
-    objectRoute("tables/table-a/part／hidden.parquet"),
-    objectRoute("tables/table-a/part%2fhidden.parquet"),
-    objectRoute("tables/table-a/part\\hidden.parquet"),
-    "/v1/metadata/object?key=tables%2Ftable-a%2F%FF.parquet",
+    objectRoute("tiny/fact2/hidden.parquet"),
+    objectRoute("tiny/fact/../fact2/hidden.parquet"),
+    objectRoute("tiny/fact/%2e%2e/fact2/hidden.parquet"),
+    objectRoute("tiny/fact/%252e%252e/fact2/hidden.parquet"),
+    objectRoute("tiny/fact/．．/fact2/hidden.parquet"),
+    objectRoute("tiny/fact/part／hidden.parquet"),
+    objectRoute("tiny/fact/part%2fhidden.parquet"),
+    objectRoute("tiny/fact/part\\hidden.parquet"),
+    "/v1/metadata/object?key=tiny%2Ffact%2F%FF.parquet",
   ]) {
     assert.equal((await g.metadata(path, { range: "bytes=0-1" })).status, 400);
   }
