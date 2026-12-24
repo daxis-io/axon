@@ -450,7 +450,8 @@ mod tests {
     const ROWS: usize = 8192;
 
     fn strings() -> impl Iterator<Item = Option<String>> {
-        let body = "x".repeat(1160);
+        // The dictionary still exceeds one part after pruning values for null keys.
+        let body = "x".repeat(1400);
         (0..ROWS).map(move |i| (i % 13 != 0).then(|| format!("{i:04}{body}")))
     }
 
