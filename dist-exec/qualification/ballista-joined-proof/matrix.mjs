@@ -10,6 +10,17 @@ export const groups = {
         ["planning", [...all, "stop"]],
         ["batch", [...all, "stop"]],
     ],
+    compute: [
+        ["compute", [...all, "stop"]],
+        ["finish-running", all],
+        ["cancel-joining", all],
+    ],
+    retry: [
+        ["retry-committed", all],
+        ["retry-uncommitted", all],
+        ["busy-wait", all],
+        ["before-stop", all],
+    ],
     publish: [
         ["put-before", [...all, "stop"]],
         ["put-after", [...all, "stop"]],
@@ -18,6 +29,10 @@ export const groups = {
         ["committed", all],
     ],
 };
+
+export const debuggerPoints = new Set([
+    "compute", "finish-running", "cancel-joining", "retry-committed", "retry-uncommitted", "busy-wait", "before-stop",
+]);
 
 export function cases(group) {
     return groups[group].flatMap(([point, victims]) => victims.map(victim => ({

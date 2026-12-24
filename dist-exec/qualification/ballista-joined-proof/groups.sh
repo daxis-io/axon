@@ -2,7 +2,7 @@
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 here=$(cd "$(dirname "$0")" && pwd)
-groups=(normal launch scan publish)
+groups=(normal launch scan publish compute retry)
 pids=()
 failed=0
 for group in "${groups[@]}"; do

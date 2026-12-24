@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import {execFileSync, spawn, spawnSync} from "node:child_process";
-import {cases, groups} from "./matrix.mjs";
+import {breakpoint} from "./breakpoint.mjs";
+import {cases, debuggerPoints, groups} from "./matrix.mjs";
 import {randomBytes} from "node:crypto";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
 import {createWriteStream, openSync, closeSync} from "node:fs";
-import {mkdir, mkdtemp, readFile, readdir, writeFile} from "node:fs/promises";
+import {chmod, mkdir, mkdtemp, readFile, readdir, writeFile} from "node:fs/promises";
 import {createServer} from "node:http";
 import {createServer as tcpServer} from "node:net";
 import {join} from "node:path";
@@ -214,6 +215,7 @@ async function main() {
     assert.ok(group === "normal" || Object.hasOwn(groups, group), "unknown proof group");
     const faults = group === "normal" ? [] : cases(group);
     const folder = await mkdtemp(join(process.env.RUNNER_TEMP, "ballista-joined."));
+    await chmod(folder, 0o755);
     const authorityName = `joined-authority-${group}`;
     const leafName = `joined-scan-${group}`;
     const authorityPort = await port(), leafPort = await port();
@@ -241,6 +243,15 @@ async function main() {
         started.set(key, (started.get(key) ?? 0) + 1);
         if (execution && execution === job?.id) owned.add(id);
     });
+    function hit(event) {
+        if (job.scenario?.point === event && !job.hit) {
+            job.hit = event;
+            job.injectedAt = performance.now();
+            job.injection = inject(job);
+            return job.injection;
+        }
+    }
+
     const witness = await listen(async (request, response) => {
         try {
             const event = request.url.slice(1);
@@ -261,6 +272,12 @@ async function main() {
                     if (job.network) await networkCheck(job.app, probe);
                 }
             }
+            if (event === "planning" && job.scenario && debuggerPoints.has(job.scenario.point) && !job.debugger) {
+                job.debugger = breakpoint(job.scenario.point, job.app.pid, folder, root, () => {
+                    void hit(job.scenario.point)?.catch(cause => { error ??= cause; });
+                });
+                await job.debugger;
+            }
             if (event === "stop-call") {
                 const {scan, calls} = data;
                 const seen = job.stopCalls.get(scan) ?? new Set();
@@ -272,21 +289,23 @@ async function main() {
             }
             if (event === "debit") job.debits[data.kind] += data.units;
             if (event === "upload-arrival") {
-                const busy = job.name === "joined_image_upload_busy" && job.uploads === 0;
+                const busy = (job.name === "joined_image_upload_busy" || job.scenario?.point === "busy-wait") && job.uploads === 0;
+                const fail = job.scenario?.point === "cancel-joining" && job.uploads === 0;
                 job.uploads++;
-                response.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({busy}));
+                response.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({busy, fail}));
                 return;
             }
             if (event === "before-publish") {
                 job.peak = Number(execFileSync("sudo", ["cat", join(job.app.cgroup, "memory.peak")], {encoding: "utf8"}));
                 assert.ok(job.peak <= job.app.cap);
+                const first = job.publishSends++ === 0;
+                const before = first && job.scenario?.point === "retry-uncommitted";
+                const after = first && job.scenario?.point === "retry-committed";
+                await hit(event);
+                response.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({before, after}));
+                return;
             }
-            if (job.scenario?.point === event && !job.hit) {
-                job.hit = event;
-                job.injectedAt = performance.now();
-                job.injection = inject(job);
-                await job.injection;
-            }
+            await hit(event);
             response.writeHead(204).end();
         } catch (cause) {
             error ??= cause;
@@ -336,7 +355,8 @@ async function main() {
         assert.equal(current.hit, current.scenario.point);
         const {victim, point} = current.scenario;
         const row = await authority.call("evidence", {job: current.id});
-        assert.equal(row.state, point === "committed" ? "Published" : "Active");
+        const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(point);
+        assert.equal(row.state, publishedPoint ? "Published" : "Active");
         if (["admitted", "armed", "before-bind"].includes(point)) assert.equal(row.bound, 0);
         else assert.equal(row.bound, 1);
         if (point === "admitted" || point === "armed") assert.equal(container(current.id), undefined);
@@ -346,6 +366,14 @@ async function main() {
             assert.equal(sudo("ls", "-A", `/proc/${current.app.pid}/root/scratch`), "",
                 "query scratch still present before the final R2 write");
         }
+        if (point === "compute") assert.equal(row.counts.scan ?? 0, 0);
+        if (point === "finish-running") assert.ok(row.recorded_parts > 0, "no earlier part was stored");
+        if (point === "cancel-joining") assert.ok(!current.events.includes("fail-arrival"));
+        if (point === "busy-wait") {
+            assert.ok(current.events.includes("upload-busy"), "guest did not receive real busy");
+            assert.equal(row.counts.upload ?? 0, 0);
+        }
+        if (point.startsWith("retry-")) assert.equal(current.publishSends, 1, "retry already arrived");
         if (victim === "stop") {
             const result = await authority.call("stop", {job: current.id});
             assert.equal(result.ok, true);
@@ -361,6 +389,7 @@ async function main() {
             await process.start();
             assert.notEqual(process.child.pid, pid, "process was not replaced");
         }
+        await (await current.debugger)?.detach();
     }
 
     async function seed(alias) {
@@ -396,8 +425,9 @@ async function main() {
                 "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id");
         } else {
             for (const scenario of faults) {
-                const alias = ["put-before", "put-after"].includes(scenario.moment) ? "payload" : "fact";
-                await query(scenario.name, [alias], sqlFor(alias), false, scenario);
+                const alias = ["put-before", "put-after", "finish-running", "cancel-joining"].includes(scenario.moment) ? "payload" : "fact";
+                const sql = scenario.point === "compute" ? "SELECT sum(n) AS total FROM (VALUES (1), (2), (3)) AS q(n)" : sqlFor(alias);
+                await query(scenario.name, [alias], sql, false, scenario);
                 if (scenario.victim === "stop") assert.equal((await authority.call("open")).ok, true);
                 await query(scenario.name + "-next", ["fact"], sqlFor("fact"));
                 console.log(JSON.stringify({test: scenario.name + "-recovery", result: "pass",
@@ -417,6 +447,7 @@ async function main() {
         }
         process.exitCode = 1;
     } finally {
+        if (job?.debugger) await (await job.debugger.catch(() => undefined))?.detach();
         await authority.stop();
         await leaf.stop();
         dockerEvents.kill();
@@ -435,7 +466,7 @@ async function main() {
     }
 
     async function query(name, aliases, sql, memory = false, scenario) {
-        job = {name, scenario, uploads: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
+        job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
             network: name === "joined_image_query", stopCalls: new Map()};
         async function maybeDisconnected(call) {
             try { return await call(); }
@@ -477,10 +508,11 @@ async function main() {
         const manifest = await authority.call("manifest", {job: job.id});
         if (scenario) {
             assert.equal(manifest.ok, terminal.state === "Published");
-            if (scenario.victim === "stop" || (scenario.victim === "guest" && scenario.point !== "committed")) {
+            const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(scenario.point);
+            if (scenario.victim === "stop" || (scenario.victim === "guest" && !publishedPoint)) {
                 assert.equal(manifest.ok, false);
             }
-            if (scenario.point === "committed") assert.equal(manifest.ok, true);
+            if (publishedPoint) assert.equal(manifest.ok, true);
             if (scenario.point === "armed" && scenario.victim === "authority") {
                 assert.equal(manifest.ok, false);
                 assert.equal(job.app, undefined);

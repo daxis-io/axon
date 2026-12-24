@@ -25,7 +25,9 @@ export class JoinedAuthority extends BallistaJobAuthority {
 
     evidence(job) {
         const row = this.ctx.storage.sql.exec(
-            "SELECT state, counts, limits, boot IS NOT NULL AS bound, container_stopped FROM jobs WHERE id = ?",
+            `SELECT state, counts, limits, boot IS NOT NULL AS bound, container_stopped,
+                (SELECT count(*) FROM parts WHERE parts.job = jobs.id) AS recorded_parts
+              FROM jobs WHERE id = ?`,
             job,
         ).one();
         return {...row, counts: JSON.parse(row.counts), limits: JSON.parse(row.limits)};
@@ -71,9 +73,21 @@ export class JoinedGate extends GuestGate {
             return Response.json({error: "rehearsal_check_failed"}, {status: 503});
         }
         if (path.startsWith("/v1/metadata/")) await checkpoint(this.env, "planning");
-        if (path === "/v1/publish") await checkpoint(this.env, "before-publish");
+        if (path === "/v1/publish") {
+            const {before, after} = await (await checkpoint(this.env, "before-publish")).json();
+            if (before) return Response.json({error: "upstream_unavailable"}, {status: 502});
+            const real = await super.fetch(request);
+            if (after) {
+                if (real.status !== 200) throw new Error("reply-loss checkpoint has no commit");
+                await real.arrayBuffer();
+                return Response.json({error: "upstream_unavailable"}, {status: 502});
+            }
+            return real;
+        }
+        if (path === "/v1/fail") await checkpoint(this.env, "fail-arrival");
         if (path.startsWith("/v1/parts/")) {
             const controls = await (await checkpoint(this.env, "upload-arrival")).json();
+            if (controls.fail) return Response.json({error: "invalid_request"}, {status: 422});
             if (controls.busy) {
                 const uploads = Array.from({length: 2}, () => {
                     const ready = Promise.withResolvers();

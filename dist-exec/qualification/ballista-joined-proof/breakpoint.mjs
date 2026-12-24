@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
+import {readFile, readdir, writeFile} from "node:fs/promises";
+import {homedir} from "node:os";
+import {join} from "node:path";
+import {createInterface} from "node:readline";
+import {setTimeout as delay} from "node:timers/promises";
+
+const guest = "dist-exec/ballista/scan/src";
+const result = guest + "/guest/result.rs";
+const points = {
+    "finish-running": [guest + "/host.rs", "let outcome = (&mut self.result).await;"],
+    "retry-committed": [result, "if attempt < 5 {"],
+    "retry-uncommitted": [result, "if attempt < 5 {"],
+    "cancel-joining": [result, "let _ = query.finish().await;"],
+    "busy-wait": [result, "_ = sleep_until(gate.deadline.min(Instant::now() + Duration::from_secs(delay)))"],
+    "before-stop": [guest + "/guest.rs", "let result = run(scratch, &mut report);", 1],
+};
+
+async function sourceLocation(point, root) {
+    if (point === "compute") {
+        const registry = join(process.env.CARGO_HOME ?? join(homedir(), ".cargo"), "registry", "src");
+        for (const index of await readdir(registry)) {
+            const source = join(registry, index, "datafusion-physical-plan-56.0.0/src/aggregates/mod.rs");
+            const text = await readFile(source, "utf8").catch(() => "");
+            if (!text) continue;
+            const aggregate = text.indexOf("impl ExecutionPlan for AggregateExec");
+            const execute = text.indexOf("fn execute(", aggregate);
+            assert.ok(aggregate >= 0 && execute > aggregate);
+            const body = text.indexOf(") -> Result<SendableRecordBatchStream> {", execute);
+            assert.ok(body >= 0 && body - execute < 500);
+            return [source, text.slice(0, body).split("\n").length + 1];
+        }
+        throw new Error("pinned aggregate executor source is missing");
+    }
+    const [file, needle, advance = 0] = points[point];
+    const source = join(root, file);
+    const lines = (await readFile(source, "utf8")).split("\n");
+    const matches = lines.flatMap((line, i) => line.includes(needle) ? [i + 1 + advance] : []);
+    assert.equal(matches.length, 1, `could not identify checkpoint source for ${point}`);
+    return [source, matches[0]];
+}
+
+export async function breakpoint(point, pid, folder, root, hit) {
+    const [source, line] = await sourceLocation(point, root);
+    const file = join(folder, `break-${pid}.gdb`);
+    await writeFile(file, [
+        "set pagination off",
+        "set confirm off",
+        "set debuginfod enabled off",
+        "set breakpoint pending off",
+        `attach ${pid}`,
+        `break ${source}:${line}`,
+        "commands",
+        "silent",
+        'printf "AXON_BREAK_HIT\\n"',
+        "frame",
+        "end",
+        'printf "AXON_BREAK_ARMED\\n"',
+        "continue",
+        "",
+    ].join("\n"));
+    const child = spawn("sudo", ["gdb", "--quiet", "--nx", "-x", file], {
+        stdio: ["pipe", "pipe", "pipe"],
+    });
+    const exited = once(child, "close");
+    const armed = Promise.withResolvers();
+    let seen = false;
+    let matched = false;
+    const output = createInterface({input: child.stdout});
+    output.on("line", text => {
+        if (text.includes("AXON_BREAK_ARMED")) armed.resolve();
+        if (text.includes("AXON_BREAK_HIT")) seen = true;
+        if (seen && !matched && text.includes(`:${line}`) && text.includes(source.split("/").at(-1))) {
+            matched = true;
+            hit();
+        }
+    });
+    child.stderr.resume();
+    try {
+        await Promise.race([
+            armed.promise,
+            exited.then(() => { throw new Error(`debugger exited before arming ${point}`); }),
+            delay(7000, undefined, {ref: false}).then(() => { throw new Error(`debugger did not arm ${point}`); }),
+        ]);
+    } catch (error) {
+        child.kill();
+        throw error;
+    }
+    return {
+        async detach() {
+            if (child.exitCode !== null || child.signalCode !== null) return;
+            if (matched) child.stdin.end("detach\nquit\n");
+            else child.kill();
+            await Promise.race([exited, delay(4000, undefined, {ref: false})]);
+        },
+    };
+}
