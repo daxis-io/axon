@@ -1,0 +1,46 @@
+name: Ballista joined proof
+
+on:
+  pull_request:
+    paths:
+      - 'dist-exec/qualification/ballista-joined-proof/**'
+      - 'dist-exec/ballista/**'
+      - 'dist-exec/ballista-authority/**'
+      - 'dist-exec/crates/scan-*/**'
+      - 'dist-exec/vendor/delta_kernel/**'
+      - 'dist-exec/Cargo.*'
+      - '.github/actions/ballista-worker-proof/**'
+      - '.github/workflows/ballista-joined-proof.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  joined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CLOUDFLARE_CF_FETCH_ENABLED: "false"
+      WRANGLER_SEND_METRICS: "false"
+      DO_NOT_TRACK: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ballista-worker-proof
+      - name: Install the reviewed Wrangler pin
+        working-directory: dist-exec/qualification/ballista-joined-proof
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build the real guest and its independent native oracle
+        working-directory: dist-exec/ballista
+        run: |
+          cargo +1.95.0 build --release --locked -p axon-ballista-scan --bin axon-ballista-guest
+          cargo +1.95.0 test --release --locked -p axon-ballista-scan --lib --no-run --message-format=json-render-diagnostics > "$AXON_STAGE_C/joined-build.json"
+          oracle=$(jq -s -er '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon_ballista_scan" and .profile.test and .executable) | .executable] | if length == 1 then .[0] else error("expected one proof binary") end' "$AXON_STAGE_C/joined-build.json")
+          test -x "$oracle"
+          echo "AXON_STAGE_C_BINARY=$oracle" >> "$GITHUB_ENV"
+      - name: Build the local guest image
+        run: bash dist-exec/qualification/ballista-joined-proof/image.sh dist-exec/ballista/target/release/axon-ballista-guest
+      - name: Run the real guest and private services
+        run: node dist-exec/qualification/ballista-joined-proof/run.mjs
