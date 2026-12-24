@@ -1,13 +1,14 @@
 use std::ops::Range;
 
 use arrow::array::{
-    Array, ArrayData, ByteView, DictionaryArray, MAX_INLINE_VIEW_LEN, MutableArrayData,
-    OffsetSizeTrait, PrimitiveArray, RecordBatch, make_array,
+    Array, ArrayData, BinaryViewArray, ByteView, DictionaryArray, MAX_INLINE_VIEW_LEN,
+    MutableArrayData, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringViewArray, make_array,
 };
 use arrow::buffer::Buffer;
 use arrow::datatypes::{ArrowDictionaryKeyType, ArrowNativeType, DataType, UnionMode};
 use arrow::downcast_dictionary_array;
 use arrow::error::ArrowError;
+use arrow_select::dictionary::garbage_collect_any_dictionary;
 
 use crate::MAX_PART_BYTES;
 
@@ -95,6 +96,14 @@ impl Rows {
         }
     }
 
+    fn contiguous(&self) -> Option<usize> {
+        match self.ranges.as_slice() {
+            [] => Some(0),
+            [(range, _)] => Some(range.start),
+            _ => None,
+        }
+    }
+
     fn indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.ranges.iter().flat_map(|(range, _)| range.clone())
     }
@@ -110,6 +119,9 @@ impl Rows {
 }
 
 fn select(data: &ArrayData, rows: &Rows) -> Result<ArrayData> {
+    if matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+        return select_view(data, rows);
+    }
     let mut builder = ArrayData::builder(data.data_type().clone())
         .len(rows.len)
         .nulls(
@@ -117,9 +129,6 @@ fn select(data: &ArrayData, rows: &Rows) -> Result<ArrayData> {
                 .map(|nulls| rows.indices().map(|i| nulls.is_valid(i)).collect()),
         );
     match data.data_type() {
-        DataType::Utf8View | DataType::BinaryView => {
-            builder = builder.buffers(view_buffers(data, rows)?);
-        }
         DataType::Dictionary(..) => {
             let array = make_array(data.clone());
             let array = array.as_ref();
@@ -196,8 +205,7 @@ fn select(data: &ArrayData, rows: &Rows) -> Result<ArrayData> {
             }
         }
         _ => {
-            if rows.ranges.len() <= 1 {
-                let offset = rows.ranges.first().map_or(0, |(range, _)| range.start);
+            if let Some(offset) = rows.contiguous() {
                 return Ok(data.slice(offset, rows.len));
             }
             let mut selected = MutableArrayData::try_new(vec![data], false, rows.len)?;
@@ -214,6 +222,26 @@ fn select_dictionary<K: ArrowDictionaryKeyType>(
     dictionary: &DictionaryArray<K>,
     rows: &Rows,
 ) -> Result<ArrayData> {
+    let values = dictionary.values();
+    // Arrow's remap scales with the whole dictionary, and its filter can retain
+    // shared child storage. Use it for dense selections of flat values.
+    if let Some(offset) = rows.contiguous()
+        && values.len() <= rows.len
+        && (values.data_type().primitive_width().is_some()
+            || matches!(
+                values.data_type(),
+                DataType::Null
+                    | DataType::Boolean
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::FixedSizeBinary(_)
+            ))
+    {
+        return Ok(garbage_collect_any_dictionary(&dictionary.slice(offset, rows.len))?.to_data());
+    }
+
     let values_used = Rows::new(
         rows.indices()
             .filter_map(|i| dictionary.key(i))
@@ -227,7 +255,7 @@ fn select_dictionary<K: ArrowDictionaryKeyType>(
                 .map(|key| K::Native::usize_as(values_used.remap(key)))
         })
         .collect();
-    let values = select(&dictionary.values().to_data(), &values_used)?;
+    let values = select(&values.to_data(), &values_used)?;
     Ok(DictionaryArray::try_new(keys, make_array(values))?.into_data())
 }
 
@@ -310,15 +338,18 @@ fn runs<O: ArrowNativeType>(data: &ArrayData, rows: &Rows) -> Result<Vec<ArrayDa
     ])
 }
 
-fn view_buffers(data: &ArrayData, rows: &Rows) -> Result<Vec<Buffer>> {
+fn select_view(data: &ArrayData, rows: &Rows) -> Result<ArrayData> {
     let source = data.buffer::<u128>(0);
     let mut views = vec![0; rows.len];
     let mut references = Vec::new();
+    let mut gc_safe = true;
     for (i, row) in rows.indices().enumerate() {
+        let raw = source[row];
         if data.is_null(row) {
+            // Arrow's gc also copies the bytes referenced by null views.
+            gc_safe &= raw as u32 <= MAX_INLINE_VIEW_LEN;
             continue;
         }
-        let raw = source[row];
         if raw as u32 <= MAX_INLINE_VIEW_LEN {
             views[i] = raw;
         } else {
@@ -330,9 +361,33 @@ fn view_buffers(data: &ArrayData, rows: &Rows) -> Result<Vec<Buffer>> {
         }
     }
 
-    // Unlike gc(), copy overlapping or repeated references only once.
-    // The copy is bounded by the source bytes and by one part.
     references.sort_unstable_by_key(|(_, _, bytes)| bytes.as_ptr() as usize);
+    // Arrow copies each view independently. Use it when the copied ranges
+    // are disjoint and their total size is within one part.
+    if gc_safe
+        && let Some(offset) = rows.contiguous()
+        && references.windows(2).all(|pair| {
+            let left = pair[0].2;
+            left.as_ptr() as usize + left.len() <= pair[1].2.as_ptr() as usize
+        })
+    {
+        if references
+            .iter()
+            .map(|(_, _, bytes)| bytes.len())
+            .sum::<usize>()
+            > MAX_PART_BYTES
+        {
+            return Err(CompactionError::Full);
+        }
+        let slice = data.slice(offset, rows.len);
+        return Ok(match slice.data_type() {
+            DataType::Utf8View => StringViewArray::from(slice).gc().into_data(),
+            DataType::BinaryView => BinaryViewArray::from(slice).gc().into_data(),
+            _ => unreachable!("view type"),
+        });
+    }
+
+    // Keep overlapping or repeated references shared in the compact buffer.
     let mut packed = Vec::new();
     let mut end = 0usize;
     for (i, view, bytes) in references {
@@ -357,5 +412,12 @@ fn view_buffers(data: &ArrayData, rows: &Rows) -> Result<Vec<Buffer>> {
     if !packed.is_empty() {
         buffers.push(Buffer::from_vec(packed));
     }
-    Ok(buffers)
+    let nulls = data
+        .nulls()
+        .map(|nulls| rows.indices().map(|i| nulls.is_valid(i)).collect());
+    Ok(ArrayData::builder(data.data_type().clone())
+        .len(rows.len)
+        .nulls(nulls)
+        .buffers(buffers)
+        .build()?)
 }

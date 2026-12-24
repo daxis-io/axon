@@ -810,7 +810,13 @@ fn observe(query: HostQuery) -> (TrustedQuery, oneshot::Receiver<Ready>) {
 async fn raw_grpc_refuses_settings_before_create_update_and_both_query_rpcs() {
     let worker = Worker::start(Mode::Stall).await;
     let (mut running, ready) = observe(options("SELECT id FROM fact", &worker));
-    let ([scheduler, _, _], _, session, credential) = ready.await.unwrap();
+    let ([scheduler, _, _], _, session, credential) = match ready.await {
+        Ok(ready) => ready,
+        Err(_) => panic!(
+            "host exited before its RPCs were ready: {:?}",
+            running.finish().await
+        ),
+    };
     let mut client = SchedulerGrpcClient::connect(format!("http://{scheduler}"))
         .await
         .unwrap();
