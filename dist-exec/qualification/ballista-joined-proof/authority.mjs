@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { BallistaJobAuthority, BallistaJobRunner, GuestGate } from "../../ballista-authority/src/authority.js";
-export { Runner, RunnerReconciler, ResultReader, StopStatus } from "../../ballista-authority/src/authority.js";
+export { Operator, Runner, RunnerReconciler, ResultReader, StopStatus } from "../../ballista-authority/src/authority.js";
 
 const owner = {tenant: "joined-tenant", principal: "joined-principal"};
 const checkpoint = (env, event, data = {}) => fetch(env.WITNESS + "/" + event, {

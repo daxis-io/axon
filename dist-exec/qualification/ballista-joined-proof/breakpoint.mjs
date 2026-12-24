@@ -49,6 +49,7 @@ export async function breakpoint(point, pid, folder, root, hit) {
         "set pagination off",
         "set confirm off",
         "set debuginfod enabled off",
+        `set debug-file-directory ${process.env.AXON_GUEST_DEBUG_DIR}`,
         "set breakpoint pending off",
         `attach ${pid}`,
         `break ${source}:${line}`,
