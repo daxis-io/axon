@@ -43,6 +43,8 @@ function inspectIfPresent(id) {
     }
 }
 const bytes4GiB = 4 * 1024 ** 3;
+const viewSort = "SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM views ORDER BY id";
+const publishDeadline = "guest_publish_deadline";
 
 function envObject(entries) {
     return Object.fromEntries(entries.map(value => {
@@ -254,7 +256,7 @@ async function main() {
     assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
     assert.ok(!Object.keys(process.env).some(key => /^(AWS_|CLOUDFLARE_API_TOKEN|CLOUDFLARE_API_KEY)/.test(key)));
     const group = process.argv[2] ?? "normal";
-    assert.ok(["normal", "network", "measure"].includes(group) || Object.hasOwn(groups, group), "unknown proof group");
+    assert.ok(["normal", "network", "measure", "deadline"].includes(group) || Object.hasOwn(groups, group), "unknown proof group");
     const faults = Object.hasOwn(groups, group) ? cases(group) : [];
     const folder = await mkdtemp(join(process.env.RUNNER_TEMP, "ballista-joined."));
     await chmod(folder, 0o755);
@@ -270,10 +272,10 @@ async function main() {
     const started = new Map();
     const unidentified = new Map();
     const dockerEvents = spawn("docker", ["events", "--filter", "type=container",
-        "--filter", "event=start", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
+        "--filter", "event=start", "--filter", "event=die", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
     const events = createInterface({input: dockerEvents.stdout});
     events.on("line", line => {
-        const {Actor} = JSON.parse(line);
+        const {Action, Actor} = JSON.parse(line);
         const id = Actor.ID;
         const name = Actor.Attributes.name ?? "";
         if (!name.startsWith("workerd-") || name.endsWith("-proxy")) return;
@@ -282,9 +284,22 @@ async function main() {
             app = inspect(id);
         } catch {
             const tag = Actor.Attributes.image;
-            if (tag) unidentified.set(id, tag);
+            if (tag && Action === "start") unidentified.set(id, tag);
         }
         const execution = app?.Path === "/axon-ballista-guest" ? envObject(app.Config.Env).BALLISTA_JOB : undefined;
+        if (Action === "die") {
+            if (job?.id && (execution === job.id || started.get(job.id)?.includes(id))) {
+                const status = spawnSync("docker", ["logs", "--tail", "12", id], {encoding: "utf8", timeout: 1000});
+                const lines = `${status.stdout ?? ""}\n${status.stderr ?? ""}`.split("\n")
+                    .filter(text => /^(guest_[a-z_]+|\d+ \d+ \d+ \d+)$/.test(text));
+                const exit = {code: Number(Actor.Attributes.exitCode), lines};
+                job.exits.push(exit);
+                if (!job.events.includes("planning")) {
+                    console.error(JSON.stringify({test: job.name, event: "guest-exit-before-planning", ...exit}));
+                }
+            }
+            return;
+        }
         const key = execution ?? id;
         const starts = started.get(key) ?? [];
         starts.push(id);
@@ -325,9 +340,25 @@ async function main() {
                 const current = await authority.call("evidence", {job: job.id});
                 assert.equal(current.container_stopped, 0);
             }
-            if (event === "planning" && job.scenario && debuggerPoints.has(job.scenario.point) && !job.debugger) {
-                job.debugger = breakpoint(job.scenario.point, job.app.pid, folder, root, () => {
-                    void hit(job.scenario.point)?.catch(cause => { error ??= cause; });
+            const point = job.scenario?.point ?? (job.name === "joined_image_sort_random_text" ? "compaction" :
+                job.name === "joined_image_publish_deadline" ? "publish-deadline" : undefined);
+            if (event === "planning" && (debuggerPoints.has(point) || point === "publish-deadline") && !job.debugger) {
+                job.debugger = breakpoint(point, job.app.pid, folder, root, () => {
+                    if (job.scenario) {
+                        void hit(point)?.catch(cause => { error ??= cause; });
+                    } else {
+                        void job.debugger.then(async debuggerHandle => {
+                            if (point === "compaction") job.compacted = true;
+                            else {
+                                assert.ok(Date.now() < job.deadline, "publish breakpoint arrived after the deadline");
+                                const state = await authority.call("evidence", {job: job.id});
+                                assert.ok(state.recorded_parts > 0 && job.publishSends === 0);
+                                job.publishPaused = true;
+                                await delay(Math.max(0, job.deadline + 50 - Date.now()));
+                            }
+                            await debuggerHandle.detach();
+                        }).catch(cause => { error ??= cause; });
+                    }
                 });
                 await job.debugger;
             }
@@ -384,7 +415,7 @@ async function main() {
     const wrapper = join(folder, "Dockerfile");
     await writeFile(wrapper, `FROM ${image}\n`);
     const tables = {fact: ["guest-three", 0], huge: ["guest-publish-memory", 0],
-        payload: ["guest-publish-data", 0], dim: ["guest-dim", 0]};
+        payload: ["guest-publish-data", 0], dim: ["guest-dim", 0], views: ["joined-random-text", 0]};
     const roots = Object.fromEntries(Object.entries(tables).map(([name, [fixture]]) => [name, `s3://tables/fixtures/${fixture}/`]));
     const output = "s3://output/control/";
     const scanProfile = JSON.parse(await readFile(join(root, "dist-exec/ballista-authority/config/wrangler.scan.example.json")));
@@ -437,6 +468,7 @@ async function main() {
         }
         if (point === "compute") assert.equal(row.counts.scan ?? 0, 0);
         if (point === "finish-running") assert.ok(row.recorded_parts > 0, "no earlier part was stored");
+        if (point === "compaction") assert.equal(current.uploads, row.recorded_parts, "a compacting part was already sent");
         if (point === "cancel-joining") assert.ok(!current.events.includes("fail-arrival"));
         if (point === "busy-wait") {
             assert.ok(current.events.includes("upload-busy"), "guest did not receive real busy");
@@ -480,23 +512,30 @@ async function main() {
         }
         await leaf.start();
         await authority.start();
-        for (const alias of group === "measure" ? ["huge", "payload", "dim"] :
-            faults.length ? ["fact", "payload"] : ["fact"]) await seed(alias);
+        const seeds = group === "measure" ? ["huge", "payload", "dim", "views"] : ["fact"];
+        if (faults.length) seeds.push("payload");
+        if (group === "compute") seeds.push("views");
+        for (const alias of seeds) await seed(alias);
         assert.equal((await authority.call("open")).ok, true);
         if (group === "normal") {
             await query("joined_image_query", ["fact"], sqlFor("fact"));
             await query("joined_image_upload_busy", ["fact"], sqlFor("fact"));
         } else if (group === "network") {
             await query("joined_image_network", ["fact"], sqlFor("fact"));
+        } else if (group === "deadline") {
+            await query("joined_image_publish_deadline", ["fact"], sqlFor("fact"), false, undefined, publishDeadline);
         } else if (group === "measure") {
             await query("joined_image_gib", ["huge"], "SELECT payload FROM huge", true);
             await query("joined_image_sort", ["payload"], "SELECT id, payload FROM payload ORDER BY id DESC");
             await query("joined_image_join", ["payload", "dim"],
                 "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id");
+            await query("joined_image_sort_random_text", ["views"], viewSort);
         } else {
             for (const scenario of faults) {
-                const alias = ["put-before", "put-after", "finish-running", "cancel-joining"].includes(scenario.moment) ? "payload" : "fact";
-                const sql = scenario.point === "compute" ? "SELECT sum(n) AS total FROM (VALUES (1), (2), (3)) AS q(n)" : sqlFor(alias);
+                const alias = scenario.point === "compaction" ? "views" :
+                    ["put-before", "put-after", "finish-running", "cancel-joining"].includes(scenario.moment) ? "payload" : "fact";
+                const sql = scenario.point === "compute" ? "SELECT sum(n) AS total FROM (VALUES (1), (2), (3)) AS q(n)" :
+                    alias === "views" ? viewSort : sqlFor(alias);
                 await query(scenario.name, [alias], sql, false, scenario);
                 if (scenario.victim === "stop") assert.equal((await authority.call("open")).ok, true);
                 await query(scenario.name + "-next", ["fact"], sqlFor("fact"));
@@ -551,10 +590,10 @@ async function main() {
             "SELECT id FROM fact WHERE id >= 103 ORDER BY id";
     }
 
-    async function query(name, aliases, sql, memory = false, scenario) {
+    async function query(name, aliases, sql, memory = false, scenario, refusedCode) {
         job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0},
             storageSends: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
-            network: name === "joined_image_network", stopCalls: new Map()};
+            network: name === "joined_image_network", stopCalls: new Map(), exits: []};
         async function maybeDisconnected(call) {
             try { return await call(); }
             catch (cause) {
@@ -564,11 +603,13 @@ async function main() {
             }
         }
         const accepted = await maybeDisconnected(() => authority.call("submit", {
-            key: name, digest: name, duration: memory ? 240_000 : name.endsWith("-next") ? 180_000 : 65_000,
+            key: name, digest: name, duration: refusedCode === publishDeadline ? 15_000 :
+                memory ? 240_000 : name.endsWith("-next") ? 180_000 : 65_000,
         }));
         if (accepted) {
             assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
             job.id = accepted.job.id;
+            job.deadline = accepted.job.deadline;
             job.token = accepted.token;
             const versions = Object.fromEntries(aliases.map(alias => [alias, tables[alias][1]]));
             const launched = await maybeDisconnected(() => authority.call("launch", {
@@ -592,23 +633,28 @@ async function main() {
         }, name + " physical stop", memory ? 300_000 : name.endsWith("-next") ? 240_000 : 150_000);
         assert.ok(!container(job.id)?.State.Running, "authority confirmed a live guest");
         const starts = [...(started.get(job.id) ?? []), ...(started.get(job.app?.id) ?? [])];
-        assert.ok(starts.length <= 1, `${name}: Docker journal recorded ${starts.length} starts across ${new Set(starts).size} guests`);
-        if (job.app) assert.equal(starts.length, 1, "Docker journal missed the guest start");
+        const distinct = new Set(starts).size;
+        assert.ok(distinct <= 1 && (refusedCode || starts.length <= 1),
+            `${name}: Docker journal recorded ${starts.length} starts across ${distinct} guests`);
+        if (job.app) assert.equal(distinct, 1, "Docker journal missed the guest start");
         countsStayInBudget(terminal, job.debits);
         countsStayInBudget(terminal, job.storageSends);
         const manifest = await authority.call("manifest", {job: job.id});
+        const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(scenario?.point);
+        const mustBeHidden = Boolean(refusedCode) || scenario?.victim === "stop" || (scenario?.victim === "guest" && !publishedPoint);
+        if (job.exits.some(exit => exit.lines.includes(publishDeadline))) {
+            assert.ok(!job.events.includes("fail-arrival"), "guest sent fail after the publish deadline");
+            assert.equal(manifest.ok, false);
+            console.log(JSON.stringify({test: name, guestCode: publishDeadline}));
+        }
         if (scenario) {
             assert.equal(manifest.ok, terminal.state === "Published");
-            const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(scenario.point);
-            if (scenario.victim === "stop" || (scenario.victim === "guest" && !publishedPoint)) {
-                assert.equal(manifest.ok, false);
-            }
             if (publishedPoint) assert.equal(manifest.ok, true);
             if (scenario.point === "armed" && scenario.victim === "authority") {
                 assert.equal(manifest.ok, false);
                 assert.equal(job.app, undefined);
             }
-        } else {
+        } else if (!refusedCode) {
             assert.equal(manifest.ok, true, `guest ended in state ${terminal.state}`);
             assert.ok(job.app && job.peak > 0 && job.maxStop > 0 && job.maxStop <= 16);
             assert.ok(job.events.includes("armed") && job.events.includes("before-bind") && job.events.includes("committed"));
@@ -618,11 +664,23 @@ async function main() {
                 assert.equal(job.uploads, 2);
                 assert.equal(terminal.counts.upload, 1);
             }
+            if (name === "joined_image_sort_random_text") assert.equal(job.compacted, true, "sort never compacted Arrow data");
         }
         if (!manifest.ok) {
             assert.equal(manifest.error, "not_published");
+            if (refusedCode) {
+                await until(() => job.exits.some(exit => exit.code === 1 && exit.lines.includes(refusedCode)), "fixed refusal exit code", 5000);
+                assert.equal(job.publishSends, 0);
+                if (refusedCode === publishDeadline) {
+                    assert.equal(job.publishPaused, true);
+                    assert.ok(!job.events.includes("fail-arrival"), "guest sent fail after the publish deadline");
+                } else {
+                    assert.equal(job.storageSends.scan, 0);
+                    assert.equal(job.storageSends.upload, 0);
+                }
+            }
             console.log(JSON.stringify({test: name, result: "pass", hit: job.hit,
-                victim: scenario.victim, state: terminal.state, stopCallsMax: job.maxStop,
+                victim: scenario?.victim, guestCode: refusedCode, state: terminal.state, stopCallsMax: job.maxStop,
                 authorized: terminal.counts, storageSends: job.storageSends}));
             return;
         }
@@ -647,9 +705,10 @@ async function main() {
             AXON_GUEST_UNORDERED: memory ? "1" : "0",
         }});
         assert.equal((await once(oracle, "close"))[0], 0, "native oracle mismatch");
+        assert.ok(!mustBeHidden, "a result that should be private was published");
         console.log(JSON.stringify({test: name, result: "pass", resultBytes: manifest.totalBytes,
             hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap,
-            stopCallsMax: job.maxStop, disk: job.app?.fsType}));
+            stopCallsMax: job.maxStop, disk: job.app?.fsType, compacted: job.compacted}));
     }
 }
 

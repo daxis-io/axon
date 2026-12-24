@@ -11,6 +11,8 @@ const guest = "dist-exec/ballista/scan/src";
 const result = guest + "/guest/result.rs";
 const points = {
     "finish-running": [guest + "/host.rs", "let outcome = (&mut self.result).await;"],
+    "compaction": [result, "result_compaction::batch(&slice)?"],
+    "publish-deadline": [result, "let body = Bytes::from(serde_json::to_vec(&summary)"],
     "retry-committed": [result, "if attempt < 5 {"],
     "retry-uncommitted": [result, "if attempt < 5 {"],
     "cancel-joining": [result, "let _ = query.finish().await;"],
@@ -50,9 +52,10 @@ export async function breakpoint(point, pid, folder, root, hit) {
         "set confirm off",
         "set debuginfod enabled off",
         "set auto-solib-add off",
+        "set print frame-arguments none",
         `set sysroot /proc/${pid}/root`,
-        `set debug-file-directory ${process.env.AXON_GUEST_DEBUG_DIR}`,
         "set breakpoint pending off",
+        `file ${process.env.AXON_GUEST_SYMBOLS}`,
         `attach ${pid}`,
         `break ${source}:${line}`,
         "commands",

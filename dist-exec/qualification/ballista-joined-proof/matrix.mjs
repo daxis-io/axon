@@ -13,6 +13,7 @@ export const groups = {
     compute: [
         ["compute", [...all, "stop"]],
         ["finish-running", all],
+        ["compaction", ["guest"]],
         ["cancel-joining", all],
     ],
     retry: [
@@ -31,11 +32,13 @@ export const groups = {
 };
 
 export const debuggerPoints = new Set([
-    "compute", "finish-running", "cancel-joining", "retry-committed", "retry-uncommitted", "busy-wait", "before-stop",
+    "compute", "finish-running", "compaction", "cancel-joining", "retry-committed", "retry-uncommitted", "busy-wait", "before-stop",
 ]);
 
 export function cases(group) {
-    return groups[group].flatMap(([point, victims]) => victims.map(victim => ({
+    const faults = groups[group].flatMap(([point, victims]) => victims.map(victim => ({
         name: `${point}--${victim}`, point: point === "last-part" ? "put-before" : point, victim, moment: point,
     })));
+    // An unsafe authority stop ends its group. Exercise the other victims and STOP first.
+    return [...faults.filter(fault => fault.victim !== "authority"), ...faults.filter(fault => fault.victim === "authority")];
 }

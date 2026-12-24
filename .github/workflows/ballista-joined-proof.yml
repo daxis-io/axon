@@ -29,6 +29,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/ballista-worker-proof
+      - name: Generate the random-text compaction fixture
+        run: python3 -B dist-exec/qualification/ballista-joined-proof/random-views.py "$AXON_STAGE_C/fixtures"
       - name: Prepare the release checkpoint debugger
         run: |
           if ! command -v gdb >/dev/null; then

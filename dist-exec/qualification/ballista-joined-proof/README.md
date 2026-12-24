@@ -29,8 +29,9 @@ publishing it.
   environment override or change the executable. A missing breakpoint is a
   failure.
 - Runner/authority and scan failures kill the corresponding workerd process.
-  Wrangler restarts it within the original Docker session so a surviving
-  container stays visible to the restarted Runner.
+  Wrangler restarts it under the same supervisor. The independent Docker
+  journal checks for surviving guests and restarts even if the Runner loses
+  track of the process.
 - There is no guest process to kill at the two pre-start checkpoints. Those
   rows run only with the Runner/authority and scan process victims. For an
   admitted, never-started job, a lost submission reply also means the
