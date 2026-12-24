@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import {execFileSync, spawn, spawnSync} from "node:child_process";
+import {cases, groups} from "./matrix.mjs";
 import {randomBytes} from "node:crypto";
 import {once} from "node:events";
+import {createInterface} from "node:readline";
 import {createWriteStream, openSync, closeSync} from "node:fs";
 import {mkdir, mkdtemp, readFile, readdir, writeFile} from "node:fs/promises";
 import {createServer} from "node:http";
@@ -20,8 +22,6 @@ const allowedEnv = new Set([
     "BALLISTA_SQL", "BALLISTA_TABLES", "BALLISTA_GATE", "BALLISTA_REMAINING_MS",
 ]);
 const image = "axon-ballista-guest:joined-ci";
-const roles = ["GuestGate", "Operator", "Runner", "ResultReader", "StopStatus"];
-const bind = (name, entrypoint) => ({binding: name, service: "joined-authority", entrypoint});
 const docker = (...args) => execFileSync("docker", args, {encoding: "utf8", timeout: 10_000}).trim();
 const inspect = id => JSON.parse(docker("inspect", id))[0];
 const bytes4GiB = 4 * 1024 ** 3;
@@ -181,12 +181,20 @@ class Wrangler {
 
     async stop(signal = "SIGTERM") {
         if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) return;
-        process.kill(-this.child.pid, signal);
+        const group = this.child.pid;
+        const workers = () => execFileSync("ps", ["-e", "-o", "pid=,pgid=,state=,comm="], {encoding: "utf8"})
+            .split("\n").map(line => line.trim().split(/\s+/))
+            .filter(([, pgid, state, name]) => Number(pgid) === group && state !== "Z" && name?.endsWith("workerd"));
+        if (signal === "SIGKILL") assert.ok(workers().length > 0, "no running workerd in the target group");
+        process.kill(-group, signal);
         const [, actual] = await Promise.race([
             this.exited,
             delay(10_000, undefined, {ref: false}).then(() => { throw new Error("Wrangler process did not stop"); }),
         ]);
-        if (signal === "SIGKILL") assert.equal(actual, signal);
+        if (signal === "SIGKILL") {
+            assert.equal(actual, signal);
+            await until(() => workers().length === 0, "killed workerd has stopped", 3000);
+        }
     }
 
     async call(route, body) {
@@ -202,7 +210,12 @@ async function main() {
     assert.equal(process.env.GITHUB_ACTIONS, "true");
     assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
     assert.ok(!Object.keys(process.env).some(key => /^(AWS_|CLOUDFLARE_API_TOKEN|CLOUDFLARE_API_KEY)/.test(key)));
+    const group = process.argv[2] ?? "normal";
+    assert.ok(group === "normal" || Object.hasOwn(groups, group), "unknown proof group");
+    const faults = group === "normal" ? [] : cases(group);
     const folder = await mkdtemp(join(process.env.RUNNER_TEMP, "ballista-joined."));
+    const authorityName = `joined-authority-${group}`;
+    const leafName = `joined-scan-${group}`;
     const authorityPort = await port(), leafPort = await port();
     assert.notEqual(authorityPort, leafPort);
     const leafSecret = randomBytes(24).toString("hex");
@@ -210,6 +223,24 @@ async function main() {
     const probe = join(folder, "network-probe");
     execFileSync("cc", ["-static", "-O2", "-Wall", "-Wextra", "-Werror", join(here, "probe.c"), "-o", probe]);
     const owned = new Set();
+    const started = new Map();
+    const dockerEvents = spawn("docker", ["events", "--filter", "type=container",
+        "--filter", "event=start", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
+    const events = createInterface({input: dockerEvents.stdout});
+    events.on("line", line => {
+        const {id} = JSON.parse(line);
+        let app;
+        try {
+            app = inspect(id);
+        } catch {
+            // The journal still preserves the event if a short-lived app vanished before inspection.
+            // Each live bind records its own app ID and must match a journal entry below.
+        }
+        const execution = app?.Path === "/axon-ballista-guest" ? envObject(app.Config.Env).BALLISTA_JOB : undefined;
+        const key = execution ?? id;
+        started.set(key, (started.get(key) ?? 0) + 1);
+        if (execution && execution === job?.id) owned.add(id);
+    });
     const witness = await listen(async (request, response) => {
         try {
             const event = request.url.slice(1);
@@ -218,6 +249,10 @@ async function main() {
             const data = JSON.parse(Buffer.concat(input));
             assert.ok(job, "unsolicited rehearsal checkpoint");
             job.events.push(event);
+            if (event === "admitted") {
+                assert.ok(job.id === undefined || job.id === data.job, "checkpoint belongs to another job");
+                job.id = data.job;
+            }
             if (event === "before-bind") {
                 const app = await until(() => container(job.id), "Docker guest", 2500);
                 owned.add(app.Id);
@@ -240,6 +275,12 @@ async function main() {
                 job.peak = Number(execFileSync("sudo", ["cat", join(job.app.cgroup, "memory.peak")], {encoding: "utf8"}));
                 assert.ok(job.peak <= job.app.cap);
             }
+            if (job.scenario?.point === event && !job.hit) {
+                job.hit = event;
+                job.injectedAt = performance.now();
+                job.injection = inject(job);
+                await job.injection;
+            }
             response.writeHead(204).end();
         } catch (cause) {
             error ??= cause;
@@ -259,7 +300,7 @@ async function main() {
     const base = {compatibility_date: "2026-12-17", workers_dev: false, preview_urls: false};
     const wrangler = async (config, value) => writeFile(config, JSON.stringify({...base, ...value}), {mode: 0o600});
     await wrangler(authorityConfig, {
-        name: "joined-authority", main: join(here, "authority.mjs"),
+        name: authorityName, main: join(here, "authority.mjs"),
         vars: {WITNESS: witnessOrigin, LEAF_ORIGIN: `http://127.0.0.1:${leafPort}`,
             TABLE_ROOTS: roots, TABLE_URI_PREFIX: "s3://tables/fixtures/",
             STOP_ROOT: output, LEAF_SHARED_SECRET: leafSecret},
@@ -270,20 +311,47 @@ async function main() {
         migrations: [{tag: "v1", new_sqlite_classes: ["JoinedAuthority", "JoinedRunner", "RunnerReconciler"]}],
         containers: [{name: "joined-guests", class_name: "JoinedRunner", scheduling_policy: "durable_object",
             images: {guest: {dockerfile: wrapper}}}],
-        services: Object.entries({RUNNER: roles[2], OPERATOR: roles[1], READER: roles[3], STOP: roles[4],
-            GUEST_GATE: "JoinedGate", SCAN: "JoinedScanDoor"}).map(([name, role]) => bind(name, role)),
+        services: Object.entries({RUNNER: "Runner", OPERATOR: "Operator", READER: "ResultReader",
+            STOP: "StopStatus", GUEST_GATE: "JoinedGate", SCAN: "JoinedScanDoor"}).map(([binding, entrypoint]) =>
+            ({binding, entrypoint, service: authorityName})),
         r2_buckets: [{binding: "METADATA", bucket_name: "joined-tables"}, {binding: "RESULTS", bucket_name: "joined-results"}],
     });
     await wrangler(leafConfig, {
-        name: "joined-scan", main: join(here, "leaf.mjs"),
+        name: leafName, main: join(here, "leaf.mjs"),
         vars: {...scanProfile.vars, WITNESS: witnessOrigin, AUTHORITY_ORIGIN: `http://127.0.0.1:${authorityPort}`,
             TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
             ENABLE_SCAN_STREAM: "1", LEAF_SHARED_SECRET: leafSecret},
-        services: [{binding: "STOP_STATUS", service: "joined-scan", entrypoint: "JoinedStopDoor"}],
+        services: [{binding: "STOP_STATUS", service: leafName, entrypoint: "JoinedStopDoor"}],
         r2_buckets: [{binding: "TABLES", bucket_name: "joined-tables"}, {binding: "OUTPUT", bucket_name: "joined-output"}],
     });
     const authority = new Wrangler(folder, authorityConfig, "authority", authorityPort);
     const leaf = new Wrangler(folder, leafConfig, "leaf", leafPort);
+    async function inject(current) {
+        assert.equal(current.hit, current.scenario.point);
+        const {victim, point} = current.scenario;
+        const row = await authority.call("evidence", {job: current.id});
+        assert.equal(row.state, point === "committed" ? "Published" : "Active");
+        if (["admitted", "armed", "before-bind"].includes(point)) assert.equal(row.bound, 0);
+        else assert.equal(row.bound, 1);
+        if (point === "admitted" || point === "armed") assert.equal(container(current.id), undefined);
+        else assert.ok(container(current.id)?.State.Running, "no guest at the targeted phase");
+        if (victim === "stop") {
+            const result = await authority.call("stop", {job: current.id});
+            assert.equal(result.ok, true);
+        } else if (victim === "guest") {
+            assert.ok(current.app);
+            const active = inspect(current.app.id);
+            assert.equal(active.State.Pid, current.app.pid, "wrong guest victim");
+            docker("kill", "--signal=KILL", current.app.id);
+        } else {
+            const process = victim === "authority" ? authority : leaf;
+            const pid = process.child.pid;
+            await process.stop("SIGKILL");
+            await process.start();
+            assert.notEqual(process.child.pid, pid, "process was not replaced");
+        }
+    }
+
     async function seed(alias) {
         const [fixture] = tables[alias];
         for (const path of await readdir(join(fixtures, fixture), {recursive: true})) {
@@ -298,19 +366,33 @@ async function main() {
             }
         }
     }
-    let witnessAssigned = false;
+    let witnessAssigned = false, recoveryFrom;
     try {
-        sudo("ip", "address", "add", "198.18.0.1/32", "dev", "lo");
-        witnessAssigned = true;
+        if (group === "normal") {
+            sudo("ip", "address", "add", "198.18.0.1/32", "dev", "lo");
+            witnessAssigned = true;
+        }
         await leaf.start();
         await authority.start();
-        for (const alias of Object.keys(tables)) await seed(alias);
+        for (const alias of group === "normal" ? Object.keys(tables) : ["fact", "payload"]) await seed(alias);
         assert.equal((await authority.call("open")).ok, true);
-        await query("joined_image_query", ["fact"], "SELECT id FROM fact WHERE id >= 103 ORDER BY id");
-        await query("joined_image_gib", ["huge"], "SELECT payload FROM huge", true);
-        await query("joined_image_sort", ["payload"], "SELECT id, payload FROM payload ORDER BY id DESC");
-        await query("joined_image_join", ["payload", "dim"],
-            "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id");
+        if (group === "normal") {
+            await query("joined_image_query", ["fact"], sqlFor("fact"));
+            await query("joined_image_gib", ["huge"], "SELECT payload FROM huge", true);
+            await query("joined_image_sort", ["payload"], "SELECT id, payload FROM payload ORDER BY id DESC");
+            await query("joined_image_join", ["payload", "dim"],
+                "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id");
+        } else {
+            for (const scenario of faults) {
+                const alias = ["put-before", "put-after"].includes(scenario.point) ? "payload" : "fact";
+                await query(scenario.name, [alias], sqlFor(alias), false, scenario);
+                if (scenario.victim === "stop") assert.equal((await authority.call("open")).ok, true);
+                await query(scenario.name + "-next", ["fact"], sqlFor("fact"));
+                console.log(JSON.stringify({test: scenario.name + "-recovery", result: "pass",
+                    recoveredMs: Math.round(performance.now() - recoveryFrom)}));
+            }
+        }
+        console.log(`group complete: ${group}`);
     } catch (cause) {
         // Wrangler logs contain synthetic bindings. Keep raw logs local to the runner.
         const redact = text => text.replaceAll(leafSecret, "[redacted]")
@@ -325,6 +407,7 @@ async function main() {
     } finally {
         await authority.stop();
         await leaf.stop();
+        dockerEvents.kill();
         for (const id of owned) {
             // Delete only the disposable app this proof explicitly identified.
             if (docker("ps", "-aq", "--no-trunc").split("\n").includes(id)) docker("rm", "-f", "-v", id);
@@ -334,25 +417,74 @@ async function main() {
         if (witnessAssigned) sudo("ip", "address", "del", "198.18.0.1/32", "dev", "lo");
     }
 
-    async function query(name, aliases, sql, memory = false) {
-        job = {events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
+    function sqlFor(alias) {
+        return alias === "payload" ? "SELECT id, payload FROM payload ORDER BY id DESC" :
+            "SELECT id FROM fact WHERE id >= 103 ORDER BY id";
+    }
+
+    async function query(name, aliases, sql, memory = false, scenario) {
+        job = {scenario, events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
             network: name === "joined_image_query", stopCalls: new Map()};
-        const accepted = await authority.call("submit", {key: name, digest: name, duration: memory ? 180_000 : 45_000});
-        assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
-        job.id = accepted.job.id;
-        job.token = accepted.token;
-        const versions = Object.fromEntries(aliases.map(alias => [alias, tables[alias][1]]));
-        const launched = await authority.call("launch", {job: job.id, token: job.token, sql, tables: versions});
-        assert.equal(launched.ok, true, "Runner refused start " + (launched.error ?? ""));
-        const manifest = await until(async () => {
+        async function maybeDisconnected(call) {
+            try { return await call(); }
+            catch (cause) {
+                if (scenario?.victim !== "authority" || !job.injection) throw cause;
+                await job.injection;
+                return null;
+            }
+        }
+        const accepted = await maybeDisconnected(() => authority.call("submit", {
+            key: name, digest: name, duration: memory ? 240_000 : 65_000,
+        }));
+        if (accepted) {
+            assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
+            job.id = accepted.job.id;
+            job.token = accepted.token;
+            const versions = Object.fromEntries(aliases.map(alias => [alias, tables[alias][1]]));
+            const launched = await maybeDisconnected(() => authority.call("launch", {
+                job: job.id, token: job.token, sql, tables: versions,
+            }));
+            if (launched) assert.equal(launched.ok, true, "Runner refused start " + (launched.error ?? ""));
+        }
+        if (scenario) {
+            await until(() => Boolean(job.injection), scenario.name + " checkpoint", 65_000);
+            await job.injection;
+            assert.equal(job.hit, scenario.point);
+            recoveryFrom = job.injectedAt;
+        }
+        const terminal = await until(async () => {
             if (error) throw error;
-            const visible = await authority.call("manifest", {job: job.id});
-            if (visible.ok) return visible;
-            const state = await authority.call("evidence", {job: job.id});
-            assert.equal(state.state, "Active", `guest ended in state ${state.state}`);
-        }, name + " published", memory ? 180_000 : 45_000);
-        assert.ok(job.app && job.peak > 0 && job.maxStop > 0 && job.maxStop <= 16);
-        assert.ok(job.events.includes("armed") && job.events.includes("before-bind") && job.events.includes("committed"));
+            const row = await authority.call("evidence", {job: job.id});
+            return row.container_stopped && row;
+        }, name + " physical stop", memory ? 300_000 : 150_000);
+        assert.ok(!container(job.id)?.State.Running, "authority confirmed a live guest");
+        const startCount = (started.get(job.id) ?? 0) + (started.get(job.app?.id) ?? 0);
+        assert.ok(startCount <= 1, "Docker journal shows a duplicate start");
+        if (job.app) assert.equal(startCount, 1, "Docker journal missed the guest start");
+        countsStayInBudget(terminal, job.debits);
+        const manifest = await authority.call("manifest", {job: job.id});
+        if (scenario) {
+            assert.equal(manifest.ok, terminal.state === "Published");
+            if (scenario.victim === "stop" || (scenario.victim === "guest" && scenario.point !== "committed")) {
+                assert.equal(manifest.ok, false);
+            }
+            if (scenario.point === "committed") assert.equal(manifest.ok, true);
+            if (scenario.point === "armed" && scenario.victim === "authority") {
+                assert.equal(manifest.ok, false);
+                assert.equal(job.app, undefined);
+            }
+        } else {
+            assert.equal(manifest.ok, true, `guest ended in state ${terminal.state}`);
+            assert.ok(job.app && job.peak > 0 && job.maxStop > 0 && job.maxStop <= 16);
+            assert.ok(job.events.includes("armed") && job.events.includes("before-bind") && job.events.includes("committed"));
+            assert.deepEqual(terminal.counts, job.debits);
+        }
+        if (!manifest.ok) {
+            assert.equal(manifest.error, "not_published");
+            console.log(JSON.stringify({test: name, result: "pass", hit: job.hit,
+                victim: scenario.victim, state: terminal.state, stopCallsMax: job.maxStop}));
+            return;
+        }
         const saved = join(folder, name);
         await mkdir(saved);
         for (const [number, part] of manifest.parts.entries()) {
@@ -374,15 +506,9 @@ async function main() {
             AXON_GUEST_UNORDERED: memory ? "1" : "0",
         }});
         assert.equal((await once(oracle, "close"))[0], 0, "native oracle mismatch");
-        const stopped = await until(async () => {
-            const row = await authority.call("evidence", {job: job.id});
-            return row.container_stopped && row;
-        }, name + " physical stop", 90_000);
-        assert.ok(!container(job.id)?.State.Running);
-        countsStayInBudget(stopped, job.debits);
-        assert.deepEqual(stopped.counts, job.debits);
         console.log(JSON.stringify({test: name, result: "pass", resultBytes: manifest.totalBytes,
-            peakCgroupBytes: job.peak, capBytes: job.app.cap, stopCallsMax: job.maxStop, disk: job.app.fsType}));
+            hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap,
+            stopCallsMax: job.maxStop, disk: job.app?.fsType}));
     }
 }
 

@@ -1,0 +1,25 @@
+// The barrier names refer to operations on the real request path.
+const all = ["guest", "authority", "leaf"];
+export const groups = {
+    launch: [
+        ["admitted", ["authority", "leaf"]],
+        ["armed", ["authority", "leaf"]],
+        ["before-bind", all],
+    ],
+    scan: [
+        ["planning", [...all, "stop"]],
+        ["batch", [...all, "stop"]],
+    ],
+    publish: [
+        ["put-before", [...all, "stop"]],
+        ["put-after", [...all, "stop"]],
+        ["before-publish", [...all, "stop"]],
+        ["committed", all],
+    ],
+};
+
+export function cases(group) {
+    return groups[group].flatMap(([point, victims]) => victims.map(victim => ({
+        name: `${point}--${victim}`, point, victim,
+    })));
+}

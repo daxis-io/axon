@@ -43,4 +43,4 @@ jobs:
       - name: Build the local guest image
         run: bash dist-exec/qualification/ballista-joined-proof/image.sh dist-exec/ballista/target/release/axon-ballista-guest
       - name: Run the real guest and private services
-        run: node dist-exec/qualification/ballista-joined-proof/run.mjs
+        run: bash dist-exec/qualification/ballista-joined-proof/groups.sh
