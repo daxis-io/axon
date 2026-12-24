@@ -1,4 +1,11 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import Leaf from "../../crates/scan-leaf-worker/build/index.js";
+
+export class JoinedStopDoor extends WorkerEntrypoint {
+    fetch() {
+        return fetch(this.env.AUTHORITY_ORIGIN + "/stop-status");
+    }
+}
 
 export default {
     async fetch(request, env, ctx) {
@@ -9,15 +16,21 @@ export default {
             return new Response(null, {status: 204});
         }
         let calls = 0;
-        const stop = {async fetch() {
-            calls++;
-            const observed = await fetch(env.WITNESS + "/stop-call", {
-                method: "POST", body: JSON.stringify(calls),
-            });
-            if (calls > 16 || !observed.ok) throw new Error("STOP call cap exceeded");
-            return fetch(env.AUTHORITY_ORIGIN + "/stop-status");
-        }};
-        const response = await new Leaf(ctx, {...env, STOP_STATUS: stop}).fetch(request);
+        const scan = crypto.randomUUID();
+        const stop = new Proxy(env.STOP_STATUS, {
+            get(target, key) {
+                if (key !== "fetch") return Reflect.get(target, key);
+                return async (...args) => {
+                    calls++;
+                    const observed = await fetch(env.WITNESS + "/stop-call", {
+                        method: "POST", body: JSON.stringify({scan, calls}),
+                    });
+                    if (calls > 16 || !observed.ok) throw new Error("STOP call cap exceeded");
+                    return target.fetch(...args);
+                };
+            },
+        });
+        const response = await new Leaf(ctx, Object.create(env, {STOP_STATUS: {value: stop}})).fetch(request);
         if (!response.ok || !response.body) return response;
 
         const reader = response.body.getReader();

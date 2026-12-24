@@ -227,8 +227,13 @@ async function main() {
                 }
             }
             if (event === "stop-call") {
-                assert.ok(Number.isInteger(data) && data >= 1 && data <= 16, "Worker STOP budget exceeded");
-                job.maxStop = Math.max(job.maxStop, data);
+                const {scan, calls} = data;
+                const seen = job.stopCalls.get(scan) ?? new Set();
+                assert.ok(Number.isInteger(calls) && calls >= 1 && calls <= 16, "Worker STOP budget exceeded");
+                assert.ok(!seen.has(calls), "duplicate STOP observation");
+                seen.add(calls);
+                job.stopCalls.set(scan, seen);
+                job.maxStop = Math.max(job.maxStop, calls);
             }
             if (event === "debit") job.debits[data.kind] += data.units;
             if (event === "before-publish") {
@@ -246,7 +251,8 @@ async function main() {
     const leafConfig = join(folder, "leaf.json");
     const wrapper = join(folder, "Dockerfile");
     await writeFile(wrapper, `FROM ${image}\n`);
-    const tables = {fact: ["guest-three", 0], huge: ["guest-publish-memory", 0]};
+    const tables = {fact: ["guest-three", 0], huge: ["guest-publish-memory", 0],
+        payload: ["guest-publish-data", 0], dim: ["guest-dim", 0]};
     const roots = Object.fromEntries(Object.entries(tables).map(([name, [fixture]]) => [name, `s3://tables/fixtures/${fixture}/`]));
     const output = "s3://output/control/";
     const scanProfile = JSON.parse(await readFile(join(root, "dist-exec/ballista-authority/config/wrangler.scan.example.json")));
@@ -273,6 +279,7 @@ async function main() {
         vars: {...scanProfile.vars, WITNESS: witnessOrigin, AUTHORITY_ORIGIN: `http://127.0.0.1:${authorityPort}`,
             TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
             ENABLE_SCAN_STREAM: "1", LEAF_SHARED_SECRET: leafSecret},
+        services: [{binding: "STOP_STATUS", service: "joined-scan", entrypoint: "JoinedStopDoor"}],
         r2_buckets: [{binding: "TABLES", bucket_name: "joined-tables"}, {binding: "OUTPUT", bucket_name: "joined-output"}],
     });
     const authority = new Wrangler(folder, authorityConfig, "authority", authorityPort);
@@ -299,8 +306,11 @@ async function main() {
         await authority.start();
         for (const alias of Object.keys(tables)) await seed(alias);
         assert.equal((await authority.call("open")).ok, true);
-        await query("joined_image_query", "fact", "SELECT id FROM fact WHERE id >= 103 ORDER BY id");
-        await query("joined_image_gib", "huge", "SELECT payload FROM huge", true);
+        await query("joined_image_query", ["fact"], "SELECT id FROM fact WHERE id >= 103 ORDER BY id");
+        await query("joined_image_gib", ["huge"], "SELECT payload FROM huge", true);
+        await query("joined_image_sort", ["payload"], "SELECT id, payload FROM payload ORDER BY id DESC");
+        await query("joined_image_join", ["payload", "dim"],
+            "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id");
     } catch (cause) {
         // Wrangler logs contain synthetic bindings. Keep raw logs local to the runner.
         const redact = text => text.replaceAll(leafSecret, "[redacted]")
@@ -324,14 +334,15 @@ async function main() {
         if (witnessAssigned) sudo("ip", "address", "del", "198.18.0.1/32", "dev", "lo");
     }
 
-    async function query(name, alias, sql, memory = false) {
-        job = {events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0, network: name === "joined_image_query"};
+    async function query(name, aliases, sql, memory = false) {
+        job = {events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
+            network: name === "joined_image_query", stopCalls: new Map()};
         const accepted = await authority.call("submit", {key: name, digest: name, duration: memory ? 180_000 : 45_000});
         assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
         job.id = accepted.job.id;
         job.token = accepted.token;
-        const [fixture, version] = tables[alias];
-        const launched = await authority.call("launch", {job: job.id, token: job.token, sql, tables: {[alias]: version}});
+        const versions = Object.fromEntries(aliases.map(alias => [alias, tables[alias][1]]));
+        const launched = await authority.call("launch", {job: job.id, token: job.token, sql, tables: versions});
         assert.equal(launched.ok, true, "Runner refused start " + (launched.error ?? ""));
         const manifest = await until(async () => {
             if (error) throw error;
@@ -359,7 +370,7 @@ async function main() {
         assert.match(execFileSync(bin, [...flags, "--list"], {encoding: "utf8"}), new RegExp(`^${native}: test$`, "m"));
         const oracle = spawn(bin, flags, {stdio: "inherit", env: {...process.env,
             AXON_GUEST_FIXTURES: fixtures, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: sql,
-            AXON_GUEST_ORACLE: JSON.stringify({[alias]: [fixture, version]}),
+            AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(aliases.map(alias => [alias, tables[alias]]))),
             AXON_GUEST_UNORDERED: memory ? "1" : "0",
         }});
         assert.equal((await once(oracle, "close"))[0], 0, "native oracle mismatch");
