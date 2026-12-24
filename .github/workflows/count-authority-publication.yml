@@ -1,5 +1,7 @@
 name: COUNT authority publication qualification
 on:
+  push:
+    branches: [polly/replay-merged-authority-count]
   pull_request:
     branches: [polly/qualify-count-budget-dispatch]
     types: [opened, synchronize, reopened]
@@ -12,12 +14,15 @@ permissions:
 
 jobs:
   authority-publication-loopback:
-    if: github.event.pull_request.head.ref == 'polly/qualify-count-authority-publication' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name == 'push' && github.repository == 'daxis-io/axon') ||
+      (github.event.pull_request.head.ref == 'polly/qualify-count-authority-publication' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event_name == 'push' && '8ab6bf0a5b92917685a953e03d8a04bb0b2e7aec' || github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event_name == 'push' && '95bba90602ff568905ab26f2916747a01d1fa804' || github.event.pull_request.base.sha }}
       REVIEWED_PARENT: f59f23aafc06da4c58ea891a8b54e75e1c85d921
       REVIEWED_AUTHORITY: 813443da06b1b3cf2d54706a027626722823ad82
       COUNT_CONTROL_BUDGET_GATE: "1"
@@ -30,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ env.HEAD_SHA }}
           fetch-depth: 0
           persist-credentials: false
       - name: Pin checkout, parent and source inputs
@@ -39,19 +44,34 @@ jobs:
           receipts="$RUNNER_TEMP/count-control-receipts"
           mkdir -p "$receipts" "$RUNNER_TEMP/count-control-bins"
           test "$HEAD_SHA" = "$(git rev-parse HEAD)"
-          test "$BASE_SHA" = "$REVIEWED_PARENT"
+          parent_tree=6d9cf22368f13e11983dfbb89d97a84977c721b5
+          parent_manifest=40bca2729ec7501897c436d8fed1df6cb7522e3e9d8cd5c0fc833fc3dbd57595
+          workflow=.github/workflows/count-authority-publication.yml
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$BASE_SHA" = "$(git rev-parse HEAD^1)"
+            test "$(git rev-parse HEAD^2)" = e46b58bf885e5d080196ee353df56b63f408f818
+            test "$(git rev-parse 'HEAD^{tree}')" = f0718710c8bca0d63da19728d8a68d815590f494
+            test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+            test "$(git log -1 --format=%P "$GITHUB_WORKFLOW_SHA")" = "$HEAD_SHA"
+            test "$(git diff --name-only HEAD "$GITHUB_WORKFLOW_SHA" -- :/)" = "$workflow"
+            git show "$GITHUB_WORKFLOW_SHA:$workflow" > "$receipts/executed-workflow.txt"
+            parent_tree=ebd464780b32e7da983fb14558ec008ab1435bab
+            parent_manifest=45b9116d7f8043ea97af610bdd6b45da230306716bfbed8cc702817d88363e27
+          else
+            test "$BASE_SHA" = "$REVIEWED_PARENT"
+          fi
           merge_base=$(git merge-base "$BASE_SHA" HEAD)
-          test "$merge_base" = "$REVIEWED_PARENT"
+          test "$merge_base" = "$BASE_SHA"
           test -z "$(git status --porcelain)"
-          test "$(git merge-base "$REVIEWED_PARENT" "$REVIEWED_AUTHORITY")" = "$REVIEWED_AUTHORITY"
-          test "$(git rev-parse "$REVIEWED_PARENT^{tree}")" = 6d9cf22368f13e11983dfbb89d97a84977c721b5
-          git -C .. ls-tree -r "$REVIEWED_PARENT" > "$receipts/parent-blobs.txt"
-          test "$(sha256sum "$receipts/parent-blobs.txt" | cut -d ' ' -f1)" = 40bca2729ec7501897c436d8fed1df6cb7522e3e9d8cd5c0fc833fc3dbd57595
+          test "$(git merge-base "$BASE_SHA" "$REVIEWED_AUTHORITY")" = "$REVIEWED_AUTHORITY"
+          test "$(git rev-parse "$BASE_SHA^{tree}")" = "$parent_tree"
+          git -C .. ls-tree -r "$BASE_SHA" > "$receipts/parent-blobs.txt"
+          test "$(sha256sum "$receipts/parent-blobs.txt" | cut -d ' ' -f1)" = "$parent_manifest"
           git -C .. ls-tree -r HEAD > "$receipts/child-blobs.txt"
-          git diff --exit-code "$REVIEWED_PARENT" HEAD -- crates/scan-leaf-worker \
+          git diff --exit-code "$BASE_SHA" HEAD -- crates/scan-leaf-worker \
             crates/front-door/worker/qualification/count-admission-authority \
             crates/front-door/worker/test/count-receiver-admission.test.mjs
-          git -C .. diff --name-only "$REVIEWED_PARENT" HEAD -- . | while IFS= read -r path; do
+          git -C .. diff --name-only "$BASE_SHA" HEAD -- . | while IFS= read -r path; do
             case "$path" in
               .github/workflows/count-authority-publication.yml) ;;
               dist-exec/crates/leaf-client/Cargo.toml|dist-exec/crates/orders-revenue/Cargo.toml) ;;
@@ -66,8 +86,9 @@ jobs:
           git ls-files -z | xargs -0 sha256sum > "$receipts/dist-exec-source.sha256"
           sha256sum ../.github/workflows/count-authority-publication.yml > "$receipts/workflow.sha256"
           jq -n --arg head "$HEAD_SHA" --arg parent "$BASE_SHA" --arg base "$merge_base" \
+            --arg workflowCommit "$GITHUB_WORKFLOW_SHA" --arg workflowRef "$GITHUB_WORKFLOW_REF" \
             --arg authority "$REVIEWED_AUTHORITY" --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            '{head:$head, parent:$parent, authority:$authority, mergeBase:$base, tree:$tree, run:$run, attempt:$attempt}' > "$receipts/lineage.json"
+            '{head:$head, parent:$parent, authority:$authority, mergeBase:$base, tree:$tree, workflowCommit:$workflowCommit, workflowRef:$workflowRef, run:$run, attempt:$attempt}' > "$receipts/lineage.json"
           printf 'COUNT_CONTROL_RECEIPTS=%s\n' "$receipts" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -236,7 +257,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: count-authority-publication-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          name: count-authority-publication-${{ env.HEAD_SHA }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/count-control-receipts/*.json
             ${{ runner.temp }}/count-control-receipts/*.arrow
