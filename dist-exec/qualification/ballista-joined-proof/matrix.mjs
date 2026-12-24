@@ -13,6 +13,7 @@ export const groups = {
     publish: [
         ["put-before", [...all, "stop"]],
         ["put-after", [...all, "stop"]],
+        ["last-part", all],
         ["before-publish", [...all, "stop"]],
         ["committed", all],
     ],
@@ -20,6 +21,6 @@ export const groups = {
 
 export function cases(group) {
     return groups[group].flatMap(([point, victims]) => victims.map(victim => ({
-        name: `${point}--${victim}`, point, victim,
+        name: `${point}--${victim}`, point: point === "last-part" ? "put-before" : point, victim, moment: point,
     })));
 }

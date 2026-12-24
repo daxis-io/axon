@@ -32,6 +32,14 @@ jobs:
       - name: Install the reviewed Wrangler pin
         working-directory: dist-exec/qualification/ballista-joined-proof
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Restore pinned release dependencies
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            dist-exec/ballista/target
+            ~/.cargo/git
+            ~/.cargo/registry
+          key: ballista-memory-${{ runner.os }}-${{ runner.arch }}-1.95.0-release-line-tables-${{ hashFiles('dist-exec/ballista/Cargo.lock', 'dist-exec/Cargo.lock') }}
       - name: Build the real guest and its independent native oracle
         working-directory: dist-exec/ballista
         run: |

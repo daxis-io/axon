@@ -271,6 +271,12 @@ async function main() {
                 job.maxStop = Math.max(job.maxStop, calls);
             }
             if (event === "debit") job.debits[data.kind] += data.units;
+            if (event === "upload-arrival") {
+                const busy = job.name === "joined_image_upload_busy" && job.uploads === 0;
+                job.uploads++;
+                response.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({busy}));
+                return;
+            }
             if (event === "before-publish") {
                 job.peak = Number(execFileSync("sudo", ["cat", join(job.app.cgroup, "memory.peak")], {encoding: "utf8"}));
                 assert.ok(job.peak <= job.app.cap);
@@ -335,6 +341,11 @@ async function main() {
         else assert.equal(row.bound, 1);
         if (point === "admitted" || point === "armed") assert.equal(container(current.id), undefined);
         else assert.ok(container(current.id)?.State.Running, "no guest at the targeted phase");
+        if (current.scenario.moment === "last-part") {
+            assert.equal(current.uploads, 1, "the single final part was not the first upload");
+            assert.equal(sudo("ls", "-A", `/proc/${current.app.pid}/root/scratch`), "",
+                "query scratch still present before the final R2 write");
+        }
         if (victim === "stop") {
             const result = await authority.call("stop", {job: current.id});
             assert.equal(result.ok, true);
@@ -378,13 +389,14 @@ async function main() {
         assert.equal((await authority.call("open")).ok, true);
         if (group === "normal") {
             await query("joined_image_query", ["fact"], sqlFor("fact"));
+            await query("joined_image_upload_busy", ["fact"], sqlFor("fact"));
             await query("joined_image_gib", ["huge"], "SELECT payload FROM huge", true);
             await query("joined_image_sort", ["payload"], "SELECT id, payload FROM payload ORDER BY id DESC");
             await query("joined_image_join", ["payload", "dim"],
                 "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id");
         } else {
             for (const scenario of faults) {
-                const alias = ["put-before", "put-after"].includes(scenario.point) ? "payload" : "fact";
+                const alias = ["put-before", "put-after"].includes(scenario.moment) ? "payload" : "fact";
                 await query(scenario.name, [alias], sqlFor(alias), false, scenario);
                 if (scenario.victim === "stop") assert.equal((await authority.call("open")).ok, true);
                 await query(scenario.name + "-next", ["fact"], sqlFor("fact"));
@@ -423,7 +435,7 @@ async function main() {
     }
 
     async function query(name, aliases, sql, memory = false, scenario) {
-        job = {scenario, events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
+        job = {name, scenario, uploads: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
             network: name === "joined_image_query", stopCalls: new Map()};
         async function maybeDisconnected(call) {
             try { return await call(); }
@@ -478,6 +490,11 @@ async function main() {
             assert.ok(job.app && job.peak > 0 && job.maxStop > 0 && job.maxStop <= 16);
             assert.ok(job.events.includes("armed") && job.events.includes("before-bind") && job.events.includes("committed"));
             assert.deepEqual(terminal.counts, job.debits);
+            if (name === "joined_image_upload_busy") {
+                assert.equal(job.events.filter(event => event === "upload-busy").length, 1);
+                assert.equal(job.uploads, 2);
+                assert.equal(terminal.counts.upload, 1);
+            }
         }
         if (!manifest.ok) {
             assert.equal(manifest.error, "not_published");

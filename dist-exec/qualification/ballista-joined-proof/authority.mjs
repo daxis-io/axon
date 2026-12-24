@@ -72,6 +72,37 @@ export class JoinedGate extends GuestGate {
         }
         if (path.startsWith("/v1/metadata/")) await checkpoint(this.env, "planning");
         if (path === "/v1/publish") await checkpoint(this.env, "before-publish");
+        if (path.startsWith("/v1/parts/")) {
+            const controls = await (await checkpoint(this.env, "upload-arrival")).json();
+            if (controls.busy) {
+                const uploads = Array.from({length: 2}, () => {
+                    const ready = Promise.withResolvers();
+                    const held = Promise.withResolvers();
+                    const headers = new Headers(request.headers);
+                    headers.set("content-length", "1");
+                    const body = new ReadableStream({
+                        async pull(controller) {
+                            ready.resolve();
+                            await held.promise;
+                            controller.close();
+                        },
+                    }, {highWaterMark: 0});
+                    return {ready, held, reply: super.fetch(new Request(request.url, {method: "PUT", headers, body}))};
+                });
+                try {
+                    await Promise.all(uploads.map(upload => upload.ready.promise));
+                    const response = await super.fetch(request);
+                    if (response.status !== 503 || (await response.clone().json()).error !== "busy") {
+                        throw new Error("both upload slots held without a real busy reply");
+                    }
+                    await checkpoint(this.env, "upload-busy");
+                    return response;
+                } finally {
+                    for (const upload of uploads) upload.held.resolve();
+                    await Promise.all(uploads.map(upload => upload.reply));
+                }
+            }
+        }
         return super.fetch(request);
     }
 }
