@@ -67,7 +67,9 @@ export class JoinedGate extends GuestGate {
 
     async fetch(request) {
         const path = new URL(request.url).pathname;
-        if (path === "/v1/bind") await checkpoint(this.env, "before-bind");
+        if (path === "/v1/bind" && !(await checkpoint(this.env, "before-bind")).ok) {
+            return Response.json({error: "rehearsal_check_failed"}, {status: 503});
+        }
         if (path.startsWith("/v1/metadata/")) await checkpoint(this.env, "planning");
         if (path === "/v1/publish") await checkpoint(this.env, "before-publish");
         return super.fetch(request);

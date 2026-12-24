@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import {execFileSync, spawn} from "node:child_process";
+import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {randomBytes} from "node:crypto";
 import {once} from "node:events";
 import {createWriteStream, openSync, closeSync} from "node:fs";
 import {mkdir, mkdtemp, readFile, readdir, writeFile} from "node:fs/promises";
 import {createServer} from "node:http";
+import {createServer as tcpServer} from "node:net";
 import {join} from "node:path";
 import {Readable} from "node:stream";
 import {pipeline} from "node:stream/promises";
@@ -64,6 +65,10 @@ function container(job) {
     return matches[0];
 }
 
+function sudo(...args) {
+    return execFileSync("sudo", args, {encoding: "utf8", timeout: 10_000}).trim();
+}
+
 function applyLimits(app, job, leafSecret) {
     const env = envObject(app.Config.Env);
     for (const key of Object.keys(env)) assert.ok(allowedEnv.has(key), "unexpected guest environment entry");
@@ -74,21 +79,64 @@ function applyLimits(app, job, leafSecret) {
     assert.ok(!app.Config.Env.some(value => value.includes(leafSecret)), "scan credential reached the image");
     assert.deepEqual(app.HostConfig.PortBindings ?? {}, {});
     assert.equal(app.HostConfig.PublishAllPorts, false);
-    docker("update", "--restart=no", "--memory", "4g", "--memory-swap", "4g", app.Id);
+    const expected = JSON.parse(docker("image", "inspect", image))[0];
+    const actual = JSON.parse(docker("image", "inspect", app.Image))[0];
+    assert.deepEqual(actual.RootFS.Layers, expected.RootFS.Layers);
+    assert.deepEqual(actual.Config.Entrypoint, expected.Config.Entrypoint);
+    docker("update", "--restart=no", "--cpus", "0.5", "--memory", "4g", "--memory-swap", "4g", app.Id);
     const limited = inspect(app.Id);
     assert.equal(limited.HostConfig.Memory, bytes4GiB);
     assert.equal(limited.HostConfig.MemorySwap, bytes4GiB);
     assert.equal(limited.HostConfig.RestartPolicy.Name, "no");
     const pid = limited.State.Pid;
     assert.ok(pid > 0, "missing running guest");
-    const membership = execFileSync("sudo", ["cat", `/proc/${pid}/cgroup`], {encoding: "utf8"}).trim();
+    assert.equal(limited.HostConfig.NanoCpus, 500_000_000);
+    const runtimeEnv = envObject(sudo("cat", `/proc/${pid}/environ`).split("\0").filter(Boolean));
+    assert.equal(runtimeEnv.MALLOC_ARENA_MAX, "2");
+    assert.ok(Object.keys(runtimeEnv).every(key => allowedEnv.has(key)), "unexpected credential or environment entry");
+    assert.ok(!Object.values(runtimeEnv).some(value => value.includes(leafSecret)), "credential in guest process");
+    assert.match(sudo("cat", `/proc/${pid}/status`), /^Uid:\s+65532\s+65532\s/m);
+    const membership = sudo("cat", `/proc/${pid}/cgroup`);
     assert.match(membership, /^0::\//);
     const cgroup = join("/sys/fs/cgroup", membership.slice(3));
-    const cap = Number(execFileSync("sudo", ["cat", join(cgroup, "memory.max")], {encoding: "utf8"}));
+    const cap = Number(sudo("cat", join(cgroup, "memory.max")));
     assert.equal(cap, bytes4GiB);
-    const fsType = execFileSync("sudo", ["stat", "-f", "-c", "%T", `/proc/${pid}/root/scratch`], {encoding: "utf8"}).trim();
+    const [quota, period] = sudo("cat", join(cgroup, "cpu.max")).split(/\s+/).map(Number);
+    assert.equal(quota * 2, period);
+    const scratch = `/proc/${pid}/root/scratch`;
+    const [fsType, available, size] = sudo("stat", "-f", "-c", "%T %a %S", scratch).split(" ");
     assert.ok(!["tmpfs", "ramfs"].includes(fsType), "scratch is not disk-backed");
+    assert.ok(Number(available) * Number(size) >= 5 * 1024 ** 3, "scratch has less than 5 GiB free");
+    assert.equal(sudo("ls", "-A", scratch), "", "scratch was not empty before bind");
+    const [uid, gid, mode] = sudo("stat", "-c", "%u %g %a", scratch).split(" ");
+    const permissions = Number.parseInt(mode, 8);
+    const effectiveMode = uid === "65532" ? permissions >> 6 : gid === "65532" ? permissions >> 3 : permissions;
+    assert.equal(effectiveMode & 3, 3, "scratch is not writable and traversable by the guest");
     return {id: limited.Id, pid, cgroup, cap, fsType};
+}
+
+async function networkCheck(app, probe) {
+    const host = "198.18.0.1";
+    let received = 0;
+    const server = tcpServer(socket => socket.once("data", () => {
+        received++;
+        socket.end("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\naxon-host-witness");
+    }));
+    server.listen(0, host);
+    await once(server, "listening");
+    const port = String(server.address().port);
+    try {
+        const control = spawn("docker", ["run", "--rm", "--network", "bridge",
+            "-v", `${probe}:/probe:ro`, "--entrypoint", "/probe", image, host, port], {stdio: "ignore"});
+        assert.equal((await once(control, "close"))[0], 0, "loopback witness positive control");
+        assert.equal(received, 1);
+        const blocked = spawnSync("sudo", ["nsenter", "-t", String(app.pid), "-n", "--setuid", "65532",
+            "--setgid", "65532", "--", probe, host, port], {timeout: 5000});
+        assert.ok(blocked.status === 1 || blocked.signal === "SIGALRM", "guest egress was not refused");
+        assert.equal(received, 1, "guest traffic reached the direct witness");
+    } finally {
+        await new Promise(done => server.close(done));
+    }
 }
 
 function countsStayInBudget(row, observed) {
@@ -159,6 +207,8 @@ async function main() {
     assert.notEqual(authorityPort, leafPort);
     const leafSecret = randomBytes(24).toString("hex");
     let job, error;
+    const probe = join(folder, "network-probe");
+    execFileSync("cc", ["-static", "-O2", "-Wall", "-Wextra", "-Werror", join(here, "probe.c"), "-o", probe]);
     const owned = new Set();
     const witness = await listen(async (request, response) => {
         try {
@@ -171,7 +221,10 @@ async function main() {
             if (event === "before-bind") {
                 const app = await until(() => container(job.id), "Docker guest", 2500);
                 owned.add(app.Id);
-                job.app ??= applyLimits(app, job, leafSecret);
+                if (!job.app) {
+                    job.app = applyLimits(app, job, leafSecret);
+                    if (job.network) await networkCheck(job.app, probe);
+                }
             }
             if (event === "stop-call") {
                 assert.ok(Number.isInteger(data) && data >= 1 && data <= 16, "Worker STOP budget exceeded");
@@ -238,7 +291,10 @@ async function main() {
             }
         }
     }
+    let witnessAssigned = false;
     try {
+        sudo("ip", "address", "add", "198.18.0.1/32", "dev", "lo");
+        witnessAssigned = true;
         await leaf.start();
         await authority.start();
         for (const alias of Object.keys(tables)) await seed(alias);
@@ -247,8 +303,14 @@ async function main() {
         await query("joined_image_gib", "huge", "SELECT payload FROM huge", true);
     } catch (cause) {
         // Wrangler logs contain synthetic bindings. Keep raw logs local to the runner.
-        console.error(cause.message.replaceAll(leafSecret, "[redacted]").replaceAll(job?.token ?? leafSecret, "[redacted]"));
-        if (error) console.error(error.message.replaceAll(leafSecret, "[redacted]").replaceAll(job?.token ?? leafSecret, "[redacted]"));
+        const redact = text => text.replaceAll(leafSecret, "[redacted]")
+            .replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, "[redacted]");
+        console.error(redact(cause.message));
+        if (error) console.error(redact(error.message));
+        for (const label of ["authority", "leaf"]) {
+            const log = await readFile(join(folder, label + ".log"), "utf8").catch(() => "");
+            console.error(redact(log.split("\n").filter(line => /error|failed|warn/i.test(line)).slice(-15).join("\n")));
+        }
         process.exitCode = 1;
     } finally {
         await authority.stop();
@@ -259,10 +321,11 @@ async function main() {
         }
         witness.closeAllConnections();
         await new Promise(done => witness.close(done));
+        if (witnessAssigned) sudo("ip", "address", "del", "198.18.0.1/32", "dev", "lo");
     }
 
     async function query(name, alias, sql, memory = false) {
-        job = {events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0};
+        job = {events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0, network: name === "joined_image_query"};
         const accepted = await authority.call("submit", {key: name, digest: name, duration: memory ? 180_000 : 45_000});
         assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
         job.id = accepted.job.id;
