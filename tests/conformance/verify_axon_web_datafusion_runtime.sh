@@ -7,7 +7,7 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 127
 fi
 
-tree="$(cargo tree -p axon-web-wasm --target wasm32-unknown-unknown --locked)"
+tree="$(cargo tree -p axon-web-wasm --target wasm32-unknown-unknown --locked --edges normal)"
 artifact_report="docs/program/browser-lakehouse-release-handoff-examples/browser-worker-artifact-report.datafusion.json"
 release_handoff="docs/program/browser-lakehouse-release-handoff.md"
 embedding_deployment="docs/program/browser-embedding-deployment.md"
@@ -38,6 +38,11 @@ fi
 
 if rg -n '(^|[[:space:]])wasm-query-session v' <<<"$tree"; then
   echo "axon-web-wasm production wasm runtime must not depend on the legacy narrow query session" >&2
+  exit 1
+fi
+
+if rg -n '(^|[[:space:]])wasm-delta-snapshot v' <<<"$tree"; then
+  echo "axon-web-wasm must exclude wasm-delta-snapshot from its normal wasm32 dependency graph" >&2
   exit 1
 fi
 
