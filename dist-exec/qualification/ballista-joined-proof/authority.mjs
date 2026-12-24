@@ -10,6 +10,7 @@ const ask = (env, op, args) => env.AUTHORITY.getByName("authority").request({pro
 
 export class JoinedAuthority extends BallistaJobAuthority {
     async request(args) {
+        if (args.op === "confirmStopped") await checkpoint(this.env, "confirm-stop", {job: args.job});
         const answer = await super.request(args);
         if (answer.ok && args.op === "runnerSubmit") {
             await checkpoint(this.env, "admitted", {job: answer.job.id});
@@ -56,7 +57,16 @@ export class JoinedRunner extends BallistaJobRunner {
 
 export class JoinedGate extends GuestGate {
     constructor(ctx, env) {
-        super(ctx, {...env, RESULTS: {
+        super(ctx, {...env, METADATA: {
+            async list(...args) {
+                await checkpoint(env, "metadata-send");
+                return env.METADATA.list(...args);
+            },
+            async get(...args) {
+                await checkpoint(env, "metadata-send");
+                return env.METADATA.get(...args);
+            },
+        }, RESULTS: {
             async put(...args) {
                 await checkpoint(env, "put-before");
                 const result = await env.RESULTS.put(...args);
@@ -123,7 +133,8 @@ export class JoinedGate extends GuestGate {
 
 // Both endpoints belong to disposable loopback Wrangler processes.
 export class JoinedScanDoor extends WorkerEntrypoint {
-    fetch(request) {
+    async fetch(request) {
+        await checkpoint(this.env, "scan-send");
         return fetch(new URL("/v1/scan-stream", this.env.LEAF_ORIGIN), {
             method: request.method, headers: request.headers, body: request.body, signal: request.signal,
         });
@@ -150,6 +161,12 @@ export default {
         case "/stop": return Response.json(await env.OPERATOR.stop(args.job, "joined-test", "fault"));
         case "/submit": return Response.json(await env.RUNNER.submit({...owner, ...args}));
         case "/launch": return Response.json(await env.RUNNER.launch(args.job, args.token, args.sql, args.tables));
+        case "/runner-confirm-probe": {
+            let denied = false;
+            try { await env.RUNNER.confirmStopped(args.job); }
+            catch { denied = true; }
+            return Response.json({denied});
+        }
         case "/evidence": return Response.json(await env.AUTHORITY.getByName("authority").evidence(args.job));
         case "/manifest": return Response.json(await env.READER.describe(owner.tenant, owner.principal, args.job));
         case "/read": {

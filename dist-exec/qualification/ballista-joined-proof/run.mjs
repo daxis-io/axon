@@ -226,17 +226,18 @@ async function main() {
     execFileSync("cc", ["-static", "-O2", "-Wall", "-Wextra", "-Werror", join(here, "probe.c"), "-o", probe]);
     const owned = new Set();
     const started = new Map();
+    const unidentified = new Map();
     const dockerEvents = spawn("docker", ["events", "--filter", "type=container",
         "--filter", "event=start", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
     const events = createInterface({input: dockerEvents.stdout});
     events.on("line", line => {
-        const {id} = JSON.parse(line);
+        const {id, Actor} = JSON.parse(line);
         let app;
         try {
             app = inspect(id);
         } catch {
-            // The journal still preserves the event if a short-lived app vanished before inspection.
-            // Each live bind records its own app ID and must match a journal entry below.
+            const tag = Actor?.Attributes?.image;
+            if (tag) unidentified.set(id, tag);
         }
         const execution = app?.Path === "/axon-ballista-guest" ? envObject(app.Config.Env).BALLISTA_JOB : undefined;
         const key = execution ?? id;
@@ -269,7 +270,13 @@ async function main() {
                 owned.add(app.Id);
                 if (!job.app) {
                     job.app = applyLimits(app, job, leafSecret);
-                    if (job.network) await networkCheck(job.app, probe);
+                    if (job.network) {
+                        await networkCheck(job.app, probe);
+                        const {denied} = await authority.call("runner-confirm-probe", {job: job.id});
+                        assert.equal(denied, true, "Runner ingress exposed confirmStopped");
+                        const current = await authority.call("evidence", {job: job.id});
+                        assert.equal(current.container_stopped, 0);
+                    }
                 }
             }
             if (event === "planning" && job.scenario && debuggerPoints.has(job.scenario.point) && !job.debugger) {
@@ -288,6 +295,13 @@ async function main() {
                 job.maxStop = Math.max(job.maxStop, calls);
             }
             if (event === "debit") job.debits[data.kind] += data.units;
+            if (event === "metadata-send") job.storageSends.metadata++;
+            if (event === "scan-send") job.storageSends.scan++;
+            if (event === "put-before") job.storageSends.upload++;
+            if (event === "confirm-stop") {
+                assert.equal(data.job, job.id);
+                assert.ok(!container(data.job)?.State.Running, "authority was asked to confirm a live guest");
+            }
             if (event === "upload-arrival") {
                 const busy = (job.name === "joined_image_upload_busy" || job.scenario?.point === "busy-wait") && job.uploads === 0;
                 const fail = job.scenario?.point === "cancel-joining" && job.uploads === 0;
@@ -434,6 +448,17 @@ async function main() {
                     recoveredMs: Math.round(performance.now() - recoveryFrom)}));
             }
         }
+        for (const [id, tag] of unidentified) {
+            if (owned.has(id)) continue;
+            // Never treat a disappeared guest as evidence that a start did not happen.
+            try {
+                const config = JSON.parse(docker("image", "inspect", tag))[0].Config;
+                assert.notDeepEqual(config.Entrypoint, ["/axon-ballista-guest"], "unattributed guest start");
+            } catch (cause) {
+                if (cause.code === "ERR_ASSERTION") throw cause;
+                if (tag.includes("joinedrunner") || tag.includes("axon-ballista-guest")) throw new Error("unattributed guest start");
+            }
+        }
         console.log(`group complete: ${group}`);
     } catch (cause) {
         // Wrangler logs contain synthetic bindings. Keep raw logs local to the runner.
@@ -448,8 +473,7 @@ async function main() {
         process.exitCode = 1;
     } finally {
         if (job?.debugger) await (await job.debugger.catch(() => undefined))?.detach();
-        await authority.stop();
-        await leaf.stop();
+        const stopped = await Promise.allSettled([authority.stop(), leaf.stop()]);
         dockerEvents.kill();
         for (const id of owned) {
             // Delete only the disposable app this proof explicitly identified.
@@ -458,6 +482,7 @@ async function main() {
         witness.closeAllConnections();
         await new Promise(done => witness.close(done));
         if (witnessAssigned) sudo("ip", "address", "del", "198.18.0.1/32", "dev", "lo");
+        for (const result of stopped) if (result.status === "rejected") throw result.reason;
     }
 
     function sqlFor(alias) {
@@ -466,7 +491,8 @@ async function main() {
     }
 
     async function query(name, aliases, sql, memory = false, scenario) {
-        job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
+        job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0},
+            storageSends: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
             network: name === "joined_image_query", stopCalls: new Map()};
         async function maybeDisconnected(call) {
             try { return await call(); }
@@ -477,7 +503,7 @@ async function main() {
             }
         }
         const accepted = await maybeDisconnected(() => authority.call("submit", {
-            key: name, digest: name, duration: memory ? 240_000 : 65_000,
+            key: name, digest: name, duration: memory ? 240_000 : name.endsWith("-next") ? 180_000 : 65_000,
         }));
         if (accepted) {
             assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
@@ -499,12 +525,13 @@ async function main() {
             if (error) throw error;
             const row = await authority.call("evidence", {job: job.id});
             return row.container_stopped && row;
-        }, name + " physical stop", memory ? 300_000 : 150_000);
+        }, name + " physical stop", memory ? 300_000 : name.endsWith("-next") ? 240_000 : 150_000);
         assert.ok(!container(job.id)?.State.Running, "authority confirmed a live guest");
         const startCount = (started.get(job.id) ?? 0) + (started.get(job.app?.id) ?? 0);
         assert.ok(startCount <= 1, "Docker journal shows a duplicate start");
         if (job.app) assert.equal(startCount, 1, "Docker journal missed the guest start");
         countsStayInBudget(terminal, job.debits);
+        countsStayInBudget(terminal, job.storageSends);
         const manifest = await authority.call("manifest", {job: job.id});
         if (scenario) {
             assert.equal(manifest.ok, terminal.state === "Published");
@@ -531,7 +558,8 @@ async function main() {
         if (!manifest.ok) {
             assert.equal(manifest.error, "not_published");
             console.log(JSON.stringify({test: name, result: "pass", hit: job.hit,
-                victim: scenario.victim, state: terminal.state, stopCallsMax: job.maxStop}));
+                victim: scenario.victim, state: terminal.state, stopCallsMax: job.maxStop,
+                authorized: terminal.counts, storageSends: job.storageSends}));
             return;
         }
         const saved = join(folder, name);
