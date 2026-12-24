@@ -912,3 +912,26 @@ async fn publish_deadline_before_first_send() {
     assert_eq!(outcome, Err("guest_publish_deadline"));
     assert!(server.calls.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn publish_deadline_after_connect_failure_before_send() {
+    // No connection can be made to TCP port zero.
+    let gate = Gate::new(
+        Credentials::new(
+            Door::Loopback(([127, 0, 0, 1], 0).into()),
+            "job",
+            "attempt",
+            "boot",
+        )
+        .unwrap(),
+        Instant::now() + Duration::from_millis(200),
+        Limits {
+            metadata: 0,
+            scan: 0,
+            upload: 0,
+        },
+    );
+    let summary = serde_json::from_value(json!({"count": 1, "totalBytes": 128})).unwrap();
+    let outcome = crate::guest::result::publish(&gate, summary).await;
+    assert_eq!(outcome, Err("guest_publish_deadline"));
+}
