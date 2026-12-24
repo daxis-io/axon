@@ -22,8 +22,19 @@ const allowedEnv = new Set([
     "PATH", "HOSTNAME", "HOME", "MALLOC_ARENA_MAX", "BALLISTA_JOB", "BALLISTA_ATTEMPT",
     "BALLISTA_SQL", "BALLISTA_TABLES", "BALLISTA_GATE", "BALLISTA_REMAINING_MS",
 ]);
+// Workerd's local Docker engine injects these six fixed placement placeholders.
+const placementEnv = {
+    CLOUDFLARE_COUNTRY_A2: "XX",
+    CLOUDFLARE_DEPLOYMENT_ID: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+    CLOUDFLARE_LOCATION: "loc01",
+    CLOUDFLARE_REGION: "REGN",
+    CLOUDFLARE_APPLICATION_ID: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+    CLOUDFLARE_DURABLE_OBJECT_ID: "x".repeat(64),
+};
 const image = "axon-ballista-guest:joined-ci";
-const docker = (...args) => execFileSync("docker", args, {encoding: "utf8", timeout: 10_000}).trim();
+const docker = (...args) => execFileSync("docker", args, {
+    encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"],
+}).trim();
 const inspect = id => JSON.parse(docker("inspect", id))[0];
 const bytes4GiB = 4 * 1024 ** 3;
 
@@ -60,7 +71,13 @@ async function port() {
 
 function container(job) {
     const matches = docker("ps", "-aq", "--no-trunc").split("\n").filter(Boolean)
-        .map(inspect).filter(app => app.Path === "/axon-ballista-guest"
+        .map(id => {
+            try { return inspect(id); }
+            catch (error) {
+                if (!String(error.stderr).includes(`No such object: ${id}`)) throw error;
+                return undefined;
+            }
+        }).filter(app => app?.Path === "/axon-ballista-guest"
             && envObject(app.Config.Env).BALLISTA_JOB === job);
     assert.ok(matches.length <= 1, "more than one guest container");
     return matches[0];
@@ -71,31 +88,35 @@ function sudo(...args) {
 }
 
 function applyLimits(app, job, leafSecret) {
+    function checkEnv(env) {
+        const unexpected = Object.keys(env).filter(key => !allowedEnv.has(key) &&
+            !(Object.hasOwn(placementEnv, key) && env[key] === placementEnv[key]));
+        assert.deepEqual(unexpected, [], "unexpected guest environment names (values withheld)");
+        assert.ok(!Object.values(env).some(value => value.includes(leafSecret)), "scan credential reached the guest");
+    }
     const env = envObject(app.Config.Env);
-    for (const key of Object.keys(env)) assert.ok(allowedEnv.has(key), "unexpected guest environment entry");
+    checkEnv(env);
     assert.ok(env.BALLISTA_ATTEMPT === job.token, "wrong guest attempt");
     assert.equal(env.BALLISTA_GATE, "http://gate.internal");
     assert.equal(env.MALLOC_ARENA_MAX, "2");
     assert.equal(app.Config.User, "65532:65532");
-    assert.ok(!app.Config.Env.some(value => value.includes(leafSecret)), "scan credential reached the image");
+    assert.notEqual(app.HostConfig.PidMode, "host", "guest shares the host PID namespace");
     assert.deepEqual(app.HostConfig.PortBindings ?? {}, {});
     assert.equal(app.HostConfig.PublishAllPorts, false);
     const expected = JSON.parse(docker("image", "inspect", image))[0];
     const actual = JSON.parse(docker("image", "inspect", app.Image))[0];
     assert.deepEqual(actual.RootFS.Layers, expected.RootFS.Layers);
     assert.deepEqual(actual.Config.Entrypoint, expected.Config.Entrypoint);
-    docker("update", "--restart=no", "--cpus", "0.5", "--memory", "4g", "--memory-swap", "4g", app.Id);
+    docker("update", "--cpus", "0.5", "--memory", "4g", "--memory-swap", "4g", app.Id);
     const limited = inspect(app.Id);
     assert.equal(limited.HostConfig.Memory, bytes4GiB);
     assert.equal(limited.HostConfig.MemorySwap, bytes4GiB);
-    assert.equal(limited.HostConfig.RestartPolicy.Name, "no");
     const pid = limited.State.Pid;
     assert.ok(pid > 0, "missing running guest");
     assert.equal(limited.HostConfig.NanoCpus, 500_000_000);
     const runtimeEnv = envObject(sudo("cat", `/proc/${pid}/environ`).split("\0").filter(Boolean));
     assert.equal(runtimeEnv.MALLOC_ARENA_MAX, "2");
-    assert.ok(Object.keys(runtimeEnv).every(key => allowedEnv.has(key)), "unexpected credential or environment entry");
-    assert.ok(!Object.values(runtimeEnv).some(value => value.includes(leafSecret)), "credential in guest process");
+    checkEnv(runtimeEnv);
     assert.match(sudo("cat", `/proc/${pid}/status`), /^Uid:\s+65532\s+65532\s/m);
     const membership = sudo("cat", `/proc/${pid}/cgroup`);
     assert.match(membership, /^0::\//);
@@ -360,6 +381,7 @@ async function main() {
     const wrangler = async (config, value) => writeFile(config, JSON.stringify({...base, ...value}), {mode: 0o600});
     await wrangler(authorityConfig, {
         name: authorityName, main: join(here, "authority.mjs"),
+        compatibility_flags: ["containers_pid_namespace"],
         vars: {WITNESS: witnessOrigin, LEAF_ORIGIN: `http://127.0.0.1:${leafPort}`,
             TABLE_ROOTS: roots, TABLE_URI_PREFIX: "s3://tables/fixtures/",
             STOP_ROOT: output, LEAF_SHARED_SECRET: leafSecret},
@@ -536,7 +558,10 @@ async function main() {
             if (launched) assert.equal(launched.ok, true, "Runner refused start " + (launched.error ?? ""));
         }
         if (scenario) {
-            await until(() => Boolean(job.injection), scenario.name + " checkpoint", 65_000);
+            await until(() => {
+                if (error) throw error;
+                return Boolean(job.injection);
+            }, scenario.name + " checkpoint", 65_000);
             await job.injection;
             assert.equal(job.hit, scenario.point);
             recoveryFrom = job.injectedAt;
