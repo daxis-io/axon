@@ -49,6 +49,8 @@ export async function breakpoint(point, pid, folder, root, hit) {
         "set pagination off",
         "set confirm off",
         "set debuginfod enabled off",
+        "set auto-solib-add off",
+        `set sysroot /proc/${pid}/root`,
         `set debug-file-directory ${process.env.AXON_GUEST_DEBUG_DIR}`,
         "set breakpoint pending off",
         `attach ${pid}`,
@@ -62,13 +64,14 @@ export async function breakpoint(point, pid, folder, root, hit) {
         "continue",
         "",
     ].join("\n"));
-    const child = spawn("sudo", ["gdb", "--quiet", "--nx", "-x", file], {
+    const child = spawn("sudo", ["stdbuf", "-oL", "-eL", "gdb", "--quiet", "--nx", "-x", file], {
         stdio: ["pipe", "pipe", "pipe"],
     });
     const exited = once(child, "close");
     const armed = Promise.withResolvers();
     let seen = false;
     let matched = false;
+    let diagnostic = "";
     const output = createInterface({input: child.stdout});
     output.on("line", text => {
         if (text.includes("AXON_BREAK_ARMED")) armed.resolve();
@@ -78,16 +81,16 @@ export async function breakpoint(point, pid, folder, root, hit) {
             hit();
         }
     });
-    child.stderr.resume();
+    child.stderr.on("data", chunk => { diagnostic = (diagnostic + chunk.toString()).slice(-600); });
     try {
         await Promise.race([
             armed.promise,
             exited.then(() => { throw new Error(`debugger exited before arming ${point}`); }),
-            delay(7000, undefined, {ref: false}).then(() => { throw new Error(`debugger did not arm ${point}`); }),
+            delay(15_000, undefined, {ref: false}).then(() => { throw new Error(`debugger did not arm ${point}`); }),
         ]);
     } catch (error) {
         child.kill();
-        throw error;
+        throw new Error(`${error.message}\n${diagnostic.trim()}`);
     }
     return {
         async detach() {

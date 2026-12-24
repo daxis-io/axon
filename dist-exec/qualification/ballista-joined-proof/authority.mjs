@@ -21,6 +21,9 @@ export class JoinedAuthority extends BallistaJobAuthority {
         if (answer.ok && args.op === "debit") {
             await checkpoint(this.env, "debit", {kind: args.kind, units: args.units});
         }
+        if (answer.ok && args.op === "confirmStopped") {
+            await checkpoint(this.env, "confirm-recorded", {job: args.job});
+        }
         return answer;
     }
 
