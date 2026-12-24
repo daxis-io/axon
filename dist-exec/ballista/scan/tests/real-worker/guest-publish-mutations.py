@@ -9,10 +9,12 @@ mutations = {
     "early-publish": (
         result,
         """    query.finish().await.map_err(query_failure)?;
+    let (part, mut budget, mut units) = pending.ok_or("guest_result_encoding")?;
     send_part(part, &mut budget, &mut units, gate).await?;
     let (count, total_bytes) = budget.totals();
     Ok(Summary { count, total_bytes })""",
-        """    send_part(part, &mut budget, &mut units, gate).await?;
+        """    let (part, mut budget, mut units) = pending.ok_or("guest_result_encoding")?;
+    send_part(part, &mut budget, &mut units, gate).await?;
     let (count, total_bytes) = budget.totals();
     publish(gate, Summary { count, total_bytes }).await?;
     query.finish().await.map_err(query_failure)?;

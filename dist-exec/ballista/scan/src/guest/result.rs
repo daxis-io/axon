@@ -229,9 +229,29 @@ async fn send_part(
 }
 
 pub(super) async fn save(mut query: TrustedQuery, gate: &Gate) -> Result<Summary> {
+    let pending = match provisional_parts(&mut query, gate).await {
+        Ok(pending) => pending,
+        Err(code) => {
+            query.cancel();
+            // Wait for the host to remove its scratch before the process exits.
+            let _ = query.finish().await;
+            return Err(code);
+        }
+    };
+    query.finish().await.map_err(query_failure)?;
+    let (part, mut budget, mut units) = pending.ok_or("guest_result_encoding")?;
+    send_part(part, &mut budget, &mut units, gate).await?;
+    let (count, total_bytes) = budget.totals();
+    Ok(Summary { count, total_bytes })
+}
+
+async fn provisional_parts(
+    query: &mut TrustedQuery,
+    gate: &Gate,
+) -> Result<Option<(Part, GuestResultBudget, UploadUnits)>> {
     let Some(QueryEvent::Schema(schema)) = query.next_event().await else {
-        query.finish().await.map_err(query_failure)?;
-        return Err("guest_result_encoding");
+        // A refused query may end before it has a schema. Its final error comes from finish.
+        return Ok(None);
     };
     let mut part = Part::new(&schema)?;
     let mut budget = GuestResultBudget::default();
@@ -263,10 +283,7 @@ pub(super) async fn save(mut query: TrustedQuery, gate: &Gate) -> Result<Summary
         }
     }
 
-    query.finish().await.map_err(query_failure)?;
-    send_part(part, &mut budget, &mut units, gate).await?;
-    let (count, total_bytes) = budget.totals();
-    Ok(Summary { count, total_bytes })
+    Ok(Some((part, budget, units)))
 }
 
 pub(super) async fn publish(gate: &Gate, summary: Summary) -> Result<()> {
