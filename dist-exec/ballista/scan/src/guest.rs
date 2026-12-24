@@ -1,8 +1,10 @@
 mod gate;
 mod result;
+mod result_compaction;
 mod store;
 
 use std::collections::BTreeMap;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -138,9 +140,13 @@ impl Input {
 pub fn run_guest(scratch: &Path) -> gate::Result<()> {
     let mut report = gate::ScanReport::default();
     let result = run(scratch, &mut report);
-    println!(
+    let _ = writeln!(
+        io::stdout().lock(),
         "{} {} {} {}",
-        report.slices, report.sends, report.bytes, report.millis
+        report.slices,
+        report.sends,
+        report.bytes,
+        report.millis
     );
     result
 }

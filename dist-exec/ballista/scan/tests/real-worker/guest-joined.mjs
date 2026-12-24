@@ -28,6 +28,9 @@ const cases = [
     success("joined_deletion_vector", "SELECT id, value FROM dv ORDER BY id", ["dv"]),
     success("upload_stored_reply_lost", sorted, ["fact"], {fault: "put-after"}),
     success("upload_lost_before_storage", sorted, ["fact"], {fault: "put-before"}),
+    failure("three_unclear_uploads", "guest_upload_unavailable", {fault: "put-all"}),
+    success("publish_502_then_confirmed", sorted, ["fact"], {fault: "publish-502"}),
+    success("confirmed_publish_with_closed_stdout", sorted, ["fact"], {closedStdout: true}),
     success("publish_reply_lost_once", sorted, ["fact"], {fault: "publish-after"}),
     failure("all_publish_replies_lost", "guest_publish_unconfirmed", {fault: "publish-all", visible: true}),
     failure("stop_during_scan", "guest_scan_stopped", {fault: "scan-stop"}),
@@ -36,6 +39,7 @@ const cases = [
     failure("deadline_during_upload", "guest_query_deadline", {fault: "put-deadline", duration: 4500}),
     failure("finish_fails_after_parts", "guest_scratch_cleanup", {fault: "scratch", sql: payload, tables: ["payload"]}),
     success("upload_busy_then_free", sorted, ["fact"], {fault: "put-busy", upload: 2}),
+    success("upload_busy_four_times_then_free", sorted, ["fact"], {fault: "put-busy", busyReplies: 4, upload: 2}),
     failure("upload_retries_exhausted", "guest_upload_units", {fault: "put-exhaust", upload: 2}),
     failure("lower_upload_limit", "guest_upload_units", {sql: payload, tables: ["payload"], upload: 2}),
     failure("oversize_row", "guest_row_too_large", {sql: "SELECT repeat(substr(CAST(id AS VARCHAR), 1, 1), 8388609) FROM dim LIMIT 1", tables: ["dim"]}),
@@ -46,7 +50,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 21, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 25, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -147,11 +151,11 @@ export async function guestJoined(rig, selected, memory = false) {
                 job.uploads++;
                 if (job.fault === "put-before" && job.uploads === 1) return response.destroy();
                 if (job.fault === "put-exhaust" && job.uploads <= 2) return response.writeHead(502).end();
-                if (job.fault === "put-busy" && job.uploads === 1) {
+                if (job.fault === "put-busy" && job.uploads <= (job.busyReplies ?? 1)) {
                     job.busy++;
                     return response.writeHead(503).end('{"error":"busy"}');
                 }
-                lost = job.fault === "put-after" && job.uploads === 1;
+                lost = job.fault === "put-all" || (job.fault === "put-after" && job.uploads === 1);
                 if (job.fault === "scratch" && job.uploads === 1) {
                     const [queryScratch] = await readdir("/scratch");
                     job.mount = join("/scratch", queryScratch, "late-cleanup");
@@ -163,6 +167,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 job.publishes++;
                 if (job.publishBytes) assert.ok(job.publishBytes.equals(body), "publish retry changed bytes");
                 job.publishBytes = body;
+                if (job.fault === "publish-502" && job.publishes === 1) return response.writeHead(502).end();
                 if (job.fault === "publish-stop") await stop();
                 lost = job.fault === "publish-all" || (job.fault === "publish-after" && job.publishes === 1);
             }
@@ -203,11 +208,11 @@ export async function guestJoined(rig, selected, memory = false) {
         for (const test of pick) {
             try {
                 const {generation} = await control("overview");
-                const opened = await control("open", {generation, allowance: 10_000_000});
+                const opened = await control("open", {generation, allowance: 500_000 * pick.length});
                 assert.equal(opened.ok, true, test.name);
                 const admitted = await control("submit", {...owner, key: test.name, digest: "proof",
                     duration: test.duration ?? 45_000, ...(test.upload !== undefined && {limits: {upload: test.upload}})});
-                assert.equal(admitted.ok, true, test.name);
+                assert.equal(admitted.ok, true, `${test.name} admission: ${admitted.error ?? ""}`);
                 job = {...test, id: admitted.job.id, token: admitted.token, metadata: 0, scans: 0, toWorker: 0,
                     uploads: 0, busy: 0, fails: 0, publishes: 0, parts: new Map(),
                     release: Promise.withResolvers(), slotReady: Promise.withResolvers(), releaseSlot: Promise.withResolvers()};
@@ -241,7 +246,8 @@ export async function guestJoined(rig, selected, memory = false) {
             signal: AbortSignal.timeout((test.duration ?? 45_000) + 5000),
         });
         let stdout = "", stderr = "", peak = 0;
-        child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
+        if (test.closedStdout) child.stdout.destroy();
+        else child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
         child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
         const sample = async () => {
             try {
@@ -258,9 +264,10 @@ export async function guestJoined(rig, selected, memory = false) {
             assert.ok(!stdout.includes(job.token) && !stderr.includes(job.token));
             assert.equal(stderr.trim(), test.code ?? "", "guest stderr must match the expected code");
             assert.equal(code, test.code ? 1 : 0);
-            assert.match(stdout, /^\d+ \d+ \d+ \d+\n$/);
+            if (test.closedStdout) assert.equal(job.publishes, 1);
+            else assert.match(stdout, /^\d+ \d+ \d+ \d+\n$/);
             const [slices, sends, fetched, ms] = stdout.trim().split(" ").map(Number);
-            assert.ok(sends >= job.scans, "guest undercounted scan sends");
+            if (!test.closedStdout) assert.ok(sends >= job.scans, "guest undercounted scan sends");
             const {counts} = await authority.counts(job.id);
             const sent = {metadata: job.metadata, scan: job.scans, upload: job.uploads - job.busy};
             for (const kind of Object.keys(sent)) assert.ok(sent[kind] >= (counts[kind] ?? 0), `undercounted ${kind}`);
@@ -271,16 +278,21 @@ export async function guestJoined(rig, selected, memory = false) {
                 assert.deepEqual([slices, sends, job.scans, counts.scan], [3, 4, 4, 4]);
                 assert.ok(fetched > 0);
             }
-            if (["put-after", "put-before", "put-busy"].includes(test.fault)) assert.equal(job.uploads, 2);
-            if (test.fault === "put-exhaust") assert.equal(job.uploads, 2);
-            if (test.fault === "publish-after") assert.equal(job.publishes, 2);
+            if (["put-after", "put-before"].includes(test.fault)) assert.equal(job.uploads, 2);
+            if (test.fault === "put-busy") {
+                assert.equal(job.busy, test.busyReplies ?? 1);
+                assert.equal(job.uploads, job.busy + 1);
+            }
+            if (test.fault === "put-all") assert.deepEqual([job.uploads, job.publishes], [3, 0]);
+            if (test.fault === "put-exhaust") assert.equal(job.uploads, 2, "retry must use its reserved upload share");
+            if (["publish-after", "publish-502"].includes(test.fault)) assert.equal(job.publishes, 2);
             if (test.fault === "publish-all") assert.equal(job.publishes, 6);
             if (test.fault === "scratch") {
                 assert.ok(job.uploads > 0 && job.mount);
                 assert.equal(job.publishes, 0, "published before finish succeeded");
             }
             if (test.code && !job.publishes && ![ "guest_query_deadline", "guest_gate_conflict" ].includes(test.code)) assert.equal(job.fails, 1);
-            else assert.equal(job.fails, 0);
+            else assert.equal(job.fails, 0, "fail must stay unsent after publication or a fenced attempt");
             const query = new URLSearchParams({...owner, job: job.id});
             const manifest = await (await fetch(new URL(`/test/manifest?${query}`, target))).json();
             const visible = !test.code || test.visible === true;
@@ -304,7 +316,7 @@ export async function guestJoined(rig, selected, memory = false) {
                     assert.equal(manifest.totalBytes, 1 << 30, "expected an exact GiB result");
                 }
                 await oracle(test, saved, fixtures);
-                console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} scan_ms=${ms}`);
+                console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} scan_ms=${test.closedStdout ? "unavailable" : ms}`);
             } else console.log(`${test.name} uploads=${job.uploads} publishes=${job.publishes} fail=${job.fails} exit=${test.code}`);
             if (!job.mount) assert.deepEqual(await readdir("/scratch"), [], "guest scratch leaked");
         } finally {

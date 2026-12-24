@@ -58,6 +58,7 @@ mutations = {
                 outcome
             }""",
     ),
+    "omit-compaction": (result, "result_compaction::batch(&slice)?", "Some(slice)"),
     "omit-marker": (result, "const END_BYTES: usize = 8;", "const END_BYTES: usize = 0;"),
 }
 path, original, mutated = mutations[sys.argv[1]]

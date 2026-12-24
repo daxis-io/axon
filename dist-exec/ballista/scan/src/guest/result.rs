@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep_until};
 
 use super::gate::{AMBIGUOUS, Gate, Result};
-use super::query_failure;
+use super::{query_failure, result_compaction};
 use crate::{GuestResultBudget, MAX_PART_BYTES, QueryEvent, TrustedQuery};
 
 const END_BYTES: usize = 8;
@@ -262,23 +262,19 @@ async fn provisional_parts(
         };
         let mut offset = 0;
         while offset < batch.num_rows() {
-            let mut rows = batch.num_rows() - offset;
-            loop {
-                active(gate)?;
-                if part.append(&batch.slice(offset, rows))? {
-                    offset += rows;
-                    break;
-                }
-                if part.has_rows {
-                    send_part(part, &mut budget, &mut units, gate).await?;
-                } else {
-                    if rows == 1 {
-                        return Err("guest_row_too_large");
-                    }
-                    rows /= 2;
-                    drop(part);
-                }
+            active(gate)?;
+            let remaining = batch.slice(offset, batch.num_rows() - offset);
+            if part.append(&remaining)? {
+                break;
+            }
+            if part.has_rows {
+                send_part(part, &mut budget, &mut units, gate).await?;
                 part = Part::new(&schema)?;
+            } else {
+                drop(part);
+                let (next, rows) = split_part(&remaining, || active(gate))?;
+                part = next;
+                offset += rows;
             }
         }
     }
@@ -286,18 +282,56 @@ async fn provisional_parts(
     Ok(Some((part, budget, units)))
 }
 
+// The rejected writer may have changed its dictionary state. Give each
+// candidate a fresh writer and drop its compacted arrays before sending.
+fn split_part(batch: &RecordBatch, active: impl Fn() -> Result<()>) -> Result<(Part, usize)> {
+    let compact = batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .any(|field| result_compaction::applies(field.data_type()));
+    let mut rows = if compact {
+        batch.num_rows()
+    } else {
+        batch.num_rows() / 2
+    };
+    while rows > 0 {
+        active()?;
+        let slice = batch.slice(0, rows);
+        let candidate = if compact {
+            result_compaction::batch(&slice)?
+        } else {
+            Some(slice)
+        };
+        if let Some(candidate) = candidate {
+            let mut part = Part::new(&batch.schema())?;
+            if part.append(&candidate)? {
+                return Ok((part, rows));
+            }
+        }
+        rows /= 2;
+    }
+    Err("guest_row_too_large")
+}
+
 pub(super) async fn publish(gate: &Gate, summary: Summary) -> Result<()> {
     let body = Bytes::from(serde_json::to_vec(&summary).map_err(|_| "guest_result_encoding")?);
     let mut delay = 1;
     for attempt in 0..=5 {
-        if Instant::now() >= gate.deadline {
-            return Err("guest_publish_unconfirmed");
+        let now = Instant::now();
+        if now >= gate.deadline {
+            // The expired deadline also precludes sending fail.
+            return Err(if attempt == 0 {
+                "guest_publish_deadline"
+            } else {
+                "guest_publish_unconfirmed"
+            });
         }
         let request = Request::builder()
             .method(Method::POST)
             .uri("/v1/publish")
             .header(CONTENT_TYPE, "application/json");
-        let cutoff = gate.deadline.min(Instant::now() + SEND_TIMEOUT);
+        let cutoff = gate.deadline.min(now + SEND_TIMEOUT);
         match gate
             .credentials
             .exchange(request, body.clone(), CONTROL_BYTES, false, cutoff)
@@ -352,7 +386,12 @@ pub(super) async fn fail(gate: &Gate) {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::BinaryArray;
+    use arrow::array::{
+        Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int32Array, ListArray,
+        ListViewArray, StringArray, StringViewArray, StringViewBuilder, StructArray,
+    };
+    use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+    use arrow::datatypes::{Field, Int32Type};
     use arrow::ipc::reader::StreamReader;
 
     use super::*;
@@ -396,6 +435,113 @@ mod tests {
         let bytes = part.seal().unwrap();
         let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
         assert_eq!(reader.next().unwrap().unwrap(), first);
+        assert!(reader.next().is_none());
+    }
+
+    const ROWS: usize = 8192;
+
+    fn strings() -> impl Iterator<Item = Option<String>> {
+        let body = "x".repeat(1160);
+        (0..ROWS).map(move |i| (i % 13 != 0).then(|| format!("{i:04}{body}")))
+    }
+
+    fn dictionary() -> DictionaryArray<Int32Type> {
+        let keys = Int32Array::from_iter((0..ROWS).map(|i| (i % 11 != 0).then_some(i as i32)));
+        DictionaryArray::new(keys, Arc::new(StringArray::from_iter(strings())))
+    }
+
+    fn assert_split_roundtrip(array: ArrayRef) {
+        let batch = RecordBatch::try_from_iter([("value", array)]).unwrap();
+        let mut parts = 0;
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let rest = batch.slice(offset, batch.num_rows() - offset);
+            let mut part = Part::new(&batch.schema()).unwrap();
+            let (part, rows) = if part.append(&rest).unwrap() {
+                assert_ne!(offset, 0, "fixture must exceed one part");
+                (part, rest.num_rows())
+            } else {
+                drop(part);
+                split_part(&rest, || Ok(())).expect("small rows split")
+            };
+            let bytes = part.seal().unwrap();
+            assert!(bytes.len() <= MAX_PART_BYTES);
+            let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+            assert_eq!(reader.schema(), batch.schema());
+            assert_eq!(reader.next().unwrap().unwrap(), batch.slice(offset, rows));
+            assert!(reader.next().is_none());
+            offset += rows;
+            parts += 1;
+        }
+        assert!(parts > 1);
+    }
+
+    #[test]
+    fn splits_utf8_view_rows() {
+        assert_split_roundtrip(Arc::new(StringViewArray::from_iter(strings())));
+    }
+
+    #[test]
+    fn splits_binary_view_rows() {
+        let values =
+            BinaryViewArray::from_iter(strings().map(|value| value.map(String::into_bytes)));
+        assert_split_roundtrip(Arc::new(values));
+    }
+
+    #[test]
+    fn splits_dictionary_rows() {
+        assert_split_roundtrip(Arc::new(dictionary()));
+    }
+
+    #[test]
+    fn splits_list_of_utf8_view_rows() {
+        let child = Arc::new(StringViewArray::from_iter(strings()));
+        let list = ListArray::new(
+            Arc::new(Field::new_list_field(child.data_type().clone(), true)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, ROWS)),
+            child,
+            Some((0..ROWS).map(|i| i % 17 != 0).collect::<NullBuffer>()),
+        );
+        assert_split_roundtrip(Arc::new(list));
+    }
+
+    #[test]
+    fn splits_struct_with_dictionary_rows() {
+        let child = Arc::new(dictionary());
+        let nested = StructArray::new(
+            vec![Field::new("dict", child.data_type().clone(), true)].into(),
+            vec![child],
+            Some((0..ROWS).map(|i| i % 17 != 0).collect::<NullBuffer>()),
+        );
+        assert_split_roundtrip(Arc::new(nested));
+    }
+
+    #[test]
+    fn compacts_list_view_without_expanding_shared_bytes() {
+        let mut views = StringViewBuilder::new();
+        let first = views.append_block(Buffer::from_vec(vec![b'a'; MAX_PART_BYTES]));
+        let second = views.append_block(Buffer::from_vec(vec![b'b'; MAX_PART_BYTES]));
+        views.try_append_view(first, 2048, 1 << 20).unwrap();
+        views.try_append_view(second, 4096, 1 << 20).unwrap();
+        views.try_append_view(first, 0, 1 << 20).unwrap();
+        let views = Arc::new(views.finish());
+        let list = ListViewArray::new(
+            Arc::new(Field::new_list_field(views.data_type().clone(), true)),
+            vec![2, 0, 2, 0].into(),
+            vec![1, 3, 1, 2].into(),
+            views,
+            Some(NullBuffer::from(vec![true, true, true, false])),
+        );
+        let batch = RecordBatch::try_from_iter([("value", Arc::new(list) as ArrayRef)]).unwrap();
+        let mut part = Part::new(&batch.schema()).unwrap();
+        assert!(!part.append(&batch).unwrap());
+        drop(part);
+        let (part, rows) = split_part(&batch, || Ok(())).unwrap();
+        assert_eq!(rows, batch.num_rows());
+        let bytes = part.seal().unwrap();
+        assert!(bytes.len() < 3 << 20);
+        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), batch);
         assert!(reader.next().is_none());
     }
 
