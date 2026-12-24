@@ -57,6 +57,14 @@ export async function guestJoined(rig, selected, memory = false) {
             if (job.fault === "scan-busy" && job.toWorker === 1) return new Response("busy");
             return new Response(job.fault === "scan-stop" ? "stop" : "");
         }
+        if (route === "/slot-ready") {
+            await job.slotReady.promise;
+            return new Response(null, {status: 204});
+        }
+        if (route === "/release-slot") {
+            job.releaseSlot.resolve();
+            return new Response(null, {status: 204});
+        }
         assert.equal(route, "/put");
         if (job.fault === "put-stop") await stop();
         if (job.fault === "put-deadline") await job.release.promise;
@@ -89,7 +97,13 @@ export async function guestJoined(rig, selected, memory = false) {
                 serviceBindings: {STOP_STATUS: {name: "authority", entrypoint: "StopStatus"},
                     TEST_CONTROL: async request => {
                         assert.equal(new URL(request.url).pathname, "/occupy");
-                        await stop();
+                        if (job.fault === "scan-busy") {
+                            job.slotReady.resolve();
+                            await job.releaseSlot.promise;
+                        } else {
+                            assert.equal(job.fault, "scan-stop");
+                            await stop();
+                        }
                         return new Response(null, {status: 204});
                     }},
                 bindings: {...scanProfile.vars, TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
@@ -193,12 +207,14 @@ export async function guestJoined(rig, selected, memory = false) {
                     duration: test.duration ?? 45_000, ...(test.upload !== undefined && {limits: {upload: test.upload}})});
                 assert.equal(admitted.ok, true, test.name);
                 job = {...test, id: admitted.job.id, token: admitted.token, metadata: 0, scans: 0, toWorker: 0,
-                    uploads: 0, busy: 0, fails: 0, publishes: 0, parts: new Map(), release: Promise.withResolvers()};
+                    uploads: 0, busy: 0, fails: 0, publishes: 0, parts: new Map(),
+                    release: Promise.withResolvers(), slotReady: Promise.withResolvers(), releaseSlot: Promise.withResolvers()};
                 await runGuest(test, job, target, fixtures);
             } catch (error) {
                 failed.push(new Error(test.name, {cause: error}));
             } finally {
                 job?.release.resolve();
+                job?.releaseSlot.resolve();
                 if (job?.mount) {
                     execFileSync("umount", [job.mount]);
                     // This directory belongs exclusively to the isolated CI fixture.
@@ -281,7 +297,8 @@ export async function guestJoined(rig, selected, memory = false) {
                 assert.equal(manifest.parts.reduce((sum, part) => sum + part.size, 0), manifest.totalBytes);
                 if (test.peak) {
                     assert.ok(peak > 0 && peak <= test.peak, `guest peak ${peak} exceeded ${test.peak}`);
-                    assert.ok(manifest.totalBytes >= 1023 << 20, `expected a GiB result, got ${manifest.totalBytes}`);
+                    assert.equal(manifest.count, 128);
+                    assert.equal(manifest.totalBytes, 1 << 30, "expected an exact GiB result");
                 }
                 await oracle(test, saved, fixtures);
                 console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} scan_ms=${ms}`);

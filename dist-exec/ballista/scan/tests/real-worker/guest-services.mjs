@@ -26,7 +26,35 @@ export class ProofGate extends GuestGate {
 export class ProofScan extends WorkerEntrypoint {
     async fetch(request) {
         const fault = await (await this.env.FAULT.fetch("http://fault/scan")).text();
-        if (fault === "busy") return Response.json({error: "busy"}, {status: 503});
+        if (fault === "busy") {
+            const plan = await request.clone().json();
+            plan.identity.job = "guest-slot-control";
+            plan.task.files = plan.task.files.slice(0, 1);
+            const headers = new Headers(request.headers);
+            headers.delete("content-length");
+            headers.set("x-axon-stage-c", "occupy");
+            const consuming = this.env.LEAF.fetch(request.url, {
+                method: request.method, headers, body: JSON.stringify(plan),
+            }).then(async response => {
+                if (!response.ok) throw new Error("slot control was refused");
+                await response.arrayBuffer();
+            });
+            try {
+                const ready = await Promise.race([
+                    this.env.FAULT.fetch("http://fault/slot-ready"),
+                    consuming.then(() => { throw new Error("slot control finished before the scan"); }),
+                ]);
+                if (!ready.ok) throw new Error("slot barrier unavailable");
+                const busy = await this.env.LEAF.fetch(request);
+                if (busy.status !== 503 || (await busy.clone().json()).error !== "busy") {
+                    throw new Error("occupied Worker did not return busy");
+                }
+                return busy;
+            } finally {
+                await this.env.FAULT.fetch("http://fault/release-slot");
+                await consuming;
+            }
+        }
         if (fault === "stop") {
             const headers = new Headers(request.headers);
             headers.set("x-axon-stage-c", "occupy");

@@ -264,12 +264,13 @@ special_actions = [json.loads(line) for line in special_log.read_text().splitlin
 next(action["add"] for action in special_actions if "add" in action)["path"] = quote(special_path, safe="")
 special_log.write_text("".join(json.dumps(action) + "\n" for action in special_actions))
 
-# A compressible file projected into near-4 MiB batches. Repeated rows make the
-# native and Ballista streams comparable regardless of task completion order.
+# Identical file contents make the native and Ballista streams comparable in
+# any file order. The last value adds 120 bytes per file, so pairs of files
+# fill whole 8 MiB parts including the guest's Arrow framing.
 row = random.Random(0xC378).randbytes(4091)
 upload_table = pa.table({
     "id": pa.array(range(1024), type=pa.int64()),
-    "payload": pa.array([row] * 1024, type=pa.binary()),
+    "payload": pa.array([row] * 1023 + [row + bytes(120)], type=pa.binary()),
 })
 for name, files_count in [("guest-publish-data", 8), ("guest-publish-memory", 256)]:
     folder = scratch / name

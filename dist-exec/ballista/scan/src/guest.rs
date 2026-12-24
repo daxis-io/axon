@@ -118,8 +118,7 @@ impl Input {
             result::save(query, &gate).await
         }
         .await;
-        *report = gate.scan_report();
-        match outcome {
+        let outcome = match outcome {
             Ok(summary) => result::publish(&gate, summary).await,
             Err(code) => {
                 if code != "guest_gate_conflict"
@@ -129,7 +128,9 @@ impl Input {
                 }
                 Err(code)
             }
-        }
+        };
+        *report = gate.scan_report();
+        outcome
     }
 }
 
