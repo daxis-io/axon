@@ -162,6 +162,7 @@ class Wrangler {
         try {
             this.child = spawn(join(here, "node_modules/.bin/wrangler"), [
                 "dev", "--local", "--ip", "127.0.0.1", "--port", String(this.number),
+                "--inspector-ip", "127.0.0.1", "--inspector-port", "0",
                 "--config", this.config, "--persist-to", join(this.folder, `${this.label}-state`),
             ], {
                 cwd: here, detached: true, stdio: ["ignore", log, log],
@@ -185,9 +186,11 @@ class Wrangler {
     }
 
     workers() {
-        return execFileSync("ps", ["-e", "-o", "pid=,pgid=,state=,comm="], {encoding: "utf8"})
+        return execFileSync("ps", ["-ww", "-e", "-o", "pid=,pgid=,state=,comm=,args="], {encoding: "utf8"})
             .split("\n").map(line => line.trim().split(/\s+/))
-            .filter(([, pgid, state, name]) => Number(pgid) === this.child.pid && state !== "Z" && name?.endsWith("workerd"))
+            // Wrangler's routing proxy uses a direct socket. Only the actual Worker runtime has this argument.
+            .filter(([, pgid, state, name, ...args]) => Number(pgid) === this.child.pid && state !== "Z"
+                && name?.endsWith("workerd") && args.some(arg => arg.startsWith("--inspector-addr=")))
             .map(([pid]) => Number(pid));
     }
 
