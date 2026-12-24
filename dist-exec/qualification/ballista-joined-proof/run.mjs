@@ -231,12 +231,15 @@ async function main() {
         "--filter", "event=start", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
     const events = createInterface({input: dockerEvents.stdout});
     events.on("line", line => {
-        const {id, Actor} = JSON.parse(line);
+        const {Actor} = JSON.parse(line);
+        const id = Actor.ID;
+        const name = Actor.Attributes.name ?? "";
+        if (!name.startsWith("workerd-") || name.endsWith("-proxy")) return;
         let app;
         try {
             app = inspect(id);
         } catch {
-            const tag = Actor?.Attributes?.image;
+            const tag = Actor.Attributes.image;
             if (tag) unidentified.set(id, tag);
         }
         const execution = app?.Path === "/axon-ballista-guest" ? envObject(app.Config.Env).BALLISTA_JOB : undefined;

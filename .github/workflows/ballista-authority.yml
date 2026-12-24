@@ -3,6 +3,7 @@ name: Ballista authority
 on:
   pull_request:
     paths:
+      - 'dist-exec/qualification/ballista-joined-proof/**'
       - 'dist-exec/ballista-authority/**'
       - 'dist-exec/ballista/scan/src/guest/**'
       - '.github/workflows/ballista-authority.yml'

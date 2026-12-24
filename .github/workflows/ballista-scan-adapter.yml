@@ -3,6 +3,7 @@ name: Ballista scan adapter
 on:
   pull_request:
     paths:
+      - 'dist-exec/qualification/ballista-joined-proof/**'
       - 'dist-exec/ballista/**'
       - 'dist-exec/crates/**'
       - 'dist-exec/vendor/delta_kernel/**'
