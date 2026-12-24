@@ -296,6 +296,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 }
                 assert.equal(manifest.parts.reduce((sum, part) => sum + part.size, 0), manifest.totalBytes);
                 if (test.peak) {
+                    console.log(`guest_upload_measured rss_bytes=${peak} result_bytes=${manifest.totalBytes} parts=${manifest.count}`);
                     assert.ok(peak > 0 && peak <= test.peak, `guest peak ${peak} exceeded ${test.peak}`);
                     assert.equal(manifest.count, 128);
                     assert.equal(manifest.totalBytes, 1 << 30, "expected an exact GiB result");
@@ -318,7 +319,7 @@ async function oracle(test, saved, fixtures) {
     const child = spawn(binary, [...args, "--nocapture"], {stdio: "inherit", env: {
         ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
         AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
-        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0",
+        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : "0",
     }});
     assert.equal((await once(child, "close"))[0], 0, test.name);
 }

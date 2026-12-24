@@ -1442,31 +1442,67 @@ async fn guest_published_matches_native() {
         .unwrap();
     let schema = expected.schema();
     let parts = std::fs::read_dir(&saved).unwrap().count();
-    let mut next = expected.try_next().await.unwrap();
-    let mut position = 0;
-    let mut rows = 0;
-    for number in 0..parts {
+    let readers = (0..parts).map(|number| {
         let file = File::open(saved.join(format!("{number}.arrow"))).unwrap();
         let reader = StreamReader::try_new(file, None).unwrap();
         assert_eq!(reader.schema(), schema);
-        for received in reader {
-            let received = received.unwrap();
-            let mut offset = 0;
-            while offset < received.num_rows() {
-                while next
-                    .as_ref()
-                    .is_some_and(|batch| batch.num_rows() == position)
-                {
-                    position = 0;
-                    next = expected.try_next().await.unwrap();
+        reader
+    });
+    if std::env::var("AXON_GUEST_UNORDERED").as_deref() == Ok("1") {
+        // The memory fixture has just two distinct binary values. Count their
+        // exact bytes without assuming any ordering of unordered SQL results.
+        let mut counts = std::collections::HashMap::<Vec<u8>, usize>::new();
+        fn values(batch: &RecordBatch) -> impl Iterator<Item = &[u8]> {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .iter()
+                .map(Option::unwrap)
+        }
+        while let Some(batch) = expected.try_next().await.unwrap() {
+            for value in values(&batch) {
+                if let Some(count) = counts.get_mut(value) {
+                    *count += 1;
+                } else {
+                    counts.insert(value.to_vec(), 1);
                 }
-                let batch = next.as_ref().expect("published extra rows");
-                let count = (received.num_rows() - offset).min(batch.num_rows() - position);
-                assert_eq!(received.slice(offset, count), batch.slice(position, count));
-                position += count;
-                offset += count;
-                rows += count;
             }
+        }
+        assert_eq!(counts.len(), 2);
+        for received in readers.flatten() {
+            for value in values(&received.unwrap()) {
+                let count = counts.get_mut(value).expect("published unexpected value");
+                *count = count.checked_sub(1).expect("published extra rows");
+            }
+        }
+        assert!(
+            counts.values().all(|&count| count == 0),
+            "published rows missing"
+        );
+        return;
+    }
+    let mut next = expected.try_next().await.unwrap();
+    let mut position = 0;
+    let mut rows = 0;
+    for received in readers.flatten() {
+        let received = received.unwrap();
+        let mut offset = 0;
+        while offset < received.num_rows() {
+            while next
+                .as_ref()
+                .is_some_and(|batch| batch.num_rows() == position)
+            {
+                position = 0;
+                next = expected.try_next().await.unwrap();
+            }
+            let batch = next.as_ref().expect("published extra rows");
+            let count = (received.num_rows() - offset).min(batch.num_rows() - position);
+            assert_eq!(received.slice(offset, count), batch.slice(position, count));
+            position += count;
+            offset += count;
+            rows += count;
         }
     }
     while next
