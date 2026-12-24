@@ -317,15 +317,11 @@ fn split_part(batch: &RecordBatch, active: impl Fn() -> Result<()>) -> Result<(P
 pub(super) async fn publish(gate: &Gate, summary: Summary) -> Result<()> {
     let body = Bytes::from(serde_json::to_vec(&summary).map_err(|_| "guest_result_encoding")?);
     let mut delay = 1;
+    let mut send_started = false;
     for attempt in 0..=5 {
         let now = Instant::now();
         if now >= gate.deadline {
-            // The expired deadline also precludes sending fail.
-            return Err(if attempt == 0 {
-                "guest_publish_deadline"
-            } else {
-                "guest_publish_unconfirmed"
-            });
+            break;
         }
         let request = Request::builder()
             .method(Method::POST)
@@ -334,7 +330,14 @@ pub(super) async fn publish(gate: &Gate, summary: Summary) -> Result<()> {
         let cutoff = gate.deadline.min(now + SEND_TIMEOUT);
         match gate
             .credentials
-            .exchange(request, body.clone(), CONTROL_BYTES, false, cutoff)
+            .exchange_tracked(
+                request,
+                body.clone(),
+                CONTROL_BYTES,
+                false,
+                cutoff,
+                &mut send_started,
+            )
             .await
         {
             Ok(reply) if reply.status == StatusCode::OK => {
@@ -361,7 +364,12 @@ pub(super) async fn publish(gate: &Gate, summary: Summary) -> Result<()> {
             delay = (delay * 2).min(4);
         }
     }
-    Err("guest_publish_unconfirmed")
+    // An expired deadline also precludes sending fail.
+    Err(if !send_started && Instant::now() >= gate.deadline {
+        "guest_publish_deadline"
+    } else {
+        "guest_publish_unconfirmed"
+    })
 }
 
 pub(super) async fn fail(gate: &Gate) {
@@ -388,10 +396,11 @@ mod tests {
 
     use arrow::array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int32Array, ListArray,
-        ListViewArray, StringArray, StringViewArray, StringViewBuilder, StructArray,
+        ListViewArray, RunArray, StringArray, StringViewArray, StringViewBuilder, StructArray,
+        UnionArray,
     };
     use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
-    use arrow::datatypes::{Field, Int32Type};
+    use arrow::datatypes::{DataType, Field, Int32Type, UnionFields};
     use arrow::ipc::reader::StreamReader;
 
     use super::*;
@@ -543,6 +552,52 @@ mod tests {
         let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
         assert_eq!(reader.next().unwrap().unwrap(), batch);
         assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn compacts_sliced_run_ends_with_dense_union_values() {
+        let views = StringViewArray::from_iter([
+            Some("v".repeat(MAX_PART_BYTES)),
+            Some("a retained value".into()),
+            None,
+        ]);
+        let fields = UnionFields::try_new(
+            [3, 7],
+            [
+                Field::new("text", DataType::Utf8View, true),
+                Field::new("number", DataType::Int32, false),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            fields,
+            vec![3, 3, 3, 7, 3].into(),
+            Some(vec![0, 1, 2, 0, 1].into()),
+            vec![Arc::new(views), Arc::new(Int32Array::from(vec![7]))],
+        )
+        .unwrap();
+        let runs = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![4, 7, 9, 10, 14]), &union)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([("value", Arc::new(runs.slice(5, 7)) as ArrayRef)])
+            .unwrap();
+        let compact = result_compaction::batch(&batch).unwrap().unwrap();
+        assert_eq!(compact, batch);
+        let mut part = Part::new(&batch.schema()).unwrap();
+        assert!(part.append(&compact).unwrap());
+        assert!(part.seal().unwrap().len() < 4096);
+    }
+
+    #[test]
+    fn refuses_one_truly_oversized_view_row() {
+        let values = BinaryViewArray::from_iter([Some(vec![0; MAX_PART_BYTES])]);
+        let batch = RecordBatch::try_from_iter([("value", Arc::new(values) as ArrayRef)]).unwrap();
+        let mut part = Part::new(&batch.schema()).unwrap();
+        assert!(!part.append(&batch).unwrap());
+        drop(part);
+        assert!(matches!(
+            split_part(&batch, || Ok(())),
+            Err("guest_row_too_large")
+        ));
     }
 
     #[test]

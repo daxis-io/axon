@@ -101,6 +101,19 @@ impl Credentials {
         read_busy: bool,
         deadline: Instant,
     ) -> Result<Reply> {
+        self.exchange_tracked(builder, body, cap, read_busy, deadline, &mut false)
+            .await
+    }
+
+    pub(super) async fn exchange_tracked(
+        &self,
+        builder: hyper::http::request::Builder,
+        body: Bytes,
+        cap: usize,
+        read_busy: bool,
+        deadline: Instant,
+        send_started: &mut bool,
+    ) -> Result<Reply> {
         if Instant::now() >= deadline {
             return Err(AMBIGUOUS);
         }
@@ -120,6 +133,10 @@ impl Credentials {
                 .body(Full::new(body))
                 .map_err(|_| "guest_gate_protocol")?;
             self.authenticate(request.headers_mut());
+            if Instant::now() >= deadline {
+                return Err(AMBIGUOUS);
+            }
+            *send_started = true;
             let response = sender.send_request(request).await.map_err(|_| AMBIGUOUS)?;
             let (parts, mut stream) = response.into_parts();
             if parts.headers.contains_key(CONTENT_ENCODING) {
