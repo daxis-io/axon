@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package relay;
+
+service Shuffle {
+  rpc Fetch (Request) returns (stream Chunk);
+}
+
+message Request {
+  uint32 chunks = 1;
+  uint32 seed = 2;
+  bool hold = 3;
+  uint32 group = 4;
+  bool pause = 5;
+}
+
+message Chunk {
+  bytes data = 1;
+}
