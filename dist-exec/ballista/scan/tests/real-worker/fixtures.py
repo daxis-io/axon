@@ -280,3 +280,18 @@ for name, files_count in [("guest-publish-data", 8), ("guest-publish-memory", 25
     for file, _ in files[1:]:
         (folder / file).hardlink_to(folder / files[0][0])
     delta_table(name, [("id", "long"), ("payload", "binary")], files)
+
+# 8,192 distinct keys make the ordered result comparable row for row.
+# One sort batch contains more than 8 MiB of view data, but each row is small.
+name = "guest-publish-views"
+folder = scratch / name
+folder.mkdir()
+files = [(f"part-{i:03}.parquet", 1024) for i in range(8)]
+for i, (file, _) in enumerate(files):
+    keys = range(i, 8192, len(files))
+    table = pa.table({
+        "id": pa.array(keys, type=pa.int64()),
+        "body": pa.array([f"{key:04d}" + "x" * 1100 for key in keys], type=pa.string()),
+    })
+    pq.write_table(table, folder / file, compression="ZSTD", use_dictionary=False)
+delta_table(name, [("id", "long"), ("body", "string")], files)

@@ -11,7 +11,8 @@ import {pipeline} from "node:stream/promises";
 
 const owner = {tenant: "proof-tenant", principal: "proof-principal"};
 const source = {fact: ["guest-three", 0], dim: ["guest-dim", 0], special: ["guest-sp ace-é+%", 0],
-    dv: ["multi-rg-dv", 1], payload: ["guest-publish-data", 0], huge: ["guest-publish-memory", 0]};
+    dv: ["multi-rg-dv", 1], payload: ["guest-publish-data", 0], huge: ["guest-publish-memory", 0],
+    t: ["guest-publish-views", 0]};
 const sorted = "SELECT id FROM fact WHERE id >= 102 ORDER BY id";
 const payload = "SELECT id, payload FROM payload";
 const success = (name, sql, tables, extra = {}) => ({name, sql, tables, ...extra});
@@ -20,6 +21,7 @@ const cases = [
     success("joined_filter", sorted, ["fact"]),
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
+    success("joined_sort_utf8_view_parts", "SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM t ORDER BY id", ["t"], {parts: 2}),
     success("joined_empty", "SELECT id, value FROM dim WHERE id < 0", ["dim"], {schemaOnly: true}),
     success("joined_three_slices_busy", sorted, ["fact"], {fault: "scan-busy"}),
     success("joined_special_paths", "SELECT id, value FROM special ORDER BY id", ["special"]),
@@ -44,7 +46,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 20, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 21, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -254,7 +256,7 @@ export async function guestJoined(rig, selected, memory = false) {
             job.release.resolve();
             if (job.error) throw job.error;
             assert.ok(!stdout.includes(job.token) && !stderr.includes(job.token));
-            assert.equal(stderr.trim(), test.code ?? "");
+            assert.equal(stderr.trim(), test.code ?? "", "guest stderr must match the expected code");
             assert.equal(code, test.code ? 1 : 0);
             assert.match(stdout, /^\d+ \d+ \d+ \d+\n$/);
             const [slices, sends, fetched, ms] = stdout.trim().split(" ").map(Number);
