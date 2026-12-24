@@ -46,6 +46,7 @@ jobs:
             ~/.cargo/git
             ~/.cargo/registry
           key: ballista-memory-${{ runner.os }}-${{ runner.arch }}-1.95.0-release-line-tables-${{ hashFiles('dist-exec/ballista/Cargo.lock', 'dist-exec/Cargo.lock') }}
+          restore-keys: ballista-memory-${{ runner.os }}-${{ runner.arch }}-1.95.0-release-line-tables-
       - name: Build the real guest and its independent native oracle
         working-directory: dist-exec/ballista
         run: |
