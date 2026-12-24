@@ -589,6 +589,33 @@ mod tests {
     }
 
     #[test]
+    fn compacts_dictionary_of_views_without_copying_null_payload() {
+        let source =
+            StringViewArray::from_iter([Some("x".repeat(MAX_PART_BYTES)), Some("value".into())]);
+        let values = StringViewArray::try_new(
+            source.views().clone(),
+            source.data_buffers().clone(),
+            Some(NullBuffer::from(vec![false, true])),
+        )
+        .unwrap();
+        let keys = Int32Array::from(vec![Some(1), Some(0), None]);
+        let array = DictionaryArray::new(keys, Arc::new(values));
+        let batch = RecordBatch::try_from_iter([("value", Arc::new(array) as ArrayRef)]).unwrap();
+        let mut part = Part::new(&batch.schema()).unwrap();
+        assert!(!part.append(&batch).unwrap());
+        drop(part);
+
+        let (part, rows) = split_part(&batch, || Ok(())).unwrap();
+        assert_eq!(rows, 3);
+        let bytes = part.seal().unwrap();
+        assert!(bytes.len() < 4096);
+        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(reader.schema(), batch.schema());
+        assert_eq!(reader.next().unwrap().unwrap(), batch);
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
     fn refuses_one_truly_oversized_view_row() {
         let values = BinaryViewArray::from_iter([Some(vec![0; MAX_PART_BYTES])]);
         let batch = RecordBatch::try_from_iter([("value", Arc::new(values) as ArrayRef)]).unwrap();
