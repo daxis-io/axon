@@ -173,6 +173,10 @@ class Wrangler {
         } finally {
             closeSync(log);
         }
+        await this.healthy();
+    }
+
+    async healthy() {
         await until(async () => {
             if (this.child.exitCode !== null) throw new Error(`${this.label} exited before health`);
             try { return (await fetch(this.origin + "/health", {signal: AbortSignal.timeout(500)})).status === 204; }
@@ -180,22 +184,33 @@ class Wrangler {
         }, `${this.label} healthy`);
     }
 
-    async stop(signal = "SIGTERM") {
-        if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) return;
-        const group = this.child.pid;
-        const workers = () => execFileSync("ps", ["-e", "-o", "pid=,pgid=,state=,comm="], {encoding: "utf8"})
+    workers() {
+        return execFileSync("ps", ["-e", "-o", "pid=,pgid=,state=,comm="], {encoding: "utf8"})
             .split("\n").map(line => line.trim().split(/\s+/))
-            .filter(([, pgid, state, name]) => Number(pgid) === group && state !== "Z" && name?.endsWith("workerd"));
-        if (signal === "SIGKILL") assert.ok(workers().length > 0, "no running workerd in the target group");
-        process.kill(-group, signal);
-        const [, actual] = await Promise.race([
+            .filter(([, pgid, state, name]) => Number(pgid) === this.child.pid && state !== "Z" && name?.endsWith("workerd"))
+            .map(([pid]) => Number(pid));
+    }
+
+    async crash() {
+        const workers = this.workers();
+        assert.equal(workers.length, 1, "expected exactly one running workerd for the victim");
+        const [victim] = workers;
+        // Restarting the supervisor would also change the Docker session and hide surviving guests.
+        process.kill(victim, "SIGKILL");
+        await until(() => {
+            const replacement = this.workers();
+            return replacement.length === 1 && replacement[0] !== victim;
+        }, `${this.label} workerd replaced`, 15_000);
+        await this.healthy();
+    }
+
+    async stop() {
+        if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) return;
+        process.kill(-this.child.pid, "SIGTERM");
+        await Promise.race([
             this.exited,
             delay(10_000, undefined, {ref: false}).then(() => { throw new Error("Wrangler process did not stop"); }),
         ]);
-        if (signal === "SIGKILL") {
-            assert.equal(actual, signal);
-            await until(() => workers().length === 0, "killed workerd has stopped", 3000);
-        }
     }
 
     async call(route, body) {
@@ -373,6 +388,9 @@ async function main() {
         const row = await authority.call("evidence", {job: current.id});
         const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(point);
         assert.equal(row.state, publishedPoint ? "Published" : "Active");
+        const atBarrier = await authority.call("manifest", {job: current.id});
+        assert.equal(atBarrier.ok, publishedPoint, "result visibility does not match the kill point");
+        if (!publishedPoint) assert.equal(atBarrier.error, "not_published");
         if (["admitted", "armed", "before-bind"].includes(point)) assert.equal(row.bound, 0);
         else assert.equal(row.bound, 1);
         if (point === "admitted" || point === "armed") assert.equal(container(current.id), undefined);
@@ -400,10 +418,7 @@ async function main() {
             docker("kill", "--signal=KILL", current.app.id);
         } else {
             const process = victim === "authority" ? authority : leaf;
-            const pid = process.child.pid;
-            await process.stop("SIGKILL");
-            await process.start();
-            assert.notEqual(process.child.pid, pid, "process was not replaced");
+            await process.crash();
         }
         await (await current.debugger)?.detach();
     }
