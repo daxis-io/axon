@@ -271,16 +271,15 @@ async function main() {
             if (event === "before-bind") {
                 const app = await until(() => container(job.id), "Docker guest", 2500);
                 owned.add(app.Id);
-                if (!job.app) {
-                    job.app = applyLimits(app, job, leafSecret);
-                    if (job.network) {
-                        await networkCheck(job.app, probe);
-                        const {denied} = await authority.call("runner-confirm-probe", {job: job.id});
-                        assert.equal(denied, true, "Runner ingress exposed confirmStopped");
-                        const current = await authority.call("evidence", {job: job.id});
-                        assert.equal(current.container_stopped, 0);
-                    }
-                }
+                job.app ??= applyLimits(app, job, leafSecret);
+            }
+            if (event === "planning" && job.network) {
+                job.network = false;
+                await networkCheck(job.app, probe);
+                const {denied} = await authority.call("runner-confirm-probe", {job: job.id});
+                assert.equal(denied, true, "Runner ingress exposed confirmStopped");
+                const current = await authority.call("evidence", {job: job.id});
+                assert.equal(current.container_stopped, 0);
             }
             if (event === "planning" && job.scenario && debuggerPoints.has(job.scenario.point) && !job.debugger) {
                 job.debugger = breakpoint(job.scenario.point, job.app.pid, folder, root, () => {
