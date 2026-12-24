@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { setTimeout } from "node:timers/promises";
@@ -78,7 +79,10 @@ test("route-disabled Workflow invokes the named COUNT handler once per local ins
     host: "127.0.0.1", cf: false, telemetry: { enabled: false },
     workers: [
       {
-        ...common, name: config.name, scriptPath: path("probe.mjs"),
+        ...common, name: config.name, modulesRoot: path("./"),
+        modules: ["probe.mjs", "expect-refusal.mjs"].map(name => ({
+          type: "ESModule", path: path(name), contents: readFileSync(path(name)),
+        })),
         workflowExports: { PrivateCountProbe: workflow },
         serviceBindings: { [binding]: { name: service, entrypoint } },
       },
