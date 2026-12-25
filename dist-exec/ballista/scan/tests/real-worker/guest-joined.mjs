@@ -36,6 +36,10 @@ const cases = [
         FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
     success("joined_array_to_string_after_group", `SELECT id % 3 AS bucket, array_to_string(${groupedArray}, ',') AS items
         FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
+    success("joined_array_transform", `SELECT id, array_transform(make_array(${nullableId}, id), x -> x * 2) AS items
+        FROM dim ORDER BY id`, ["dim"]),
+    success("joined_empty_and_null_lists", `SELECT id, array_repeat(id, CASE WHEN id % 2 = 0 THEN 0 END) AS items
+        FROM dim ORDER BY id`, ["dim"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
     success("joined_sort_nested_view_parts", nestedViews("t"), ["t"], {parts: 2, maxParts: 5}),
@@ -87,7 +91,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 46, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 48, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {

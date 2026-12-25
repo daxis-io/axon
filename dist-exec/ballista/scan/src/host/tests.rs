@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -169,31 +169,69 @@ fn executor_function_sets_match_planners() {
         &planner,
     );
     let registry = &executor.function_registry;
-    let mut differences = Vec::new();
-    for (name, state) in [("client", &planner), ("scheduler", &scheduler)] {
-        for (kind, planned, executable) in [
-            ("scalar", state.udfs(), registry.udfs()),
-            ("aggregate", state.udafs(), registry.udafs()),
-            ("window", state.udwfs(), registry.udwfs()),
-            (
-                "higher-order",
-                state.higher_order_function_names(),
-                registry.higher_order_function_names(),
-            ),
-        ] {
-            let missing = planned.difference(&executable).collect::<BTreeSet<_>>();
-            let extra = executable.difference(&planned).collect::<BTreeSet<_>>();
-            let comparison = format!(
-                "{name} {kind}: planner={}, executor={}, missing={missing:?}, extra={extra:?}",
-                planned.len(),
-                executable.len(),
-            );
-            println!("{comparison}");
-            if !missing.is_empty() || !extra.is_empty() {
-                differences.push(comparison);
-            }
-        }
+    fn compare<T: Eq>(
+        planner: &str,
+        kind: &str,
+        planned: &HashMap<String, Arc<T>>,
+        executable: &HashMap<String, Arc<T>>,
+    ) -> Option<String> {
+        let missing = planned
+            .keys()
+            .filter(|name| !executable.contains_key(*name))
+            .collect::<BTreeSet<_>>();
+        let extra = executable
+            .keys()
+            .filter(|name| !planned.contains_key(*name))
+            .collect::<BTreeSet<_>>();
+        let mismatched = planned
+            .iter()
+            .filter_map(|(name, expected)| {
+                let actual = executable.get(name)?;
+                let equal = expected.as_ref() == actual.as_ref();
+                (!equal).then_some(name)
+            })
+            .collect::<BTreeSet<_>>();
+        let comparison = format!(
+            "{planner} {kind}: planner={}, executor={}, missing={missing:?}, extra={extra:?}, mismatched={mismatched:?}",
+            planned.len(),
+            executable.len(),
+        );
+        println!("{comparison}");
+        (!missing.is_empty() || !extra.is_empty() || !mismatched.is_empty()).then_some(comparison)
     }
+
+    let differences = [("client", &planner), ("scheduler", &scheduler)]
+        .into_iter()
+        .flat_map(|(name, state)| {
+            [
+                compare(
+                    name,
+                    "scalar",
+                    state.scalar_functions(),
+                    &registry.scalar_functions,
+                ),
+                compare(
+                    name,
+                    "aggregate",
+                    state.aggregate_functions(),
+                    &registry.aggregate_functions,
+                ),
+                compare(
+                    name,
+                    "window",
+                    state.window_functions(),
+                    &registry.window_functions,
+                ),
+                compare(
+                    name,
+                    "higher-order",
+                    state.higher_order_functions(),
+                    &registry.higher_order_functions,
+                ),
+            ]
+        })
+        .flatten()
+        .collect::<Vec<_>>();
     assert!(
         differences.is_empty(),
         "executor function sets differ: {differences:?}"
