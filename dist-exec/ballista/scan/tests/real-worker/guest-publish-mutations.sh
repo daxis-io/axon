@@ -13,7 +13,7 @@ while read -r mutation test proof; do
     restore
     python3 "$rig/guest-publish-mutations.py" "$mutation"
     log="$AXON_STAGE_C/publish-mutation-$mutation.log"
-    if [[ "$mutation" == omit-marker ]]; then
+    if [[ "$mutation" == omit-marker || "$mutation" == omit-type-check ]]; then
         if cargo +1.95.0 test --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --lib "$test" -- --exact > "$log" 2>&1; then
             cat "$log"
             exit 1
@@ -36,5 +36,6 @@ skip-debit lower_upload_limit guest_gate_conflict
 use-first-share upload_retries_exhausted retry must use its reserved upload share
 fail-after-publish all_publish_replies_lost fail must stay unsent after publication or a fenced attempt
 omit-marker guest::result::tests::eight_mib_includes_the_end_marker test result: FAILED
+omit-type-check guest::result::tests::refuses_batch_with_mismatched_types_before_encoding batch types must match the declared result schema
 omit-compaction joined_sort_utf8_view_parts guest_row_too_large
 CASES

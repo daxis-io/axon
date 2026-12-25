@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::datatypes::{DataType, Schema};
 use axon_scan_task::TaskLimitsV2;
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -170,8 +171,34 @@ fn run(scratch: &Path, report: &mut gate::ScanReport) -> gate::Result<()> {
     runtime.block_on(input.run(start + Duration::from_secs(5), initial_deadline, report))
 }
 
+pub(crate) fn validate_result_schema(schema: &Schema) -> gate::Result<()> {
+    if schema
+        .flattened_fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Dictionary(..)))
+    {
+        return Err("guest_result_dictionary_unsupported");
+    }
+    Ok(())
+}
+
 fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
     use datafusion::common::DataFusionError;
+
+    // Ballista wraps a Flight receive status in Arrow and DataFusion errors.
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(error) = cause {
+        if let Some(status) = error.downcast_ref::<tonic::Status>()
+            && status.code() == tonic::Code::OutOfRange
+            && status
+                .message()
+                .starts_with("Error, decoded message length too large:")
+        {
+            return "guest_result_flight_limit";
+        }
+        cause = error.source();
+    }
+
     if let DataFusionError::Execution(code) = error {
         return match code.as_str() {
             "guest_metadata_limit" => "guest_metadata_limit",
@@ -196,6 +223,17 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
             "guest_scratch_monitor_failed" => "guest_scratch_monitor_failed",
             "host scratch cleanup failed" => "guest_scratch_cleanup",
             "host work directory failed" => "guest_scratch_create",
+            "host runtime failed"
+            | "host query slot closed"
+            | "host work directory must be UTF-8"
+            | "guest_query_runtime_failed"
+            | "host listener bind failed"
+            | "host listener address failed"
+            | "host cluster initialization failed"
+            | "host scheduler initialization failed"
+            | "host scheduler connection failed"
+            | "host executor initialization failed" => "guest_host_startup",
+            "guest_result_dictionary_unsupported" => "guest_result_dictionary_unsupported",
             "guest_allocator_invalid" => "guest_allocator_invalid",
             "guest_logging_unavailable" => "guest_logging_unavailable",
             "guest_metadata_refused" => "guest_metadata_refused",
@@ -216,6 +254,37 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
         };
     }
     "guest_query_failed"
+}
+
+#[cfg(test)]
+#[test]
+fn guest_reports_host_startup_failures() {
+    for message in [
+        "host listener bind failed",
+        "host scheduler connection failed",
+        "host executor initialization failed",
+    ] {
+        assert_eq!(
+            query_failure(crate::host::host_error(message)),
+            "guest_host_startup"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn guest_reports_the_flight_decode_limit() {
+    let error = |status| arrow::error::ArrowError::ExternalError(Box::new(status)).into();
+    assert_eq!(
+        query_failure(error(tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 20000000 bytes, the limit is: 16777216 bytes",
+        ))),
+        "guest_result_flight_limit",
+    );
+    assert_eq!(
+        query_failure(error(tonic::Status::out_of_range("partition index"))),
+        "guest_query_failed",
+    );
 }
 
 #[cfg(test)]

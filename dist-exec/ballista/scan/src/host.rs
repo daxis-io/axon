@@ -55,7 +55,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::admission::PlanningBudget;
-use crate::guest::Gate;
+use crate::guest::{Gate, validate_result_schema};
 use crate::process::{
     QUERY_BYTES, SCRATCH_BYTES, ScratchMonitor, check_exit_deadline, check_usage, request_cancel,
     scratch_root,
@@ -502,6 +502,9 @@ async fn run(
             let plan = ctx.sql_with_options(&query.sql, read_only_sql_options()).await
                 .and_then(|frame| frame.into_optimized_plan())
                 .map_err(|_| rejected("cannot plan read-only SQL"))?;
+            if gate.is_some() {
+                validate_result_schema(plan.schema().as_arrow()).map_err(host_error)?;
+            }
             // Plan every scan before opening a Worker connection. The scheduler
             // independently validates the projected scans it creates on decode.
             let physical = ctx.state().create_physical_plan(&plan).await

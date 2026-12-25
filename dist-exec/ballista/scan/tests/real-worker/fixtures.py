@@ -1,5 +1,6 @@
 """Create small Parquet backing files for large, deterministic decoded results."""
 
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -292,6 +293,21 @@ for i, (file, _) in enumerate(files):
     table = pa.table({
         "id": pa.array(keys, type=pa.int64()),
         "body": pa.array([f"{key:04d}" + "x" * 1100 for key in keys], type=pa.string()),
+    })
+    pq.write_table(table, folder / file, compression="ZSTD", use_dictionary=False)
+delta_table(name, [("id", "long"), ("body", "string")], files)
+
+# Keep individual scan frames under 4 MiB while making the sorted view
+# buffers exceed 16 MiB even after Flight's LZ4 compression.
+name = "guest-publish-wide-views"
+folder = scratch / name
+folder.mkdir()
+rng = random.Random(378)
+for i, (file, _) in enumerate(files):
+    keys = range(i, 8192, len(files))
+    table = pa.table({
+        "id": pa.array(keys, type=pa.int64()),
+        "body": pa.array([base64.b64encode(rng.randbytes(2760)).decode("ascii") for _ in keys]),
     })
     pq.write_table(table, folder / file, compression="ZSTD", use_dictionary=False)
 delta_table(name, [("id", "long"), ("body", "string")], files)

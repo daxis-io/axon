@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep_until};
 
 use super::gate::{AMBIGUOUS, Gate, Result};
+use super::result_compaction::Split;
 use super::{query_failure, result_compaction};
 use crate::{GuestResultBudget, MAX_PART_BYTES, QueryEvent, TrustedQuery};
 
@@ -45,6 +46,7 @@ impl Write for PartBuffer {
 }
 
 struct Part {
+    schema: SchemaRef,
     writer: StreamWriter<PartBuffer>,
     has_rows: bool,
 }
@@ -63,23 +65,32 @@ impl Part {
         )
         .map_err(|_| "guest_result_encoding")?;
         Ok(Self {
+            schema: schema.clone(),
             writer,
             has_rows: false,
         })
     }
 
     fn append(&mut self, batch: &RecordBatch) -> Result<bool> {
+        let fields = self.schema.fields();
+        if fields.len() != batch.num_columns()
+            || fields
+                .iter()
+                .zip(batch.columns())
+                .any(|(field, column)| field.data_type() != column.data_type())
+        {
+            return Err("guest_result_schema_mismatch");
+        }
         let start = self.writer.get_ref().bytes.len();
         if self.writer.write(batch).is_ok() {
             self.has_rows = true;
             return Ok(true);
         }
         let buffer = self.writer.get_mut();
-        if !buffer.full {
+        if !std::mem::take(&mut buffer.full) {
             return Err("guest_result_encoding");
         }
-        // The Arrow writer may have advanced its dictionary state. Seal or
-        // discard this part before attempting to encode another batch.
+        // Dictionary-free batches leave no stream state to roll back.
         buffer.bytes.truncate(start);
         Ok(false)
     }
@@ -267,44 +278,66 @@ async fn provisional_parts(
             if part.append(&remaining)? {
                 break;
             }
+
+            let kind = result_compaction::split_kind(&schema);
+            let compacted = if kind == Split::Views {
+                result_compaction::batch(&remaining)?
+            } else {
+                None
+            };
+            if let Some(candidate) = &compacted
+                && part.append(candidate)?
+            {
+                break;
+            }
             if part.has_rows {
                 send_part(part, &mut budget, &mut units, gate).await?;
                 part = Part::new(&schema)?;
-            } else {
-                drop(part);
-                let (next, rows) = split_part(&remaining, || active(gate))?;
-                part = next;
-                offset += rows;
+                let candidate = if kind == Split::Views {
+                    compacted.as_ref()
+                } else {
+                    Some(&remaining)
+                };
+                if let Some(candidate) = candidate
+                    && part.append(candidate)?
+                {
+                    break;
+                }
             }
+
+            drop(compacted);
+            drop(part);
+            let (next, rows) = split_part(&schema, &remaining, kind, || active(gate))?;
+            part = next;
+            offset += rows;
         }
     }
 
     Ok(Some((part, budget, units)))
 }
 
-// The rejected writer may have changed its dictionary state. Give each
-// candidate a fresh writer and drop its compacted arrays before sending.
-fn split_part(batch: &RecordBatch, active: impl Fn() -> Result<()>) -> Result<(Part, usize)> {
-    let compact = batch
-        .schema_ref()
-        .fields()
-        .iter()
-        .any(|field| result_compaction::applies(field.data_type()));
-    let mut rows = if compact {
-        batch.num_rows()
-    } else {
-        batch.num_rows() / 2
-    };
+fn split_part(
+    schema: &SchemaRef,
+    batch: &RecordBatch,
+    kind: Split,
+    active: impl Fn() -> Result<()>,
+) -> Result<(Part, usize)> {
+    if kind == Split::Unsupported {
+        return Err("guest_result_split_unsupported");
+    }
+
+    // The full slice already failed in an empty part or exceeded a view cap.
+    let mut rows = batch.num_rows() / 2;
     while rows > 0 {
         active()?;
         let slice = batch.slice(0, rows);
-        let candidate = if compact {
+        let candidate = if kind == Split::Views {
             result_compaction::batch(&slice)?
         } else {
             Some(slice)
         };
         if let Some(candidate) = candidate {
-            let mut part = Part::new(&batch.schema())?;
+            let mut part = Part::new(schema)?;
             if part.append(&candidate)? {
                 return Ok((part, rows));
             }
@@ -395,12 +428,12 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{
-        Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int32Array, ListArray,
-        ListViewArray, RunArray, StringArray, StringViewArray, StringViewBuilder, StructArray,
-        UnionArray,
+        Array, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeListArray, GenericListArray,
+        GenericListViewArray, Int32Array, MapArray, OffsetSizeTrait, RunArray, StringArray,
+        StringViewArray, StructArray, UnionArray,
     };
-    use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
-    use arrow::datatypes::{DataType, Field, Int32Type, UnionFields};
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, UnionFields};
     use arrow::ipc::reader::StreamReader;
 
     use super::*;
@@ -441,6 +474,30 @@ mod tests {
         let mut part = Part::new(&first.schema()).unwrap();
         assert!(part.append(&first).unwrap());
         assert!(!part.append(&binary(&vec![0; MAX_PART_BYTES])).unwrap());
+        let next = binary(b"next");
+        assert!(part.append(&next).unwrap());
+        let bytes = part.seal().unwrap();
+        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), first);
+        assert_eq!(reader.next().unwrap().unwrap(), next);
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn refuses_batch_with_mismatched_types_before_encoding() {
+        let first = binary(b"first");
+        let wrong = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(StringArray::from(vec!["wrong"])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut part = Part::new(&first.schema()).unwrap();
+        assert!(part.append(&first).unwrap());
+        assert_eq!(
+            part.append(&wrong),
+            Err("guest_result_schema_mismatch"),
+            "batch types must match the declared result schema",
+        );
         let bytes = part.seal().unwrap();
         let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
         assert_eq!(reader.next().unwrap().unwrap(), first);
@@ -450,35 +507,42 @@ mod tests {
     const ROWS: usize = 8192;
 
     fn strings() -> impl Iterator<Item = Option<String>> {
-        // The dictionary still exceeds one part after pruning values for null keys.
         let body = "x".repeat(1400);
         (0..ROWS).map(move |i| (i % 13 != 0).then(|| format!("{i:04}{body}")))
     }
 
-    fn dictionary() -> DictionaryArray<Int32Type> {
-        let keys = Int32Array::from_iter((0..ROWS).map(|i| (i % 11 != 0).then_some(i as i32)));
-        DictionaryArray::new(keys, Arc::new(StringArray::from_iter(strings())))
-    }
-
     fn assert_split_roundtrip(array: ArrayRef) {
         let batch = RecordBatch::try_from_iter([("value", array)]).unwrap();
+        let batch = batch.slice(3, batch.num_rows() - 8);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "declared",
+            batch.column(0).data_type().clone(),
+            true,
+        )]));
         let mut parts = 0;
         let mut offset = 0;
         while offset < batch.num_rows() {
             let rest = batch.slice(offset, batch.num_rows() - offset);
-            let mut part = Part::new(&batch.schema()).unwrap();
+            let mut part = Part::new(&schema).unwrap();
             let (part, rows) = if part.append(&rest).unwrap() {
                 assert_ne!(offset, 0, "fixture must exceed one part");
                 (part, rest.num_rows())
+            } else if let Some(compact) = result_compaction::batch(&rest).unwrap()
+                && part.append(&compact).unwrap()
+            {
+                (part, rest.num_rows())
             } else {
                 drop(part);
-                split_part(&rest, || Ok(())).expect("small rows split")
+                split_part(&schema, &rest, Split::Views, || Ok(())).expect("small rows split")
             };
             let bytes = part.seal().unwrap();
             assert!(bytes.len() <= MAX_PART_BYTES);
             let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
-            assert_eq!(reader.schema(), batch.schema());
-            assert_eq!(reader.next().unwrap().unwrap(), batch.slice(offset, rows));
+            assert_eq!(reader.schema(), schema);
+            assert_eq!(
+                reader.next().unwrap().unwrap().columns(),
+                batch.slice(offset, rows).columns(),
+            );
             assert!(reader.next().is_none());
             offset += rows;
             parts += 1;
@@ -499,120 +563,173 @@ mod tests {
     }
 
     #[test]
-    fn splits_dictionary_rows() {
-        assert_split_roundtrip(Arc::new(dictionary()));
-    }
-
-    #[test]
     fn splits_list_of_utf8_view_rows() {
-        let child = Arc::new(StringViewArray::from_iter(strings()));
-        let list = ListArray::new(
-            Arc::new(Field::new_list_field(child.data_type().clone(), true)),
-            OffsetBuffer::from_lengths(std::iter::repeat_n(1, ROWS)),
-            child,
-            Some((0..ROWS).map(|i| i % 17 != 0).collect::<NullBuffer>()),
-        );
-        assert_split_roundtrip(Arc::new(list));
+        assert_split_roundtrip(Arc::new(list_of_views::<i32>()));
     }
 
     #[test]
-    fn splits_struct_with_dictionary_rows() {
-        let child = Arc::new(dictionary());
+    fn splits_large_list_of_utf8_view_rows() {
+        assert_split_roundtrip(Arc::new(list_of_views::<i64>()));
+    }
+
+    fn list_of_views<O: OffsetSizeTrait>() -> GenericListArray<O> {
+        let child = Arc::new(StringViewArray::from_iter(strings()));
+        GenericListArray::new(
+            Arc::new(Field::new_list_field(child.data_type().clone(), true)),
+            // Vary the start and end positions after slicing, with some empty rows.
+            OffsetBuffer::from_lengths((0..ROWS / 3).flat_map(|_| [0, 1, 2])),
+            child,
+            Some(nested_nulls(ROWS / 3 * 3)),
+        )
+    }
+
+    fn nested_nulls(len: usize) -> NullBuffer {
+        (0..len).map(|i| i % 17 != 0).collect()
+    }
+
+    #[test]
+    fn splits_struct_with_utf8_view_rows() {
+        let child = Arc::new(StringViewArray::from_iter(strings()));
         let nested = StructArray::new(
-            vec![Field::new("dict", child.data_type().clone(), true)].into(),
+            vec![Field::new("view", child.data_type().clone(), true)].into(),
             vec![child],
-            Some((0..ROWS).map(|i| i % 17 != 0).collect::<NullBuffer>()),
+            Some(nested_nulls(ROWS)),
         );
         assert_split_roundtrip(Arc::new(nested));
     }
 
     #[test]
-    fn compacts_list_view_without_expanding_shared_bytes() {
-        let mut views = StringViewBuilder::new();
-        let first = views.append_block(Buffer::from_vec(vec![b'a'; MAX_PART_BYTES]));
-        let second = views.append_block(Buffer::from_vec(vec![b'b'; MAX_PART_BYTES]));
-        views.try_append_view(first, 2048, 1 << 20).unwrap();
-        views.try_append_view(second, 4096, 1 << 20).unwrap();
-        views.try_append_view(first, 0, 1 << 20).unwrap();
-        let views = Arc::new(views.finish());
-        let list = ListViewArray::new(
-            Arc::new(Field::new_list_field(views.data_type().clone(), true)),
-            vec![2, 0, 2, 0].into(),
-            vec![1, 3, 1, 2].into(),
-            views,
-            Some(NullBuffer::from(vec![true, true, true, false])),
+    fn splits_fixed_size_list_of_utf8_view_rows() {
+        let child = Arc::new(StringViewArray::from_iter(strings()));
+        let list = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(child.data_type().clone(), true)),
+            2,
+            child,
+            Some(nested_nulls(ROWS / 2)),
         );
-        let batch = RecordBatch::try_from_iter([("value", Arc::new(list) as ArrayRef)]).unwrap();
-        let mut part = Part::new(&batch.schema()).unwrap();
-        assert!(!part.append(&batch).unwrap());
-        drop(part);
-        let (part, rows) = split_part(&batch, || Ok(())).unwrap();
-        assert_eq!(rows, batch.num_rows());
-        let bytes = part.seal().unwrap();
-        assert!(bytes.len() < 3 << 20);
-        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
-        assert_eq!(reader.next().unwrap().unwrap(), batch);
-        assert!(reader.next().is_none());
+        assert_split_roundtrip(Arc::new(list));
     }
 
     #[test]
-    fn compacts_sliced_run_ends_with_dense_union_values() {
-        let views = StringViewArray::from_iter([
-            Some("v".repeat(MAX_PART_BYTES)),
-            Some("a retained value".into()),
-            None,
-        ]);
-        let fields = UnionFields::try_new(
-            [3, 7],
-            [
-                Field::new("text", DataType::Utf8View, true),
-                Field::new("number", DataType::Int32, false),
+    fn splits_map_with_utf8_view_values() {
+        let child = Arc::new(StringViewArray::from_iter(strings()));
+        let entries = StructArray::new(
+            vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("value", DataType::Utf8View, true),
+            ]
+            .into(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..ROWS as i32)),
+                child,
             ],
-        )
-        .unwrap();
-        let union = UnionArray::try_new(
-            fields,
-            vec![3, 3, 3, 7, 3].into(),
-            Some(vec![0, 1, 2, 0, 1].into()),
-            vec![Arc::new(views), Arc::new(Int32Array::from(vec![7]))],
-        )
-        .unwrap();
-        let runs = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![4, 7, 9, 10, 14]), &union)
-            .unwrap();
-        let batch = RecordBatch::try_from_iter([("value", Arc::new(runs.slice(5, 7)) as ArrayRef)])
-            .unwrap();
-        let compact = result_compaction::batch(&batch).unwrap().unwrap();
-        assert_eq!(compact, batch);
-        let mut part = Part::new(&batch.schema()).unwrap();
-        assert!(part.append(&compact).unwrap());
-        assert!(part.seal().unwrap().len() < 4096);
+            None,
+        );
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(2, ROWS / 2)),
+            entries,
+            Some(nested_nulls(ROWS / 2)),
+            true,
+        );
+        assert_split_roundtrip(Arc::new(map));
     }
 
     #[test]
-    fn compacts_dictionary_of_views_without_copying_null_payload() {
+    fn compacts_view_without_copying_null_payload() {
         let source =
             StringViewArray::from_iter([Some("x".repeat(MAX_PART_BYTES)), Some("value".into())]);
-        let values = StringViewArray::try_new(
+        let values = StringViewArray::new(
             source.views().clone(),
             source.data_buffers().clone(),
             Some(NullBuffer::from(vec![false, true])),
-        )
-        .unwrap();
-        let keys = Int32Array::from(vec![Some(1), Some(0), None]);
-        let array = DictionaryArray::new(keys, Arc::new(values));
-        let batch = RecordBatch::try_from_iter([("value", Arc::new(array) as ArrayRef)]).unwrap();
+        );
+        let batch = RecordBatch::try_from_iter([("value", Arc::new(values) as ArrayRef)]).unwrap();
         let mut part = Part::new(&batch.schema()).unwrap();
         assert!(!part.append(&batch).unwrap());
-        drop(part);
-
-        let (part, rows) = split_part(&batch, || Ok(())).unwrap();
-        assert_eq!(rows, 3);
+        let compact = result_compaction::batch(&batch).unwrap().unwrap();
+        assert!(part.append(&compact).unwrap());
         let bytes = part.seal().unwrap();
         assert!(bytes.len() < 4096);
         let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
-        assert_eq!(reader.schema(), batch.schema());
         assert_eq!(reader.next().unwrap().unwrap(), batch);
         assert!(reader.next().is_none());
+    }
+
+    fn assert_unsupported_split(small: ArrayRef, large: ArrayRef) {
+        let small = RecordBatch::try_from_iter([("value", small)]).unwrap();
+        let large = RecordBatch::try_from_iter([("value", large)]).unwrap();
+        let schema = small.schema();
+        assert_eq!(large.schema(), schema);
+        let mut part = Part::new(&schema).unwrap();
+        assert!(part.append(&small).unwrap());
+        let bytes = part.seal().unwrap();
+        let mut reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), small);
+        assert!(reader.next().is_none());
+
+        let mut part = Part::new(&schema).unwrap();
+        assert!(!part.append(&large).unwrap());
+        assert!(matches!(
+            split_part(
+                &schema,
+                &large,
+                result_compaction::split_kind(&schema),
+                || Ok(())
+            ),
+            Err("guest_result_split_unsupported")
+        ));
+    }
+
+    #[test]
+    fn list_views_fit_but_cannot_be_split() {
+        fn list<O: OffsetSizeTrait>(values: ArrayRef) -> ArrayRef {
+            Arc::new(GenericListViewArray::<O>::new(
+                Arc::new(Field::new_list_field(DataType::Utf8View, true)),
+                vec![O::usize_as(0), O::usize_as(0)].into(),
+                vec![O::usize_as(1), O::usize_as(1)].into(),
+                values,
+                Some(NullBuffer::from(vec![false, true])),
+            ))
+        }
+        let small = Arc::new(StringViewArray::from_iter([Some("a short value")]));
+        let large = Arc::new(StringViewArray::from_iter([Some(
+            "v".repeat(MAX_PART_BYTES),
+        )]));
+        assert_unsupported_split(list::<i32>(small.clone()), list::<i32>(large.clone()));
+        assert_unsupported_split(list::<i64>(small), list::<i64>(large));
+    }
+
+    #[test]
+    fn unions_fit_but_cannot_be_split() {
+        fn union(value: &str, dense: bool) -> ArrayRef {
+            let values = Arc::new(StringViewArray::from_iter([None, Some(value)]));
+            let fields =
+                UnionFields::try_new([3], [Field::new("view", DataType::Utf8View, true)]).unwrap();
+            Arc::new(
+                UnionArray::try_new(
+                    fields,
+                    vec![3, 3].into(),
+                    dense.then(|| vec![0, 1].into()),
+                    vec![values],
+                )
+                .unwrap(),
+            )
+        }
+        let large = "v".repeat(MAX_PART_BYTES);
+        for dense in [true, false] {
+            assert_unsupported_split(union("a short value", dense), union(&large, dense));
+        }
+    }
+
+    #[test]
+    fn run_ends_fit_but_cannot_be_split() {
+        let small = StringViewArray::from_iter([None, Some("a short value")]);
+        let large = StringViewArray::from_iter([None, Some("v".repeat(MAX_PART_BYTES))]);
+        let ends = Int32Array::from(vec![4, 7]);
+        let small = RunArray::<Int32Type>::try_new(&ends, &small).unwrap();
+        let large = RunArray::<Int32Type>::try_new(&ends, &large).unwrap();
+        assert_unsupported_split(Arc::new(small.slice(2, 4)), Arc::new(large.slice(2, 4)));
     }
 
     #[test]
@@ -623,7 +740,7 @@ mod tests {
         assert!(!part.append(&batch).unwrap());
         drop(part);
         assert!(matches!(
-            split_part(&batch, || Ok(())),
+            split_part(&batch.schema(), &batch, Split::Views, || Ok(())),
             Err("guest_row_too_large")
         ));
     }
