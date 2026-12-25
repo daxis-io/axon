@@ -43,6 +43,14 @@ const cases = [
         FROM dim ORDER BY id`, ["dim"], {dialect: "databricks"}),
     success("joined_empty_and_null_lists", `SELECT id, array_repeat(id, CASE WHEN id % 2 = 0 THEN 0 END) AS items
         FROM dim ORDER BY id`, ["dim"]),
+    success("joined_sliced_lists_and_maps", `SELECT id, items, array_to_string(items, ',') AS text,
+        map(id, array_length(items)) AS lengths FROM (
+            SELECT id, CASE id % 4
+                WHEN 0 THEN array_repeat(id, 0)
+                WHEN 1 THEN NULL
+                ELSE array_agg(CASE WHEN id % 4 <> 2 THEN id END)
+            END AS items FROM wide GROUP BY id
+        ) ORDER BY id`, ["wide"], {rows: 8192, maxBatchRows: 1024, maxParts: 1}),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
     success("joined_sort_nested_view_parts", nestedViews("t"), ["t"], {parts: 2, maxParts: 5}),
@@ -92,8 +100,12 @@ const cases = [
 
 for (const test of cases) {
     if (test.rows !== undefined) {
-        assert.ok(["by-id", "by-value"].includes(comparison(test)) && (!test.code || test.visible === true),
-            `${test.name}: rows requires a published by-id or by-value comparison`);
+        assert.ok(comparison(test) !== "1" && (!test.code || test.visible === true),
+            `${test.name}: rows requires a published row-count comparison`);
+    }
+    if (test.maxBatchRows !== undefined) {
+        assert.ok(comparison(test) === "0" && test.rows > test.maxBatchRows,
+            `${test.name}: maxBatchRows requires an ordered comparison with enough rows to span batches`);
     }
 }
 
@@ -101,8 +113,8 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined && test.dialect === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(cases.length, 51, "missing joined test");
-    assert.equal(pick.length, selected || memory ? 1 : 49, "missing joined test");
+    assert.equal(cases.length, 52, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 50, "missing joined test");
     const clockTicks = Number(execFileSync("getconf", ["CLK_TCK"], {encoding: "utf8"}));
     assert.ok(Number.isFinite(clockTicks) && clockTicks > 0, "invalid CPU clock tick rate");
     let job, authority;
@@ -418,6 +430,7 @@ async function oracle(test, saved, fixtures) {
         ...(test.dialect && {AXON_GUEST_ORACLE_DIALECT: test.dialect}),
         ...(test.viewOutput && {AXON_GUEST_VIEW_OUTPUT: test.viewOutput}),
         ...(test.rows !== undefined && {AXON_GUEST_EXPECTED_ROWS: String(test.rows)}),
+        ...(test.maxBatchRows !== undefined && {AXON_GUEST_MAX_BATCH_ROWS: String(test.maxBatchRows)}),
         AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: comparison(test),
     }});
     assert.equal((await once(child, "close"))[0], 0, test.name);
