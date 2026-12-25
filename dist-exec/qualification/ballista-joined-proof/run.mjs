@@ -45,6 +45,13 @@ function inspectIfPresent(id) {
 const bytes4GiB = 4 * 1024 ** 3;
 const viewSort = "SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM views ORDER BY id";
 const publishDeadline = "guest_publish_deadline";
+const dictionaryRefused = "guest_result_dictionary_unsupported";
+const flightLimit = "guest_result_flight_limit";
+// Each is a bug unless it is the exact refusal the case expects.
+const resultCodes = [dictionaryRefused, flightLimit, "guest_result_split_unsupported",
+    "guest_result_schema_mismatch", "guest_host_startup"];
+const nested = `SELECT id, make_array(value, 'x') AS l, named_struct('id', id, 'v', value) AS s,
+    map(make_array(CAST(id AS VARCHAR)), make_array(value)) AS m FROM dim ORDER BY id, value`;
 
 function envObject(entries) {
     return Object.fromEntries(entries.map(value => {
@@ -486,7 +493,8 @@ async function main() {
     const wrapper = join(folder, "Dockerfile");
     await writeFile(wrapper, `FROM ${image}\n`);
     const tables = {fact: ["guest-three", 0], huge: ["guest-publish-memory", 0],
-        payload: ["guest-publish-data", 0], dim: ["guest-dim", 0], views: ["joined-random-text", 0]};
+        payload: ["guest-publish-data", 0], dim: ["guest-dim", 0], views: ["joined-random-text", 0],
+        wide: ["guest-publish-wide-views", 0]};
     const roots = Object.fromEntries(Object.entries(tables).map(([name, [fixture]]) => [name, `s3://tables/fixtures/${fixture}/`]));
     const output = "s3://output/control/";
     const scanProfile = JSON.parse(await readFile(join(root, "dist-exec/ballista-authority/config/wrangler.scan.example.json")));
@@ -560,7 +568,11 @@ async function main() {
             assert.ok(current.app);
             const active = inspect(current.app.id);
             assert.equal(active.State.Pid, current.app.pid, "wrong guest victim");
-            docker("kill", "--signal=KILL", current.app.id);
+            const kill = once(spawn("docker", ["kill", "--signal=KILL", current.app.id], {stdio: "ignore"}), "close");
+            // A traced process cannot finish dying, so release it once the signal has been sent.
+            await until(() => current.timeline.some(({event}) => event === "docker-kill"), "guest killed", 5000);
+            await (await current.debugger)?.detach();
+            assert.equal((await kill)[0], 0, "guest kill failed");
         } else {
             const process = victim === "authority" ? authority : leaf;
             await process.crash();
@@ -590,7 +602,8 @@ async function main() {
         }
         await leaf.start();
         await authority.start();
-        const seeds = group === "measure" ? ["huge", "payload", "dim", "views"] : ["fact"];
+        const seeds = group === "measure" ? ["huge", "payload", "dim", "views"] :
+            group === "refused" ? ["dim", "wide"] : group === "normal" ? ["fact", "dim"] : ["fact"];
         if (faults.length) seeds.push("payload");
         if (group === "compute") seeds.push("views");
         for (const alias of seeds) await seed(alias);
@@ -600,6 +613,10 @@ async function main() {
             joined_image_upload_busy: [["fact"], sqlFor("fact")],
             joined_image_network: [["fact"], sqlFor("fact")],
             joined_image_publish_deadline: [["fact"], sqlFor("fact"), false, undefined, publishDeadline],
+            joined_image_dictionary: [["dim"], "SELECT id, arrow_cast(value, 'Dictionary(Int32, Utf8)') AS v FROM dim",
+                false, undefined, dictionaryRefused],
+            joined_image_wide_views: [["wide"], viewSort.replace("FROM views", "FROM wide"), false, undefined, flightLimit],
+            joined_image_nested: [["dim"], nested],
             joined_image_gib: [["huge"], "SELECT payload FROM huge", true],
             joined_image_sort: [["payload"], "SELECT id, payload FROM payload ORDER BY id DESC"],
             joined_image_join: [["payload", "dim"],
@@ -690,7 +707,9 @@ async function main() {
                 victim: job.scenario?.victim, reason: redact(cause.message), exits: job.exits}));
         }
         await job.injection?.catch(() => {});
-        await (await job.debugger?.catch(() => undefined))?.detach();
+        const gdb = await job.debugger?.catch(() => undefined);
+        if (gdb) console.log(`debugger for ${job.name}:\n${redact(gdb.transcript())}`);
+        await gdb?.detach();
         await removeGuests();
         await Promise.all([authority.healthy(), leaf.healthy()]);
         const id = job.id;
@@ -759,9 +778,12 @@ async function main() {
         if (job.app) assert.equal(distinct, 1, "Docker journal missed the guest start");
         countsStayInBudget(terminal, job.debits);
         countsStayInBudget(terminal, job.storageSends);
+        const codes = new Set(job.exits.flatMap(exit => exit.lines).filter(line => resultCodes.includes(line)));
+        codes.delete(refusedCode);
+        assert.deepEqual([...codes], [], "unexpected guest result or startup code");
         const manifest = await authority.call("manifest", {job: job.id});
         const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(scenario?.point);
-        const mustBeHidden = Boolean(refusedCode) || ["stop", "contact"].includes(scenario?.victim) || (scenario?.victim === "guest" && !publishedPoint);
+        const mustBeHidden = Boolean(refusedCode) || ["stop", "contact"].includes(scenario?.victim) || (scenario?.victim === "guest" && !publishedPoint && scenario.point !== "before-publish");
         if (job.exits.some(exit => exit.lines.includes(publishDeadline))) {
             assert.ok(!job.events.includes("fail-arrival"), "guest sent fail after the publish deadline");
             assert.equal(manifest.ok, false);
@@ -803,9 +825,10 @@ async function main() {
                 if (refusedCode === publishDeadline) {
                     assert.equal(job.publishPaused, true);
                     assert.ok(!job.events.includes("fail-arrival"), "guest sent fail after the publish deadline");
+                } else if (refusedCode === dictionaryRefused) {
+                    assert.deepEqual([terminal.counts.scan ?? 0, job.storageSends.scan, job.uploads], [0, 0, 0]);
                 } else {
-                    assert.equal(job.storageSends.scan, 0);
-                    assert.equal(job.storageSends.upload, 0);
+                    assert.ok(job.storageSends.scan > 0, "the wide result must reach Flight after scanning");
                 }
             }
             pass(name, {hit: job.hit, victim: scenario?.victim, guestCode: refusedCode, state: terminal.state,
@@ -843,3 +866,4 @@ async function main() {
 }
 
 await main();
+process.exit();

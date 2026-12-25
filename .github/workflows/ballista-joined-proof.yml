@@ -17,8 +17,15 @@ permissions:
 
 jobs:
   joined:
+    # The no-restart job is a control. It changes only Docker's restart policy
+    # and cannot stand in for the job that keeps the policy workerd sets.
+    name: joined (${{ matrix.restart }})
+    strategy:
+      fail-fast: false
+      matrix:
+        restart: [workerd-policy, no-restart]
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
       CLOUDFLARE_CF_FETCH_ENABLED: "false"
       WRANGLER_SEND_METRICS: "false"
@@ -60,4 +67,4 @@ jobs:
       - name: Build the local guest image
         run: bash dist-exec/qualification/ballista-joined-proof/image.sh dist-exec/ballista/target/release/axon-ballista-guest
       - name: Run the real guest and private services
-        run: bash dist-exec/qualification/ballista-joined-proof/groups.sh
+        run: bash dist-exec/qualification/ballista-joined-proof/groups.sh ${{ matrix.restart }}

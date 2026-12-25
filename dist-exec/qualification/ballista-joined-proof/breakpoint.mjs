@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {spawn} from "node:child_process";
+import {execFileSync, spawn} from "node:child_process";
 import {once} from "node:events";
 import {readFile, readdir, writeFile} from "node:fs/promises";
 import {homedir} from "node:os";
@@ -11,8 +11,9 @@ const guest = "dist-exec/ballista/scan/src";
 const result = guest + "/guest/result.rs";
 const points = {
     "finish-running": [guest + "/host.rs", "let outcome = (&mut self.result).await;"],
-    "compaction": [result, "result_compaction::batch(&slice)?"],
+    "compaction": [result, "result_compaction::batch(&remaining)?"],
     "publish-deadline": [result, "let body = Bytes::from(serde_json::to_vec(&summary)"],
+    "publish-start": [result, "let body = Bytes::from(serde_json::to_vec(&summary)"],
     "retry-committed": [result, "if attempt < 5 {"],
     "retry-uncommitted": [result, "if attempt < 5 {"],
     "cancel-joining": [result, "let _ = query.finish().await;"],
@@ -46,6 +47,11 @@ async function sourceLocation(point, root) {
 
 export async function breakpoint(point, pid, folder, root, hit) {
     const [source, line] = await sourceLocation(point, root);
+    // The image holds a stripped copy, so place the symbols at the address the guest runs from.
+    const maps = execFileSync("sudo", ["cat", `/proc/${pid}/maps`], {encoding: "utf8", timeout: 5000});
+    const base = maps.split("\n").map(text => text.trim().split(/\s+/))
+        .find(([, , offset, , , path]) => Number.parseInt(offset, 16) === 0 && path === "/axon-ballista-guest");
+    assert.ok(base, "guest executable is not mapped");
     const file = join(folder, `break-${pid}.gdb`);
     await writeFile(file, [
         "set pagination off",
@@ -55,16 +61,14 @@ export async function breakpoint(point, pid, folder, root, hit) {
         "set print frame-arguments none",
         `set sysroot /proc/${pid}/root`,
         "set breakpoint pending off",
-        `file ${process.env.AXON_GUEST_SYMBOLS}`,
+        "handle all nostop noprint pass",
         `attach ${pid}`,
+        `add-symbol-file ${process.env.AXON_GUEST_SYMBOLS} -o 0x${base[0].split("-")[0]}`,
         `break ${source}:${line}`,
-        "commands",
-        "silent",
-        'printf "AXON_BREAK_HIT\\n"',
-        "frame",
-        "end",
         'printf "AXON_BREAK_ARMED\\n"',
         "continue",
+        'printf "AXON_BREAK_HIT\\n"',
+        "frame",
         "",
     ].join("\n"));
     const child = spawn("sudo", ["stdbuf", "-oL", "-eL", "gdb", "--quiet", "--nx", "-x", file], {
@@ -77,6 +81,7 @@ export async function breakpoint(point, pid, folder, root, hit) {
     let diagnostic = "";
     const output = createInterface({input: child.stdout});
     output.on("line", text => {
+        diagnostic = (diagnostic + text + "\n").slice(-1500);
         if (text.includes("AXON_BREAK_ARMED")) armed.resolve();
         if (text.includes("AXON_BREAK_HIT")) seen = true;
         if (seen && !matched && text.includes(`:${line}`) && text.includes(source.split("/").at(-1))) {
@@ -84,7 +89,7 @@ export async function breakpoint(point, pid, folder, root, hit) {
             hit();
         }
     });
-    child.stderr.on("data", chunk => { diagnostic = (diagnostic + chunk.toString()).slice(-600); });
+    child.stderr.on("data", chunk => { diagnostic = (diagnostic + chunk.toString()).slice(-1500); });
     try {
         await Promise.race([
             armed.promise,
@@ -96,6 +101,7 @@ export async function breakpoint(point, pid, folder, root, hit) {
         throw new Error(`${error.message}\n${diagnostic.trim()}`);
     }
     return {
+        transcript: () => diagnostic.trim(),
         async detach() {
             if (child.exitCode !== null || child.signalCode !== null) return;
             if (matched) child.stdin.end("detach\nquit\n");

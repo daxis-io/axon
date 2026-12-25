@@ -43,7 +43,9 @@ function observed(ctx, env) {
     const box = ctx.container;
     const tell = (op, data = {}) => {
         const [row] = ctx.storage.sql.exec("SELECT job FROM launch").toArray();
-        ctx.waitUntil(checkpoint(env, "runner-box", {op, job: row?.job, running: box.running, ...data}).catch(() => {}));
+        const sent = checkpoint(env, "runner-box", {op, job: row?.job, running: box.running, ...data}).catch(() => {});
+        ctx.waitUntil(sent);
+        return sent;
     };
     return {tell, box: {
         get running() { return box.running; },
@@ -53,10 +55,13 @@ function observed(ctx, env) {
             tell("start");
         },
         monitor() {
-            const ended = box.monitor();
-            ended.then(() => tell("monitor-settled", {exitCode: 0}),
-                error => tell("monitor-settled", {exitCode: error?.exitCode ?? null}));
-            return ended;
+            return box.monitor().then(() => void tell("monitor-settled", {exitCode: 0}), async error => {
+                const exitCode = error?.exitCode ?? null;
+                const sent = tell("monitor-settled", {exitCode});
+                // Lost contact makes the Runner reset itself, which would discard this report.
+                if (exitCode === null) await sent;
+                throw error;
+            });
         },
         destroy() {
             tell("destroy-called");

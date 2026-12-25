@@ -1,10 +1,11 @@
 // The barrier names refer to operations on the real request path.
 const all = ["guest", "authority", "leaf"];
 export const fixed = {
-    normal: ["joined_image_query", "joined_image_upload_busy"],
+    normal: ["joined_image_query", "joined_image_nested", "joined_image_upload_busy"],
     network: ["joined_image_network"],
     measure: ["joined_image_gib", "joined_image_sort", "joined_image_join", "joined_image_sort_random_text"],
     deadline: ["joined_image_publish_deadline"],
+    refused: ["joined_image_dictionary", "joined_image_wide_views"],
 };
 
 export const groups = {
@@ -35,13 +36,15 @@ export const groups = {
         ["put-before", [...all, "stop"]],
         ["put-after", [...all, "stop"]],
         ["last-part", all],
+        // This kill lands before the request is sent. At before-publish the gate already holds it.
+        ["publish-start", ["guest"]],
         ["before-publish", [...all, "stop"]],
         ["committed", all],
     ],
 };
 
 export const debuggerPoints = new Set([
-    "compute", "finish-running", "compaction", "cancel-joining", "retry-committed", "retry-uncommitted", "busy-wait", "before-stop",
+    "publish-start", "compute", "finish-running", "compaction", "cancel-joining", "retry-committed", "retry-uncommitted", "busy-wait", "before-stop",
 ]);
 
 export function cases(group) {
