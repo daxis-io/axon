@@ -85,6 +85,26 @@ async fn start_refuses_before_process_checks() {
     assert!(worker.calls.lock().unwrap().ids.is_empty());
 }
 
+#[tokio::test]
+async fn guest_view_expansion_skips_a_bare_union() {
+    use arrow::array::{ArrayRef, StringViewArray};
+
+    let ctx = SessionContext::new_with_config(host_config(false, false, true));
+    let values = Arc::new(StringViewArray::from(vec!["view"])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
+    ctx.register_batch("view_data", batch).unwrap();
+    let plan = ctx
+        .sql("SELECT v FROM view_data UNION ALL SELECT v FROM view_data")
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap();
+    assert_eq!(
+        plan.schema().as_arrow().field(0).data_type(),
+        &DataType::Utf8View
+    );
+}
+
 #[test]
 fn query_sessions_compete_for_one_memory_pool() {
     use datafusion::execution::memory_pool::MemoryConsumer;

@@ -15,7 +15,10 @@ const source = {fact: ["guest-three", 0], dim: ["guest-dim", 0], special: ["gues
     t: ["guest-publish-views", 0], wide: ["guest-publish-wide-views", 0]};
 const sorted = "SELECT id FROM fact WHERE id >= 102 ORDER BY id";
 const payload = "SELECT id, payload FROM payload";
-const sortedViews = table => `SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM ${table} ORDER BY id`;
+const viewSql = "concat(md5(CAST(id AS VARCHAR)), body)";
+const sortedViews = table => `SELECT id, ${viewSql} AS v FROM ${table} ORDER BY id`;
+const nestedViews = table => `SELECT id, named_struct('value', ${viewSql}) AS nested FROM ${table} ORDER BY id`;
+const wideText = {parts: 4, viewOutput: "LargeUtf8"};
 const dictionary = "arrow_cast(value, 'Dictionary(Int32, Utf8)')";
 const success = (name, sql, tables, extra = {}) => ({name, sql, tables, ...extra});
 const failure = (name, code, extra) => ({...success(name, sorted, ["fact"]), code, ...extra});
@@ -23,8 +26,16 @@ const cases = [
     success("joined_filter", sorted, ["fact"]),
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
-    success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5}),
-    success("joined_wide_utf8_view_flight_limit", sortedViews("wide"), ["wide"], {parts: 4, viewOutput: "LargeUtf8"}),
+    success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
+    success("joined_sort_nested_view_parts", nestedViews("t"), ["t"], {parts: 2, maxParts: 5}),
+    success("joined_wide_utf8_view_ordered", sortedViews("wide"), ["wide"], wideText),
+    success("joined_wide_utf8_view_unordered", `SELECT id, ${viewSql} AS v FROM wide`, ["wide"], {...wideText, compareById: true}),
+    success("joined_wide_utf8_view_filtered", `SELECT id, ${viewSql} AS v FROM wide WHERE id % 5 != 0`, ["wide"], {viewOutput: "LargeUtf8", compareById: true}),
+    success("joined_wide_utf8_view_joined", "SELECT w.id, concat(md5(CAST(w.id AS VARCHAR)), w.body) AS v FROM wide w JOIN t k ON w.id = k.id", ["wide", "t"], {...wideText, compareById: true}),
+    success("joined_wide_binary_view", "SELECT id, arrow_cast(body, 'BinaryView') AS v FROM wide ORDER BY id", ["wide"], {parts: 4, viewOutput: "LargeBinary"}),
+    failure("joined_wide_nested_view_flight_limit", "guest_result_flight_limit", {
+        sql: nestedViews("wide"), tables: ["wide"], flightLimit: true,
+    }),
     failure("joined_dictionary_output", "guest_result_dictionary_unsupported", {
         sql: `SELECT id, ${dictionary} AS v FROM dim`, tables: ["dim"], beforeScan: true,
     }),
@@ -32,6 +43,7 @@ const cases = [
         sql: `SELECT id, named_struct('v', ${dictionary}) AS nested FROM dim`, tables: ["dim"], beforeScan: true,
     }),
     success("joined_internal_dictionary", `SELECT count(DISTINCT ${dictionary}) AS n FROM dim`, ["dim"]),
+    success("joined_list_struct_and_map", "SELECT id, make_array(id, id + 1) AS items, named_struct('id', id, 'value', value) AS entry, map(make_array(id), make_array(value)) AS keyed FROM dim ORDER BY id", ["dim"]),
     success("joined_empty", "SELECT id, value FROM dim WHERE id < 0", ["dim"], {schemaOnly: true}),
     success("joined_three_slices_busy", sorted, ["fact"], {fault: "scan-busy"}),
     success("joined_special_paths", "SELECT id, value FROM special ORDER BY id", ["special"]),
@@ -60,7 +72,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 29, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 36, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -350,7 +362,7 @@ async function oracle(test, saved, fixtures) {
         ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
         AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
         ...(test.viewOutput && {AXON_GUEST_VIEW_OUTPUT: test.viewOutput}),
-        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : "0",
+        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : test.compareById ? "by-id" : "0",
     }});
     assert.equal((await once(child, "close"))[0], 0, test.name);
 }

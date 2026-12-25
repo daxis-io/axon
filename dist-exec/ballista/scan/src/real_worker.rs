@@ -1420,6 +1420,7 @@ async fn logs(rig: &Rig) {
 #[tokio::test]
 #[ignore = "requires the joined guest, authority, and ResultReader rig"]
 async fn guest_published_matches_native() {
+    use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
     use arrow::ipc::reader::StreamReader;
     use datafusion::prelude::SessionConfig;
     use std::collections::BTreeMap;
@@ -1457,7 +1458,25 @@ async fn guest_published_matches_native() {
         assert_eq!(reader.schema(), schema);
         reader
     });
-    if std::env::var("AXON_GUEST_UNORDERED").as_deref() == Ok("1") {
+    let unordered = std::env::var("AXON_GUEST_UNORDERED");
+    if unordered.as_deref() == Ok("by-id") {
+        // These fixtures have unique IDs. Normalize the order while comparing
+        // every column value and the schema, independent of batch boundaries.
+        let by_id = |batches: Vec<RecordBatch>| {
+            let batch = concat_batches(&schema, &batches).unwrap();
+            let id = batch.column_by_name("id").unwrap();
+            let order = sort_to_indices(id.as_ref(), None, None).unwrap();
+            take_record_batch(&batch, &order).unwrap()
+        };
+        let actual = readers
+            .flatten()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let expected = expected.try_collect().await.unwrap();
+        assert_eq!(by_id(actual), by_id(expected));
+        return;
+    }
+    if unordered.as_deref() == Ok("1") {
         // The memory fixture has just two distinct binary values. Count their
         // exact bytes without assuming any ordering of unordered SQL results.
         let mut counts = std::collections::HashMap::<Vec<u8>, usize>::new();

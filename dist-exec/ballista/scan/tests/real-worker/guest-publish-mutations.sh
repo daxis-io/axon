@@ -35,7 +35,7 @@ reencode upload_stored_reply_lost encoded bytes
 skip-debit lower_upload_limit guest_gate_conflict
 use-first-share upload_retries_exhausted retry must use its reserved upload share
 fail-after-publish all_publish_replies_lost fail must stay unsent after publication or a fenced attempt
-omit-marker guest::result::tests::eight_mib_includes_the_end_marker test result: FAILED
+omit-marker guest::result::tests::eight_mib_includes_the_end_marker the end marker must count toward the part limit
 omit-type-check guest::result::tests::refuses_batch_with_mismatched_types_before_encoding batch types must match the declared result schema
-omit-compaction joined_sort_utf8_view_parts guest_row_too_large
+omit-compaction joined_sort_nested_view_parts guest_row_too_large
 CASES
