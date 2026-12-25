@@ -368,12 +368,12 @@ jobs:
         id: browser_install
         if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         working-directory: apps/axon-web
-        # Bounded retry: a hosted install stalled for 20+ minutes on a run that took 33 seconds
-        # before. Each attempt is capped, and the step cap keeps the whole retry bounded.
+        # Keep apt outside the payload retry loop so a timeout cannot leave a dpkg lock for the next attempt.
         timeout-minutes: 26
         run: |
+          npx playwright install-deps chromium firefox webkit
           for attempt in 1 2 3; do
-            if timeout 480 npx playwright install --with-deps chromium firefox webkit; then
+            if timeout 480 npx playwright install chromium firefox webkit; then
               exit 0
             fi
             echo "playwright install attempt ${attempt} failed or stalled; retrying"
@@ -554,9 +554,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Check that forced WebKit failures leave sanitized evidence
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: node tests/webkit-failure-evidence/check.mjs
+
       - name: Run checkpoint parity across Chromium, Firefox and WebKit
         if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
+        env:
+          AXON_WEBKIT_FAILURE_EVIDENCE: "1"
         run: |
           npx playwright test tests/canonical-checkpoint-worker.spec.ts \
             tests/canonical-checkpoint-multipart.spec.ts \
@@ -600,6 +607,7 @@ jobs:
         env:
           AXON_EDITOR_BROWSER_MATRIX: "1"
           PLAYWRIGHT_BASE_URL: https://127.0.0.1:5175
+          AXON_WEBKIT_FAILURE_EVIDENCE: "1"
         run: |
           ./node_modules/.bin/vite --host 127.0.0.1 --port 5175 --strictPort &
           server_pid=$!
