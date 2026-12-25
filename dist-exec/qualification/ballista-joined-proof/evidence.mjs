@@ -45,7 +45,8 @@ export function runs(job, ledger) {
 // A fault excuses a scan's missing records only if the scan was open on the very process that was
 // killed. Process IDs decide that, not the time. `start` is the scan Worker's own first record.
 function openOnVictim(job, sent, start) {
-    if (!job.hit || !sent) return false;
+    // A scan Worker that could not record its scan was there, whatever the fault did.
+    if (!job.hit || !sent || sent.unrecorded) return false;
     const {victim} = job.scenario;
     // In STOP and lost-contact cases nothing is killed, so the guest's own end cuts its scans off.
     const killedAt = job.killedAt ?? job.exits[0]?.at;
@@ -70,8 +71,15 @@ function openOnVictim(job, sent, start) {
 export const scansCutOff = (job, ledger) => runs(job, ledger).filter(({send, starts, ends}) =>
     !ends.length && openOnVictim(job, job.sends.get(send), starts[0]));
 
+// No fault excuses a refused report, not even one that a kill cut off halfway.
+export const refusals = (job, ledger) => ledger.refused.filter(one => one.job === job.id)
+    .map(({report, why}) => `the observer refused a ${report} report: ${why}`);
+
 export function scanViolations(job, ledger) {
-    const found = [], scans = runs(job, ledger);
+    const found = refusals(job, ledger), scans = runs(job, ledger);
+    for (const {unrecorded} of job.sends.values()) {
+        if (unrecorded) found.push(`a scan Worker could not record the ${unrecorded} of its scan`);
+    }
     for (const {run, send, starts, stops, ends} of scans) {
         const sent = job.sends.get(send);
         const calls = stops.map(({call}) => call).sort((a, b) => a - b);

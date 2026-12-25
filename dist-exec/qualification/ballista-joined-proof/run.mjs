@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFile, execFileSync, spawn, spawnSync} from "node:child_process";
 import {breakpoint} from "./breakpoint.mjs";
-import {STOP_CAP, runs, scansCutOff, startViolations, violations} from "./evidence.mjs";
+import {STOP_CAP, refusals, runs, scansCutOff, startViolations, violations} from "./evidence.mjs";
 import {cases, checks, debuggerPoints, demonstration, expected, fixed, groups, proof} from "./matrix.mjs";
 import {randomBytes, randomUUID} from "node:crypto";
 import {createSocket} from "node:dgram";
@@ -619,6 +619,8 @@ async function main() {
                 });
                 await subject.debugger;
             }
+            // Deliberate fault for the checks group.
+            if (event === "debit" && subject.fault === "refused-debit") throw new Error("a debit report was refused on purpose");
             if (event === "debit") subject.debits[data.kind] += data.units;
             if (event === "metadata-send") subject.storageSends.metadata++;
             if (event === "put-before") subject.storageSends.upload++;
@@ -631,7 +633,7 @@ async function main() {
             if (event === "scan-reply" || event === "scan-outcome") {
                 assert.ok(subject.sends.has(data.send), "report for an unknown scan send");
                 Object.assign(subject.sends.get(data.send), event === "scan-reply" ?
-                    {status: data.status, run: data.run, repliedAt: data.at} : {outcome: data.outcome, outcomeAt: data.at});
+                    {status: data.status, run: data.run, unrecorded: data.unrecorded, repliedAt: data.at} : {outcome: data.outcome, outcomeAt: data.at});
             }
             if (event === "batch") {
                 assert.ok(subject.sends.has(data.send), "the first batch came from a scan this job did not send");
@@ -666,7 +668,11 @@ async function main() {
             if (event === "armed") return reply({hold: subject.scenario?.victim === "stop" && !demonstrating});
             response.writeHead(204).end();
         } catch (cause) {
-            if (subject) raise(subject, cause);
+            // A refused report always fails the proof, also when its job already has an error or there is no job yet.
+            if (subject) {
+                subject.refusals.push(cause.message);
+                raise(subject, cause);
+            } else observerFailure ??= cause;
             response.writeHead(500).end();
         }
     });
@@ -855,6 +861,13 @@ async function main() {
             check_lost_end_on_replacement: [...fact, {breaks: /scan end report missing for a scan on the replacement Worker/,
                 publishes: true, fault: "drop-on-replacement",
                 scenario: {name: "check_lost_end_on_replacement", point: "batch", victim: "leaf"}}],
+            // The replacement's first start report is unreadable, so the real observer refuses it.
+            check_refused_start_on_replacement: [...fact, {
+                breaks: /the observer refused a scan-start report: unreadable report.*a scan Worker could not record the start of its scan/,
+                refuses: /scan-start report/,
+                fault: "refused-start", scenario: {name: "check_refused_start_on_replacement", point: "batch", victim: "leaf"}}],
+            check_refused_debit_report: [...fact, {breaks: /a debit report was refused on purpose/,
+                refuses: /a debit report was refused on purpose/, fault: "refused-debit"}],
             check_charge_after_stop: [...fact, {breaks: /work was authorized after STOP; a valid charge after STOP was answered accepted/,
                 fault: "late-charge", scenario: {name: "check_charge_after_stop", point: "planning", victim: "stop"}}],
             check_scan_ignores_stop: [...fact, {breaks: /a scan ignored STOP and finished.*a scan started a read \d+ ms after STOP.*the targeted scan ended with success/,
@@ -892,8 +905,8 @@ async function main() {
         const others = unexplained.filter(({name}) => name !== vanished);
         assert.equal(others.length, 0, `guest starts that no job explains: ${others.map(({name}) => name).join()}`);
         const ledger = await readLedger();
-        const strays = [...ledger.starts, ...ledger.stops, ...ledger.ends].filter(({job: id}) => !jobs.has(id));
-        assert.equal(strays.length, 0, "STOP evidence for an unknown job");
+        const strays = [...ledger.starts, ...ledger.stops, ...ledger.ends, ...ledger.refused].filter(({job: id}) => !jobs.has(id));
+        assert.equal(strays.length, 0, "a scan report, kept or refused, for an unknown job");
         for (const one of jobs.values()) {
             if (!demonstrating && !one.error && !failed.has(one.name)) {
                 const found = violations(one, rows.get(one.id), ledger);
@@ -902,9 +915,12 @@ async function main() {
             if (one.breaks) {
                 const reason = redact(one.error?.message ?? "nothing was reported");
                 const published = one.events.includes("committed");
-                const caught = one.breaks.test(reason) && (published || !one.publishes);
+                // The error under test must not hide a refused report that this control did not cause.
+                const surprises = [...one.refusals, ...refusals(one, ledger)].filter(text => !one.refuses?.test(text));
+                const caught = one.breaks.test(reason) && (published || !one.publishes) && !surprises.length;
                 (caught ? passed : failed).add(one.name);
-                print({test: one.name, result: caught ? "pass" : "fail", [caught ? "caught" : "reason"]: reason, published});
+                print({test: one.name, result: caught ? "pass" : "fail", [caught ? "caught" : "reason"]: reason, published,
+                    ...(surprises.length ? {surprises: surprises.map(redact)} : {})});
                 if (!caught) timeline(one);
             } else if (one.error && !failed.has(one.name)) {
                 failed.add(one.name);
@@ -1030,7 +1046,7 @@ async function main() {
             if (job.breaks) raise(job, cause);
             else {
                 failed.add(name).add(job.name);
-                const ledger = await readLedger().catch(() => ({starts: [], stops: [], ends: []}));
+                const ledger = await readLedger().catch(() => ({starts: [], stops: [], ends: [], refused: []}));
                 print({test: job.name, result: "fail", hit: job.hit, victim: job.scenario?.victim, reason: redact(cause.message),
                     exits: job.exits.map(({code, lines, policy}) => ({code, lines, policy})), storageSends: job.storageSends,
                     scans: runs(job, ledger).map(({stops, ends}) => ({stops: stops.map(({status, ms}) => [status, ms]),
@@ -1060,11 +1076,11 @@ async function main() {
             "SELECT id FROM fact WHERE id >= 103 ORDER BY id";
     }
 
-    async function query(name, aliases, sql, {scenario, refused, totalBytes, unordered, projection, mapKey, breaks, publishes, fault: broken,
+    async function query(name, aliases, sql, {scenario, refused, totalBytes, unordered, projection, mapKey, breaks, refuses, publishes, fault: broken,
         unlaunched, duration = name.endsWith("-next") ? 180_000 : 65_000} = {}) {
-        job = {name, scenario, refused, breaks, publishes, fault: broken, uploads: 0, publishSends: 0, events: [],
+        job = {name, scenario, refused, breaks, refuses, publishes, fault: broken, uploads: 0, publishSends: 0, events: [],
             debits: {metadata: 0, scan: 0, upload: 0}, storageSends: {metadata: 0, scan: 0, upload: 0},
-            sends: new Map(), metadata: [], starts: [], exits: [], kills: [], timeline: [], network: name === "joined_image_network"};
+            sends: new Map(), refusals: [], metadata: [], starts: [], exits: [], kills: [], timeline: [], network: name === "joined_image_network"};
         const subject = job;
         const oracleTables = JSON.stringify(Object.fromEntries(aliases.map(alias => [alias, tables[alias]])));
         if (aliases[0] === "dim" && !refused) {

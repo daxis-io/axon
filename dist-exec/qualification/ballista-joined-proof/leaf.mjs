@@ -4,12 +4,18 @@ import { BATCH, SUCCESS, frameParser, terminal } from "./frames.mjs";
 import { instance } from "./instance.mjs";
 
 const PROOF = "x-axon-proof";
-let droppedOne = false;
+const JOB = "x-axon-proof-job";
+// Without a kept record the scan must fail, and the gate must be able to tell this from a request
+// that no scan Worker ever took.
+const unrecorded = report => Response.json({error: "internal"}, {status: 500, headers: {"x-axon-proof-unrecorded": report}});
+let brokeOne = false;
 
 // The observer records each STOP attempt before it asks the authority.
 export class JoinedStopDoor extends WorkerEntrypoint {
     fetch(request) {
-        return fetch(this.env.OBSERVER + "/stop", {method: "POST", body: request.headers.get(PROOF)});
+        return fetch(this.env.OBSERVER + "/stop", {
+            method: "POST", headers: {[JOB]: request.headers.get(JOB)}, body: request.headers.get(PROOF),
+        });
     }
 }
 
@@ -22,16 +28,25 @@ export default {
             await env.TABLES.put(url.searchParams.get("key"), await request.arrayBuffer());
             return new Response(null, {status: 204});
         }
-        const {job, send, fault, killed} = JSON.parse(request.headers.get(PROOF));
         const run = crypto.randomUUID();
+        let job, send, fault, drop = false;
         // Tie this run to this process before it does any work.
-        const started = await fetch(env.OBSERVER + "/scan-start", {
-            method: "POST", body: JSON.stringify({job, send, run, instance: instance()}),
-        });
-        if (!started.ok) throw new Error("the scan's start was not recorded");
-        // Deliberate fault for the checks group: the first scan on a replacement breaks off without an end record.
-        const drop = fault === "drop-on-replacement" && killed && killed !== instance() && !droppedOne;
-        if (drop) droppedOne = true;
+        try {
+            let killed;
+            ({job, send, fault, killed} = JSON.parse(request.headers.get(PROOF)));
+            let report = JSON.stringify({job, send, run, instance: instance()});
+            // Deliberate faults for the checks group: the first scan on a replacement breaks off without
+            // an end record, or sends a start report that the observer cannot read.
+            if (["drop-on-replacement", "refused-start"].includes(fault) && killed && killed !== instance() && !brokeOne) {
+                brokeOne = true;
+                if (fault === "refused-start") report = report.slice(0, -1);
+                else drop = true;
+            }
+            const started = await fetch(env.OBSERVER + "/scan-start", {method: "POST", headers: {[JOB]: job}, body: report});
+            if (!started.ok) return unrecorded("start");
+        } catch {
+            return unrecorded("start");
+        }
         // Tells the sender that this Worker, and not Wrangler's proxy, gave the answer.
         const seen = response => {
             const marked = new Response(response.body, response);
@@ -45,7 +60,7 @@ export default {
             ended = true;
             if (fault === "lost-tail") return;
             const kept = await fetch(env.OBSERVER + "/scan-end", {
-                method: "POST", body: JSON.stringify({job, send, run, calls, outcome, code, reads}),
+                method: "POST", headers: {[JOB]: job}, body: JSON.stringify({job, send, run, calls, outcome, code, reads}),
             });
             // Without a kept record the guest must not see this scan complete.
             if (!kept.ok) throw new Error("the scan's end was not recorded");
@@ -58,6 +73,7 @@ export default {
                     // Deliberate faults for the checks group: hide an attempt or the end, or ignore a STOP.
                     if (["lost-report", "lost-tail"].includes(fault) && call === 4) return fetch(env.AUTHORITY_ORIGIN + "/stop-status");
                     const asked = new Request(...args);
+                    asked.headers.set(JOB, job);
                     asked.headers.set(PROOF, JSON.stringify({job, send, run, call}));
                     const reply = await target.fetch(asked);
                     if (fault === "ignore-stop" && reply.status === 423) {
@@ -80,17 +96,21 @@ export default {
                 };
             },
         });
+        // A scan that ends before it has a stream.
+        const over = async (code, response) => {
+            try { await finish("refused", code); }
+            catch { return unrecorded("end"); }
+            return seen(response);
+        };
         if (fault === "too-many-stops") {
             for (let i = 0; i < 17; i++) await stop.fetch("https://stop.internal/v1/status");
-            await finish("refused", "fault");
-            return seen(Response.json({error: "internal"}, {status: 500}));
+            return over("fault", Response.json({error: "internal"}, {status: 500}));
         }
         const response = await new Leaf(ctx, Object.create(env, {
             STOP_STATUS: {value: stop}, TABLES: {value: tables},
         })).fetch(request);
         if (!response.ok || !response.body) {
-            await finish("refused", (await response.clone().json().catch(() => ({}))).error);
-            return seen(response);
+            return over((await response.clone().json().catch(() => ({}))).error, response);
         }
 
         const reader = response.body.getReader();

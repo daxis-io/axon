@@ -63,6 +63,14 @@ at the end of the proof.
   also have seen an answered stream break. A request that no scan Worker took is
   allowed only if it was sent before the replacement answered. When the guest
   ends, its open scans end with it, because each job has one guest.
+- **Refused reports.** No fault and no timing excuses one. The observer keeps
+  every scan start, STOP read or scan end that it refuses, with the job that the
+  request names, and `evidence.mjs` fails that job. A refusal without a known
+  job fails the group. A scan Worker that cannot record a start, or the end of a
+  scan that never streamed, marks its answer, and the gate passes the mark on.
+  So this cannot look like a request that no scan Worker took. Debits go to the
+  witness in `run.mjs`, as do all reports from the authority, Runner and gate.
+  Refusing one fails its job, or the group if there is no job yet.
 - **STOP cases.** STOP must refuse a new submission at once. The authority's
   charges are read in the same turn that applies STOP, and they may not change
   after it. One charge with the guest's own credentials waits at that moment and
@@ -90,8 +98,15 @@ proof reports the matching fault:
   unrelated fault but whose last STOP read and end record are both missing;
 - after a real kill, a scan on the replacement Worker that breaks off without an
   end record while the guest's retry succeeds;
+- after a real kill, a scan start on the replacement Worker that the observer
+  refuses, and a refused debit report;
 - a scan that ignores STOP, and an authority that accepts a charge after STOP;
 - a lost Docker event stream.
+
+`evidence.test.mjs` runs first in the same CI job. It sends unreadable reports to
+the real observer and checks that the rules reject each kind under every fault,
+including a refused start before the replacement was seen healthy. The `checks`
+group cannot time that moment reliably.
 
 ## Local workerd restarts a failed guest
 

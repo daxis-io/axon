@@ -181,7 +181,8 @@ export class JoinedGate extends GuestGate {
                     {send, scan: identity, files: task.files.length, gate: instance(), at: Date.now()})).json();
                 init.headers.set("x-axon-proof", JSON.stringify({job: current.job, send, fault, killed}));
                 const reply = await env.SCAN.fetch(url, init);
-                await tell("scan-reply", {send, at: Date.now(), status: reply.status, run: reply.headers.get("x-axon-proof-run")});
+                await tell("scan-reply", {send, at: Date.now(), status: reply.status, run: reply.headers.get("x-axon-proof-run"),
+                    unrecorded: reply.headers.get("x-axon-proof-unrecorded")});
                 if (reply.status !== 200 || !reply.body) return reply;
                 return new Response(watched(reply.body, outcome => tell("scan-outcome", {send, outcome, at: Date.now()})), reply);
             },

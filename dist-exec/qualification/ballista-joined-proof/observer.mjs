@@ -3,13 +3,14 @@
 import {createServer} from "node:http";
 
 const [authority] = process.argv.slice(2);
-const starts = [], stops = [], ends = [];
+const starts = [], stops = [], ends = [], refused = [];
 const server = createServer(async (request, response) => {
-    if (request.url === "/ledger") return response.end(JSON.stringify({starts, stops, ends}));
+    if (request.url === "/ledger") return response.end(JSON.stringify({starts, stops, ends, refused}));
     const at = Date.now();
-    // Only the scan Worker's reports count. A bad request is refused, and its sender fails, but it
-    // must not end this process. A report that was cut off with its sender was never kept.
+    // Only the scan Worker's reports count. A bad request must not end this process, but every
+    // refusal is kept, and the proof fails on it. The header names the job even if the body is unreadable.
     const refuse = (status, why) => {
+        refused.push({report: request.url.slice(1), job: request.headers["x-axon-proof-job"], why, at});
         console.error(JSON.stringify({observer: why, method: request.method, url: request.url, host: request.headers.host}));
         response.writeHead(status).end();
     };
