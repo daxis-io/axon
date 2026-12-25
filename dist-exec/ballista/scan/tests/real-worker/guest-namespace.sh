@@ -5,7 +5,7 @@ tmp=$(mktemp -d "$(realpath "$AXON_STAGE_C")/guest.XXXXXXXX")
 mkdir "$tmp/scratch"
 printf '127.0.0.1 localhost gate.internal\n' > "$tmp/hosts"
 export AXON_GUEST_BINARY="$(realpath dist-exec/ballista/target/debug/axon-ballista-guest)"
-sudo --preserve-env=AXON_STAGE_C,AXON_GUEST_BINARY,CLOUDFLARE_CF_FETCH_ENABLED unshare --mount --net --fork     bash -euc '
+sudo --preserve-env=AXON_STAGE_C,AXON_STAGE_C_BINARY,AXON_GUEST_BINARY,AXON_GUEST_CASE,CLOUDFLARE_CF_FETCH_ENABLED unshare --mount --net --fork     bash -euc '
         mount --make-rprivate /
         mount --bind "$1/hosts" /etc/hosts
         mkdir -p /scratch

@@ -1,10 +1,15 @@
 mod gate;
+mod result;
+mod result_compaction;
 mod store;
 
 use std::collections::BTreeMap;
+use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::datatypes::{DataType, Schema};
 use axon_scan_task::TaskLimitsV2;
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -74,7 +79,12 @@ impl Input {
         })
     }
 
-    async fn bind(self, cutoff: Instant, initial_deadline: Instant) -> gate::Result<TrustedQuery> {
+    async fn run(
+        self,
+        cutoff: Instant,
+        initial_deadline: Instant,
+        report: &mut gate::ScanReport,
+    ) -> gate::Result<()> {
         // Refuse malformed versions before authenticating a bind.
         let pins = self
             .tables
@@ -83,35 +93,66 @@ impl Input {
             .collect::<gate::Result<Vec<_>>>()?;
         let (mut gate, roots) = self.credentials.bind(cutoff.min(initial_deadline)).await?;
         gate.deadline = gate.deadline.min(initial_deadline);
-        arm_guest_exit(gate.deadline.into_std()).map_err(|_| "guest_watchdog_failed")?;
-        let tables = pins
-            .into_iter()
-            .map(|(name, snapshot_version)| {
-                let root = roots.get(&name).ok_or("guest_table_not_admitted")?.clone();
-                Ok(TableSpec {
-                    name,
-                    root,
-                    snapshot_version,
-                    columns: Vec::new(),
-                    limits: TaskLimitsV2 {
-                        max_buffered_bytes: ROW_GROUP_BYTES,
-                        max_output_bytes: 1 << 30,
-                        max_groups: 1024,
-                        max_distinct_values: 1024,
-                        deadline_ms: 75_000,
-                    },
-                    target_task_bytes: SLICE_BYTES,
+        let gate = Arc::new(gate);
+        let outcome = async {
+            arm_guest_exit(gate.deadline.into_std()).map_err(|_| "guest_watchdog_failed")?;
+            let tables = pins
+                .into_iter()
+                .map(|(name, snapshot_version)| {
+                    let root = roots.get(&name).ok_or("guest_table_not_admitted")?.clone();
+                    Ok(TableSpec {
+                        name,
+                        root,
+                        snapshot_version,
+                        columns: Vec::new(),
+                        limits: TaskLimitsV2 {
+                            max_buffered_bytes: ROW_GROUP_BYTES,
+                            max_output_bytes: 1 << 30,
+                            max_groups: 1024,
+                            max_distinct_values: 1024,
+                            deadline_ms: 75_000,
+                        },
+                        target_task_bytes: SLICE_BYTES,
+                    })
                 })
-            })
-            .collect::<gate::Result<_>>()?;
-        TrustedQuery::start_guest(self.sql, tables, std::sync::Arc::new(gate))
-            .map_err(|_| "guest_query_start")
+                .collect::<gate::Result<_>>()?;
+            let query = TrustedQuery::start_guest(self.sql, tables, gate.clone())
+                .map_err(|_| "guest_query_start")?;
+            result::save(query, &gate).await
+        }
+        .await;
+        let outcome = match outcome {
+            Ok(summary) => result::publish(&gate, summary).await,
+            Err(code) => {
+                if code != "guest_gate_conflict"
+                    && *gate.stopped.borrow() != Some("guest_gate_conflict")
+                {
+                    result::fail(&gate).await;
+                }
+                Err(code)
+            }
+        };
+        *report = gate.scan_report();
+        outcome
     }
 }
 
-/// Boot the admitted guest and drain one query. Result publication is not
-/// enabled until the guest's Arrow part and publish path is installed.
+/// Run one admitted query and exit successfully only after publication is confirmed.
 pub fn run_guest(scratch: &Path) -> gate::Result<()> {
+    let mut report = gate::ScanReport::default();
+    let result = run(scratch, &mut report);
+    let _ = writeln!(
+        io::stdout().lock(),
+        "{} {} {} {}",
+        report.slices,
+        report.sends,
+        report.bytes,
+        report.millis
+    );
+    result
+}
+
+fn run(scratch: &Path, report: &mut gate::ScanReport) -> gate::Result<()> {
     let start = Instant::now();
     let env = |key: &str| std::env::var(key).ok();
     let remaining = env("BALLISTA_REMAINING_MS")
@@ -127,17 +168,37 @@ pub fn run_guest(scratch: &Path) -> gate::Result<()> {
         .enable_all()
         .build()
         .map_err(|_| "guest_runtime_failed")?;
-    runtime.block_on(async {
-        let query = input
-            .bind(start + Duration::from_secs(5), initial_deadline)
-            .await?;
-        query.finish().await.map_err(query_failure)?;
-        Err("guest_publish_not_built")
-    })
+    runtime.block_on(input.run(start + Duration::from_secs(5), initial_deadline, report))
+}
+
+pub(crate) fn validate_result_schema(schema: &Schema) -> gate::Result<()> {
+    if schema
+        .flattened_fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Dictionary(..)))
+    {
+        return Err("guest_result_dictionary_unsupported");
+    }
+    Ok(())
 }
 
 fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
     use datafusion::common::DataFusionError;
+
+    // Ballista wraps a Flight receive status in Arrow and DataFusion errors.
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(error) = cause {
+        if let Some(status) = error.downcast_ref::<tonic::Status>()
+            && status.code() == tonic::Code::OutOfRange
+            && status
+                .message()
+                .starts_with("Error, decoded message length too large:")
+        {
+            return "guest_result_flight_limit";
+        }
+        cause = error.source();
+    }
+
     if let DataFusionError::Execution(code) = error {
         return match code.as_str() {
             "guest_metadata_limit" => "guest_metadata_limit",
@@ -149,6 +210,8 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
             "guest_gate_protocol" => "guest_gate_protocol",
             "guest_scan_worker_limit" => "guest_scan_worker_limit",
             "guest_scan_stopped" => "guest_scan_stopped",
+            "guest_result_limit" => "guest_result_limit",
+            "guest_part_limit" => "guest_part_limit",
             "guest_scan_read_limit" => "guest_scan_read_limit",
             "guest_scan_repeated_build" => "guest_scan_repeated_build",
             "guest_stage_planning" => "guest_stage_planning",
@@ -160,6 +223,17 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
             "guest_scratch_monitor_failed" => "guest_scratch_monitor_failed",
             "host scratch cleanup failed" => "guest_scratch_cleanup",
             "host work directory failed" => "guest_scratch_create",
+            "host runtime failed"
+            | "host query slot closed"
+            | "host work directory must be UTF-8"
+            | "guest_query_runtime_failed"
+            | "host listener bind failed"
+            | "host listener address failed"
+            | "host cluster initialization failed"
+            | "host scheduler initialization failed"
+            | "host scheduler connection failed"
+            | "host executor initialization failed" => "guest_host_startup",
+            "guest_result_dictionary_unsupported" => "guest_result_dictionary_unsupported",
             "guest_allocator_invalid" => "guest_allocator_invalid",
             "guest_logging_unavailable" => "guest_logging_unavailable",
             "guest_metadata_refused" => "guest_metadata_refused",
@@ -180,6 +254,37 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
         };
     }
     "guest_query_failed"
+}
+
+#[cfg(test)]
+#[test]
+fn guest_reports_host_startup_failures() {
+    for message in [
+        "host listener bind failed",
+        "host scheduler connection failed",
+        "host executor initialization failed",
+    ] {
+        assert_eq!(
+            query_failure(crate::host::host_error(message)),
+            "guest_host_startup"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn guest_reports_the_flight_decode_limit() {
+    let error = |status| arrow::error::ArrowError::ExternalError(Box::new(status)).into();
+    assert_eq!(
+        query_failure(error(tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 20000000 bytes, the limit is: 16777216 bytes",
+        ))),
+        "guest_result_flight_limit",
+    );
+    assert_eq!(
+        query_failure(error(tonic::Status::out_of_range("partition index"))),
+        "guest_query_failed",
+    );
 }
 
 #[cfg(test)]

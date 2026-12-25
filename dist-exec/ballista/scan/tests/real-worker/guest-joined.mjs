@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import {execFileSync, spawn} from "node:child_process";
+import {createHash} from "node:crypto";
+import {once} from "node:events";
+import {createWriteStream} from "node:fs";
+import {mkdir, readdir, readFile, rm} from "node:fs/promises";
+import {createServer} from "node:http";
+import {join} from "node:path";
+import {Readable} from "node:stream";
+import {pipeline} from "node:stream/promises";
+
+const owner = {tenant: "proof-tenant", principal: "proof-principal"};
+const source = {fact: ["guest-three", 0], dim: ["guest-dim", 0], special: ["guest-sp ace-é+%", 0],
+    dv: ["multi-rg-dv", 1], payload: ["guest-publish-data", 0], huge: ["guest-publish-memory", 0],
+    t: ["guest-publish-views", 0], wide: ["guest-publish-wide-views", 0]};
+const sorted = "SELECT id FROM fact WHERE id >= 102 ORDER BY id";
+const payload = "SELECT id, payload FROM payload";
+const sortedViews = table => `SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM ${table} ORDER BY id`;
+const dictionary = "arrow_cast(value, 'Dictionary(Int32, Utf8)')";
+const success = (name, sql, tables, extra = {}) => ({name, sql, tables, ...extra});
+const failure = (name, code, extra) => ({...success(name, sorted, ["fact"]), code, ...extra});
+const cases = [
+    success("joined_filter", sorted, ["fact"]),
+    success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
+    success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
+    success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5}),
+    failure("joined_wide_utf8_view_flight_limit", "guest_result_flight_limit", {
+        sql: sortedViews("wide"), tables: ["wide"], flightLimit: true,
+    }),
+    failure("joined_dictionary_output", "guest_result_dictionary_unsupported", {
+        sql: `SELECT id, ${dictionary} AS v FROM dim`, tables: ["dim"], beforeScan: true,
+    }),
+    failure("joined_nested_dictionary_output", "guest_result_dictionary_unsupported", {
+        sql: `SELECT id, named_struct('v', ${dictionary}) AS nested FROM dim`, tables: ["dim"], beforeScan: true,
+    }),
+    success("joined_internal_dictionary", `SELECT count(DISTINCT ${dictionary}) AS n FROM dim`, ["dim"]),
+    success("joined_empty", "SELECT id, value FROM dim WHERE id < 0", ["dim"], {schemaOnly: true}),
+    success("joined_three_slices_busy", sorted, ["fact"], {fault: "scan-busy"}),
+    success("joined_special_paths", "SELECT id, value FROM special ORDER BY id", ["special"]),
+    success("joined_deletion_vector", "SELECT id, value FROM dv ORDER BY id", ["dv"]),
+    success("upload_stored_reply_lost", sorted, ["fact"], {fault: "put-after"}),
+    success("upload_lost_before_storage", sorted, ["fact"], {fault: "put-before"}),
+    failure("three_unclear_uploads", "guest_upload_unavailable", {fault: "put-all"}),
+    success("publish_502_then_confirmed", sorted, ["fact"], {fault: "publish-502"}),
+    success("confirmed_publish_with_closed_stdout", sorted, ["fact"], {closedStdout: true}),
+    success("publish_reply_lost_once", sorted, ["fact"], {fault: "publish-after"}),
+    failure("all_publish_replies_lost", "guest_publish_unconfirmed", {fault: "publish-all", visible: true}),
+    failure("stop_during_scan", "guest_scan_stopped", {fault: "scan-stop"}),
+    failure("stop_during_upload", "guest_gate_conflict", {fault: "put-stop"}),
+    failure("stop_before_publish", "guest_gate_conflict", {fault: "publish-stop"}),
+    failure("deadline_during_upload", "guest_query_deadline", {fault: "put-deadline", duration: 4500}),
+    failure("finish_fails_after_parts", "guest_scratch_cleanup", {fault: "scratch", sql: payload, tables: ["payload"]}),
+    success("upload_busy_then_free", sorted, ["fact"], {fault: "put-busy", upload: 2}),
+    success("upload_busy_four_times_then_free", sorted, ["fact"], {fault: "put-busy", busyReplies: 4, upload: 2}),
+    failure("upload_retries_exhausted", "guest_upload_units", {fault: "put-exhaust", upload: 2}),
+    failure("lower_upload_limit", "guest_upload_units", {sql: payload, tables: ["payload"], upload: 2}),
+    failure("oversize_row", "guest_row_too_large", {sql: "SELECT repeat(substr(CAST(id AS VARCHAR), 1, 1), 8388609) FROM dim LIMIT 1", tables: ["dim"]}),
+    success("gib_upload_rss", "SELECT payload FROM huge", ["huge"], {duration: 180_000, peak: 175 << 20}),
+];
+
+export async function guestJoined(rig, selected, memory = false) {
+    const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
+    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
+    if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
+    assert.equal(pick.length, selected || memory ? 1 : 29, "missing joined test");
+    let job, authority;
+    const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
+    const stop = async () => assert.equal((await control("stop", {
+        requestId: `stop-${job.name}`, name: "proof", reason: "test",
+    })).ok, true);
+    const fault = async request => {
+        const route = new URL(request.url).pathname;
+        if (route === "/scan") {
+            job.toWorker++;
+            if (job.fault === "scan-busy" && job.toWorker === 1) return new Response("busy");
+            return new Response(job.fault === "scan-stop" ? "stop" : "");
+        }
+        if (route === "/slot-ready") {
+            await job.slotReady.promise;
+            return new Response(null, {status: 204});
+        }
+        if (route === "/release-slot") {
+            job.releaseSlot.resolve();
+            return new Response(null, {status: 204});
+        }
+        assert.equal(route, "/put");
+        if (job.fault === "put-stop") await stop();
+        if (job.fault === "put-deadline") await job.release.promise;
+        return new Response(null, {status: 204});
+    };
+    const scanProfile = JSON.parse(await readFile(join(authorityRoot, "config/wrangler.scan.example.json")));
+    const modules = [];
+    for (const name of ["authority.js", "gate.js", "results.js", "runner.js"]) {
+        modules.push({type: "ESModule", path: join(artifact, name), contents: await readFile(join(authorityRoot, "src", name))});
+    }
+    modules.unshift({type: "ESModule", path: join(artifact, "guest-services.mjs"), contents: await readFile(new URL("./guest-services.mjs", import.meta.url))});
+    const names = memory ? ["huge"] : Object.keys(source).filter(name => name !== "huge");
+    const roots = Object.fromEntries(names.map(name => [name, `s3://tables/fixtures/${encodeURIComponent(source[name][0])}/`]));
+    const mf = new Miniflare(convertV4MiniflareOptions({
+        host: "127.0.0.1", port: 0, cf: false, telemetry: {enabled: false},
+        workers: [
+            {...common, name: "authority", modules,
+                durableObjects: {AUTHORITY: {className: "ProofAuthority", useSQLite: true}},
+                r2Buckets: {METADATA: "tables", RESULTS: "result-parts"},
+                serviceBindings: {
+                    GATE: {name: "authority", entrypoint: "ProofGate"},
+                    READER: {name: "authority", entrypoint: "ResultReader"},
+                    SCAN: {name: "authority", entrypoint: "ProofScan"},
+                    LEAF: "leaf", FAULT: fault,
+                },
+                bindings: {TABLE_URI_PREFIX: "s3://tables/fixtures/", TABLE_ROOTS: roots,
+                    STOP_ROOT: output, LEAF_SHARED_SECRET: secret}},
+            {...common, name: "leaf", modules: leafModules,
+                r2Buckets: {TABLES: "tables", OUTPUT: "output"},
+                serviceBindings: {STOP_STATUS: {name: "authority", entrypoint: "StopStatus"},
+                    TEST_CONTROL: async request => {
+                        assert.equal(new URL(request.url).pathname, "/occupy");
+                        if (job.fault === "scan-busy") {
+                            job.slotReady.resolve();
+                            await job.releaseSlot.promise;
+                        } else {
+                            assert.equal(job.fault, "scan-stop");
+                            await stop();
+                        }
+                        return new Response(null, {status: 204});
+                    }},
+                bindings: {...scanProfile.vars, TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
+                    ENABLE_SCAN_STREAM: "1", LEAF_SHARED_SECRET: secret}},
+        ],
+    }));
+    let target;
+    const proxy = createServer(async (request, response) => {
+        try {
+            const url = new URL(request.url, target);
+            assert.equal(request.headers.host, "gate.internal");
+            assert.equal(request.headers["x-axon-attempt"], job.token);
+            assert.equal(request.headers["x-axon-job"], job.id);
+            assert.equal(request.headers["x-leaf-shared-secret"], undefined);
+            const chunks = [];
+            for await (const chunk of request) chunks.push(chunk);
+            const body = Buffer.concat(chunks);
+            const headers = new Headers();
+            for (const name of ["x-axon-job", "x-axon-attempt", "x-axon-boot", "x-axon-sha256", "content-type", "range"]) {
+                if (request.headers[name] !== undefined) headers.set(name, request.headers[name]);
+            }
+            if (url.pathname.startsWith("/v1/metadata/")) job.metadata++;
+            if (url.pathname === "/v1/scan-stream") job.scans++;
+            if (url.pathname === "/v1/fail") {
+                job.fails++;
+                assert.deepEqual(JSON.parse(body), {reason: "job_failed"});
+            }
+            let lost = false;
+            if (request.method === "PUT") {
+                const sha = createHash("sha256").update(body).digest("hex");
+                assert.equal(sha, headers.get("x-axon-sha256"));
+                const previous = job.parts.get(url.pathname);
+                assert.ok(previous === undefined || previous === sha, "upload retry changed encoded bytes");
+                job.parts.set(url.pathname, sha);
+                if (["put-before", "put-after"].includes(job.fault)) {
+                    if (job.firstBytes) assert.ok(job.firstBytes.equals(body), "upload retry changed encoded bytes");
+                    else job.firstBytes = body;
+                }
+                job.uploads++;
+                if (job.fault === "put-before" && job.uploads === 1) return response.destroy();
+                if (job.fault === "put-exhaust" && job.uploads <= 2) return response.writeHead(502).end();
+                if (job.fault === "put-busy" && job.uploads <= (job.busyReplies ?? 1)) {
+                    job.busy++;
+                    return response.writeHead(503).end('{"error":"busy"}');
+                }
+                lost = job.fault === "put-all" || (job.fault === "put-after" && job.uploads === 1);
+                if (job.fault === "scratch" && job.uploads === 1) {
+                    const [queryScratch] = await readdir("/scratch");
+                    job.mount = join("/scratch", queryScratch, "late-cleanup");
+                    await mkdir(job.mount);
+                    execFileSync("mount", ["--bind", job.mount, job.mount]);
+                }
+            }
+            if (url.pathname === "/v1/publish") {
+                job.publishes++;
+                if (job.publishBytes) assert.ok(job.publishBytes.equals(body), "publish retry changed bytes");
+                job.publishBytes = body;
+                if (job.fault === "publish-502" && job.publishes === 1) return response.writeHead(502).end();
+                if (job.fault === "publish-stop") await stop();
+                lost = job.fault === "publish-all" || (job.fault === "publish-after" && job.publishes === 1);
+            }
+            const upstream = await fetch(url, {method: request.method, headers,
+                ...(request.method !== "GET" && {body}), signal: AbortSignal.timeout(70_000)});
+            if (lost) {
+                assert.equal(upstream.status, 200, "fault must follow a successful commit");
+                await upstream.arrayBuffer();
+                return response.destroy();
+            }
+            response.statusCode = upstream.status;
+            for (const name of ["content-type", "content-range", "x-axon-debited"]) {
+                const value = upstream.headers.get(name);
+                if (value !== null) response.setHeader(name, value);
+            }
+            await pipeline(Readable.fromWeb(upstream.body), response);
+        } catch (err) {
+            if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET"].includes(err.code)) job.error ??= err;
+            response.destroy();
+        }
+    });
+    try {
+        target = await mf.ready;
+        const ns = await mf.getDurableObjectNamespace("AUTHORITY", "authority");
+        authority = ns.get(ns.idFromName("authority"));
+        const tables = await mf.getR2Bucket("METADATA", "authority");
+        for (const alias of names) {
+            const [folder] = source[alias];
+            for (const file of await readdir(join(fixtures, folder), {recursive: true})) {
+                if (/\.(parquet|json|bin)$/.test(file)) {
+                    await tables.put(`fixtures/${folder}/${file}`, await readFile(join(fixtures, folder, file)));
+                }
+            }
+        }
+        proxy.listen(80, "127.0.0.1");
+        await once(proxy, "listening");
+        const failed = [];
+        for (const test of pick) {
+            try {
+                const {generation} = await control("overview");
+                const opened = await control("open", {generation, allowance: 500_000 * pick.length});
+                assert.equal(opened.ok, true, test.name);
+                const admitted = await control("submit", {...owner, key: test.name, digest: "proof",
+                    duration: test.duration ?? 45_000, ...(test.upload !== undefined && {limits: {upload: test.upload}})});
+                assert.equal(admitted.ok, true, `${test.name} admission: ${admitted.error ?? ""}`);
+                job = {...test, id: admitted.job.id, token: admitted.token, metadata: 0, scans: 0, toWorker: 0,
+                    uploads: 0, busy: 0, fails: 0, publishes: 0, parts: new Map(),
+                    release: Promise.withResolvers(), slotReady: Promise.withResolvers(), releaseSlot: Promise.withResolvers()};
+                await runGuest(test, job, target, fixtures);
+            } catch (error) {
+                failed.push(new Error(test.name, {cause: error}));
+            } finally {
+                job?.release.resolve();
+                job?.releaseSlot.resolve();
+                if (job?.mount) {
+                    execFileSync("umount", [job.mount]);
+                    // This directory belongs exclusively to the isolated CI fixture.
+                    await rm(join(job.mount, ".."), {recursive: true});
+                }
+                if (job?.id) await control("confirmStopped", {job: job.id});
+            }
+        }
+        if (failed.length) throw new AggregateError(failed, "joined guest cases failed");
+    } finally {
+        proxy.closeAllConnections();
+        if (proxy.listening) await new Promise(done => proxy.close(done));
+        await mf.dispose();
+    }
+
+    async function runGuest(test, job, target, fixtures) {
+        const child = spawn(process.env.AXON_GUEST_BINARY, [], {
+            env: {...process.env, MALLOC_ARENA_MAX: "2", BALLISTA_GATE: "http://gate.internal",
+                BALLISTA_JOB: job.id, BALLISTA_ATTEMPT: job.token, BALLISTA_SQL: test.sql,
+                BALLISTA_REMAINING_MS: String(test.duration ?? 45_000),
+                BALLISTA_TABLES: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias][1]])))},
+            signal: AbortSignal.timeout((test.duration ?? 45_000) + 5000),
+        });
+        let stdout = "", stderr = "", peak = 0;
+        if (test.closedStdout) child.stdout.destroy();
+        else child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
+        child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
+        const sample = async () => {
+            try {
+                const status = await readFile(`/proc/${child.pid}/status`, "utf8");
+                const match = status.match(/^VmHWM:\s+(\d+) kB/m);
+                if (match) peak = Math.max(peak, Number(match[1]) * 1024);
+            } catch (err) { if (err.code !== "ENOENT" && err.code !== "ESRCH") throw err; }
+        };
+        const timer = setInterval(sample, 10);
+        try {
+            const [code] = await once(child, "close");
+            job.release.resolve();
+            if (job.error) throw job.error;
+            assert.ok(!stdout.includes(job.token) && !stderr.includes(job.token));
+            assert.equal(stderr.trim(), test.code ?? "", "guest stderr must match the expected code");
+            assert.equal(code, test.code ? 1 : 0);
+            if (test.closedStdout) assert.equal(job.publishes, 1);
+            else assert.match(stdout, /^\d+ \d+ \d+ \d+\n$/);
+            const [slices, sends, fetched, ms] = stdout.trim().split(" ").map(Number);
+            if (!test.closedStdout) assert.ok(sends >= job.scans, "guest undercounted scan sends");
+            const {counts} = await authority.counts(job.id);
+            const sent = {metadata: job.metadata, scan: job.scans, upload: job.uploads - job.busy};
+            for (const kind of Object.keys(sent)) assert.ok(sent[kind] >= (counts[kind] ?? 0), `undercounted ${kind}`);
+            if (![ "put-before", "put-exhaust", "put-deadline" ].includes(test.fault) && !test.code?.includes("conflict")) {
+                for (const kind of Object.keys(sent)) assert.equal(sent[kind], counts[kind] ?? 0, kind);
+            }
+            if (test.beforeScan) assert.deepEqual([slices, sends, job.scans, job.uploads, job.publishes], [0, 0, 0, 0, 0]);
+            if (test.flightLimit) {
+                assert.ok(job.scans > 0, "the query must reach Flight after scanning");
+                assert.equal(job.publishes, 0);
+            }
+            if (test.fault === "scan-busy") {
+                assert.deepEqual([slices, sends, job.scans, counts.scan], [3, 4, 4, 4]);
+                assert.ok(fetched > 0);
+            }
+            if (["put-after", "put-before"].includes(test.fault)) assert.equal(job.uploads, 2);
+            if (test.fault === "put-busy") {
+                assert.equal(job.busy, test.busyReplies ?? 1);
+                assert.equal(job.uploads, job.busy + 1);
+            }
+            if (test.fault === "put-all") assert.deepEqual([job.uploads, job.publishes], [3, 0]);
+            if (test.fault === "put-exhaust") assert.equal(job.uploads, 2, "retry must use its reserved upload share");
+            if (["publish-after", "publish-502"].includes(test.fault)) assert.equal(job.publishes, 2);
+            if (test.fault === "publish-all") assert.equal(job.publishes, 6);
+            if (test.fault === "scratch") {
+                assert.ok(job.uploads > 0 && job.mount);
+                assert.equal(job.publishes, 0, "published before finish succeeded");
+            }
+            if (test.code && !job.publishes && ![ "guest_query_deadline", "guest_gate_conflict" ].includes(test.code)) assert.equal(job.fails, 1);
+            else assert.equal(job.fails, 0, "fail must stay unsent after publication or a fenced attempt");
+            const query = new URLSearchParams({...owner, job: job.id});
+            const manifest = await (await fetch(new URL(`/test/manifest?${query}`, target))).json();
+            const visible = !test.code || test.visible === true;
+            assert.equal(manifest.ok, visible);
+            if (!visible) assert.equal(manifest.error, "not_published");
+            if (visible) {
+                assert.ok(manifest.parts.length >= (test.parts ?? 1));
+                if (test.maxParts) assert.ok(manifest.parts.length <= test.maxParts, "view slices must share parts");
+                const saved = join(process.env.AXON_STAGE_C, `joined-${test.name}`);
+                await mkdir(saved);
+                for (const [index, part] of manifest.parts.entries()) {
+                    assert.equal(part.number, index);
+                    const reply = await fetch(new URL(`/test/read?${query}&part=${index}`, target));
+                    assert.equal(reply.status, 200);
+                    await pipeline(Readable.fromWeb(reply.body), createWriteStream(join(saved, `${index}.arrow`)));
+                }
+                assert.equal(manifest.parts.reduce((sum, part) => sum + part.size, 0), manifest.totalBytes);
+                if (test.peak) {
+                    console.log(`guest_upload_measured rss_bytes=${peak} result_bytes=${manifest.totalBytes} parts=${manifest.count}`);
+                    assert.ok(peak > 0 && peak <= test.peak, `guest peak ${peak} exceeded ${test.peak}`);
+                    assert.equal(manifest.count, 128);
+                    assert.equal(manifest.totalBytes, 1 << 30, "expected an exact GiB result");
+                }
+                await oracle(test, saved, fixtures);
+                console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} scan_ms=${test.closedStdout ? "unavailable" : ms}`);
+            } else console.log(`${test.name} uploads=${job.uploads} publishes=${job.publishes} fail=${job.fails} exit=${test.code} scans=${job.scans}`);
+            if (!job.mount) assert.deepEqual(await readdir("/scratch"), [], "guest scratch leaked");
+        } finally {
+            clearInterval(timer);
+        }
+    }
+}
+
+async function oracle(test, saved, fixtures) {
+    const name = "real_worker::guest_published_matches_native";
+    const args = ["--ignored", "--exact", name];
+    const binary = process.env.AXON_STAGE_C_BINARY;
+    assert.match(execFileSync(binary, [...args, "--list"], {encoding: "utf8"}), new RegExp(`^${name}: test$`, "m"));
+    const child = spawn(binary, [...args, "--nocapture"], {stdio: "inherit", env: {
+        ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
+        AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
+        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : "0",
+    }});
+    assert.equal((await once(child, "close"))[0], 0, test.name);
+}

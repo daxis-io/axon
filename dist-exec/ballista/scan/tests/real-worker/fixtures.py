@@ -1,5 +1,6 @@
 """Create small Parquet backing files for large, deterministic decoded results."""
 
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -250,3 +251,63 @@ with pq.ParquetWriter(scratch / name / "data.parquet", dictionary.schema,
     for _ in range(32):
         writer.write_table(dictionary)
 cpu_task(name, [("text", "string")], dict_rows)
+
+# The log encodes the literal percent, plus, space and UTF-8 bytes separately.
+from urllib.parse import quote
+
+special_name = "guest-sp ace-é+%"
+special_path = "part-sp ace-é+%.parquet"
+(scratch / special_name).mkdir()
+(scratch / special_name / special_path).hardlink_to(single)
+delta_table(special_name, [("id", "long"), ("value", "string")], [(special_path, len(ids))])
+special_log = scratch / special_name / log_path
+special_actions = [json.loads(line) for line in special_log.read_text().splitlines()]
+next(action["add"] for action in special_actions if "add" in action)["path"] = quote(special_path, safe="")
+special_log.write_text("".join(json.dumps(action) + "\n" for action in special_actions))
+
+# Identical file contents make the native and Ballista streams comparable in
+# any file order. The last value adds 120 bytes per file, so pairs of files
+# fill whole 8 MiB parts including the guest's Arrow framing.
+row = random.Random(0xC378).randbytes(4091)
+upload_table = pa.table({
+    "id": pa.array(range(1024), type=pa.int64()),
+    "payload": pa.array([row] * 1023 + [row + bytes(120)], type=pa.binary()),
+})
+for name, files_count in [("guest-publish-data", 8), ("guest-publish-memory", 256)]:
+    folder = scratch / name
+    folder.mkdir()
+    files = [(f"part-{i:03}.parquet", 1024) for i in range(files_count)]
+    pq.write_table(upload_table, folder / files[0][0], compression="ZSTD", use_dictionary=False)
+    for file, _ in files[1:]:
+        (folder / file).hardlink_to(folder / files[0][0])
+    delta_table(name, [("id", "long"), ("payload", "binary")], files)
+
+# 8,192 distinct keys make the ordered result comparable row for row.
+# One sort batch contains more than 8 MiB of view data, but each row is small.
+name = "guest-publish-views"
+folder = scratch / name
+folder.mkdir()
+files = [(f"part-{i:03}.parquet", 1024) for i in range(8)]
+for i, (file, _) in enumerate(files):
+    keys = range(i, 8192, len(files))
+    table = pa.table({
+        "id": pa.array(keys, type=pa.int64()),
+        "body": pa.array([f"{key:04d}" + "x" * 1100 for key in keys], type=pa.string()),
+    })
+    pq.write_table(table, folder / file, compression="ZSTD", use_dictionary=False)
+delta_table(name, [("id", "long"), ("body", "string")], files)
+
+# Keep individual scan frames under 4 MiB while making the sorted view
+# buffers exceed 16 MiB even after Flight's LZ4 compression.
+name = "guest-publish-wide-views"
+folder = scratch / name
+folder.mkdir()
+rng = random.Random(378)
+for i, (file, _) in enumerate(files):
+    keys = range(i, 8192, len(files))
+    table = pa.table({
+        "id": pa.array(keys, type=pa.int64()),
+        "body": pa.array([base64.b64encode(rng.randbytes(2760)).decode("ascii") for _ in keys]),
+    })
+    pq.write_table(table, folder / file, compression="ZSTD", use_dictionary=False)
+delta_table(name, [("id", "long"), ("body", "string")], files)

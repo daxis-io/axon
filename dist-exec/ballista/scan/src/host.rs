@@ -55,7 +55,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::admission::PlanningBudget;
-use crate::guest::Gate;
+use crate::guest::{Gate, validate_result_schema};
 use crate::process::{
     QUERY_BYTES, SCRATCH_BYTES, ScratchMonitor, check_exit_deadline, check_usage, request_cancel,
     scratch_root,
@@ -143,6 +143,7 @@ impl TrustedQuery {
         tables: Vec<TableSpec>,
         gate: Arc<Gate>,
     ) -> Result<Self> {
+        let stats = gate.clone();
         Self::start_checked(
             Query {
                 sql,
@@ -153,7 +154,7 @@ impl TrustedQuery {
                 adaptive: false,
                 one_slice_per_task: false,
             },
-            |_, _| {},
+            move |_, metrics| stats.record_scan(metrics),
         )
     }
 
@@ -332,7 +333,9 @@ impl TrustedQuery {
 
 impl Drop for TrustedQuery {
     fn drop(&mut self) {
-        self.cancel();
+        if self.thread.is_some() {
+            self.cancel();
+        }
     }
 }
 
@@ -487,7 +490,9 @@ async fn run(
     let plan = tokio::select! {
         reason = cancel_reason(&mut cancelled) => return Err(host_error(reason)),
         result = timeout_at(deadline, async {
-            tracing::info!("Planning an admitted Ballista query");
+            if gate.is_none() {
+                tracing::info!("Planning an admitted Ballista query");
+            }
             for table in query.tables {
                 let name = table.name.clone();
                 let table = registry.admit(table).await?;
@@ -497,6 +502,9 @@ async fn run(
             let plan = ctx.sql_with_options(&query.sql, read_only_sql_options()).await
                 .and_then(|frame| frame.into_optimized_plan())
                 .map_err(|_| rejected("cannot plan read-only SQL"))?;
+            if gate.is_some() {
+                validate_result_schema(plan.schema().as_arrow()).map_err(host_error)?;
+            }
             // Plan every scan before opening a Worker connection. The scheduler
             // independently validates the projected scans it creates on decode.
             let physical = ctx.state().create_physical_plan(&plan).await
