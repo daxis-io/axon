@@ -360,7 +360,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 console.log(`${test.name} guest_wide_shuffle_batch_shape rows=${rows} batches=${batches.length} max_batch_rows=${max}`);
                 assert.equal(rows, test.rows, "wide shuffle input must cover every result row");
                 assert.ok(max <= test.maxShuffleBatchRows,
-                    `wide shuffle input batch rows ${max} exceeds ${test.maxShuffleBatchRows}`);
+                    `wide shuffle input batch exceeds ${test.maxShuffleBatchRows} rows (observed ${max})`);
             }
             if (test.memorySafetyLimit) {
                 assert.ok(peak > 0 && peak <= test.memorySafetyLimit,

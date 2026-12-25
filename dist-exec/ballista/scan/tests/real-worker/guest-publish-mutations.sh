@@ -45,5 +45,5 @@ omit-marker guest::result::tests::eight_mib_includes_the_end_marker the end mark
 omit-type-check guest::result::tests::refuses_batch_with_mismatched_types_before_encoding batch types must match the declared result schema
 omit-compaction joined_sort_nested_view_parts guest_row_too_large
 omit-guest-second-pass joined_distinct_md5 guest_result_schema_mismatch
-large-batches joined_100kb_utf8_view_ordered wide shuffle input batch rows 8192 exceeds 1024
+large-batches joined_100kb_utf8_view_ordered wide shuffle input batch exceeds 1024 rows
 CASES
