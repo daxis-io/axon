@@ -85,13 +85,80 @@ async fn start_refuses_before_process_checks() {
     assert!(worker.calls.lock().unwrap().ids.is_empty());
 }
 
+#[tokio::test]
+async fn guest_view_expansion_skips_a_bare_union() {
+    use arrow::array::{ArrayRef, StringViewArray};
+
+    let ctx = SessionContext::new_with_config(host_config(false, false, true));
+    let values = Arc::new(StringViewArray::from(vec!["view"])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
+    ctx.register_batch("view_data", batch).unwrap();
+    let plan = ctx
+        .sql("SELECT v FROM view_data UNION ALL SELECT v FROM view_data")
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap();
+    assert_eq!(
+        plan.schema().as_arrow().field(0).data_type(),
+        &DataType::Utf8View
+    );
+}
+
+#[tokio::test]
+async fn guest_result_plan_is_stable_and_matches_physical_types() {
+    use arrow::array::{ArrayRef, StringArray};
+
+    let ctx = SessionContext::new_with_config(host_config(false, false, true));
+    let strings = Arc::new(StringArray::from(vec!["alpha", "beta", "alpha"])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("raw", strings)]).unwrap();
+    ctx.register_batch("input", batch).unwrap();
+    let state = ctx.state();
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT md5(raw) AS v FROM input",
+            DataType::LargeUtf8,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input UNION SELECT md5(concat(raw, '!')) AS v FROM input",
+            DataType::LargeUtf8,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input UNION ALL SELECT md5(raw) AS v FROM input",
+            DataType::Utf8View,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input UNION ALL SELECT md5(raw) AS v FROM input WHERE false",
+            DataType::LargeUtf8,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input ORDER BY v",
+            DataType::LargeUtf8,
+        ),
+        ("SELECT md5(raw) AS v FROM input", DataType::LargeUtf8),
+    ] {
+        let initial = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
+        let plan = finalize_guest_plan(&state, initial).unwrap();
+        let next = state.optimize(&plan).unwrap();
+        assert_eq!(plan, next, "another optimization changed {sql}");
+        assert_eq!(
+            plan.schema().as_arrow().field(0).data_type(),
+            &expected,
+            "{sql}"
+        );
+        let physical = state.create_physical_plan(&plan).await.unwrap();
+        validate_guest_result_types(&plan, &physical.schema())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
 #[test]
 fn query_sessions_compete_for_one_memory_pool() {
     use datafusion::execution::memory_pool::MemoryConsumer;
 
     let scratch = tempfile::tempdir().unwrap();
     let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
-    let scheduler = scheduler_session(host_config(false, false), runtime.clone()).unwrap();
+    let scheduler = scheduler_session(host_config(false, false, false), runtime.clone()).unwrap();
     let executor = MemoryConsumer::new("executor").register(&runtime.memory_pool);
     let planner = MemoryConsumer::new("planner").register(&scheduler.runtime_env().memory_pool);
     executor.try_grow(QUERY_BYTES - 1).unwrap();
