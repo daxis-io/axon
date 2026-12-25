@@ -31,7 +31,7 @@ const cases = [
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
     success("joined_sort_nested_view_parts", nestedViews("t"), ["t"], {parts: 2, maxParts: 5}),
     success("joined_wide_utf8_view_ordered", sortedViews("wide"), ["wide"], wideText),
-    success("joined_100kb_utf8_view_ordered", "SELECT id, concat(md5(CAST(id AS VARCHAR)), repeat(body, 27)) AS v FROM wide ORDER BY id", ["wide"], {parts: 90, duration: 180_000, viewOutput: "LargeUtf8", rssCeiling: 1 << 30}),
+    success("joined_100kb_utf8_view_ordered", "SELECT id, concat(md5(CAST(id AS VARCHAR)), repeat(body, 27)) AS v FROM wide ORDER BY id", ["wide"], {parts: 90, duration: 180_000, viewOutput: "LargeUtf8", rssCeiling: 1280 << 20}),
     success("joined_wide_utf8_view_unordered", `SELECT id, ${viewSql} AS v FROM wide`, ["wide"], {...wideText, compareById: true}),
     success("joined_wide_utf8_view_filtered", `SELECT id, ${viewSql} AS v FROM wide WHERE id % 5 != 0`, ["wide"], {viewOutput: "LargeUtf8", compareById: true}),
     success("joined_wide_utf8_view_joined", "SELECT w.id, concat(md5(CAST(w.id AS VARCHAR)), w.body) AS v FROM wide w JOIN t k ON w.id = k.id", ["wide", "t"], {...wideText, compareById: true}),

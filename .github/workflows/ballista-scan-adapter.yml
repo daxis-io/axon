@@ -66,7 +66,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 5
       - uses: ./.github/actions/ballista-worker-proof
       - name: Build the native proof binary
         working-directory: dist-exec/ballista
@@ -80,38 +79,6 @@ jobs:
       - name: Build the guest executable
         working-directory: dist-exec/ballista
         run: cargo +1.95.0 build --locked -p axon-ballista-scan --bin axon-ballista-guest
-      - name: Compare ordinary workloads on the same runner
-        run: |
-          bench=$(mktemp -d "$AXON_STAGE_C/batch-comparison.XXXXXXXX")
-          binary=dist-exec/ballista/target/debug/axon-ballista-guest
-          sources=(dist-exec/ballista/scan/src/{host,scan}.rs)
-          baseline=6f9b9cc9b220f0953813bce4aa9cfc53635829cd
-          cp "$binary" "$bench/after"
-          for source in "${sources[@]}"; do cp "$source" "$bench/${source##*/}"; done
-          restore() {
-            cp "$bench/after" "$binary"
-            for source in "${sources[@]}"; do cp "$bench/${source##*/}" "$source"; done
-          }
-          trap restore EXIT
-          for source in "${sources[@]}"; do git show "$baseline:$source" > "$source"; done
-          cargo +1.95.0 build --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --bin axon-ballista-guest
-          cp "$binary" "$bench/before"
-          restore
-
-          for trial in 1 2 3 4 5; do
-            variants=(before after)
-            if (( trial % 2 == 0 )); then variants=(after before); fi
-            for variant in "${variants[@]}"; do
-              cp "$bench/$variant" "$binary"
-              for query in joined_narrow_join joined_narrow_aggregate joined_sort_parts; do
-                run="$bench/$trial-$variant-$query"
-                mkdir "$run"
-                ln -s "$AXON_STAGE_C/fixtures" "$run/fixtures"
-                echo "batch_comparison trial=$trial variant=$variant case=$query"
-                AXON_STAGE_C="$run" AXON_GUEST_CASE="$query" bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish-one
-              done
-            done
-          done
       - name: Run the guest executable on an isolated private door
         run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh guest
       - name: Join the guest, real gate, authority, Worker and ResultReader
