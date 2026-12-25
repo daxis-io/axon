@@ -231,7 +231,7 @@ impl ExecutionPlan for Scan {
             .map_ok(move |batch| {
                 let rows = batch.num_rows();
                 if rows <= batch_size {
-                    stream::iter([Ok(batch)]).left_stream()
+                    stream::iter([Ok::<_, ScanError>(batch)]).left_stream()
                 } else {
                     stream::iter((0..rows).step_by(batch_size).map(move |offset| {
                         Ok(batch.slice(offset, (rows - offset).min(batch_size)))
