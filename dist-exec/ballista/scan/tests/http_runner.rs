@@ -941,8 +941,12 @@ async fn read_late_scan(slow_reader: bool) {
     });
     let runner =
         HttpScanRunner::new(address, SECRET, Instant::now() + QUERY_TIME, |_, _| {}).unwrap();
+    let ScanTask::V1(mut task) = short_task() else {
+        unreachable!("test uses a version 1 scan task");
+    };
+    task.limits.max_output_bytes = 1 << 20;
     let mut stream = runner
-        .scan(attempt(), short_task(), schema())
+        .scan(attempt(), ScanTask::V1(task), schema())
         .await
         .unwrap();
     assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
@@ -952,6 +956,7 @@ async fn read_late_scan(slow_reader: bool) {
     release.send(()).unwrap();
     if slow_reader {
         server.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::time::resume();
