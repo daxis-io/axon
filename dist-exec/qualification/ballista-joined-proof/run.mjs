@@ -84,9 +84,12 @@ async function listen(handler) {
     return server;
 }
 
-async function port() {
-    const server = await listen((_, res) => res.end());
-    const number = server.address().port;
+// Groups run side by side. A port that is picked free and released can go to another process before
+// Wrangler takes it. These lie below the range that the system hands out, and each group has its own.
+async function port(group, which) {
+    const number = 20_000 + 2 * [...proof, demonstration].indexOf(group) + which;
+    const server = createServer().listen(number, "127.0.0.1");
+    await once(server, "listening");
     await new Promise(done => server.close(done));
     return number;
 }
@@ -405,8 +408,7 @@ async function main() {
     await chmod(folder, 0o755);
     const authorityName = `joined-authority-${group}`;
     const leafName = `joined-scan-${group}`;
-    const authorityPort = await port(), leafPort = await port();
-    assert.notEqual(authorityPort, leafPort);
+    const authorityPort = await port(group, 0), leafPort = await port(group, 1);
     const leafSecret = randomBytes(24).toString("hex");
     let job;
     const jobs = new Map(), passed = new Set(), failed = new Set();
