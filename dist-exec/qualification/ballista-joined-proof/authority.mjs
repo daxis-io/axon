@@ -1,6 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { BallistaJobAuthority, BallistaJobRunner, GuestGate } from "../../ballista-authority/src/authority.js";
 import { frameParser, terminal } from "./frames.mjs";
+import { instance } from "./instance.mjs";
 export { Operator, Runner, RunnerReconciler, ResultReader, StopStatus } from "../../ballista-authority/src/authority.js";
 
 const owner = {tenant: "joined-tenant", principal: "joined-principal"};
@@ -176,8 +177,9 @@ export class JoinedGate extends GuestGate {
             async fetch(url, init) {
                 const send = crypto.randomUUID();
                 const {identity, task} = JSON.parse(new TextDecoder().decode(init.body));
-                const {fault} = await (await tell("scan-send", {send, scan: identity, files: task.files.length, at: Date.now()})).json();
-                init.headers.set("x-axon-proof", JSON.stringify({job: current.job, send, fault}));
+                const {fault, killed} = await (await tell("scan-send",
+                    {send, scan: identity, files: task.files.length, gate: instance(), at: Date.now()})).json();
+                init.headers.set("x-axon-proof", JSON.stringify({job: current.job, send, fault, killed}));
                 const reply = await env.SCAN.fetch(url, init);
                 await tell("scan-reply", {send, at: Date.now(), status: reply.status, run: reply.headers.get("x-axon-proof-run")});
                 if (reply.status !== 200 || !reply.body) return reply;
@@ -288,6 +290,7 @@ export default {
     async fetch(request, env) {
         const path = new URL(request.url).pathname;
         if (path === "/health") return new Response(null, {status: 204});
+        if (path === "/instance") return new Response(instance());
         if (path === "/stop-status") return env.STOP.fetch("https://stop.internal/v1/status");
         if (path === "/seed") {
             const key = new URL(request.url).searchParams.get("key");

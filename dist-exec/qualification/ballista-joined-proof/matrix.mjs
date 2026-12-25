@@ -13,8 +13,8 @@ export const fixed = {
 // Each of these breaks one promise on purpose. It passes only if the proof's own check reports it.
 export const checks = "checks";
 fixed[checks] = ["check_late_second_start", "check_late_start_after_none", "check_17th_stop_attempt",
-    "check_lost_stop_report", "check_lost_stop_tail", "check_scan_ignores_stop", "check_charge_after_stop",
-    "check_docker_observer_lost", "check_late_start_container_gone"];
+    "check_lost_stop_report", "check_lost_stop_tail", "check_lost_end_on_replacement", "check_scan_ignores_stop",
+    "check_charge_after_stop", "check_docker_observer_lost", "check_late_start_container_gone"];
 
 // Documents local workerd. It is not part of the proof and is the only group that keeps Docker's restart policy.
 export const demonstration = "workerd-restart-demo";

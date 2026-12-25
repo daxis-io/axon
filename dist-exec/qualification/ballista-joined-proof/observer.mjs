@@ -1,17 +1,17 @@
-// Records every STOP attempt and scan end in a process that no fault case stops.
+// Records every scan start, STOP attempt and scan end in a process that no fault case stops.
 // Each STOP read passes through here, so a read cannot reach the authority unrecorded.
 import {createServer} from "node:http";
 
 const [authority] = process.argv.slice(2);
-const stops = [], ends = [];
+const starts = [], stops = [], ends = [];
 const server = createServer(async (request, response) => {
-    if (request.url === "/ledger") return response.end(JSON.stringify({stops, ends}));
+    if (request.url === "/ledger") return response.end(JSON.stringify({starts, stops, ends}));
     const at = Date.now();
     const input = [];
     for await (const chunk of request) input.push(chunk);
     const data = JSON.parse(Buffer.concat(input));
-    if (request.url === "/scan-end") {
-        ends.push({...data, at});
+    if (request.url === "/scan-start" || request.url === "/scan-end") {
+        (request.url === "/scan-start" ? starts : ends).push({...data, at});
         return response.writeHead(204).end();
     }
     const attempt = {...data, at, status: null, ms: null};

@@ -51,11 +51,18 @@ at the end of the proof.
   the scan failed.
 - **Scan ends.** Every scan must have a final record under the run ID that its
   answer carried. The scan Worker records the end, and the gate separately
-  records that it saw the last frame, before the guest can see it. A fault
-  excuses a missing record only for a scan that was open when the fault struck
-  and never finished. If the scan Worker was killed, the gate must also have
-  seen that stream break. The records are judged again after both Workers have
-  stopped.
+  records that it saw the last frame, before the guest can see it. The records
+  are judged again after both Workers have stopped.
+- **Scans that a fault cut off.** Only these may lack a final record, and process
+  identity decides which they are. Each Worker process has its own instance ID.
+  A scan records its run ID and its Worker's instance ID before it does any
+  work, and each send names the gate's instance. The proof asks the victim for
+  its instance ID just before the kill and checks that the replacement has a
+  different one. The scan must have been open on that exact instance, not yet
+  broken off or asked for again. If the scan Worker was killed, the gate must
+  also have seen an answered stream break. A request that no scan Worker took is
+  allowed only if it was sent before the replacement answered. When the guest
+  ends, its open scans end with it, because each job has one guest.
 - **STOP cases.** STOP must refuse a new submission at once. The authority's
   charges are read in the same turn that applies STOP, and they may not change
   after it. One charge with the guest's own credentials waits at that moment and
@@ -81,6 +88,8 @@ proof reports the matching fault:
   during shutdown whose container is gone before it can be inspected;
 - a 17th STOP attempt, a lost STOP report, and a scan that finished before an
   unrelated fault but whose last STOP read and end record are both missing;
+- after a real kill, a scan on the replacement Worker that breaks off without an
+  end record while the guest's retry succeeds;
 - a scan that ignores STOP, and an authority that accepts a charge after STOP;
 - a lost Docker event stream.
 
@@ -188,13 +197,13 @@ and values are still compared exactly. `joined_image_map` and
 - A bind checkpoint checks the live process and its Docker image layers. It
   applies and verifies the 4 GiB cgroup limit and a quota of half a CPU before
   letting bind proceed. The `measure` cases use different random data in every
-  row, except `joined_image_gib`, whose 1 GiB repeats one value. The random
-  projection returns about 870 MB: at this row size a part holds 4,096 rows and
-  a result holds 128 parts, so 1 GiB cannot fit. Each case records
-  `memory.peak`, the cgroup's own high-water mark. It also samples `memory.stat`
-  and scratch about four times a second and prints the largest sampled values.
-  It observes the scratch filesystem, free space, ownership and mode. This
-  cannot qualify the hosted 8 GB disk.
+  row, except `joined_image_gib`, whose 1 GiB holds two values, one of them
+  almost everywhere. The random projection returns about 870 MB: at this row
+  size a part holds 4,096 rows and a result holds 128 parts, so 1 GiB cannot
+  fit. Each case records `memory.peak`, the cgroup's own high-water mark. It
+  also samples `memory.stat` and scratch about four times a second and prints
+  the largest sampled values. It observes the scratch filesystem, free space,
+  ownership and mode. This cannot qualify the hosted 8 GB disk.
 - Each case must reach its request checkpoint or debugger source line. The
   debugger attaches to release code built with line tables. It does not inject
   an environment override or change the executable. A missed point is a failure.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFile, execFileSync, spawn, spawnSync} from "node:child_process";
 import {breakpoint} from "./breakpoint.mjs";
-import {STOP_CAP, runs, startViolations, violations} from "./evidence.mjs";
+import {STOP_CAP, runs, scansCutOff, startViolations, violations} from "./evidence.mjs";
 import {cases, checks, debuggerPoints, demonstration, expected, fixed, groups, proof} from "./matrix.mjs";
 import {randomBytes, randomUUID} from "node:crypto";
 import {createSocket} from "node:dgram";
@@ -336,12 +336,22 @@ class Wrangler {
             .map(([pid]) => Number(pid));
     }
 
-    // Returns when the replacement existed and when it answered.
-    async crash() {
+    async instance() {
+        const reply = await fetch(this.origin + "/instance", {signal: AbortSignal.timeout(2000)});
+        assert.equal(reply.status, 200, `${this.label} instance`);
+        return reply.text();
+    }
+
+    // Tells `mark` which process instance dies, just before it does. Returns when the replacement
+    // existed and when it answered.
+    async crash(mark) {
         const workers = this.workers();
         assert.equal(workers.length, 1, "expected exactly one running workerd for the victim");
         const [victim] = workers;
         // Restarting the supervisor would also change the Docker session and hide surviving guests.
+        const killed = await this.instance();
+        assert.deepEqual(this.workers(), [victim], "the victim changed before the kill");
+        mark(killed, Date.now());
         process.kill(victim, "SIGKILL");
         await until(() => {
             const replacement = this.workers();
@@ -349,7 +359,9 @@ class Wrangler {
         }, `${this.label} workerd replaced`, 15_000);
         const replaced = Date.now();
         await this.healthy();
-        return {replaced, healthy: Date.now()};
+        const healthy = Date.now();
+        assert.notEqual(await this.instance(), killed, `${this.label} still answers from the killed instance`);
+        return {replaced, healthy};
     }
 
     async stop() {
@@ -611,8 +623,8 @@ async function main() {
             if (event === "publish-reply") subject.publishStatus = data.status;
             if (event === "scan-send") {
                 subject.storageSends.scan++;
-                subject.sends.set(data.send, {at: data.at, scan: data.scan, files: data.files});
-                return reply({fault: subject.fault});
+                subject.sends.set(data.send, {at: data.at, gate: data.gate, scan: data.scan, files: data.files});
+                return reply({fault: subject.fault, killed: subject.killed});
             }
             if (event === "scan-reply" || event === "scan-outcome") {
                 assert.ok(subject.sends.has(data.send), "report for an unknown scan send");
@@ -763,6 +775,7 @@ async function main() {
             assert.ok(current.app);
             const active = inspect(current.app.id);
             assert.equal(active.State.Pid, current.app.pid, "wrong guest victim");
+            current.killedAt = Date.now();
             const kill = once(spawn("docker", ["kill", "--signal=KILL", current.app.id], {stdio: "ignore"}), "close");
             // A traced process cannot finish dying, so release it once the signal has been sent.
             await until(() => current.kills.some(({id}) => id === current.app.id), "guest killed", 5000);
@@ -770,7 +783,7 @@ async function main() {
             assert.equal((await kill)[0], 0, "guest kill failed");
         } else {
             const process = victim === "authority" ? authority : leaf;
-            const restored = process.crash().then(times => {
+            const restored = process.crash((killed, at) => Object.assign(current, {killed, killedAt: at})).then(times => {
                 Object.assign(current, times);
                 note(current, `${victim}-replaced`, {}, times.replaced);
                 note(current, `${victim}-healthy`, {}, times.healthy);
@@ -836,6 +849,10 @@ async function main() {
             // The guest dies at its upload, long after these scans finished, so the fault excuses nothing.
             check_lost_stop_tail: [...fact, {breaks: /scan end report missing for a completed scan/, fault: "lost-tail",
                 scenario: {name: "check_lost_stop_tail", point: "put-before", victim: "guest"}}],
+            // The kill is real. The replacement then loses a scan by itself, and the guest's retry succeeds.
+            check_lost_end_on_replacement: [...fact, {breaks: /scan end report missing for a scan on the replacement Worker/,
+                publishes: true, fault: "drop-on-replacement",
+                scenario: {name: "check_lost_end_on_replacement", point: "batch", victim: "leaf"}}],
             check_charge_after_stop: [...fact, {breaks: /work was authorized after STOP; a valid charge after STOP was answered accepted/,
                 fault: "late-charge", scenario: {name: "check_charge_after_stop", point: "planning", victim: "stop"}}],
             check_scan_ignores_stop: [...fact, {breaks: /a scan ignored STOP and finished.*a scan started a read \d+ ms after STOP.*the targeted scan ended with success/,
@@ -873,7 +890,7 @@ async function main() {
         const others = unexplained.filter(({name}) => name !== vanished);
         assert.equal(others.length, 0, `guest starts that no job explains: ${others.map(({name}) => name).join()}`);
         const ledger = await readLedger();
-        const strays = [...ledger.stops, ...ledger.ends].filter(({job: id}) => !jobs.has(id));
+        const strays = [...ledger.starts, ...ledger.stops, ...ledger.ends].filter(({job: id}) => !jobs.has(id));
         assert.equal(strays.length, 0, "STOP evidence for an unknown job");
         for (const one of jobs.values()) {
             if (!demonstrating && !one.error && !failed.has(one.name)) {
@@ -882,9 +899,10 @@ async function main() {
             }
             if (one.breaks) {
                 const reason = redact(one.error?.message ?? "nothing was reported");
-                const caught = one.breaks.test(reason);
+                const published = one.events.includes("committed");
+                const caught = one.breaks.test(reason) && (published || !one.publishes);
                 (caught ? passed : failed).add(one.name);
-                print({test: one.name, result: caught ? "pass" : "fail", [caught ? "caught" : "reason"]: reason});
+                print({test: one.name, result: caught ? "pass" : "fail", [caught ? "caught" : "reason"]: reason, published});
                 if (!caught) timeline(one);
             } else if (one.error && !failed.has(one.name)) {
                 failed.add(one.name);
@@ -1010,7 +1028,7 @@ async function main() {
             if (job.breaks) raise(job, cause);
             else {
                 failed.add(name).add(job.name);
-                const ledger = await readLedger().catch(() => ({stops: [], ends: []}));
+                const ledger = await readLedger().catch(() => ({starts: [], stops: [], ends: []}));
                 print({test: job.name, result: "fail", hit: job.hit, victim: job.scenario?.victim, reason: redact(cause.message),
                     exits: job.exits.map(({code, lines, policy}) => ({code, lines, policy})), storageSends: job.storageSends,
                     scans: runs(job, ledger).map(({stops, ends}) => ({stops: stops.map(({status, ms}) => [status, ms]),
@@ -1040,9 +1058,9 @@ async function main() {
             "SELECT id FROM fact WHERE id >= 103 ORDER BY id";
     }
 
-    async function query(name, aliases, sql, {scenario, refused, totalBytes, unordered, projection, mapKey, breaks, fault: broken,
+    async function query(name, aliases, sql, {scenario, refused, totalBytes, unordered, projection, mapKey, breaks, publishes, fault: broken,
         unlaunched, duration = name.endsWith("-next") ? 180_000 : 65_000} = {}) {
-        job = {name, scenario, refused, breaks, fault: broken, uploads: 0, publishSends: 0, events: [],
+        job = {name, scenario, refused, breaks, publishes, fault: broken, uploads: 0, publishSends: 0, events: [],
             debits: {metadata: 0, scan: 0, upload: 0}, storageSends: {metadata: 0, scan: 0, upload: 0},
             sends: new Map(), metadata: [], starts: [], exits: [], kills: [], timeline: [], network: name === "joined_image_network"};
         const subject = job;
@@ -1173,7 +1191,8 @@ async function main() {
             if (name === "joined_image_sort_random_text") assert.equal(job.compacted, true, "sort never compacted Arrow data");
             if (name === "joined_image_network") assert.equal(job.guestNetwork?.tcp, "blocked");
         }
-        const common = {restartPolicy: job.app?.policy, starts: job.starts.length, exitCode: job.exits[0]?.code, stopCallsPerScan: stopCalls};
+        const common = {restartPolicy: job.app?.policy, starts: job.starts.length, exitCode: job.exits[0]?.code, stopCallsPerScan: stopCalls,
+            ...(scenario ? {scansCutOff: scansCutOff(job, ledger).length} : {})};
         if (!manifest.ok) {
             assert.equal(manifest.error, "not_published");
             if (refused) {

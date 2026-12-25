@@ -35,51 +35,68 @@ export function exitViolations(job) {
 
 export function runs(job, ledger) {
     const byRun = new Map();
-    const of = ({run, send}) => byRun.get(run) ?? byRun.set(run, {run, send, stops: [], ends: []}).get(run);
+    const of = ({run, send}) => byRun.get(run) ?? byRun.set(run, {run, send, starts: [], stops: [], ends: []}).get(run);
+    for (const start of ledger.starts) if (start.job === job.id) of(start).starts.push(start);
     for (const stop of ledger.stops) if (stop.job === job.id) of(stop).stops.push(stop);
     for (const end of ledger.ends) if (end.job === job.id) of(end).ends.push(end);
     return [...byRun.values()];
 }
 
-// A fault excuses a scan's missing records only if it cut off that very scan: the scan was open
-// when the fault struck, the guest's side never saw it finish, and the process that ended is known.
-function cutByFault(job, sent) {
+// A fault excuses a scan's missing records only if the scan was open on the very process that was
+// killed. Process IDs decide that, not the time. `start` is the scan Worker's own first record.
+function openOnVictim(job, sent, start) {
     if (!job.hit || !sent) return false;
     const {victim} = job.scenario;
-    const worker = victim === "leaf" || victim === "authority";
-    const over = worker ? job.healthy : job.exits[0]?.at;
-    // An answer without a run ID came from Wrangler's proxy and not from the scan Worker.
-    const closed = sent.outcomeAt ?? (sent.run && sent.status === 200 ? undefined : sent.repliedAt);
-    if (sent.outcome === "complete" || (sent.run && sent.status !== 200)) return false;
-    // The gate outlives the scan Worker, so it must have seen that stream break.
-    if (victim === "leaf" && sent.run && sent.outcome !== "cut") return false;
-    // The request may leave the gate just after its guest has died.
-    return sent.at <= over + 1000 && (closed === undefined || closed >= job.injectedAt);
+    // In STOP and lost-contact cases nothing is killed, so the guest's own end cuts its scans off.
+    const killedAt = job.killedAt ?? job.exits[0]?.at;
+    if (killedAt === undefined || sent.outcome === "complete" || (sent.run && sent.status !== 200)) return false;
+    // The stream had already broken before the kill, or the guest had already asked again.
+    if (sent.outcomeAt < killedAt) return false;
+    const again = [...job.sends.values()].some(other => other.at > sent.at && other.at <= killedAt
+        && other.scan.scan === sent.scan.scan && other.scan.slice === sent.scan.slice);
+    if (again) return false;
+    if (victim === "leaf") {
+        // The gate outlives the scan Worker, so it must have seen an answered stream break.
+        if (start) return start.instance === job.killed && (!sent.run || sent.outcome === "cut");
+        // No scan Worker took this request. That can only happen while there was none.
+        return !sent.run && sent.status !== 200 && sent.at <= job.healthy && !(sent.repliedAt < killedAt);
+    }
+    if (victim === "authority") return sent.gate === job.killed;
+    // One guest sent every scan of this job, and it is gone.
+    return true;
 }
+
+// The scans that a fault really cut off.
+export const scansCutOff = (job, ledger) => runs(job, ledger).filter(({send, starts, ends}) =>
+    !ends.length && openOnVictim(job, job.sends.get(send), starts[0]));
 
 export function scanViolations(job, ledger) {
     const found = [], scans = runs(job, ledger);
-    for (const {run, send, stops, ends} of scans) {
+    for (const {run, send, starts, stops, ends} of scans) {
         const sent = job.sends.get(send);
         const calls = stops.map(({call}) => call).sort((a, b) => a - b);
         const most = Math.max(calls.length, ...calls, ...ends.map(end => end.calls));
         if (!sent) found.push("a scan ran without a recorded send");
+        if (starts.length !== 1) found.push(`a scan has ${starts.length} start records`);
         if (sent?.run && sent.run !== run) found.push("a scan's records and its answer carry different run IDs");
         if (most > STOP_CAP) found.push(`a scan made ${most} STOP attempts, above ${STOP_CAP}`);
         if (calls.some((call, i) => call !== i + 1) || ends.some(end => end.calls !== calls.length)) {
             found.push(`STOP report missing: recorded ${calls.join()} of ${ends[0]?.calls ?? "unknown"}`);
         }
+        if (ends.length && !stops.length) found.push("a scan ended without any STOP attempt");
         if (ends.length > 1) found.push("a scan ended twice");
-        if (!ends.length && !cutByFault(job, sent)) {
-            found.push(`scan end report missing${sent?.outcome === "complete" ? " for a completed scan" : ""}`);
+        if (!ends.length && !openOnVictim(job, sent, starts[0])) {
+            const survivor = job.killed && job.scenario.victim === "leaf" && starts[0] && starts[0].instance !== job.killed;
+            found.push(`scan end report missing${sent?.outcome === "complete" ? " for a completed scan" :
+                survivor ? " for a scan on the replacement Worker" : ""}`);
         }
         if (ends.length && sent?.outcome === "complete" && !["success", "failure"].includes(ends[0].outcome)) {
             found.push(`a completed scan was recorded as ${ends[0].outcome}`);
         }
     }
     for (const [send, sent] of job.sends) {
-        const seen = scans.some(scan => scan.send === send && (!sent.run || scan.run === sent.run) && scan.stops.length);
-        if (!seen && !cutByFault(job, sent)) found.push("STOP report missing for a scan that no fault cut off");
+        const started = scans.some(scan => scan.send === send && (!sent.run || scan.run === sent.run));
+        if (!started && !openOnVictim(job, sent)) found.push("scan records missing for a request that no fault cut off");
     }
     return found;
 }

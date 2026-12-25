@@ -1,8 +1,10 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import Leaf from "../../crates/scan-leaf-worker/build/index.js";
 import { BATCH, SUCCESS, frameParser, terminal } from "./frames.mjs";
+import { instance } from "./instance.mjs";
 
 const PROOF = "x-axon-proof";
+let droppedOne = false;
 
 // The observer records each STOP attempt before it asks the authority.
 export class JoinedStopDoor extends WorkerEntrypoint {
@@ -15,12 +17,21 @@ export default {
     async fetch(request, env, ctx) {
         const url = new URL(request.url);
         if (url.pathname === "/health") return new Response(null, {status: 204});
+        if (url.pathname === "/instance") return new Response(instance());
         if (url.pathname === "/seed") {
             await env.TABLES.put(url.searchParams.get("key"), await request.arrayBuffer());
             return new Response(null, {status: 204});
         }
-        const {job, send, fault} = JSON.parse(request.headers.get(PROOF));
+        const {job, send, fault, killed} = JSON.parse(request.headers.get(PROOF));
         const run = crypto.randomUUID();
+        // Tie this run to this process before it does any work.
+        const started = await fetch(env.OBSERVER + "/scan-start", {
+            method: "POST", body: JSON.stringify({job, send, run, instance: instance()}),
+        });
+        if (!started.ok) throw new Error("the scan's start was not recorded");
+        // Deliberate fault for the checks group: the first scan on a replacement breaks off without an end record.
+        const drop = fault === "drop-on-replacement" && killed && killed !== instance() && !droppedOne;
+        if (drop) droppedOne = true;
         // Tells the sender that this Worker, and not Wrangler's proxy, gave the answer.
         const seen = response => {
             const marked = new Response(response.body, response);
@@ -103,6 +114,11 @@ export default {
                     // Report the end before the guest can act on it.
                     if (terminal(tag)) {
                         await finish(tag === SUCCESS ? "success" : "failure", JSON.parse(new TextDecoder().decode(control)).code);
+                    }
+                    if (tag === BATCH && drop) {
+                        // Free the scan's slot, so that the retry can succeed.
+                        await reader.cancel();
+                        throw new Error("deliberately broken off");
                     }
                     if (tag === BATCH && first) {
                         first = false;
