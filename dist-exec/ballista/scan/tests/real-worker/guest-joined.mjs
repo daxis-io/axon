@@ -37,7 +37,7 @@ const cases = [
     success("joined_array_to_string_after_group", `SELECT id % 3 AS bucket, array_to_string(${groupedArray}, ',') AS items
         FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
     success("joined_array_transform", `SELECT id, array_transform(make_array(${nullableId}, id), x -> x * 2) AS items
-        FROM dim ORDER BY id`, ["dim"]),
+        FROM dim ORDER BY id`, ["dim"], {dialect: "databricks"}),
     success("joined_empty_and_null_lists", `SELECT id, array_repeat(id, CASE WHEN id % 2 = 0 THEN 0 END) AS items
         FROM dim ORDER BY id`, ["dim"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
@@ -89,9 +89,10 @@ const cases = [
 
 export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
-    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
+    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined && test.dialect === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 48, "missing joined test");
+    assert.equal(cases.length, 49, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 47, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -385,6 +386,7 @@ async function oracle(test, saved, fixtures) {
     const child = spawn(binary, [...args, "--nocapture"], {stdio: "inherit", env: {
         ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
         AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
+        ...(test.dialect && {AXON_GUEST_ORACLE_DIALECT: test.dialect}),
         ...(test.viewOutput && {AXON_GUEST_VIEW_OUTPUT: test.viewOutput}),
         AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : test.compareById ? "by-id" : test.compareByValue ? "by-value" : "0",
     }});

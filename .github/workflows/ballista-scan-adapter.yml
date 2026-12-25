@@ -130,3 +130,14 @@ jobs:
           grep -Fq "test $test ... FAILED" "$log"
           grep -Fq 'executor function sets differ:' "$log"
           grep -Eq 'missing=\{.*"make_array"' "$log"
+      - name: Join a higher-order query with a lambda-capable test parser
+        if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
+        run: |
+          source=dist-exec/ballista/scan/src/host.rs
+          cp "$source" "$AXON_STAGE_C/lambda-original.rs"
+          trap 'cp "$AXON_STAGE_C/lambda-original.rs" "$source"' EXIT
+          # The pinned Generic dialect has no lambda grammar.
+          sed -i '/SessionConfig::new_with_ballista()/a\        .set_str("datafusion.sql_parser.dialect", "databricks")' "$source"
+          if cmp -s "$source" "$AXON_STAGE_C/lambda-original.rs"; then exit 1; fi
+          cargo +1.95.0 build --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --bin axon-ballista-guest
+          AXON_GUEST_CASE=joined_array_transform bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish-one
