@@ -1483,6 +1483,13 @@ async fn guest_published_matches_native() {
             .flatten()
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
+        if let Ok(rows) = std::env::var("AXON_GUEST_EXPECTED_ROWS") {
+            assert_eq!(
+                actual.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rows.parse::<usize>().unwrap(),
+                "published row count"
+            );
+        }
         let expected = expected.try_collect().await.unwrap();
         assert_eq!(sorted(actual), sorted(expected));
         return;

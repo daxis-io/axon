@@ -308,6 +308,60 @@ async fn dropping_a_scan_stream_releases_the_runner_permit() {
 }
 
 #[tokio::test]
+async fn scan_slices_batches_without_reordering_or_rescanning() {
+    use std::num::NonZeroUsize;
+
+    use arrow::compute::concat_batches;
+    use datafusion::execution::TaskContext;
+    use datafusion::prelude::SessionConfig;
+    use futures::TryStreamExt;
+
+    let registry = Arc::new(AdmissionRegistry::default());
+    let table = admit(
+        &registry,
+        "fact",
+        &file_url(&fixture("multi-rg-dv")),
+        1,
+        16 << 20,
+    )
+    .await;
+    let state = SessionContext::new().state();
+    let plan = table.scan(&state, Some(&[0]), &[], None).await.unwrap();
+    let runner = Arc::new(LocalRunner::default());
+    let codec = ScanPhysicalCodec::new(registry).with_runner(runner.clone(), NonZeroUsize::MIN);
+    let converter = DefaultPhysicalProtoConverter {};
+    let mut bytes = Vec::new();
+    codec.try_encode(plan, &mut bytes, &converter).unwrap();
+
+    let run = |batch_size| {
+        let (codec, bytes, runner) = (&codec, &bytes, &runner);
+        async move {
+            let task = Arc::new(
+                TaskContext::default()
+                    .with_task_id("TID Job/1.0/1.0".into())
+                    .with_session_config(SessionConfig::new().with_batch_size(batch_size)),
+            );
+            let scan = codec
+                .try_decode(bytes, &[], &task, &DefaultPhysicalProtoConverter {})
+                .unwrap();
+            let batches: Vec<_> = scan.execute(0, task).unwrap().try_collect().await.unwrap();
+            assert_eq!(runner.take_calls().len(), 1);
+            batches
+        }
+    };
+    let original = run(8192).await;
+    let sliced = run(1).await;
+    assert!(original.iter().any(|batch| batch.num_rows() > 1));
+    assert!(sliced.iter().all(|batch| batch.num_rows() <= 1));
+    let schema = original[0].schema();
+    assert!(sliced.iter().all(|batch| batch.schema() == schema));
+    assert_eq!(
+        concat_batches(&schema, &original).unwrap(),
+        concat_batches(&schema, &sliced).unwrap(),
+    );
+}
+
+#[tokio::test]
 async fn query_deadline_expires_while_waiting_for_the_runner_permit() {
     runner_permit_wait(true).await;
 }
