@@ -13,9 +13,10 @@ def replace(path, before, after):
 
 replace(
     "src/host.rs",
-    '.set_str(BALLISTA_SHUFFLE_WRITER_CHANNEL_CAPACITY, "1")',
-    '''.set_str(
-                BALLISTA_SHUFFLE_WRITER_CHANNEL_CAPACITY,
+    ".with_batch_size(1024)",
+    '''.with_batch_size(1024)
+            .set_str(
+                ballista_core::config::BALLISTA_SHUFFLE_WRITER_CHANNEL_CAPACITY,
                 &std::env::var("AXON_QUEUE_CAPACITY").unwrap(),
             )''',
 )

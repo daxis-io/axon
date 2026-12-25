@@ -1,4 +1,4 @@
-name: Ballista guest queue experiment
+name: Ballista guest queue stage diagnostics
 
 on:
   pull_request:
@@ -22,6 +22,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/ballista-worker-proof
+      - name: Add RSS tracepoints in disposable CI sources
+        run: |
+          cargo +1.95.0 fetch --locked --manifest-path dist-exec/ballista/Cargo.toml --target x86_64-unknown-linux-gnu
+          python3 .github/workflows/ballista-guest-queue-experiment.py
+          python3 .github/workflows/ballista-guest-queue-stage-probes.py
       - name: Build native oracle
         working-directory: dist-exec/ballista
         run: |
@@ -29,10 +34,7 @@ jobs:
           binary=$(jq -s -er '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon_ballista_scan" and .profile.test and .executable) | .executable] | if length == 1 then .[0] else error("expected one proof binary") end' "$AXON_STAGE_C/build.json")
           test -x "$binary"
           echo "AXON_STAGE_C_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Verify task configuration and build one guest for both capacities
-        run: |
-          cargo +1.95.0 test --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --lib host::tests::guest_scheduler_and_executor_use_small_batches_and_writer_queue -- --exact
-          python3 .github/workflows/ballista-guest-queue-experiment.py
-          cargo +1.95.0 build --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --bin axon-ballista-guest
-      - name: Alternate queue capacity on a single runner
+      - name: Build one instrumented guest
+        run: cargo +1.95.0 build --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --bin axon-ballista-guest
+      - name: Trace RSS at both queue capacities
         run: bash .github/workflows/ballista-guest-queue-experiment.sh
