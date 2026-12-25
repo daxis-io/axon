@@ -25,6 +25,8 @@ const failure = (name, code, extra) => ({...success(name, sorted, ["fact"]), cod
 const cases = [
     success("joined_filter", sorted, ["fact"]),
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
+    success("joined_narrow_join", "SELECT w.id FROM wide w JOIN t ON w.id = t.id ORDER BY w.id", ["wide", "t"]),
+    success("joined_narrow_aggregate", "SELECT id % 64 AS k, count(*) AS n, sum(id) AS total FROM wide GROUP BY 1 ORDER BY 1", ["wide"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
     success("joined_sort_nested_view_parts", nestedViews("t"), ["t"], {parts: 2, maxParts: 5}),
@@ -76,7 +78,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 40, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 42, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -264,6 +266,7 @@ export async function guestJoined(rig, selected, memory = false) {
     }
 
     async function runGuest(test, job, target, fixtures) {
+        const started = performance.now();
         const child = spawn(process.env.AXON_GUEST_BINARY, [], {
             env: {...process.env, MALLOC_ARENA_MAX: "2", BALLISTA_GATE: "http://gate.internal",
                 BALLISTA_JOB: job.id, BALLISTA_ATTEMPT: job.token, BALLISTA_SQL: test.sql,
@@ -285,6 +288,7 @@ export async function guestJoined(rig, selected, memory = false) {
         const timer = setInterval(sample, 10);
         try {
             const [code] = await once(child, "close");
+            const guestWallMs = Math.round(performance.now() - started);
             job.release.resolve();
             if (job.error) throw job.error;
             assert.ok(!stdout.includes(job.token) && !stderr.includes(job.token));
@@ -353,7 +357,7 @@ export async function guestJoined(rig, selected, memory = false) {
                     assert.equal(manifest.totalBytes, 1 << 30, "expected an exact GiB result");
                 }
                 await oracle(test, saved, fixtures);
-                console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} scan_ms=${test.closedStdout ? "unavailable" : ms}`);
+                console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} guest_wall_ms=${guestWallMs} scan_ms=${test.closedStdout ? "unavailable" : ms}`);
             } else console.log(`${test.name} uploads=${job.uploads} publishes=${job.publishes} fail=${job.fails} exit=${test.code} scans=${job.scans}`);
             if (!job.mount) assert.deepEqual(await readdir("/scratch"), [], "guest scratch leaked");
         } finally {
