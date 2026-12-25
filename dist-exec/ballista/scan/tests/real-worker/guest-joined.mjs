@@ -17,17 +17,53 @@ const source = {fact: ["guest-three", 0], dim: ["guest-dim", 0], special: ["gues
 const sorted = "SELECT id FROM fact WHERE id >= 102 ORDER BY id";
 const oneSlice = "SELECT id, value FROM dim ORDER BY id";
 const payload = "SELECT id, payload FROM payload";
-const sortedViews = table => `SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM ${table} ORDER BY id`;
+const viewSql = "concat(md5(CAST(id AS VARCHAR)), body)";
+const sortedViews = table => `SELECT id, ${viewSql} AS v FROM ${table} ORDER BY id`;
+const nestedViews = table => `SELECT id, named_struct('value', ${viewSql}) AS nested FROM ${table} ORDER BY id`;
+const wideText = {parts: 4, viewOutput: "LargeUtf8"};
+const nullableId = "CASE WHEN id % 2 = 0 THEN id END";
+const groupedArray = `array_agg(${nullableId} ORDER BY id)`;
 const dictionary = "arrow_cast(value, 'Dictionary(Int32, Utf8)')";
 const success = (name, sql, tables, extra = {}) => ({name, sql, tables, ...extra});
 const failure = (name, code, extra) => ({...success(name, sorted, ["fact"]), code, ...extra});
+const comparison = test => test.peak ? "1" : test.compareById ? "by-id" : test.compareByValue ? "by-value" : "0";
 const cases = [
     success("joined_filter", sorted, ["fact"]),
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
+    success("joined_narrow_join", "SELECT w.id FROM wide w JOIN t ON w.id = t.id ORDER BY w.id", ["wide", "t"], {checkScanCount: true}),
+    success("joined_narrow_aggregate", "SELECT id % 64 AS k, count(*) AS n, sum(id) AS total FROM wide GROUP BY 1 ORDER BY 1", ["wide"]),
+    success("joined_make_array", `SELECT id, make_array(${nullableId}) AS items FROM dim ORDER BY id`, ["dim"]),
+    success("joined_map_constant_key", `SELECT id, map('k', ${nullableId}) AS entry FROM dim ORDER BY id`, ["dim"]),
+    success("joined_map_column_key", `SELECT id, map(id, ${nullableId}) AS entry FROM dim ORDER BY id`, ["dim"]),
+    success("joined_array_access", `SELECT id, array_length(arr) AS n, arr[1] AS first
+        FROM (SELECT id, make_array(${nullableId}, id) AS arr FROM dim) ORDER BY id`, ["dim"]),
+    success("joined_array_agg", `SELECT id % 3 AS bucket, ${groupedArray} AS items
+        FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
+    success("joined_array_to_string_after_group", `SELECT id % 3 AS bucket, array_to_string(${groupedArray}, ',') AS items
+        FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
+    success("joined_array_transform", `SELECT id, array_transform(make_array(${nullableId}, id), x -> x * 2) AS items
+        FROM dim ORDER BY id`, ["dim"], {dialect: "databricks"}),
+    success("joined_empty_and_null_lists", `SELECT id, array_repeat(id, CASE WHEN id % 2 = 0 THEN 0 END) AS items
+        FROM dim ORDER BY id`, ["dim"]),
+    success("joined_sliced_lists_and_maps", `SELECT id, items, array_to_string(items, ',') AS text,
+        map(id, array_length(items)) AS lengths FROM (
+            SELECT id, CASE id % 4
+                WHEN 0 THEN array_repeat(id, 0)
+                WHEN 1 THEN NULL
+                ELSE array_agg(CASE WHEN id % 4 <> 2 THEN id END)
+            END AS items FROM wide GROUP BY id
+        ) ORDER BY id`, ["wide"], {rows: 8192, maxBatchRows: 1024, maxParts: 1}),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
-    success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5}),
-    failure("joined_wide_utf8_view_flight_limit", "guest_result_flight_limit", {
-        sql: sortedViews("wide"), tables: ["wide"], flightLimit: true,
+    success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
+    success("joined_sort_nested_view_parts", nestedViews("t"), ["t"], {parts: 2, maxParts: 5}),
+    success("joined_wide_utf8_view_ordered", sortedViews("wide"), ["wide"], wideText),
+    success("joined_100kb_utf8_view_ordered", "SELECT id, concat(md5(CAST(id AS VARCHAR)), repeat(body, 27)) AS v FROM wide ORDER BY id", ["wide"], {parts: 90, duration: 180_000, viewOutput: "LargeUtf8", rssCeiling: 1280 << 20}),
+    success("joined_wide_utf8_view_unordered", `SELECT id, ${viewSql} AS v FROM wide`, ["wide"], {...wideText, compareById: true}),
+    success("joined_wide_utf8_view_filtered", `SELECT id, ${viewSql} AS v FROM wide WHERE id % 5 != 0`, ["wide"], {viewOutput: "LargeUtf8", compareById: true}),
+    success("joined_wide_utf8_view_joined", "SELECT w.id, concat(md5(CAST(w.id AS VARCHAR)), w.body) AS v FROM wide w JOIN t k ON w.id = k.id", ["wide", "t"], {...wideText, compareById: true}),
+    success("joined_wide_binary_view", "SELECT id, arrow_cast(body, 'BinaryView') AS v FROM wide ORDER BY id", ["wide"], {parts: 4, viewOutput: "LargeBinary"}),
+    failure("joined_wide_nested_view_flight_limit", "guest_result_flight_limit", {
+        sql: nestedViews("wide"), tables: ["wide"], flightLimit: true,
     }),
     failure("joined_dictionary_output", "guest_result_dictionary_unsupported", {
         sql: `SELECT id, ${dictionary} AS v FROM dim`, tables: ["dim"], beforeScan: true,
@@ -36,6 +72,10 @@ const cases = [
         sql: `SELECT id, named_struct('v', ${dictionary}) AS nested FROM dim`, tables: ["dim"], beforeScan: true,
     }),
     success("joined_internal_dictionary", `SELECT count(DISTINCT ${dictionary}) AS n FROM dim`, ["dim"]),
+    success("joined_list_struct_and_map", "SELECT id, make_array(1, 2) AS items, named_struct('id', id, 'value', value) AS entry, map('value', 'test') AS keyed FROM dim ORDER BY id", ["dim"]),
+    success("joined_distinct_md5", "SELECT DISTINCT md5(value) AS v FROM fact", ["fact"], {compareByValue: true, viewOutput: "LargeUtf8", rows: 10}),
+    success("joined_union_md5", "SELECT md5(value) AS v FROM fact UNION SELECT md5(value) AS v FROM dim", ["fact", "dim"], {compareByValue: true, viewOutput: "LargeUtf8", rows: 10}),
+    success("joined_union_all_md5", "SELECT md5(value) AS v FROM dim UNION ALL SELECT md5(value) AS v FROM dim", ["dim"], {compareByValue: true, viewOutput: "Utf8View"}),
     success("joined_empty", "SELECT id, value FROM dim WHERE id < 0", ["dim"], {schemaOnly: true}),
     success("joined_three_slices_busy", sorted, ["fact"], {fault: "scan-busy"}),
     success("late_scan_debit_still_succeeds", oneSlice, ["dim"], {fault: "scan-debit"}),
@@ -70,11 +110,26 @@ const cases = [
     success("gib_upload_rss", "SELECT payload FROM huge", ["huge"], {duration: 180_000, peak: 175 << 20}),
 ];
 
+for (const test of cases) {
+    if (test.rows !== undefined) {
+        assert.ok(comparison(test) !== "1" && (!test.code || test.visible === true),
+            `${test.name}: rows requires a published row-count comparison`);
+    }
+    if (test.maxBatchRows !== undefined) {
+        assert.ok(comparison(test) === "0" && test.rows > test.maxBatchRows,
+            `${test.name}: maxBatchRows requires an ordered comparison with enough rows to span batches`);
+    }
+}
+
 export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
-    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined && !test.shortCutoff);
+    const pick = cases.filter(test => selected ? test.name === selected
+        : test.peak === undefined && test.dialect === undefined && !test.shortCutoff);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 32, "missing joined test");
+    assert.equal(cases.length, 56, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 53, "missing joined test");
+    const clockTicks = Number(execFileSync("getconf", ["CLK_TCK"], {encoding: "utf8"}));
+    assert.ok(Number.isFinite(clockTicks) && clockTicks > 0, "invalid CPU clock tick rate");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -395,6 +450,7 @@ export async function guestJoined(rig, selected, memory = false) {
     }
 
     async function runGuest(test, job, target, fixtures) {
+        const started = performance.now();
         const child = spawn(process.env.AXON_GUEST_BINARY, [], {
             env: {...process.env, MALLOC_ARENA_MAX: "2", BALLISTA_GATE: "http://gate.internal",
                 BALLISTA_JOB: job.id, BALLISTA_ATTEMPT: job.token, BALLISTA_SQL: test.sql,
@@ -402,20 +458,31 @@ export async function guestJoined(rig, selected, memory = false) {
                 BALLISTA_TABLES: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias][1]])))},
             signal: AbortSignal.timeout((test.duration ?? 45_000) + 5000),
         });
-        let stdout = "", stderr = "", peak = 0;
+        let stdout = "", stderr = "", peak = 0, cpuTicks;
         if (test.closedStdout) child.stdout.destroy();
         else child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
         child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
         const sample = async () => {
             try {
-                const status = await readFile(`/proc/${child.pid}/status`, "utf8");
+                const [status, stat] = await Promise.all([
+                    readFile(`/proc/${child.pid}/status`, "utf8"),
+                    readFile(`/proc/${child.pid}/stat`, "utf8"),
+                ]);
                 const match = status.match(/^VmHWM:\s+(\d+) kB/m);
                 if (match) peak = Math.max(peak, Number(match[1]) * 1024);
+                const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+                const ticks = Number(fields[11]) + Number(fields[12]);
+                if (Number.isFinite(ticks)) cpuTicks = Math.max(cpuTicks ?? 0, ticks);
             } catch (err) { if (err.code !== "ENOENT" && err.code !== "ESRCH") throw err; }
         };
         const timer = setInterval(sample, 10);
         try {
             const [code] = await once(child, "close");
+            clearInterval(timer);
+            const guestWallMs = Math.round(performance.now() - started);
+            // The last procfs sample can precede exit by a polling interval.
+            const guestCpuSeconds = cpuTicks === undefined ? "unavailable" : (cpuTicks / clockTicks).toFixed(2);
+            const timing = `guest_wall_ms=${guestWallMs} guest_cpu_s=${guestCpuSeconds}`;
             if (test.fault === "scan-cutoff-live") {
                 const probe = job.bodyReached ? await job.liveProbe : undefined;
                 const cutoffMs = Math.round(job.disconnectedAt - job.liveStarted);
@@ -433,7 +500,12 @@ export async function guestJoined(rig, selected, memory = false) {
             job.release.resolve();
             if (job.error) throw job.error;
             assert.ok(!stdout.includes(job.token) && !stderr.includes(job.token));
-            assert.equal(stderr.trim(), test.code ?? "", "guest stderr must match the expected code");
+            if (test.rssCeiling) {
+                console.log(`${test.name} guest_peak_rss_bytes=${peak} exit=${code} ${timing}`);
+                assert.ok(peak > 0 && peak <= test.rssCeiling, `guest peak ${peak} exceeded ${test.rssCeiling} or was not sampled`);
+            }
+            assert.equal(stderr.trim(), test.code ?? "",
+                `guest stderr must match the expected code (scans=${job.scans}, uploads=${job.uploads}, publishes=${job.publishes})`);
             assert.equal(code, test.code ? 1 : 0);
             if (test.closedStdout) assert.equal(job.publishes, 1);
             else assert.match(stdout, /^\d+ \d+ \d+ \d+\n$/);
@@ -449,6 +521,11 @@ export async function guestJoined(rig, selected, memory = false) {
             if (test.flightLimit) {
                 assert.ok(job.scans > 0, "the query must reach Flight after scanning");
                 assert.equal(job.publishes, 0);
+            }
+            if (test.checkScanCount) {
+                assert.ok(slices > 0);
+                assert.deepEqual([sends, job.scans, counts.scan], [slices, slices, slices],
+                    "physical join must scan exactly the reserved slices");
             }
             if (test.fault === "scan-busy") {
                 assert.deepEqual([slices, sends, job.scans, counts.scan], [3, 4, 4, 4]);
@@ -511,14 +588,14 @@ export async function guestJoined(rig, selected, memory = false) {
                 }
                 assert.equal(manifest.parts.reduce((sum, part) => sum + part.size, 0), manifest.totalBytes);
                 if (test.peak) {
-                    console.log(`guest_upload_measured rss_bytes=${peak} result_bytes=${manifest.totalBytes} parts=${manifest.count}`);
+                    console.log(`guest_upload_measured rss_bytes=${peak} result_bytes=${manifest.totalBytes} parts=${manifest.count} ${timing}`);
                     assert.ok(peak > 0 && peak <= test.peak, `guest peak ${peak} exceeded ${test.peak}`);
                     assert.equal(manifest.count, 128);
                     assert.equal(manifest.totalBytes, 1 << 30, "expected an exact GiB result");
                 }
                 await oracle(test, saved, fixtures);
-                console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} scan_ms=${test.closedStdout ? "unavailable" : ms}`);
-            } else console.log(`${test.name} uploads=${job.uploads} publishes=${job.publishes} fail=${job.fails} exit=${test.code} scans=${job.scans}`);
+                console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} ${timing} scan_ms=${test.closedStdout ? "unavailable" : ms}`);
+            } else console.log(`${test.name} uploads=${job.uploads} publishes=${job.publishes} fail=${job.fails} exit=${test.code} scans=${job.scans} ${timing}`);
             if (!job.mount) assert.deepEqual(await readdir("/scratch"), [], "guest scratch leaked");
         } finally {
             clearInterval(timer);
@@ -534,7 +611,11 @@ async function oracle(test, saved, fixtures) {
     const child = spawn(binary, [...args, "--nocapture"], {stdio: "inherit", env: {
         ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
         AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
-        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : "0",
+        ...(test.dialect && {AXON_GUEST_ORACLE_DIALECT: test.dialect}),
+        ...(test.viewOutput && {AXON_GUEST_VIEW_OUTPUT: test.viewOutput}),
+        ...(test.rows !== undefined && {AXON_GUEST_EXPECTED_ROWS: String(test.rows)}),
+        ...(test.maxBatchRows !== undefined && {AXON_GUEST_MAX_BATCH_ROWS: String(test.maxBatchRows)}),
+        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: comparison(test),
     }});
     assert.equal((await once(child, "close"))[0], 0, test.name);
 }

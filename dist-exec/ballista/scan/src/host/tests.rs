@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use ballista_core::serde::protobuf::{
 use ballista_core::version::insert_version_header;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use datafusion::execution::FunctionRegistry;
 use delta_kernel::Snapshot;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel_default_engine::DefaultEngineBuilder;
@@ -85,13 +86,225 @@ async fn start_refuses_before_process_checks() {
     assert!(worker.calls.lock().unwrap().ids.is_empty());
 }
 
+#[tokio::test]
+async fn guest_view_expansion_skips_a_bare_union() {
+    use arrow::array::{ArrayRef, StringViewArray};
+
+    let ctx = SessionContext::new_with_config(host_config(false, false, true));
+    let values = Arc::new(StringViewArray::from(vec!["view"])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
+    ctx.register_batch("view_data", batch).unwrap();
+    let plan = ctx
+        .sql("SELECT v FROM view_data UNION ALL SELECT v FROM view_data")
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap();
+    assert_eq!(
+        plan.schema().as_arrow().field(0).data_type(),
+        &DataType::Utf8View
+    );
+}
+
+#[tokio::test]
+async fn guest_result_plan_is_stable_and_matches_physical_types() {
+    use arrow::array::{ArrayRef, StringArray};
+
+    let ctx = SessionContext::new_with_config(host_config(false, false, true));
+    let strings = Arc::new(StringArray::from(vec!["alpha", "beta", "alpha"])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("raw", strings)]).unwrap();
+    ctx.register_batch("input", batch).unwrap();
+    let state = ctx.state();
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT md5(raw) AS v FROM input",
+            DataType::LargeUtf8,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input UNION SELECT md5(concat(raw, '!')) AS v FROM input",
+            DataType::LargeUtf8,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input UNION ALL SELECT md5(raw) AS v FROM input",
+            DataType::Utf8View,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input UNION ALL SELECT md5(raw) AS v FROM input WHERE false",
+            DataType::LargeUtf8,
+        ),
+        (
+            "SELECT md5(raw) AS v FROM input ORDER BY v",
+            DataType::LargeUtf8,
+        ),
+        ("SELECT md5(raw) AS v FROM input", DataType::LargeUtf8),
+        (
+            "SELECT arrow_cast(raw, 'BinaryView') AS v FROM input UNION ALL SELECT arrow_cast(raw, 'BinaryView') AS v FROM input",
+            DataType::BinaryView,
+        ),
+    ] {
+        let initial = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
+        let plan = finalize_guest_plan(&state, initial).unwrap();
+        let next = state.optimize(&plan).unwrap();
+        assert_eq!(plan, next, "another optimization changed {sql}");
+        assert_eq!(
+            plan.schema().as_arrow().field(0).data_type(),
+            &expected,
+            "{sql}"
+        );
+        let physical = state.create_physical_plan(&plan).await.unwrap();
+        validate_guest_result_types(&plan, &physical.schema())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn guest_declared_view_rejects_large_utf8_physical_type() {
+    use arrow::datatypes::Field;
+
+    let ctx = SessionContext::new_with_config(host_config(false, false, true));
+    let plan = ctx
+        .sql("SELECT arrow_cast('value', 'Utf8View') AS v")
+        .await
+        .unwrap()
+        .into_unoptimized_plan();
+    assert_eq!(
+        plan.schema().as_arrow().field(0).data_type(),
+        &DataType::Utf8View
+    );
+    let physical = Schema::new(vec![Field::new("v", DataType::LargeUtf8, false)]);
+    assert!(matches!(
+        validate_guest_result_types(&plan, &physical),
+        Err(DataFusionError::Execution(code)) if code == "guest_result_schema_mismatch"
+    ));
+}
+
+#[test]
+fn guest_scheduler_uses_small_batches_without_semi_join_reduction() {
+    let scratch = tempfile::tempdir().unwrap();
+    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
+    let scheduler = scheduler_session(host_config(false, false, true), runtime).unwrap();
+    assert_eq!(scheduler.config().batch_size(), 1024);
+    assert!(
+        !scheduler
+            .config()
+            .ballista_config()
+            .semi_join_reduction_enabled()
+    );
+}
+
+#[test]
+fn executor_function_sets_match_planners() {
+    let scratch = tempdir().unwrap();
+    let scratch = scratch.path().to_str().unwrap();
+    let config = host_config(false, false, true);
+    let runtime = query_runtime(scratch).unwrap();
+    let planner = planner_context(config.clone(), runtime.clone()).state();
+    let scheduler = scheduler_session(config.clone(), runtime.clone()).unwrap();
+    let executor = query_executor(
+        ExecutorRegistration::default(),
+        scratch,
+        runtime,
+        config,
+        &planner,
+    );
+    let registry = &executor.function_registry;
+    fn compare<T: Eq>(
+        planner: &str,
+        kind: &str,
+        planned: &HashMap<String, Arc<T>>,
+        executable: &HashMap<String, Arc<T>>,
+    ) -> Option<String> {
+        let missing = planned
+            .keys()
+            .filter(|name| !executable.contains_key(*name))
+            .collect::<BTreeSet<_>>();
+        let extra = executable
+            .keys()
+            .filter(|name| !planned.contains_key(*name))
+            .collect::<BTreeSet<_>>();
+        let mismatched = planned
+            .iter()
+            .filter_map(|(name, expected)| {
+                let actual = executable.get(name)?;
+                let equal = expected.as_ref() == actual.as_ref();
+                (!equal).then_some(name)
+            })
+            .collect::<BTreeSet<_>>();
+        let comparison = format!(
+            "{planner} {kind}: planner={}, executor={}, missing={missing:?}, extra={extra:?}, mismatched={mismatched:?}",
+            planned.len(),
+            executable.len(),
+        );
+        println!("{comparison}");
+        (!missing.is_empty() || !extra.is_empty() || !mismatched.is_empty()).then_some(comparison)
+    }
+
+    let differences = [("client", &planner), ("scheduler", &scheduler)]
+        .into_iter()
+        .flat_map(|(name, state)| {
+            [
+                compare(
+                    name,
+                    "scalar",
+                    state.scalar_functions(),
+                    &registry.scalar_functions,
+                ),
+                compare(
+                    name,
+                    "aggregate",
+                    state.aggregate_functions(),
+                    &registry.aggregate_functions,
+                ),
+                compare(
+                    name,
+                    "window",
+                    state.window_functions(),
+                    &registry.window_functions,
+                ),
+                compare(
+                    name,
+                    "higher-order",
+                    state.higher_order_functions(),
+                    &registry.higher_order_functions,
+                ),
+            ]
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(
+        differences.is_empty(),
+        "executor function sets differ: {differences:?}"
+    );
+}
+
+#[tokio::test]
+async fn planner_refuses_sql_function_registration() {
+    let scratch = tempdir().unwrap();
+    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
+    let planner = planner_context(host_config(false, false, true), runtime);
+    let error = planner
+        .sql_with_options(
+            "CREATE FUNCTION guest_test (DOUBLE) RETURNS DOUBLE RETURN $1 + 1.0",
+            read_only_sql_options(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("DDL not supported: CreateFunction"),
+        "{error}"
+    );
+    assert!(!planner.state().udfs().contains("guest_test"));
+}
+
 #[test]
 fn query_sessions_compete_for_one_memory_pool() {
     use datafusion::execution::memory_pool::MemoryConsumer;
 
     let scratch = tempfile::tempdir().unwrap();
     let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
-    let scheduler = scheduler_session(host_config(false, false), runtime.clone()).unwrap();
+    let scheduler = scheduler_session(host_config(false, false, false), runtime.clone()).unwrap();
     let executor = MemoryConsumer::new("executor").register(&runtime.memory_pool);
     let planner = MemoryConsumer::new("planner").register(&scheduler.runtime_env().memory_pool);
     executor.try_grow(QUERY_BYTES - 1).unwrap();

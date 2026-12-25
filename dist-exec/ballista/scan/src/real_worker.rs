@@ -1420,7 +1420,9 @@ async fn logs(rig: &Rig) {
 #[tokio::test]
 #[ignore = "requires the joined guest, authority, and ResultReader rig"]
 async fn guest_published_matches_native() {
+    use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
     use arrow::ipc::reader::StreamReader;
+    use datafusion::prelude::SessionConfig;
     use std::collections::BTreeMap;
     use std::fs::File;
 
@@ -1428,19 +1430,41 @@ async fn guest_published_matches_native() {
     let saved = PathBuf::from(std::env::var("AXON_GUEST_PARTS").unwrap());
     let tables: BTreeMap<String, (String, u64)> =
         serde_json::from_str(&std::env::var("AXON_GUEST_ORACLE").unwrap()).unwrap();
-    let ctx = SessionContext::new();
+    let mut config =
+        SessionConfig::new().set_bool("datafusion.optimizer.expand_views_at_output", true);
+    if let Ok(dialect) = std::env::var("AXON_GUEST_ORACLE_DIALECT") {
+        config = config.set_str("datafusion.sql_parser.dialect", &dialect);
+    }
+    let ctx = SessionContext::new_with_config(config);
     for (name, (folder, pin)) in tables {
         let (_, native) = oracle(&fixture.join(folder), pin);
         ctx.register_table(name, native).unwrap();
     }
-    let mut expected = ctx
+    let unordered = std::env::var("AXON_GUEST_UNORDERED");
+    let df = ctx
         .sql(&std::env::var("AXON_GUEST_SQL").unwrap())
         .await
-        .unwrap()
-        .execute_stream()
-        .await
         .unwrap();
+    // The scheduler optimizes a logical plan the client has already optimized.
+    // Match that sequence for the native schema and execute the original SQL.
+    let df = if unordered.as_deref() == Ok("by-value") {
+        ctx.execute_logical_plan(df.into_optimized_plan().unwrap())
+            .await
+            .unwrap()
+    } else {
+        df
+    };
+    let mut expected = df.execute_stream().await.unwrap();
     let schema = expected.schema();
+    if let Ok(output) = std::env::var("AXON_GUEST_VIEW_OUTPUT") {
+        assert_eq!(
+            schema.field_with_name("v").unwrap().data_type().to_string(),
+            output
+        );
+    }
+    let expected_rows = std::env::var("AXON_GUEST_EXPECTED_ROWS")
+        .ok()
+        .map(|rows| rows.parse::<usize>().unwrap());
     let parts = std::fs::read_dir(&saved).unwrap().count();
     let readers = (0..parts).map(|number| {
         let file = File::open(saved.join(format!("{number}.arrow"))).unwrap();
@@ -1448,7 +1472,35 @@ async fn guest_published_matches_native() {
         assert_eq!(reader.schema(), schema);
         reader
     });
-    if std::env::var("AXON_GUEST_UNORDERED").as_deref() == Ok("1") {
+    if let Some(key) = match unordered.as_deref() {
+        Ok("by-id") => Some("id"),
+        Ok("by-value") => Some("v"),
+        _ => None,
+    } {
+        // By-id fixtures have unique IDs. By-value cases have one column;
+        // sorting on it compares the full multiset, including duplicates.
+        let sorted = |batches: Vec<RecordBatch>| {
+            let batch = concat_batches(&schema, &batches).unwrap();
+            let column = batch.column_by_name(key).unwrap();
+            let order = sort_to_indices(column.as_ref(), None, None).unwrap();
+            take_record_batch(&batch, &order).unwrap()
+        };
+        let actual = readers
+            .flatten()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        if let Some(rows) = expected_rows {
+            assert_eq!(
+                actual.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rows,
+                "published row count"
+            );
+        }
+        let expected = expected.try_collect().await.unwrap();
+        assert_eq!(sorted(actual), sorted(expected));
+        return;
+    }
+    if unordered.as_deref() == Ok("1") {
         // The memory fixture has just two distinct binary values. Count their
         // exact bytes without assuming any ordering of unordered SQL results.
         let mut counts = std::collections::HashMap::<Vec<u8>, usize>::new();
@@ -1486,8 +1538,12 @@ async fn guest_published_matches_native() {
     let mut next = expected.try_next().await.unwrap();
     let mut position = 0;
     let mut rows = 0;
+    let mut nonempty_batches = 0;
+    let mut largest_batch = 0;
     for received in readers.flatten() {
         let received = received.unwrap();
+        nonempty_batches += usize::from(received.num_rows() > 0);
+        largest_batch = largest_batch.max(received.num_rows());
         let mut offset = 0;
         while offset < received.num_rows() {
             while next
@@ -1513,6 +1569,19 @@ async fn guest_published_matches_native() {
         next = expected.try_next().await.unwrap();
     }
     assert!(next.is_none(), "published rows missing");
+    if let Ok(limit) = std::env::var("AXON_GUEST_MAX_BATCH_ROWS") {
+        println!(
+            "guest_published_batch_shape rows={rows} batches={nonempty_batches} max_batch_rows={largest_batch} parts={parts}"
+        );
+        assert!(nonempty_batches > 1, "expected multiple published batches");
+        assert!(
+            largest_batch <= limit.parse::<usize>().unwrap(),
+            "published batch exceeds row limit"
+        );
+    }
+    if let Some(expected) = expected_rows {
+        assert_eq!(rows, expected, "published row count");
+    }
     if std::env::var("AXON_GUEST_SCHEMA_ONLY").as_deref() == Ok("1") {
         assert_eq!((parts, rows), (1, 0));
     } else {

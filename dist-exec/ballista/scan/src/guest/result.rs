@@ -465,7 +465,10 @@ mod tests {
         drop(bytes);
 
         let mut over = Part::new(&batch.schema()).unwrap();
-        assert!(!over.append(&binary(&payload)).unwrap());
+        assert!(
+            !over.append(&binary(&payload)).unwrap(),
+            "the end marker must count toward the part limit",
+        );
     }
 
     #[test]

@@ -12,17 +12,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow_flight::flight_service_server::FlightServiceServer;
 use axon_scan_task::ScanTask;
 use axon_scan_task::stream::{Identity, Metrics};
 use ballista_core::BALLISTA_PROTOCOL_VERSION;
 use ballista_core::config::{
     BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_CLIENT_PULL, BALLISTA_EXECUTION_MODE,
-    BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, TaskSchedulingPolicy,
+    BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, BALLISTA_SEMI_JOIN_REDUCTION, TaskSchedulingPolicy,
 };
 use ballista_core::execution_plans::DistributedQueryExec;
 use ballista_core::extension::SessionConfigExt;
+use ballista_core::registry::BallistaFunctionRegistry;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
     ExecutorOperatingSystemSpecification, ExecutorRegistration, ExecutorResource,
@@ -37,6 +38,7 @@ use ballista_executor::executor::{Executor, TasksDrainedFuture};
 use ballista_executor::executor_process::ExecutorProcessConfig;
 use ballista_executor::executor_server;
 use ballista_executor::flight_service::BallistaFlightService;
+use ballista_executor::metrics::LoggingMetricsCollector;
 use ballista_scheduler::cluster::BallistaCluster;
 use ballista_scheduler::config::{SchedulerConfig, TaskDistributionPolicy};
 use ballista_scheduler::scheduler_process::create_scheduler;
@@ -44,6 +46,7 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
@@ -360,16 +363,25 @@ async fn cancel_reason(cancelled: &mut watch::Receiver<Option<&'static str>>) ->
     }
 }
 
-fn host_config(adaptive: bool, one_slice: bool) -> SessionConfig {
-    SessionConfig::new_with_ballista()
+fn host_config(adaptive: bool, one_slice: bool, guest: bool) -> SessionConfig {
+    let config = SessionConfig::new_with_ballista()
         .with_target_partitions(VCORES)
+        .set_bool("datafusion.optimizer.expand_views_at_output", guest)
         .set_str(BALLISTA_EXECUTION_MODE, "staged")
         .set_bool(BALLISTA_CLIENT_PULL, false)
         .set_bool(BALLISTA_ADAPTIVE_PLANNER_ENABLED, adaptive)
         .set_str(
             BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK,
             if one_slice { "1" } else { "0" },
-        )
+        );
+    if guest {
+        // The scheduler runs this rewrite after the guest has reserved its scans.
+        config
+            .with_batch_size(1024)
+            .set_bool(BALLISTA_SEMI_JOIN_REDUCTION, false)
+    } else {
+        config
+    }
 }
 
 fn query_runtime(scratch: &str) -> Result<Arc<RuntimeEnv>> {
@@ -390,6 +402,38 @@ fn scheduler_session(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> Result<
         .build())
 }
 
+fn planner_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> SessionContext {
+    SessionContext::new_with_state(
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .build(),
+    )
+}
+
+fn query_executor(
+    metadata: ExecutorRegistration,
+    scratch: &str,
+    runtime: Arc<RuntimeEnv>,
+    config: SessionConfig,
+    planner: &SessionState,
+) -> Executor {
+    Executor::with_default_execution_engine(
+        metadata,
+        scratch,
+        Arc::new(move |_| {
+            #[cfg(test)]
+            tests::observe_pool(2, &runtime);
+            Ok(runtime.clone())
+        }),
+        Arc::new(move || config.clone()),
+        Arc::new(BallistaFunctionRegistry::from(planner)),
+        Arc::new(LoggingMetricsCollector::default()),
+        VCORES,
+    )
+}
+
 async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -398,6 +442,28 @@ async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
         .local_addr()
         .map_err(|_| host_error("host listener address failed"))?;
     Ok((listener, address))
+}
+
+fn finalize_guest_plan(state: &SessionState, plan: LogicalPlan) -> Result<LogicalPlan> {
+    // The scheduler optimizes again, which can expand views only exposed by the first pass.
+    let plan = state
+        .optimize(&plan)
+        .map_err(|_| rejected("cannot finalize guest result schema"))?;
+    validate_result_schema(plan.schema().as_arrow()).map_err(host_error)?;
+    Ok(plan)
+}
+
+fn validate_guest_result_types(plan: &LogicalPlan, physical: &Schema) -> Result<()> {
+    let declared = plan
+        .schema()
+        .as_arrow()
+        .fields()
+        .iter()
+        .map(|field| field.data_type());
+    if !declared.eq(physical.fields().iter().map(|field| field.data_type())) {
+        return Err(host_error("guest_result_schema_mismatch"));
+    }
+    Ok(())
 }
 
 fn guest_scan_count(
@@ -469,19 +535,13 @@ async fn run(
     };
     let registry = Arc::new(AdmissionRegistry::for_host(planning.clone(), gate.clone()));
     let runner = Arc::new(HostRunner { http, stopped });
-    let config = host_config(query.adaptive, query.one_slice_per_task);
+    let config = host_config(query.adaptive, query.one_slice_per_task, gate.is_some());
     let submitter = Uuid::new_v4().to_string();
     let client_config = config
         .clone()
         .with_ballista_grpc_metadata([(SUBMITTER_HEADER.into(), submitter.clone())].into());
     let runtime = query_runtime(scratch)?;
-    let ctx = SessionContext::new_with_state(
-        SessionStateBuilder::new()
-            .with_config(client_config)
-            .with_runtime_env(runtime.clone())
-            .with_default_features()
-            .build(),
-    );
+    let ctx = planner_context(client_config, runtime.clone());
     #[cfg(test)]
     {
         crate::real_worker::rss::pool(&ctx.runtime_env().memory_pool);
@@ -502,14 +562,18 @@ async fn run(
             let plan = ctx.sql_with_options(&query.sql, read_only_sql_options()).await
                 .and_then(|frame| frame.into_optimized_plan())
                 .map_err(|_| rejected("cannot plan read-only SQL"))?;
-            if gate.is_some() {
-                validate_result_schema(plan.schema().as_arrow()).map_err(host_error)?;
-            }
+            let state = ctx.state();
+            let plan = if gate.is_some() {
+                finalize_guest_plan(&state, plan)?
+            } else {
+                plan
+            };
             // Plan every scan before opening a Worker connection. The scheduler
             // independently validates the projected scans it creates on decode.
-            let physical = ctx.state().create_physical_plan(&plan).await
+            let physical = state.create_physical_plan(&plan).await
                 .map_err(|_| rejected("query cannot use the admitted Worker slices"))?;
             if let Some(gate) = &gate {
+                validate_guest_result_types(&plan, &physical.schema())?;
                 let slices = guest_scan_count(physical, config.options())?;
                 gate.reserve(slices).map_err(host_error)?;
             }
@@ -593,17 +657,12 @@ async fn run(
         }),
         ballista_protocol_version: BALLISTA_PROTOCOL_VERSION,
     };
-    let executor_config = config.clone();
-    let executor = Arc::new(Executor::new_basic(
+    let executor = Arc::new(query_executor(
         metadata,
         scratch,
-        Arc::new(move |_| {
-            #[cfg(test)]
-            tests::observe_pool(2, &runtime);
-            Ok(runtime.clone())
-        }),
-        Arc::new(move || executor_config.clone()),
-        VCORES,
+        runtime,
+        config.clone(),
+        &ctx.state(),
     ));
     let codec = BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::new(
         logical.clone(),
