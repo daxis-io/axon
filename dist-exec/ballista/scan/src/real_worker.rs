@@ -1430,9 +1430,12 @@ async fn guest_published_matches_native() {
     let saved = PathBuf::from(std::env::var("AXON_GUEST_PARTS").unwrap());
     let tables: BTreeMap<String, (String, u64)> =
         serde_json::from_str(&std::env::var("AXON_GUEST_ORACLE").unwrap()).unwrap();
-    let ctx = SessionContext::new_with_config(
-        SessionConfig::new().set_bool("datafusion.optimizer.expand_views_at_output", true),
-    );
+    let mut config =
+        SessionConfig::new().set_bool("datafusion.optimizer.expand_views_at_output", true);
+    if let Ok(dialect) = std::env::var("AXON_GUEST_ORACLE_DIALECT") {
+        config = config.set_str("datafusion.sql_parser.dialect", &dialect);
+    }
+    let ctx = SessionContext::new_with_config(config);
     for (name, (folder, pin)) in tables {
         let (_, native) = oracle(&fixture.join(folder), pin);
         ctx.register_table(name, native).unwrap();

@@ -23,6 +23,7 @@ use ballista_core::config::{
 };
 use ballista_core::execution_plans::DistributedQueryExec;
 use ballista_core::extension::SessionConfigExt;
+use ballista_core::registry::BallistaFunctionRegistry;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
     ExecutorOperatingSystemSpecification, ExecutorRegistration, ExecutorResource,
@@ -37,6 +38,7 @@ use ballista_executor::executor::{Executor, TasksDrainedFuture};
 use ballista_executor::executor_process::ExecutorProcessConfig;
 use ballista_executor::executor_server;
 use ballista_executor::flight_service::BallistaFlightService;
+use ballista_executor::metrics::LoggingMetricsCollector;
 use ballista_scheduler::cluster::BallistaCluster;
 use ballista_scheduler::config::{SchedulerConfig, TaskDistributionPolicy};
 use ballista_scheduler::scheduler_process::create_scheduler;
@@ -392,6 +394,38 @@ fn scheduler_session(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> Result<
         .build())
 }
 
+fn planner_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> SessionContext {
+    SessionContext::new_with_state(
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .build(),
+    )
+}
+
+fn query_executor(
+    metadata: ExecutorRegistration,
+    scratch: &str,
+    runtime: Arc<RuntimeEnv>,
+    config: SessionConfig,
+    planner: &SessionState,
+) -> Executor {
+    Executor::with_default_execution_engine(
+        metadata,
+        scratch,
+        Arc::new(move |_| {
+            #[cfg(test)]
+            tests::observe_pool(2, &runtime);
+            Ok(runtime.clone())
+        }),
+        Arc::new(move || config.clone()),
+        Arc::new(BallistaFunctionRegistry::from(planner)),
+        Arc::new(LoggingMetricsCollector::default()),
+        VCORES,
+    )
+}
+
 async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -499,13 +533,7 @@ async fn run(
         .clone()
         .with_ballista_grpc_metadata([(SUBMITTER_HEADER.into(), submitter.clone())].into());
     let runtime = query_runtime(scratch)?;
-    let ctx = SessionContext::new_with_state(
-        SessionStateBuilder::new()
-            .with_config(client_config)
-            .with_runtime_env(runtime.clone())
-            .with_default_features()
-            .build(),
-    );
+    let ctx = planner_context(client_config, runtime.clone());
     #[cfg(test)]
     {
         crate::real_worker::rss::pool(&ctx.runtime_env().memory_pool);
@@ -621,17 +649,12 @@ async fn run(
         }),
         ballista_protocol_version: BALLISTA_PROTOCOL_VERSION,
     };
-    let executor_config = config.clone();
-    let executor = Arc::new(Executor::new_basic(
+    let executor = Arc::new(query_executor(
         metadata,
         scratch,
-        Arc::new(move |_| {
-            #[cfg(test)]
-            tests::observe_pool(2, &runtime);
-            Ok(runtime.clone())
-        }),
-        Arc::new(move || executor_config.clone()),
-        VCORES,
+        runtime,
+        config.clone(),
+        &ctx.state(),
     ));
     let codec = BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::new(
         logical.clone(),
