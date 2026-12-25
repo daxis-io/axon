@@ -17,13 +17,6 @@ permissions:
 
 jobs:
   joined:
-    # The no-restart job is a control. It changes only Docker's restart policy
-    # and cannot stand in for the job that keeps the policy workerd sets.
-    name: joined (${{ matrix.restart }})
-    strategy:
-      fail-fast: false
-      matrix:
-        restart: [workerd-policy, no-restart]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -65,6 +58,11 @@ jobs:
           test -x "$oracle"
           echo "AXON_STAGE_C_BINARY=$oracle" >> "$GITHUB_ENV"
       - name: Build the local guest image
+        id: image
         run: bash dist-exec/qualification/ballista-joined-proof/image.sh dist-exec/ballista/target/release/axon-ballista-guest
       - name: Run the real guest and private services
-        run: bash dist-exec/qualification/ballista-joined-proof/groups.sh ${{ matrix.restart }}
+        run: bash dist-exec/qualification/ballista-joined-proof/groups.sh
+      # This documents local workerd only. It fails if that behavior changes.
+      - name: Demonstrate that local workerd restarts a failed guest
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: bash dist-exec/qualification/ballista-joined-proof/groups.sh workerd-restart-demo

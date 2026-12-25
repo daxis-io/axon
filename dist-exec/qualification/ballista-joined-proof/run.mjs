@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {breakpoint} from "./breakpoint.mjs";
-import {cases, debuggerPoints, expected, fixed, groups} from "./matrix.mjs";
+import {cases, debuggerPoints, demonstration, expected, fixed, groups} from "./matrix.mjs";
 import {randomBytes} from "node:crypto";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
@@ -98,7 +98,7 @@ function sudo(...args) {
     return execFileSync("sudo", args, {encoding: "utf8", timeout: 10_000}).trim();
 }
 
-function applyLimits(app, job, leafSecret, noRestart) {
+function applyLimits(app, job, leafSecret, keepPolicy) {
     function checkEnv(env) {
         const unexpected = Object.keys(env).filter(key => !allowedEnv.has(key) &&
             !(Object.hasOwn(placementEnv, key) && env[key] === placementEnv[key]));
@@ -119,12 +119,14 @@ function applyLimits(app, job, leafSecret, noRestart) {
     assert.deepEqual(actual.RootFS.Layers, expected.RootFS.Layers);
     assert.deepEqual(actual.Config.Entrypoint, expected.Config.Entrypoint);
     const policy = app.HostConfig.RestartPolicy;
-    docker("update", ...(noRestart ? ["--restart=no"] : []), "--cpus", "0.5", "--memory", "4g", "--memory-swap", "4g", app.Id);
+    // Local workerd asks Docker to restart a failed guest without limit. Only the demonstration keeps that.
+    docker("update", ...(keepPolicy ? [] : ["--restart=no"]), "--cpus", "0.5", "--memory", "4g", "--memory-swap", "4g", app.Id);
     const limited = inspect(app.Id);
     assert.equal(limited.HostConfig.Memory, bytes4GiB);
     assert.equal(limited.HostConfig.MemorySwap, bytes4GiB);
-    if (noRestart) assert.equal(limited.HostConfig.RestartPolicy.Name, "no");
-    else assert.deepEqual(limited.HostConfig.RestartPolicy, policy);
+    if (keepPolicy) assert.deepEqual([policy, limited.HostConfig.RestartPolicy],
+        Array(2).fill({Name: "on-failure", MaximumRetryCount: 0}), "workerd changed its Docker restart policy");
+    else assert.equal(limited.HostConfig.RestartPolicy.Name, "no", "Docker's restart policy is still on");
     const pid = limited.State.Pid;
     assert.ok(pid > 0, "missing running guest");
     assert.equal(limited.HostConfig.NanoCpus, 500_000_000);
@@ -148,7 +150,7 @@ function applyLimits(app, job, leafSecret, noRestart) {
     const permissions = Number.parseInt(mode, 8);
     const effectiveMode = uid === "65532" ? permissions >> 6 : gid === "65532" ? permissions >> 3 : permissions;
     assert.equal(effectiveMode & 3, 3, "scratch is not writable and traversable by the guest");
-    return {id: limited.Id, name: limited.Name, pid, cgroup, cap, fsType, policy};
+    return {id: limited.Id, name: limited.Name, pid, cgroup, cap, fsType, policy: limited.HostConfig.RestartPolicy.Name};
 }
 
 async function networkCheck(app, probe) {
@@ -297,15 +299,13 @@ async function main() {
     assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
     assert.ok(!Object.keys(process.env).some(key => /^(AWS_|CLOUDFLARE_API_TOKEN|CLOUDFLARE_API_KEY)/.test(key)));
     const group = process.argv[2] ?? "normal";
-    const mode = process.argv[3] ?? "workerd-policy";
     assert.ok(Object.hasOwn(fixed, group) || Object.hasOwn(groups, group), "unknown proof group");
-    assert.ok(["workerd-policy", "no-restart"].includes(mode), "unknown restart mode");
-    const label = `${group}-${mode}`;
+    const demonstrating = group === demonstration;
     const faults = Object.hasOwn(groups, group) ? cases(group) : [];
     const folder = await mkdtemp(join(process.env.RUNNER_TEMP, "ballista-joined."));
     await chmod(folder, 0o755);
-    const authorityName = `joined-authority-${label}`;
-    const leafName = `joined-scan-${label}`;
+    const authorityName = `joined-authority-${group}`;
+    const leafName = `joined-scan-${group}`;
     const authorityPort = await port(), leafPort = await port();
     assert.notEqual(authorityPort, leafPort);
     const leafSecret = randomBytes(24).toString("hex");
@@ -316,7 +316,7 @@ async function main() {
     const note = (subject, event, data = {}, at = Date.now()) => subject?.timeline.push({at, event, ...data});
     function pass(name, data = {}) {
         passed.add(name);
-        console.log(JSON.stringify({test: name, result: "pass", mode, ...data}));
+        console.log(JSON.stringify({test: name, result: "pass", ...data}));
     }
     function timeline(subject) {
         const from = subject.timeline[0]?.at ?? 0;
@@ -354,7 +354,7 @@ async function main() {
                 const status = spawnSync("docker", ["logs", "--tail", "12", id], {encoding: "utf8", timeout: 1000});
                 const lines = `${status.stdout ?? ""}\n${status.stderr ?? ""}`.split("\n")
                     .filter(text => /^(guest_[a-z_]+|\d+ \d+ \d+ \d+)$/.test(text));
-                const exit = {code: Number(Actor.Attributes.exitCode), lines};
+                const exit = {code: Number(Actor.Attributes.exitCode), lines, policy: app?.HostConfig.RestartPolicy.Name};
                 owner.exits.push(exit);
                 if (!owner.events.includes("planning")) {
                     console.error(JSON.stringify({test: owner.name, event: "guest-exit-before-planning", ...exit}));
@@ -401,11 +401,13 @@ async function main() {
                 note(subject, event, {live: Boolean(active?.State.Running)});
                 if (active?.State.Running) {
                     const {Status, Restarting, Pid} = active.State;
+                    if (demonstrating) subject.early ??= {event, status: Status, restarting: Restarting,
+                        sameContainer: active.Id === subject.app?.id, policy: active.HostConfig.RestartPolicy.Name};
                     console.error(JSON.stringify({test: subject.name, event, liveGuest: true,
                         sameContainer: active.Id === subject.app?.id, sameProcess: Pid === subject.app?.pid,
                         status: Status, restarting: Restarting, restartCount: active.RestartCount,
                         restartPolicy: active.HostConfig.RestartPolicy}));
-                    throw new Error(`${subject.name}: ${event} while Docker still showed a live guest`);
+                    if (!demonstrating) throw new Error(`${subject.name}: ${event} while Docker still showed a live guest`);
                 }
                 response.writeHead(204).end();
                 return;
@@ -419,7 +421,7 @@ async function main() {
             if (event === "before-bind") {
                 const app = await until(() => container(job.id), "Docker guest", 2500);
                 owned.add(app.Id);
-                job.app ??= applyLimits(app, job, leafSecret, mode === "no-restart");
+                job.app ??= applyLimits(app, job, leafSecret, demonstrating);
             }
             if (event === "planning" && job.network) {
                 job.network = false;
@@ -619,6 +621,8 @@ async function main() {
         assert.equal((await authority.call("open")).ok, true);
         const single = {
             joined_image_query: [["fact"], sqlFor("fact")],
+            local_workerd_restarts_failed_guest: [["fact"], sqlFor("fact"), false,
+                {name: "local_workerd_restarts_failed_guest", point: "planning", victim: "stop"}],
             joined_image_upload_busy: [["fact"], sqlFor("fact")],
             joined_image_network: [["fact"], sqlFor("fact")],
             joined_image_publish_deadline: [["fact"], sqlFor("fact"), false, undefined, publishDeadline],
@@ -662,16 +666,16 @@ async function main() {
         for (const one of jobs.values()) {
             if (!one.error || failed.has(one.name)) continue;
             failed.add(one.name);
-            console.log(JSON.stringify({test: one.name, result: "fail", mode, reason: redact(one.error.message)}));
+            console.log(JSON.stringify({test: one.name, result: "fail", reason: redact(one.error.message)}));
             timeline(one);
         }
         const missing = expected(group).filter(name => !passed.has(name));
         if (failed.size || missing.length) {
-            console.log(JSON.stringify({group: label, failed: [...failed], notPassed: missing}));
+            console.log(JSON.stringify({group, failed: [...failed], notPassed: missing}));
             process.exitCode = 1;
-        } else console.log(`group complete: ${label}`);
+        } else console.log(`group complete: ${group}`);
     } catch (cause) {
-        console.log(JSON.stringify({group: label, notPassed: expected(group).filter(name => !passed.has(name))}));
+        console.log(JSON.stringify({group, notPassed: expected(group).filter(name => !passed.has(name))}));
         // Wrangler logs contain synthetic bindings. Keep raw logs local to the runner.
         console.error(redact(cause.message));
         for (const label of ["authority", "leaf"]) {
@@ -715,7 +719,7 @@ async function main() {
             return;
         } catch (cause) {
             failed.add(name).add(job.name);
-            console.log(JSON.stringify({test: job.name, result: "fail", mode, hit: job.hit,
+            console.log(JSON.stringify({test: job.name, result: "fail", hit: job.hit,
                 victim: job.scenario?.victim, reason: redact(cause.message), exits: job.exits,
                 storageSends: job.storageSends, stopReads: job.stopReads}));
             if (job.nativeCheck) console.log(JSON.stringify({test: job.name, native: await job.nativeCheck()}));
@@ -796,12 +800,29 @@ async function main() {
             const row = await authority.call("evidence", {job: job.id});
             return row.container_stopped && row;
         }, name + " physical stop", memory ? 300_000 : name.endsWith("-next") ? 240_000 : 150_000);
+        const startsOf = () => [...(started.get(job.id) ?? []), ...(started.get(job.app?.id) ?? [])];
+        if (demonstrating) {
+            // Pass only if one failed guest was started again and its stop was confirmed while Docker had it live.
+            await until(() => startsOf().length > 1, "Docker restarted the failed guest", 10_000);
+            assert.equal(new Set(startsOf()).size, 1, "Docker started a different guest");
+            const [first] = job.exits;
+            assert.ok(first?.code > 0 && first.code !== 137, "the guest did not exit with an error by itself");
+            const settled = job.timeline.find(({event}) => event === "runner-monitor-settled");
+            assert.deepEqual([settled?.running, settled?.exitCode], [false, first.code], "the Runner did not see that exit");
+            assert.ok(job.early, "the stop was not confirmed while the guest was live");
+            assert.deepEqual([job.early.sameContainer, job.early.policy], [true, "on-failure"]);
+            timeline(job);
+            pass(name, {firstExit: first.code, starts: startsOf().length, confirmedEarly: job.early});
+            return;
+        }
         assert.ok(!container(job.id)?.State.Running, "authority confirmed a live guest");
-        const starts = [...(started.get(job.id) ?? []), ...(started.get(job.app?.id) ?? [])];
+        const starts = startsOf();
         const distinct = new Set(starts).size;
-        assert.ok(distinct <= 1 && starts.length <= 1,
+        // A guest that reached bind was started exactly once. Any other case never started one.
+        assert.deepEqual([starts.length, distinct], job.app ? [1, 1] : [0, 0],
             `${name}: Docker journal recorded ${starts.length} starts across ${distinct} guests`);
-        if (job.app) assert.equal(distinct, 1, "Docker journal missed the guest start");
+        if (job.app) assert.equal(job.app.policy, "no");
+        for (const {policy} of job.exits) assert.ok([undefined, "no"].includes(policy), "a guest exited with Docker's restart policy on");
         countsStayInBudget(terminal, job.debits);
         countsStayInBudget(terminal, job.storageSends);
         const codes = new Set(job.exits.flatMap(exit => exit.lines).filter(line => resultCodes.includes(line)));
@@ -858,6 +879,7 @@ async function main() {
                 }
             }
             pass(name, {hit: job.hit, victim: scenario?.victim, guestCode: refusedCode, state: terminal.state,
+                restartPolicy: job.app?.policy, starts: starts.length,
                 stopCallsPerScan: [...job.stopCalls.values()].map(calls => calls.size),
                 authorized: terminal.counts, storageSends: job.storageSends});
             return;
@@ -887,7 +909,7 @@ async function main() {
         pass(name, {resultBytes: manifest.totalBytes, parts: manifest.parts.length,
             hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap,
             stopCallsPerScan: [...job.stopCalls.values()].map(calls => calls.size),
-            restartPolicy: job.app?.policy, disk: job.app?.fsType, compacted: job.compacted});
+            restartPolicy: job.app?.policy, starts: starts.length, disk: job.app?.fsType, compacted: job.compacted});
     }
 }
 

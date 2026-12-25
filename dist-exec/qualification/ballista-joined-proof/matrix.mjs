@@ -9,6 +9,10 @@ export const fixed = {
     refused: ["joined_image_dictionary", "joined_image_wide_views"],
 };
 
+// Documents local workerd. It is not part of the proof and is the only group that keeps Docker's restart policy.
+export const demonstration = "workerd-restart-demo";
+fixed[demonstration] = ["local_workerd_restarts_failed_guest"];
+
 export const groups = {
     // Drop the Runner's Docker monitoring connection while the guest stays alive.
     contact: [["planning", ["contact"]]],

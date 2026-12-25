@@ -16,20 +16,22 @@ publishing it.
 
 ## Results
 
-CI runs the proof as two jobs. `joined (workerd-policy)` keeps the Docker
-restart policy that workerd sets and is the proof. `joined (no-restart)` is a
-control that changes only that policy. A passing control never stands in for a
-failing proof.
+The `joined` job runs the proof. It turns off Docker's restart policy for each
+guest and changes nothing else about how the guest stops. Each case checks that
+the policy is off and that Docker started the guest exactly once, or not at all
+when the case ends before launch. A separate step runs the restart demonstration
+described below.
 
 `matrix.mjs` lists every case. A group completes only when each of its named
 cases has passed. A failed case is cleaned up so that the later ones still run.
 Failures print a timeline that puts the Runner's own view of its container
 beside Docker's events.
 
-## Known failure: Docker restarts a guest that exits with an error
+## Local workerd restarts a failed guest
 
-Under `workerd-policy`, a guest that exits with a nonzero code can be running
-again when the Runner confirms its stop:
+workerd 1.20261217.1, which Wrangler pins here, runs containers through Docker.
+With its own settings, a guest that exits with an error can be running again when
+the Runner confirms its stop:
 
 1. workerd creates the container with Docker's `on-failure` restart policy and
    no retry limit (`server/container/client.rs`, `create_container`).
@@ -40,14 +42,29 @@ again when the Runner confirms its stop:
 
 The authority and Runner need not have restarted. Once a guest has bound, each
 restarted copy is a new boot and is refused at bind. A guest that had not bound
-yet can still bind after a restart and run the whole query, as
-`before-bind--authority` shows. The affected cases stay red, because the check is
-right to object to a live container or a second start.
+yet can bind after a restart and run the whole query.
 
-Cloudflare documents that an instance returns to the stopped state when its
-process exits, and that a Durable Object must start it again after an
-out-of-memory stop. It does not state in general that nothing restarts a
-container after an error. The hosted trial must check that.
+The proof turns the policy off because Cloudflare documents a different
+behavior: an instance returns to the stopped state when its process exits, and a
+Durable Object must start it again after an out-of-memory stop. With the policy
+on, the proof would test Docker's restarts and not our stop protocol. The check
+that no stop is confirmed while the guest is live is unchanged.
+
+`local_workerd_restarts_failed_guest` keeps workerd's policy. It passes only when
+Docker starts the failed guest again and the Runner confirms its stop while
+Docker has it live. If it fails, a workerd or Runner change may have altered this
+behavior, so review this section and the policy change. It documents a local tool
+and proves nothing about Cloudflare.
+
+## What the first hosted trial must check
+
+Cloudflare does not state in general that nothing restarts a container after an
+error. The first hosted trial must check:
+
+- A container that exits with an error is not started again.
+- What the Runner sees at that moment: the value of `running` and the exit code
+  from `monitor()`.
+- A guest that exits before bind does not come back and bind.
 
 ## Known failure: list and map functions
 
