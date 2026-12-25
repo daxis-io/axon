@@ -65,7 +65,7 @@ function observed(ctx, env) {
             });
         },
         async destroy() {
-            if (hold) {
+            if (hold && box.running) {
                 // In a STOP case the guest must end because of STOP, so the Runner's destroy waits its turn.
                 const [row] = ctx.storage.sql.exec("SELECT job FROM launch").toArray();
                 const {allow} = await (await checkpoint(env, "may-destroy", {job: row?.job})).json();

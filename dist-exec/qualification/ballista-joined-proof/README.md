@@ -113,7 +113,8 @@ Use an isolated, capped trial with the exact release image. Go in this order.
    destroy.
 5. **Check the instance.** User, `MALLOC_ARENA_MAX`, half a CPU, 4 GiB, scratch
    type and free space on the 8 GB disk with the image installed. Check that the
-   guest cannot reach DNS, IPv6 or a public address.
+   guest cannot reach UDP, DNS, IPv6 or a public address. Local workerd lets the
+   guest's UDP out, so test UDP first.
 6. **Run a small query** of about 30 slices. Measure cold start against the
    5-second bind and 30-second launch windows. Compare the bill with the price
    table.
@@ -137,8 +138,12 @@ Use an isolated, capped trial with the exact release image. Go in this order.
 - Wrangler enables outbound interception with Internet disabled. A container on
   a normal bridge first reaches each witness on the runner: IPv4 TCP and UDP, a
   DNS question on port 53, and IPv6 TCP and UDP. The same probe then runs in the
-  guest's container as the guest's user, and no witness may hear from it. IPv6
-  may fail there only because the guest has no IPv6 route. No outside host is
+  guest's container as the guest's user, and only the UDP witness
+  may hear from it. **Local workerd does not block the guest's IPv4 UDP**, even
+  with Internet disabled: its helper container sits on Docker's normal bridge
+  and intercepts TCP. The case states this result exactly, so it fails if either
+  side changes. TCP, DNS and IPv6 must be blocked. IPv6 may fail there only
+  because the guest has no IPv6 route. No outside host is
   contacted, so this says nothing about a public address or Cloudflare's network.
 - The scan credential must not appear in the guest's Docker record, which holds
   its environment, arguments, mounts and labels, or in the running process's

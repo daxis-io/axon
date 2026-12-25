@@ -164,7 +164,9 @@ function applyLimits(app, job, leafSecret, keepPolicy) {
     return {id: limited.Id, name: limited.Name, pid, cgroup, cap, fsType, policy: limited.HostConfig.RestartPolicy.Name};
 }
 
-// A container on a normal bridge can reach every witness here. The guest must reach none of them.
+// Local workerd intercepts the guest's TCP. It does not stop the guest's UDP over IPv4 (see the README).
+const reachable = ["udp"];
+// A container on a normal bridge can reach every witness here. The guest must reach none but the one above.
 async function networkCheck(app, probe) {
     const host = "198.18.0.1", host6 = "fd00:4c::1", answer = "axon-host-witness";
     const received = {tcp: 0, udp: 0, dns: 0, tcp6: 0, udp6: 0};
@@ -218,13 +220,17 @@ async function networkCheck(app, probe) {
         docker("cp", probe, `${app.id}:/axon-network-probe`);
         const blocked = await Promise.all(targets.map(([, protocol, address, number]) => run(["exec", "--user", "65532:65532",
             app.id, "/axon-network-probe", protocol, address, String(number)])));
-        for (const [i, [kind]] of targets.entries()) {
+        const found = Object.fromEntries(targets.map(([kind], i) => {
             const {status, signal, errors} = blocked[i];
-            assert.ok((status === 1 || status === 142) && !/Error response from daemon|OCI runtime exec failed/.test(errors),
-                `guest ${kind} probe did not show refusal (exit ${status}, signal ${signal})`);
-            assert.equal(received[kind], 1, `guest ${kind} traffic reached the direct witness`);
+            assert.ok([0, 1, 142].includes(status) && !/Error response from daemon|OCI runtime exec failed/.test(errors),
+                `guest ${kind} probe did not run (exit ${status}, signal ${signal})`);
+            return [kind, status === 0 || received[kind] !== 1 ? "reached" : "blocked"];
+        }));
+        console.log(JSON.stringify({test: "joined_image_network", guestNetwork: found}));
+        for (const [kind, result] of Object.entries(found)) {
+            assert.equal(result, reachable.includes(kind) ? "reached" : "blocked", `guest ${kind} traffic`);
         }
-        return targets.map(([kind]) => kind);
+        return found;
     } finally {
         for (const close of closing.reverse()) close();
     }
@@ -366,7 +372,8 @@ class HttpFailure extends Error {
     }
 }
 // What Wrangler's proxy or the socket reports when workerd dies under a request. A timeout is neither.
-const cutOff = cause => cause instanceof HttpFailure ? cause.status >= 500 :
+const cutOff = cause => cause instanceof HttpFailure
+    ? cause.status >= 500 && /Network connection lost|Your worker restarted mid-request/.test(cause.message) :
     cause instanceof TypeError && /fetch failed|terminated/.test(cause.message);
 
 async function main() {
@@ -550,7 +557,7 @@ async function main() {
             }
             if (event === "planning" && subject.network) {
                 subject.network = false;
-                subject.refusedNetwork = await networkCheck(subject.app, probe);
+                subject.guestNetwork = await networkCheck(subject.app, probe);
                 const {denied} = await authority.call("runner-confirm-probe", {job: subject.id});
                 assert.equal(denied, true, "Runner ingress exposed confirmStopped");
                 const current = await authority.call("evidence", {job: subject.id});
@@ -596,8 +603,9 @@ async function main() {
                 if (subject.scenario?.point === "batch" && !subject.hit) subject.batchSend = data.send;
                 await hit(event, subject);
                 // One read a second keeps the stopped scan reading until its next STOP check is due.
+                // A scan told to ignore STOP reads faster, so that it finishes well after the limit but within the hold.
                 const paced = subject.batchSend === data.send && subject.scenario.victim === "stop";
-                return reply({pace: paced ? 1000 : 0});
+                return reply({pace: paced ? (subject.fault ? 300 : 1000) : 0});
             }
             if (event === "upload-arrival") {
                 const busy = (subject.name === "joined_image_upload_busy" || subject.scenario?.point === "busy-wait") && subject.uploads === 0;
@@ -800,7 +808,7 @@ async function main() {
             check_late_start_after_none: [...fact, {breaks: /Docker started 1 times across 1 guests, expected 0/, unlaunched: true}],
             check_17th_stop_attempt: [...fact, {breaks: /a scan made 17 STOP attempts, above 16/, fault: "too-many-stops"}],
             check_lost_stop_report: [...fact, {breaks: /STOP report missing: recorded 1,2,3 of 4/, fault: "lost-report"}],
-            check_scan_ignores_stop: [...fact, {breaks: /a scan ignored STOP and finished.*the targeted scan ended with success/,
+            check_scan_ignores_stop: [...fact, {breaks: /a scan ignored STOP and finished.*a scan started a read \d+ ms after STOP.*the targeted scan ended with success/,
                 fault: "ignore-stop", scenario: {name: "check_scan_ignores_stop", point: "batch", victim: "stop"}}],
         };
         for (const name of fixed[group] ?? []) {
@@ -1120,7 +1128,7 @@ async function main() {
                 assert.equal(terminal.counts.upload, 1);
             }
             if (name === "joined_image_sort_random_text") assert.equal(job.compacted, true, "sort never compacted Arrow data");
-            if (name === "joined_image_network") assert.equal(job.refusedNetwork.length, 5);
+            if (name === "joined_image_network") assert.equal(job.guestNetwork?.tcp, "blocked");
         }
         const common = {restartPolicy: job.app?.policy, starts: job.starts.length, exitCode: job.exits[0]?.code, stopCallsPerScan: stopCalls};
         if (!manifest.ok) {
@@ -1177,7 +1185,7 @@ async function main() {
         assert.equal(subject, job);
         pass(name, {resultBytes: manifest.totalBytes, parts: manifest.parts.length,
             hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap, ...common,
-            disk: job.app?.fsType, compacted: job.compacted, refusedNetwork: job.refusedNetwork, memory: job.memory?.()});
+            disk: job.app?.fsType, compacted: job.compacted, guestNetwork: job.guestNetwork, memory: job.memory?.()});
     }
 }
 
