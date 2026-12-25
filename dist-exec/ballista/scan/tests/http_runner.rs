@@ -918,7 +918,7 @@ async fn read_late_scan(slow_reader: bool) {
     done["rows"] = json!(2 + BATCH_ROWS);
     done["batches"] = json!(2);
     let rest = [
-        frame(BATCH, &ipc(&next.schema(), &[next.clone()])),
+        frame(BATCH, &ipc(&next.schema(), std::slice::from_ref(&next))),
         control(SUCCESS, &done),
     ]
     .concat();

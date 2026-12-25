@@ -237,8 +237,9 @@ export async function guestJoined(rig, selected, memory = false) {
                 if (job.fault === "scan-cutoff-exhaust") return;
                 response.write(bytes.subarray(0, terminal));
                 await delay(Math.max(0, started + 106_000 - performance.now()));
-                if (response.destroyed) job.lateCompletion = true;
-                else response.end(bytes.subarray(terminal));
+                const disconnected = response.destroyed;
+                job.lateCompletion.resolve(disconnected);
+                if (!disconnected) response.end(bytes.subarray(terminal));
                 return;
             }
             await pipeline(Readable.fromWeb(upstream.body), response);
@@ -273,7 +274,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 assert.equal(admitted.ok, true, `${test.name} admission: ${admitted.error ?? ""}`);
                 job = {...test, id: admitted.job.id, token: admitted.token, metadata: 0, scans: 0, toWorker: 0,
                     uploads: 0, busy: 0, fails: 0, publishes: 0, parts: new Map(),
-                    identities: [], scanBusy: 0, cutoffs: [],
+                    identities: [], scanBusy: 0, cutoffs: [], lateCompletion: Promise.withResolvers(),
                     release: Promise.withResolvers(), slotReady: Promise.withResolvers(), releaseSlot: Promise.withResolvers()};
                 await runGuest(test, job, target, fixtures);
             } catch (error) {
@@ -351,7 +352,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 assert.deepEqual(job.identities.map(id => id.task_attempt), [0, 1, 1]);
                 assert.equal(job.cutoffs.length, 1);
                 assert.ok(job.cutoffs[0] >= 104_000 && job.cutoffs[0] < 106_000, job.cutoffs);
-                assert.equal(job.lateCompletion, true, "the original attempt must miss its terminal frame");
+                assert.equal(await job.lateCompletion.promise, true, "the original attempt must miss its terminal frame");
                 console.log(`${test.name} sends=${sends} authority_scan=${counts.scan} busy=${job.scanBusy} first_cutoff_ms=${Math.round(job.cutoffs[0])}`);
             }
             if (test.fault === "scan-cutoff-exhaust") {
