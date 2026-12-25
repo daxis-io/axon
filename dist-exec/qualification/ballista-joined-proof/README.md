@@ -132,14 +132,6 @@ Use an isolated, capped trial with the exact release image. Go in this order.
 10. **Run large data that does not compress:** a 1 GiB projection, a sort, a
     join and a compaction. Record memory and disk.
 
-## Known failure: list and map functions
-
-`joined_image_list`, `joined_image_map` and `joined_image_nested` end with
-`guest_query_failed`, while native DataFusion accepts the same SQL.
-`Executor::new_basic` in the guest's `host.rs` uses Ballista's default function
-registry, which omits DataFusion's nested functions such as `make_array` and
-`map`. `joined_image_struct` passes because `named_struct` is a core function.
-
 ## Proof boundaries
 
 - Wrangler enables outbound interception with Internet disabled. A container on
