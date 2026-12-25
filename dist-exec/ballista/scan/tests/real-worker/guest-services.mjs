@@ -92,9 +92,9 @@ export default {
                 headers: {"content-type": "application/json", "x-leaf-shared-secret": env.LEAF_SHARED_SECRET},
                 body: JSON.stringify(plan),
             });
-            if (probe.status === 503) return probe;
-            await probe.body?.cancel();
-            return Response.json({error: "unexpected_admission"}, {status: probe.status});
+            if (probe.status !== 200) return probe;
+            await probe.body.pipeTo(new WritableStream());
+            return Response.json({ok: true});
         }
         return env.GATE.fetch(request);
     },
