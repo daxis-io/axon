@@ -834,6 +834,58 @@ async fn silent_headers_close_at_deadline() {
 }
 
 #[tokio::test]
+async fn silent_reply_headers_fail_attempt_before_query_deadline() {
+    let listener = listener().await;
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let runner = HttpScanRunner::new(address, SECRET, deadline, |_, _| {}).unwrap();
+    let error = collect(&runner).await.unwrap_err();
+    let before_deadline = Instant::now() < deadline;
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((error, before_deadline), (ScanError::Transient, true));
+}
+
+async fn assert_silent_body_fails_attempt(after_batch: bool) {
+    let mut prefix = schema_frame();
+    if after_batch {
+        prefix.extend(batch_frame());
+    }
+    let (address, server) = hold_open(prefix).await;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let runner = HttpScanRunner::new(address, SECRET, deadline, |_, _| {}).unwrap();
+    let mut stream = runner.scan(attempt(), task(), schema()).await.unwrap();
+    if after_batch {
+        assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
+    }
+    let error = stream.try_next().await.unwrap_err();
+    let before_deadline = Instant::now() < deadline;
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((error, before_deadline), (ScanError::Transient, true));
+}
+
+#[tokio::test]
+async fn silence_before_first_batch_fails_attempt_before_query_deadline() {
+    assert_silent_body_fails_attempt(false).await;
+}
+
+#[tokio::test]
+async fn silence_after_batch_fails_attempt_before_query_deadline() {
+    assert_silent_body_fails_attempt(true).await;
+}
+
+#[tokio::test]
 async fn healthy_drop_and_failure_frame_close_without_eof() {
     for code in [None, Some("stopped"), Some("storage_unavailable")] {
         let prefix = code.map_or_else(|| [schema_frame(), batch_frame()].concat(), worker_output);
