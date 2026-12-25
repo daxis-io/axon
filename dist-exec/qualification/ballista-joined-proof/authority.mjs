@@ -38,8 +38,38 @@ export class JoinedAuthority extends BallistaJobAuthority {
     }
 }
 
+// Report what the real Runner is told about its container. Every call is forwarded unchanged.
+function observed(ctx, env) {
+    const box = ctx.container;
+    const tell = (op, data = {}) => {
+        const [row] = ctx.storage.sql.exec("SELECT job FROM launch").toArray();
+        ctx.waitUntil(checkpoint(env, "runner-box", {op, job: row?.job, running: box.running, ...data}).catch(() => {}));
+    };
+    return {tell, box: {
+        get running() { return box.running; },
+        get images() { return box.images; },
+        start(options) {
+            box.start(options);
+            tell("start");
+        },
+        monitor() {
+            const ended = box.monitor();
+            ended.then(() => tell("monitor-settled", {exitCode: 0}),
+                error => tell("monitor-settled", {exitCode: error?.exitCode ?? null}));
+            return ended;
+        },
+        destroy() {
+            tell("destroy-called");
+            return box.destroy();
+        },
+        interceptOutboundHttp: (...args) => box.interceptOutboundHttp(...args),
+        setInactivityTimeout: (...args) => box.setInactivityTimeout(...args),
+    }};
+}
+
 export class JoinedRunner extends BallistaJobRunner {
     constructor(ctx, env) {
+        const {tell, box} = observed(ctx, env);
         super(ctx, {...env, AUTHORITY: {
             getByName(name) {
                 const real = env.AUTHORITY.getByName(name);
@@ -54,7 +84,8 @@ export class JoinedRunner extends BallistaJobRunner {
                     return real.request(args);
                 }};
             },
-        }});
+        }}, Date.now, box);
+        tell("attached");
     }
 }
 

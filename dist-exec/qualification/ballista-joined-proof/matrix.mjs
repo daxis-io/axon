@@ -1,6 +1,15 @@
 // The barrier names refer to operations on the real request path.
 const all = ["guest", "authority", "leaf"];
+export const fixed = {
+    normal: ["joined_image_query", "joined_image_upload_busy"],
+    network: ["joined_image_network"],
+    measure: ["joined_image_gib", "joined_image_sort", "joined_image_join", "joined_image_sort_random_text"],
+    deadline: ["joined_image_publish_deadline"],
+};
+
 export const groups = {
+    // Drop the Runner's Docker monitoring connection while the guest stays alive.
+    contact: [["planning", ["contact"]]],
     launch: [
         ["admitted", ["authority", "leaf"]],
         ["armed", ["authority", "leaf"]],
@@ -39,6 +48,10 @@ export function cases(group) {
     const faults = groups[group].flatMap(([point, victims]) => victims.map(victim => ({
         name: `${point}--${victim}`, point: point === "last-part" ? "put-before" : point, victim, moment: point,
     })));
-    // An unsafe authority stop ends its group. Exercise the other victims and STOP first.
     return [...faults.filter(fault => fault.victim !== "authority"), ...faults.filter(fault => fault.victim === "authority")];
+}
+
+// A group passes only when each of these names has passed.
+export function expected(group) {
+    return fixed[group] ?? cases(group).flatMap(({name}) => [name, name + "-next", name + "-recovery"]);
 }

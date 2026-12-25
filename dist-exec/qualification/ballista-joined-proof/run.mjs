@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {breakpoint} from "./breakpoint.mjs";
-import {cases, debuggerPoints, groups} from "./matrix.mjs";
+import {cases, debuggerPoints, expected, fixed, groups} from "./matrix.mjs";
 import {randomBytes} from "node:crypto";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
 import {createWriteStream, openSync, closeSync} from "node:fs";
 import {chmod, mkdir, mkdtemp, readFile, readdir, writeFile} from "node:fs/promises";
 import {createServer} from "node:http";
-import {createServer as tcpServer} from "node:net";
+import {connect, createServer as tcpServer} from "node:net";
 import {join} from "node:path";
 import {Readable} from "node:stream";
 import {pipeline} from "node:stream/promises";
@@ -89,7 +89,7 @@ function sudo(...args) {
     return execFileSync("sudo", args, {encoding: "utf8", timeout: 10_000}).trim();
 }
 
-function applyLimits(app, job, leafSecret) {
+function applyLimits(app, job, leafSecret, noRestart) {
     function checkEnv(env) {
         const unexpected = Object.keys(env).filter(key => !allowedEnv.has(key) &&
             !(Object.hasOwn(placementEnv, key) && env[key] === placementEnv[key]));
@@ -109,10 +109,13 @@ function applyLimits(app, job, leafSecret) {
     const actual = JSON.parse(docker("image", "inspect", app.Image))[0];
     assert.deepEqual(actual.RootFS.Layers, expected.RootFS.Layers);
     assert.deepEqual(actual.Config.Entrypoint, expected.Config.Entrypoint);
-    docker("update", "--cpus", "0.5", "--memory", "4g", "--memory-swap", "4g", app.Id);
+    const policy = app.HostConfig.RestartPolicy;
+    docker("update", ...(noRestart ? ["--restart=no"] : []), "--cpus", "0.5", "--memory", "4g", "--memory-swap", "4g", app.Id);
     const limited = inspect(app.Id);
     assert.equal(limited.HostConfig.Memory, bytes4GiB);
     assert.equal(limited.HostConfig.MemorySwap, bytes4GiB);
+    if (noRestart) assert.equal(limited.HostConfig.RestartPolicy.Name, "no");
+    else assert.deepEqual(limited.HostConfig.RestartPolicy, policy);
     const pid = limited.State.Pid;
     assert.ok(pid > 0, "missing running guest");
     assert.equal(limited.HostConfig.NanoCpus, 500_000_000);
@@ -136,7 +139,7 @@ function applyLimits(app, job, leafSecret) {
     const permissions = Number.parseInt(mode, 8);
     const effectiveMode = uid === "65532" ? permissions >> 6 : gid === "65532" ? permissions >> 3 : permissions;
     assert.equal(effectiveMode & 3, 3, "scratch is not writable and traversable by the guest");
-    return {id: limited.Id, pid, cgroup, cap, fsType};
+    return {id: limited.Id, name: limited.Name, pid, cgroup, cap, fsType, policy};
 }
 
 async function networkCheck(app, probe) {
@@ -174,8 +177,37 @@ function countsStayInBudget(row, observed) {
     }
 }
 
+// A byte relay to the real Docker socket. It can drop one container's monitoring connection.
+async function dockerRelay(path) {
+    const waits = new Map();
+    const server = tcpServer({allowHalfOpen: true}, client => {
+        const engine = connect({path: "/var/run/docker.sock", allowHalfOpen: true});
+        const close = () => { client.destroy(); engine.destroy(); };
+        client.once("data", chunk => {
+            const name = /^POST (?:\/v[\d.]+)?\/containers\/([^/ ]+)\/wait HTTP/.exec(chunk.toString("latin1"))?.[1];
+            if (name) waits.set(close, name);
+        });
+        for (const socket of [client, engine]) socket.on("error", close);
+        client.on("close", () => { waits.delete(close); engine.destroy(); });
+        engine.on("close", () => client.destroy());
+        client.pipe(engine);
+        engine.pipe(client);
+    });
+    server.listen(path);
+    await once(server, "listening");
+    return {
+        drop(container) {
+            const open = [...waits].filter(([, name]) => name === container);
+            for (const [close] of open) close();
+            return open.length;
+        },
+        close: () => server.close(),
+    };
+}
+
 class Wrangler {
-    constructor(folder, config, label, number) {
+    constructor(folder, config, label, number, dockerSocket = "/var/run/docker.sock") {
+        this.dockerSocket = dockerSocket;
         this.folder = folder;
         this.config = config;
         this.label = label;
@@ -192,7 +224,7 @@ class Wrangler {
                 "--config", this.config, "--persist-to", join(this.folder, `${this.label}-state`),
             ], {
                 cwd: here, detached: true, stdio: ["ignore", log, log],
-                env: {...process.env, CI: "true", DOCKER_HOST: "unix:///var/run/docker.sock",
+                env: {...process.env, CI: "true", DOCKER_HOST: `unix://${this.dockerSocket}`,
                     BUILDX_BUILDER: "default", WRANGLER_SEND_METRICS: "false",
                     WRANGLER_LOG_PATH: join(this.folder, `${this.label}-wrangler.log`)},
             });
@@ -256,26 +288,43 @@ async function main() {
     assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
     assert.ok(!Object.keys(process.env).some(key => /^(AWS_|CLOUDFLARE_API_TOKEN|CLOUDFLARE_API_KEY)/.test(key)));
     const group = process.argv[2] ?? "normal";
-    assert.ok(["normal", "network", "measure", "deadline"].includes(group) || Object.hasOwn(groups, group), "unknown proof group");
+    const mode = process.argv[3] ?? "workerd-policy";
+    assert.ok(Object.hasOwn(fixed, group) || Object.hasOwn(groups, group), "unknown proof group");
+    assert.ok(["workerd-policy", "no-restart"].includes(mode), "unknown restart mode");
+    const label = `${group}-${mode}`;
     const faults = Object.hasOwn(groups, group) ? cases(group) : [];
     const folder = await mkdtemp(join(process.env.RUNNER_TEMP, "ballista-joined."));
     await chmod(folder, 0o755);
-    const authorityName = `joined-authority-${group}`;
-    const leafName = `joined-scan-${group}`;
+    const authorityName = `joined-authority-${label}`;
+    const leafName = `joined-scan-${label}`;
     const authorityPort = await port(), leafPort = await port();
     assert.notEqual(authorityPort, leafPort);
     const leafSecret = randomBytes(24).toString("hex");
-    let job, error;
+    let job;
+    const jobs = new Map(), passed = new Set(), failed = new Set();
+    // Keep the first error with the job that caused it, so one failure cannot end or hide another case.
+    const raise = (subject, cause) => { subject.error ??= cause; };
+    const note = (subject, event, data = {}, at = Date.now()) => subject?.timeline.push({at, event, ...data});
+    function pass(name, data = {}) {
+        passed.add(name);
+        console.log(JSON.stringify({test: name, result: "pass", mode, ...data}));
+    }
+    function timeline(subject) {
+        const from = subject.timeline[0]?.at ?? 0;
+        console.log(JSON.stringify({test: subject.name, timeline: subject.timeline.sort((a, b) => a.at - b.at)
+            .map(({at, ...rest}) => ({ms: Math.round(at - from), ...rest}))}));
+    }
     const probe = join(folder, "network-probe");
     execFileSync("cc", ["-static", "-O2", "-Wall", "-Wextra", "-Werror", join(here, "probe.c"), "-o", probe]);
     const owned = new Set();
     const started = new Map();
     const unidentified = new Map();
     const dockerEvents = spawn("docker", ["events", "--filter", "type=container",
-        "--filter", "event=start", "--filter", "event=die", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
+        "--filter", "event=start", "--filter", "event=die",
+        "--filter", "event=kill", "--filter", "event=destroy", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
     const events = createInterface({input: dockerEvents.stdout});
     events.on("line", line => {
-        const {Action, Actor} = JSON.parse(line);
+        const {Action, Actor, timeNano} = JSON.parse(line);
         const id = Actor.ID;
         const name = Actor.Attributes.name ?? "";
         if (!name.startsWith("workerd-") || name.endsWith("-proxy")) return;
@@ -287,15 +336,19 @@ async function main() {
             if (tag && Action === "start") unidentified.set(id, tag);
         }
         const execution = app?.Path === "/axon-ballista-guest" ? envObject(app.Config.Env).BALLISTA_JOB : undefined;
+        const owner = jobs.get(execution) ?? [...jobs.values()].find(one => one.app?.id === id || started.get(one.id)?.includes(id));
+        note(owner, `docker-${Action}`, Action === "die" ? {exitCode: Number(Actor.Attributes.exitCode)} :
+            Action === "kill" ? {signal: Actor.Attributes.signal} : {}, timeNano / 1e6);
+        if (Action === "kill" || Action === "destroy") return;
         if (Action === "die") {
-            if (job?.id && (execution === job.id || started.get(job.id)?.includes(id))) {
+            if (owner) {
                 const status = spawnSync("docker", ["logs", "--tail", "12", id], {encoding: "utf8", timeout: 1000});
                 const lines = `${status.stdout ?? ""}\n${status.stderr ?? ""}`.split("\n")
                     .filter(text => /^(guest_[a-z_]+|\d+ \d+ \d+ \d+)$/.test(text));
                 const exit = {code: Number(Actor.Attributes.exitCode), lines};
-                job.exits.push(exit);
-                if (!job.events.includes("planning")) {
-                    console.error(JSON.stringify({test: job.name, event: "guest-exit-before-planning", ...exit}));
+                owner.exits.push(exit);
+                if (!owner.events.includes("planning")) {
+                    console.error(JSON.stringify({test: owner.name, event: "guest-exit-before-planning", ...exit}));
                 }
             }
             return;
@@ -304,7 +357,7 @@ async function main() {
         const starts = started.get(key) ?? [];
         starts.push(id);
         started.set(key, starts);
-        if (execution && execution === job?.id) owned.add(id);
+        if (jobs.has(execution)) owned.add(id);
     });
     function hit(event) {
         if (job.scenario?.point === event && !job.hit) {
@@ -316,21 +369,48 @@ async function main() {
     }
 
     const witness = await listen(async (request, response) => {
+        let subject = job;
         try {
             const event = request.url.slice(1);
             const input = [];
             for await (const chunk of request) input.push(chunk);
             const data = JSON.parse(Buffer.concat(input));
             assert.ok(job, "unsolicited rehearsal checkpoint");
+            if (event === "runner-box") {
+                note(jobs.get(data.job), `runner-${data.op}`, {running: data.running, exitCode: data.exitCode});
+                response.writeHead(204).end();
+                return;
+            }
+            if (event === "confirm-stop" || event === "confirm-recorded") {
+                // A late retry for an earlier job is checked and charged to that job.
+                subject = jobs.get(data.job);
+                if (!subject) {
+                    subject = job;
+                    throw new Error("stop confirmation for an unknown job");
+                }
+                const active = container(data.job);
+                note(subject, event, {live: Boolean(active?.State.Running)});
+                if (active?.State.Running) {
+                    const {Status, Restarting, Pid} = active.State;
+                    console.error(JSON.stringify({test: subject.name, event, liveGuest: true,
+                        sameContainer: active.Id === subject.app?.id, sameProcess: Pid === subject.app?.pid,
+                        status: Status, restarting: Restarting, restartCount: active.RestartCount,
+                        restartPolicy: active.HostConfig.RestartPolicy}));
+                    throw new Error(`${subject.name}: ${event} while Docker still showed a live guest`);
+                }
+                response.writeHead(204).end();
+                return;
+            }
             job.events.push(event);
             if (event === "admitted") {
                 assert.ok(job.id === undefined || job.id === data.job, "checkpoint belongs to another job");
                 job.id = data.job;
+                jobs.set(job.id, job);
             }
             if (event === "before-bind") {
                 const app = await until(() => container(job.id), "Docker guest", 2500);
                 owned.add(app.Id);
-                job.app ??= applyLimits(app, job, leafSecret);
+                job.app ??= applyLimits(app, job, leafSecret, mode === "no-restart");
             }
             if (event === "planning" && job.network) {
                 job.network = false;
@@ -343,9 +423,10 @@ async function main() {
             const point = job.scenario?.point ?? (job.name === "joined_image_sort_random_text" ? "compaction" :
                 job.name === "joined_image_publish_deadline" ? "publish-deadline" : undefined);
             if (event === "planning" && (debuggerPoints.has(point) || point === "publish-deadline") && !job.debugger) {
+                const current = job;
                 job.debugger = breakpoint(point, job.app.pid, folder, root, () => {
                     if (job.scenario) {
-                        void hit(point)?.catch(cause => { error ??= cause; });
+                        void hit(point)?.catch(cause => raise(current, cause));
                     } else {
                         void job.debugger.then(async debuggerHandle => {
                             if (point === "compaction") job.compacted = true;
@@ -357,7 +438,7 @@ async function main() {
                                 await delay(Math.max(0, job.deadline + 50 - Date.now()));
                             }
                             await debuggerHandle.detach();
-                        }).catch(cause => { error ??= cause; });
+                        }).catch(cause => raise(current, cause));
                     }
                 });
                 await job.debugger;
@@ -375,16 +456,6 @@ async function main() {
             if (event === "metadata-send") job.storageSends.metadata++;
             if (event === "scan-send") job.storageSends.scan++;
             if (event === "put-before") job.storageSends.upload++;
-            if (event === "confirm-stop" || event === "confirm-recorded") {
-                assert.equal(data.job, job.id);
-                const active = container(data.job);
-                if (active?.State.Running) {
-                    const sameContainer = active.Id === job.app?.id;
-                    const sameProcess = active.State.Pid === job.app?.pid;
-                    console.error(JSON.stringify({test: job.name, event, liveGuest: true, sameContainer, sameProcess}));
-                    throw new Error(`${job.name}: ${event} while Docker still showed a live guest`);
-                }
-            }
             if (event === "upload-arrival") {
                 const busy = (job.name === "joined_image_upload_busy" || job.scenario?.point === "busy-wait") && job.uploads === 0;
                 const fail = job.scenario?.point === "cancel-joining" && job.uploads === 0;
@@ -405,7 +476,7 @@ async function main() {
             await hit(event);
             response.writeHead(204).end();
         } catch (cause) {
-            error ??= cause;
+            if (subject) raise(subject, cause);
             response.writeHead(500).end();
         }
     });
@@ -446,7 +517,9 @@ async function main() {
         services: [{binding: "STOP_STATUS", service: leafName, entrypoint: "JoinedStopDoor"}],
         r2_buckets: [{binding: "TABLES", bucket_name: "joined-tables"}, {binding: "OUTPUT", bucket_name: "joined-output"}],
     });
-    const authority = new Wrangler(folder, authorityConfig, "authority", authorityPort);
+    const relaySocket = join(folder, "docker.sock");
+    const relay = group === "contact" ? await dockerRelay(relaySocket) : undefined;
+    const authority = new Wrangler(folder, authorityConfig, "authority", authorityPort, relay && relaySocket);
     const leaf = new Wrangler(folder, leafConfig, "leaf", leafPort);
     async function inject(current) {
         assert.equal(current.hit, current.scenario.point);
@@ -475,7 +548,12 @@ async function main() {
             assert.equal(row.counts.upload ?? 0, 0);
         }
         if (point.startsWith("retry-")) assert.equal(current.publishSends, 1, "retry already arrived");
-        if (victim === "stop") {
+        note(current, `inject-${victim}`, {point});
+        if (victim === "contact") {
+            // A stopped process cannot exit, so only the Runner can end this container.
+            sudo("kill", "-STOP", String(current.app.pid));
+            assert.equal(relay.drop(current.app.name.slice(1)), 1, "no Docker monitoring connection to drop");
+        } else if (victim === "stop") {
             const result = await authority.call("stop", {job: current.id});
             assert.equal(result.ok, true);
         } else if (victim === "guest") {
@@ -517,21 +595,20 @@ async function main() {
         if (group === "compute") seeds.push("views");
         for (const alias of seeds) await seed(alias);
         assert.equal((await authority.call("open")).ok, true);
-        if (group === "normal") {
-            await query("joined_image_query", ["fact"], sqlFor("fact"));
-            await query("joined_image_upload_busy", ["fact"], sqlFor("fact"));
-        } else if (group === "network") {
-            await query("joined_image_network", ["fact"], sqlFor("fact"));
-        } else if (group === "deadline") {
-            await query("joined_image_publish_deadline", ["fact"], sqlFor("fact"), false, undefined, publishDeadline);
-        } else if (group === "measure") {
-            await query("joined_image_gib", ["huge"], "SELECT payload FROM huge", true);
-            await query("joined_image_sort", ["payload"], "SELECT id, payload FROM payload ORDER BY id DESC");
-            await query("joined_image_join", ["payload", "dim"],
-                "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id");
-            await query("joined_image_sort_random_text", ["views"], viewSort);
-        } else {
-            for (const scenario of faults) {
+        const single = {
+            joined_image_query: [["fact"], sqlFor("fact")],
+            joined_image_upload_busy: [["fact"], sqlFor("fact")],
+            joined_image_network: [["fact"], sqlFor("fact")],
+            joined_image_publish_deadline: [["fact"], sqlFor("fact"), false, undefined, publishDeadline],
+            joined_image_gib: [["huge"], "SELECT payload FROM huge", true],
+            joined_image_sort: [["payload"], "SELECT id, payload FROM payload ORDER BY id DESC"],
+            joined_image_join: [["payload", "dim"],
+                "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id"],
+            joined_image_sort_random_text: [["views"], viewSort],
+        };
+        for (const name of fixed[group] ?? []) await attempt(name, () => query(name, ...single[name]));
+        for (const scenario of faults) {
+            await attempt(scenario.name, async () => {
                 const alias = scenario.point === "compaction" ? "views" :
                     ["put-before", "put-after", "finish-running", "cancel-joining"].includes(scenario.moment) ? "payload" : "fact";
                 const sql = scenario.point === "compute" ? "SELECT sum(n) AS total FROM (VALUES (1), (2), (3)) AS q(n)" :
@@ -539,9 +616,8 @@ async function main() {
                 await query(scenario.name, [alias], sql, false, scenario);
                 if (scenario.victim === "stop") assert.equal((await authority.call("open")).ok, true);
                 await query(scenario.name + "-next", ["fact"], sqlFor("fact"));
-                console.log(JSON.stringify({test: scenario.name + "-recovery", result: "pass",
-                    recoveredMs: Math.round(performance.now() - recoveryFrom)}));
-            }
+                pass(scenario.name + "-recovery", {recoveredMs: Math.round(performance.now() - recoveryFrom)});
+            });
         }
         for (const [id, tag] of unidentified) {
             if (owned.has(id)) continue;
@@ -554,13 +630,21 @@ async function main() {
                 if (tag.includes("joinedrunner") || tag.includes("axon-ballista-guest")) throw new Error("unattributed guest start");
             }
         }
-        console.log(`group complete: ${group}`);
+        for (const one of jobs.values()) {
+            if (!one.error || failed.has(one.name)) continue;
+            failed.add(one.name);
+            console.log(JSON.stringify({test: one.name, result: "fail", mode, reason: redact(one.error.message)}));
+            timeline(one);
+        }
+        const missing = expected(group).filter(name => !passed.has(name));
+        if (failed.size || missing.length) {
+            console.log(JSON.stringify({group: label, failed: [...failed], notPassed: missing}));
+            process.exitCode = 1;
+        } else console.log(`group complete: ${label}`);
     } catch (cause) {
+        console.log(JSON.stringify({group: label, notPassed: expected(group).filter(name => !passed.has(name))}));
         // Wrangler logs contain synthetic bindings. Keep raw logs local to the runner.
-        const redact = text => text.replaceAll(leafSecret, "[redacted]")
-            .replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, "[redacted]");
         console.error(redact(cause.message));
-        if (error) console.error(redact(error.message));
         for (const label of ["authority", "leaf"]) {
             const log = await readFile(join(folder, label + ".log"), "utf8").catch(() => "");
             console.error(redact(log.split("\n").filter(line => /error|failed|warn/i.test(line)).slice(-15).join("\n")));
@@ -570,19 +654,54 @@ async function main() {
         if (job?.debugger) await (await job.debugger.catch(() => undefined))?.detach();
         const stopped = await Promise.allSettled([authority.stop(), leaf.stop()]);
         dockerEvents.kill();
-        for (const id of owned) {
-            // Delete only the disposable app this proof explicitly identified.
-            if (!inspectIfPresent(id)) continue;
-            try { docker("rm", "-f", "-v", id); }
-            catch (error) {
-                if (!/No such container|removal of container .* is already in progress/.test(error.stderr)) throw error;
-            }
-            await until(() => !inspectIfPresent(id), "disposable guest removed", 5000);
-        }
+        await removeGuests();
+        relay?.close();
         witness.closeAllConnections();
         await new Promise(done => witness.close(done));
         if (witnessAssigned) sudo("ip", "address", "del", "198.18.0.1/32", "dev", "lo");
         for (const result of stopped) if (result.status === "rejected") throw result.reason;
+    }
+
+    function redact(text) {
+        return text.replaceAll(leafSecret, "[redacted]")
+            .replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, "[redacted]");
+    }
+
+    async function removeGuests() {
+        for (const id of owned) {
+            // Delete only the disposable app this proof explicitly identified.
+            if (!inspectIfPresent(id)) continue;
+            try { docker("rm", "-f", "-v", id); }
+            catch (cause) {
+                if (!/No such container|removal of container .* is already in progress/.test(cause.stderr)) throw cause;
+            }
+            await until(() => !inspectIfPresent(id), "disposable guest removed", 5000);
+        }
+    }
+
+    // Record a failure, then clean up so that the remaining cases still run.
+    async function attempt(name, run) {
+        try {
+            await run();
+            return;
+        } catch (cause) {
+            failed.add(name).add(job.name);
+            console.log(JSON.stringify({test: job.name, result: "fail", mode, hit: job.hit,
+                victim: job.scenario?.victim, reason: redact(cause.message), exits: job.exits}));
+        }
+        await job.injection?.catch(() => {});
+        await (await job.debugger?.catch(() => undefined))?.detach();
+        await removeGuests();
+        await Promise.all([authority.healthy(), leaf.healthy()]);
+        const id = job.id;
+        if (id) {
+            await until(async () => {
+                await removeGuests();
+                return (await authority.call("evidence", {job: id})).container_stopped;
+            }, name + " cleanup", 240_000);
+        }
+        timeline(job);
+        if ((await authority.call("overview")).stopped) assert.equal((await authority.call("open")).ok, true);
     }
 
     function sqlFor(alias) {
@@ -593,7 +712,7 @@ async function main() {
     async function query(name, aliases, sql, memory = false, scenario, refusedCode) {
         job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0},
             storageSends: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
-            network: name === "joined_image_network", stopCalls: new Map(), exits: []};
+            network: name === "joined_image_network", stopCalls: new Map(), exits: [], timeline: []};
         async function maybeDisconnected(call) {
             try { return await call(); }
             catch (cause) {
@@ -609,6 +728,7 @@ async function main() {
         if (accepted) {
             assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
             job.id = accepted.job.id;
+            jobs.set(job.id, job);
             job.deadline = accepted.job.deadline;
             job.token = accepted.token;
             const versions = Object.fromEntries(aliases.map(alias => [alias, tables[alias][1]]));
@@ -619,7 +739,7 @@ async function main() {
         }
         if (scenario) {
             await until(() => {
-                if (error) throw error;
+                if (job.error) throw job.error;
                 return Boolean(job.injection);
             }, scenario.name + " checkpoint", 65_000);
             await job.injection;
@@ -627,26 +747,35 @@ async function main() {
             recoveryFrom = job.injectedAt;
         }
         const terminal = await until(async () => {
-            if (error) throw error;
+            if (job.error) throw job.error;
             const row = await authority.call("evidence", {job: job.id});
             return row.container_stopped && row;
         }, name + " physical stop", memory ? 300_000 : name.endsWith("-next") ? 240_000 : 150_000);
         assert.ok(!container(job.id)?.State.Running, "authority confirmed a live guest");
         const starts = [...(started.get(job.id) ?? []), ...(started.get(job.app?.id) ?? [])];
         const distinct = new Set(starts).size;
-        assert.ok(distinct <= 1 && (refusedCode || starts.length <= 1),
+        assert.ok(distinct <= 1 && starts.length <= 1,
             `${name}: Docker journal recorded ${starts.length} starts across ${distinct} guests`);
         if (job.app) assert.equal(distinct, 1, "Docker journal missed the guest start");
         countsStayInBudget(terminal, job.debits);
         countsStayInBudget(terminal, job.storageSends);
         const manifest = await authority.call("manifest", {job: job.id});
         const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(scenario?.point);
-        const mustBeHidden = Boolean(refusedCode) || scenario?.victim === "stop" || (scenario?.victim === "guest" && !publishedPoint);
+        const mustBeHidden = Boolean(refusedCode) || ["stop", "contact"].includes(scenario?.victim) || (scenario?.victim === "guest" && !publishedPoint);
         if (job.exits.some(exit => exit.lines.includes(publishDeadline))) {
             assert.ok(!job.events.includes("fail-arrival"), "guest sent fail after the publish deadline");
             assert.equal(manifest.ok, false);
             console.log(JSON.stringify({test: name, guestCode: publishDeadline}));
         }
+        if (scenario?.victim === "contact") {
+            const at = event => job.timeline.find(event)?.at;
+            const lost = at(({event, exitCode}) => event === "runner-monitor-settled" && exitCode === null);
+            const destroyed = at(({event}) => event === "docker-destroy");
+            const confirmed = at(({event}) => event === "confirm-stop");
+            assert.ok(lost, "the Runner never lost contact");
+            assert.ok(destroyed > lost && destroyed < confirmed, "confirmation did not follow a real destroy");
+        }
+        if (scenario?.victim === "authority" || scenario?.victim === "contact") timeline(job);
         if (scenario) {
             assert.equal(manifest.ok, terminal.state === "Published");
             if (publishedPoint) assert.equal(manifest.ok, true);
@@ -679,9 +808,9 @@ async function main() {
                     assert.equal(job.storageSends.upload, 0);
                 }
             }
-            console.log(JSON.stringify({test: name, result: "pass", hit: job.hit,
-                victim: scenario?.victim, guestCode: refusedCode, state: terminal.state, stopCallsMax: job.maxStop,
-                authorized: terminal.counts, storageSends: job.storageSends}));
+            pass(name, {hit: job.hit, victim: scenario?.victim, guestCode: refusedCode, state: terminal.state,
+                stopCallsPerScan: [...job.stopCalls.values()].map(calls => calls.size),
+                authorized: terminal.counts, storageSends: job.storageSends});
             return;
         }
         const saved = join(folder, name);
@@ -706,9 +835,10 @@ async function main() {
         }});
         assert.equal((await once(oracle, "close"))[0], 0, "native oracle mismatch");
         assert.ok(!mustBeHidden, "a result that should be private was published");
-        console.log(JSON.stringify({test: name, result: "pass", resultBytes: manifest.totalBytes,
+        pass(name, {resultBytes: manifest.totalBytes, parts: manifest.parts.length,
             hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap,
-            stopCallsMax: job.maxStop, disk: job.app?.fsType, compacted: job.compacted}));
+            stopCallsPerScan: [...job.stopCalls.values()].map(calls => calls.size),
+            restartPolicy: job.app?.policy, disk: job.app?.fsType, compacted: job.compacted});
     }
 }
 

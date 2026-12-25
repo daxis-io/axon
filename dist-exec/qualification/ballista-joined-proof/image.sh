@@ -10,7 +10,12 @@ install -m 0755 "$guest" "$context/root/axon-ballista-guest"
 strip --strip-all "$context/root/axon-ballista-guest"
 chmod 0555 "$context/root/axon-ballista-guest"
 [[ "$(readelf -n "$context/root/axon-ballista-guest" | awk '/Build ID:/ {print $3; exit}')" == "$build_id" ]]
-echo "AXON_GUEST_SYMBOLS=$guest" >> "$GITHUB_ENV"
+# An index lets the debugger arm before the guest's own request limits expire.
+symbols="$RUNNER_TEMP/axon-guest-symbols"
+cp "$guest" "$symbols"
+gdb-add-index "$symbols"
+readelf -S "$symbols" | grep -q '\.gdb_index'
+echo "AXON_GUEST_SYMBOLS=$symbols" >> "$GITHUB_ENV"
 ldd "$guest" | tee "$context/ldd"
 ! grep -q 'not found' "$context/ldd"
 awk '/=> \// {print $3} $1 ~ /^\// {print $1}' "$context/ldd" | sort -u | while read -r lib; do
