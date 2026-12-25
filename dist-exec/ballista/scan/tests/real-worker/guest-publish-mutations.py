@@ -59,11 +59,29 @@ mutations = {
             }""",
     ),
     "omit-compaction": (result, "result_compaction::batch(&slice)?", "Some(slice)"),
+    "omit-type-check": (
+        result,
+        """        let fields = self.schema.fields();
+        if fields.len() != batch.num_columns()
+            || fields
+                .iter()
+                .zip(batch.columns())
+                .any(|(field, column)| field.data_type() != column.data_type())
+        {
+            return Err("guest_result_schema_mismatch");
+        }
+""",
+        "",
+    ),
     "omit-marker": (result, "const END_BYTES: usize = 8;", "const END_BYTES: usize = 0;"),
 }
 path, original, mutated = mutations[sys.argv[1]]
 text = path.read_text()
 assert text.count(original) == 1, f"{sys.argv[1]} mutation anchor"
+if sys.argv[1] == "omit-compaction":
+    current_part = "result_compaction::batch(&remaining)?"
+    assert text.count(current_part) == 1, "omit-compaction current part mutation anchor"
+    text = text.replace(current_part, "Some(remaining.clone())")
 if sys.argv[1] == "reencode":
     text = text.replace('            .header("x-axon-sha256", &digest);', '            ;')
     text = text.replace('let mut digest = String::with_capacity(64);\n    for byte in Sha256::digest(&bytes) {\n        write!(&mut digest, "{byte:02x}").expect("String writes cannot fail");\n    }\n    ', "")

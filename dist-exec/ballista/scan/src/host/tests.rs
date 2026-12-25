@@ -806,17 +806,25 @@ fn observe(query: HostQuery) -> (TrustedQuery, oneshot::Receiver<Ready>) {
     (query, receive)
 }
 
+async fn wait_for_host(
+    query: TrustedQuery,
+    ready: oneshot::Receiver<Ready>,
+) -> (TrustedQuery, Ready) {
+    match ready.await {
+        Ok(ready) => (query, ready),
+        Err(_) => panic!(
+            "host exited before its RPCs were ready: {:?}",
+            query.finish().await
+        ),
+    }
+}
+
 #[tokio::test]
 async fn raw_grpc_refuses_settings_before_create_update_and_both_query_rpcs() {
     let worker = Worker::start(Mode::Stall).await;
-    let (mut running, ready) = observe(options("SELECT id FROM fact", &worker));
-    let ([scheduler, _, _], _, session, credential) = match ready.await {
-        Ok(ready) => ready,
-        Err(_) => panic!(
-            "host exited before its RPCs were ready: {:?}",
-            running.finish().await
-        ),
-    };
+    let (running, ready) = observe(options("SELECT id FROM fact", &worker));
+    let (mut running, ([scheduler, _, _], _, session, credential)) =
+        wait_for_host(running, ready).await;
     let mut client = SchedulerGrpcClient::connect(format!("http://{scheduler}"))
         .await
         .unwrap();
@@ -920,8 +928,8 @@ fn assert_listeners(ports: [SocketAddr; 3]) {
 async fn success_failure_and_cancellation_release_listeners_registry_and_http() {
     for mode in [Mode::Normal, Mode::Transient, Mode::Stall] {
         let worker = Worker::start(mode).await;
-        let (mut query, ready) = observe(options("SELECT COUNT(*) FROM fact", &worker));
-        let (ports, registry, _, _) = ready.await.unwrap();
+        let (query, ready) = observe(options("SELECT COUNT(*) FROM fact", &worker));
+        let (mut query, (ports, registry, _, _)) = wait_for_host(query, ready).await;
         assert_listeners(ports);
         for address in ports {
             assert!(TcpStream::connect(address).await.is_ok());
@@ -1045,25 +1053,28 @@ async fn info_logs_and_plans_redact_roots_and_credential_even_on_failed_planning
 #[tokio::test]
 async fn second_query_waits_for_the_single_host_slot() {
     let stalled = Worker::start(Mode::Stall).await;
-    let (mut first, first_ready) = observe(options("SELECT COUNT(*) FROM fact", &stalled));
-    first_ready.await.unwrap();
+    let (first, first_ready) = observe(options("SELECT COUNT(*) FROM fact", &stalled));
+    let (mut first, _) = wait_for_host(first, first_ready).await;
     timeout(Duration::from_secs(10), stalled.accepted.notified())
         .await
         .unwrap();
 
     let serving = Worker::start(Mode::Normal).await;
     let (second, mut second_ready) = observe(options("SELECT COUNT(*) FROM fact", &serving));
-    assert!(
-        timeout(Duration::from_millis(200), &mut second_ready)
-            .await
-            .is_err()
-    );
+    if let Ok(ready) = timeout(Duration::from_millis(200), &mut second_ready).await {
+        assert!(
+            ready.is_ok(),
+            "second host exited while waiting for its slot: {:?}",
+            second.finish().await,
+        );
+        panic!("second host became ready while the first held the slot");
+    }
     assert!(serving.calls.lock().unwrap().ids.is_empty());
     first.cancel();
     let outcome = first.finish().await.unwrap_err();
     assert!(outcome.to_string().contains("query cancelled"), "{outcome}");
 
-    second_ready.await.unwrap();
+    let (second, _) = wait_for_host(second, second_ready).await;
     let (_, rows) = collect(second).await.unwrap();
     assert_eq!(int_rows(&rows), [105]);
 }

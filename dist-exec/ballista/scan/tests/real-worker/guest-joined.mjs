@@ -12,17 +12,28 @@ import {pipeline} from "node:stream/promises";
 const owner = {tenant: "proof-tenant", principal: "proof-principal"};
 const source = {fact: ["guest-three", 0], dim: ["guest-dim", 0], special: ["guest-sp ace-é+%", 0],
     dv: ["multi-rg-dv", 1], payload: ["guest-publish-data", 0], huge: ["guest-publish-memory", 0],
-    t: ["guest-publish-views", 0]};
+    t: ["guest-publish-views", 0], wide: ["guest-publish-wide-views", 0]};
 const sorted = "SELECT id FROM fact WHERE id >= 102 ORDER BY id";
 const payload = "SELECT id, payload FROM payload";
+const sortedViews = table => `SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM ${table} ORDER BY id`;
+const dictionary = "arrow_cast(value, 'Dictionary(Int32, Utf8)')";
 const success = (name, sql, tables, extra = {}) => ({name, sql, tables, ...extra});
 const failure = (name, code, extra) => ({...success(name, sorted, ["fact"]), code, ...extra});
 const cases = [
     success("joined_filter", sorted, ["fact"]),
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
-    success("joined_sort_utf8_view_parts", "SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM t ORDER BY id", ["t"], {parts: 2}),
-    success("joined_dictionary_output", "SELECT id, arrow_cast(value, 'Dictionary(Int32, Utf8)') AS v FROM dim", ["dim"]),
+    success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5}),
+    failure("joined_wide_utf8_view_flight_limit", "guest_result_flight_limit", {
+        sql: sortedViews("wide"), tables: ["wide"], flightLimit: true,
+    }),
+    failure("joined_dictionary_output", "guest_result_dictionary_unsupported", {
+        sql: `SELECT id, ${dictionary} AS v FROM dim`, tables: ["dim"], beforeScan: true,
+    }),
+    failure("joined_nested_dictionary_output", "guest_result_dictionary_unsupported", {
+        sql: `SELECT id, named_struct('v', ${dictionary}) AS nested FROM dim`, tables: ["dim"], beforeScan: true,
+    }),
+    success("joined_internal_dictionary", `SELECT count(DISTINCT ${dictionary}) AS n FROM dim`, ["dim"]),
     success("joined_empty", "SELECT id, value FROM dim WHERE id < 0", ["dim"], {schemaOnly: true}),
     success("joined_three_slices_busy", sorted, ["fact"], {fault: "scan-busy"}),
     success("joined_special_paths", "SELECT id, value FROM special ORDER BY id", ["special"]),
@@ -51,7 +62,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 26, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 29, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -275,6 +286,11 @@ export async function guestJoined(rig, selected, memory = false) {
             if (![ "put-before", "put-exhaust", "put-deadline" ].includes(test.fault) && !test.code?.includes("conflict")) {
                 for (const kind of Object.keys(sent)) assert.equal(sent[kind], counts[kind] ?? 0, kind);
             }
+            if (test.beforeScan) assert.deepEqual([slices, sends, job.scans, job.uploads, job.publishes], [0, 0, 0, 0, 0]);
+            if (test.flightLimit) {
+                assert.ok(job.scans > 0, "the query must reach Flight after scanning");
+                assert.equal(job.publishes, 0);
+            }
             if (test.fault === "scan-busy") {
                 assert.deepEqual([slices, sends, job.scans, counts.scan], [3, 4, 4, 4]);
                 assert.ok(fetched > 0);
@@ -301,6 +317,7 @@ export async function guestJoined(rig, selected, memory = false) {
             if (!visible) assert.equal(manifest.error, "not_published");
             if (visible) {
                 assert.ok(manifest.parts.length >= (test.parts ?? 1));
+                if (test.maxParts) assert.ok(manifest.parts.length <= test.maxParts, "view slices must share parts");
                 const saved = join(process.env.AXON_STAGE_C, `joined-${test.name}`);
                 await mkdir(saved);
                 for (const [index, part] of manifest.parts.entries()) {
@@ -318,7 +335,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 }
                 await oracle(test, saved, fixtures);
                 console.log(`${test.name} parts=${manifest.count} result_bytes=${manifest.totalBytes} peak_rss=${peak} scan_ms=${test.closedStdout ? "unavailable" : ms}`);
-            } else console.log(`${test.name} uploads=${job.uploads} publishes=${job.publishes} fail=${job.fails} exit=${test.code}`);
+            } else console.log(`${test.name} uploads=${job.uploads} publishes=${job.publishes} fail=${job.fails} exit=${test.code} scans=${job.scans}`);
             if (!job.mount) assert.deepEqual(await readdir("/scratch"), [], "guest scratch leaked");
         } finally {
             clearInterval(timer);
