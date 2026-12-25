@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use ballista_core::serde::protobuf::{
 use ballista_core::version::insert_version_header;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use datafusion::execution::FunctionRegistry;
 use delta_kernel::Snapshot;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel_default_engine::DefaultEngineBuilder;
@@ -189,6 +190,112 @@ fn guest_scheduler_uses_small_batches_without_semi_join_reduction() {
             .ballista_config()
             .semi_join_reduction_enabled()
     );
+}
+
+#[test]
+fn executor_function_sets_match_planners() {
+    let scratch = tempdir().unwrap();
+    let scratch = scratch.path().to_str().unwrap();
+    let config = host_config(false, false, true);
+    let runtime = query_runtime(scratch).unwrap();
+    let planner = planner_context(config.clone(), runtime.clone()).state();
+    let scheduler = scheduler_session(config.clone(), runtime.clone()).unwrap();
+    let executor = query_executor(
+        ExecutorRegistration::default(),
+        scratch,
+        runtime,
+        config,
+        &planner,
+    );
+    let registry = &executor.function_registry;
+    fn compare<T: Eq>(
+        planner: &str,
+        kind: &str,
+        planned: &HashMap<String, Arc<T>>,
+        executable: &HashMap<String, Arc<T>>,
+    ) -> Option<String> {
+        let missing = planned
+            .keys()
+            .filter(|name| !executable.contains_key(*name))
+            .collect::<BTreeSet<_>>();
+        let extra = executable
+            .keys()
+            .filter(|name| !planned.contains_key(*name))
+            .collect::<BTreeSet<_>>();
+        let mismatched = planned
+            .iter()
+            .filter_map(|(name, expected)| {
+                let actual = executable.get(name)?;
+                let equal = expected.as_ref() == actual.as_ref();
+                (!equal).then_some(name)
+            })
+            .collect::<BTreeSet<_>>();
+        let comparison = format!(
+            "{planner} {kind}: planner={}, executor={}, missing={missing:?}, extra={extra:?}, mismatched={mismatched:?}",
+            planned.len(),
+            executable.len(),
+        );
+        println!("{comparison}");
+        (!missing.is_empty() || !extra.is_empty() || !mismatched.is_empty()).then_some(comparison)
+    }
+
+    let differences = [("client", &planner), ("scheduler", &scheduler)]
+        .into_iter()
+        .flat_map(|(name, state)| {
+            [
+                compare(
+                    name,
+                    "scalar",
+                    state.scalar_functions(),
+                    &registry.scalar_functions,
+                ),
+                compare(
+                    name,
+                    "aggregate",
+                    state.aggregate_functions(),
+                    &registry.aggregate_functions,
+                ),
+                compare(
+                    name,
+                    "window",
+                    state.window_functions(),
+                    &registry.window_functions,
+                ),
+                compare(
+                    name,
+                    "higher-order",
+                    state.higher_order_functions(),
+                    &registry.higher_order_functions,
+                ),
+            ]
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(
+        differences.is_empty(),
+        "executor function sets differ: {differences:?}"
+    );
+}
+
+#[tokio::test]
+async fn planner_refuses_sql_function_registration() {
+    let scratch = tempdir().unwrap();
+    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
+    let planner = planner_context(host_config(false, false, true), runtime);
+    let error = planner
+        .sql_with_options(
+            "CREATE FUNCTION guest_test (DOUBLE) RETURNS DOUBLE RETURN $1 + 1.0",
+            read_only_sql_options(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("DDL not supported: CreateFunction"),
+        "{error}"
+    );
+    assert!(!planner.state().udfs().contains("guest_test"));
 }
 
 #[test]

@@ -19,6 +19,8 @@ const viewSql = "concat(md5(CAST(id AS VARCHAR)), body)";
 const sortedViews = table => `SELECT id, ${viewSql} AS v FROM ${table} ORDER BY id`;
 const nestedViews = table => `SELECT id, named_struct('value', ${viewSql}) AS nested FROM ${table} ORDER BY id`;
 const wideText = {parts: 4, viewOutput: "LargeUtf8"};
+const nullableId = "CASE WHEN id % 2 = 0 THEN id END";
+const groupedArray = `array_agg(${nullableId} ORDER BY id)`;
 const dictionary = "arrow_cast(value, 'Dictionary(Int32, Utf8)')";
 const success = (name, sql, tables, extra = {}) => ({name, sql, tables, ...extra});
 const failure = (name, code, extra) => ({...success(name, sorted, ["fact"]), code, ...extra});
@@ -28,6 +30,19 @@ const cases = [
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
     success("joined_narrow_join", "SELECT w.id FROM wide w JOIN t ON w.id = t.id ORDER BY w.id", ["wide", "t"], {checkScanCount: true}),
     success("joined_narrow_aggregate", "SELECT id % 64 AS k, count(*) AS n, sum(id) AS total FROM wide GROUP BY 1 ORDER BY 1", ["wide"]),
+    success("joined_make_array", `SELECT id, make_array(${nullableId}) AS items FROM dim ORDER BY id`, ["dim"]),
+    success("joined_map_constant_key", `SELECT id, map('k', ${nullableId}) AS entry FROM dim ORDER BY id`, ["dim"]),
+    success("joined_map_column_key", `SELECT id, map(id, ${nullableId}) AS entry FROM dim ORDER BY id`, ["dim"]),
+    success("joined_array_access", `SELECT id, array_length(arr) AS n, arr[1] AS first
+        FROM (SELECT id, make_array(${nullableId}, id) AS arr FROM dim) ORDER BY id`, ["dim"]),
+    success("joined_array_agg", `SELECT id % 3 AS bucket, ${groupedArray} AS items
+        FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
+    success("joined_array_to_string_after_group", `SELECT id % 3 AS bucket, array_to_string(${groupedArray}, ',') AS items
+        FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
+    success("joined_array_transform", `SELECT id, array_transform(make_array(${nullableId}, id), x -> x * 2) AS items
+        FROM dim ORDER BY id`, ["dim"], {dialect: "databricks"}),
+    success("joined_empty_and_null_lists", `SELECT id, array_repeat(id, CASE WHEN id % 2 = 0 THEN 0 END) AS items
+        FROM dim ORDER BY id`, ["dim"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
     success("joined_sort_nested_view_parts", nestedViews("t"), ["t"], {parts: 2, maxParts: 5}),
@@ -84,9 +99,10 @@ for (const test of cases) {
 
 export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
-    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
+    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined && test.dialect === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 42, "missing joined test");
+    assert.equal(cases.length, 51, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 49, "missing joined test");
     const clockTicks = Number(execFileSync("getconf", ["CLK_TCK"], {encoding: "utf8"}));
     assert.ok(Number.isFinite(clockTicks) && clockTicks > 0, "invalid CPU clock tick rate");
     let job, authority;
@@ -399,6 +415,7 @@ async function oracle(test, saved, fixtures) {
     const child = spawn(binary, [...args, "--nocapture"], {stdio: "inherit", env: {
         ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
         AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
+        ...(test.dialect && {AXON_GUEST_ORACLE_DIALECT: test.dialect}),
         ...(test.viewOutput && {AXON_GUEST_VIEW_OUTPUT: test.viewOutput}),
         ...(test.rows !== undefined && {AXON_GUEST_EXPECTED_ROWS: String(test.rows)}),
         AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: comparison(test),
