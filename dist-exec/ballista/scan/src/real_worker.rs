@@ -1428,7 +1428,11 @@ async fn guest_published_matches_native() {
     let saved = PathBuf::from(std::env::var("AXON_GUEST_PARTS").unwrap());
     let tables: BTreeMap<String, (String, u64)> =
         serde_json::from_str(&std::env::var("AXON_GUEST_ORACLE").unwrap()).unwrap();
-    let ctx = SessionContext::new();
+    // Ballista publishes VARCHAR casts as Utf8, so compare under the same setting.
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new()
+            .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false),
+    );
     for (name, (folder, pin)) in tables {
         let (_, native) = oracle(&fixture.join(folder), pin);
         ctx.register_table(name, native).unwrap();

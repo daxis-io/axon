@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use ballista_core::serde::protobuf::{
 use ballista_core::version::insert_version_header;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use datafusion::execution::FunctionRegistry;
 use delta_kernel::Snapshot;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel_default_engine::DefaultEngineBuilder;
@@ -83,6 +84,74 @@ async fn start_refuses_before_process_checks() {
         matches!(outcome, Err(DataFusionError::Execution(ref reason)) if reason == "guest_not_prepared")
     );
     assert!(worker.calls.lock().unwrap().ids.is_empty());
+}
+
+#[test]
+fn executor_function_sets_match_planners() {
+    let scratch = tempdir().unwrap();
+    let scratch = scratch.path().to_str().unwrap();
+    let config = host_config(false, false);
+    let runtime = query_runtime(scratch).unwrap();
+    let planner = planner_context(config.clone(), runtime.clone()).state();
+    let scheduler = scheduler_session(config.clone(), runtime.clone()).unwrap();
+    let executor = query_executor(
+        ExecutorRegistration::default(),
+        scratch,
+        runtime,
+        config,
+        &planner,
+    );
+    let registry = &executor.function_registry;
+    let mut differences = Vec::new();
+    for (name, state) in [("client", &planner), ("scheduler", &scheduler)] {
+        for (kind, planned, executable) in [
+            ("scalar", state.udfs(), registry.udfs()),
+            ("aggregate", state.udafs(), registry.udafs()),
+            ("window", state.udwfs(), registry.udwfs()),
+            (
+                "higher-order",
+                state.higher_order_function_names(),
+                registry.higher_order_function_names(),
+            ),
+        ] {
+            let missing = planned.difference(&executable).collect::<BTreeSet<_>>();
+            let extra = executable.difference(&planned).collect::<BTreeSet<_>>();
+            let comparison = format!(
+                "{name} {kind}: planner={}, executor={}, missing={missing:?}, extra={extra:?}",
+                planned.len(),
+                executable.len(),
+            );
+            println!("{comparison}");
+            if !missing.is_empty() || !extra.is_empty() {
+                differences.push(comparison);
+            }
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "executor function sets differ: {differences:?}"
+    );
+}
+
+#[tokio::test]
+async fn planner_refuses_sql_function_registration() {
+    let scratch = tempdir().unwrap();
+    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
+    let planner = planner_context(host_config(false, false), runtime);
+    let error = planner
+        .sql_with_options(
+            "CREATE FUNCTION guest_test (DOUBLE) RETURNS DOUBLE RETURN $1 + 1.0",
+            read_only_sql_options(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("DDL not supported: CreateFunction"),
+        "{error}"
+    );
+    assert!(!planner.state().udfs().contains("guest_test"));
 }
 
 #[test]

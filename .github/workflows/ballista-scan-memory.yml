@@ -3,6 +3,7 @@ name: Ballista scan memory
 on:
   pull_request:
     paths:
+      - 'dist-exec/qualification/ballista-joined-proof/**'
       - 'dist-exec/ballista/**'
       - 'dist-exec/crates/scan-*/**'
       - 'dist-exec/crates/object-commit/**'
