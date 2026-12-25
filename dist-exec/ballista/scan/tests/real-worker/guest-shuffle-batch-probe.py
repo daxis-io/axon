@@ -18,7 +18,7 @@ source = source.replace(send, '''                if trace_wide_batches
                     && batch.num_columns() == 2
                     && batch.schema_ref().field(0).name() == "id"
                     && batch.schema_ref().field(1).name() == "v"
-                    && batch.column(1).data_type() == &arrow::datatypes::DataType::LargeUtf8
+                    && batch.column(1).data_type() == &datafusion::arrow::datatypes::DataType::LargeUtf8
                 {
                     eprintln!("guest_wide_shuffle_batch_rows={}", batch.num_rows());
                 }
