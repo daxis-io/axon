@@ -17,6 +17,7 @@ use crate::{AdmissionRegistry, TableSpec, read_only_sql_options};
 struct Server {
     door: Door,
     calls: Arc<Mutex<Vec<String>>>,
+    disconnected: Arc<tokio::sync::Notify>,
     task: JoinHandle<()>,
 }
 
@@ -32,6 +33,8 @@ impl Server {
         let door = Door::Loopback(listener.local_addr().unwrap());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
+        let disconnected = Arc::new(tokio::sync::Notify::new());
+        let closed = disconnected.clone();
         let task = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -68,11 +71,21 @@ impl Server {
                     if input.starts_with("POST /v1/bind") {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
-                    socket.write_all(&bytes).await.unwrap();
+                    if bytes.is_empty() {
+                        assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+                        closed.notify_one();
+                    } else {
+                        socket.write_all(&bytes).await.unwrap();
+                    }
                 }
             }
         });
-        Self { door, calls, task }
+        Self {
+            door,
+            calls,
+            disconnected,
+            task,
+        }
     }
 
     fn credentials(&self) -> Credentials {
@@ -766,6 +779,118 @@ async fn charged_busy_wait_stops_when_the_guest_is_cancelled() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn stop_during_silent_scan_closes_the_charged_send() {
+    use crate::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+    use arrow::datatypes::Schema;
+    use axon_scan_task::{ScanTask, ScanTaskV1};
+
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let seen = accepted.clone();
+    let server = Server::serve(move |request, _| {
+        assert!(request.starts_with("POST /v1/scan-stream"));
+        seen.notify_one();
+        Some(Vec::new())
+    })
+    .await;
+    let gate = Arc::new(Gate::new(
+        server.credentials(),
+        Instant::now() + Duration::from_secs(90),
+        Limits {
+            metadata: 512,
+            scan: 256,
+            upload: 160,
+        },
+    ));
+    gate.reserve(1).unwrap();
+    let task = ScanTaskV1::from_json(include_str!(
+        "../../../../../crates/scan-task/tests/fixtures/plain.json"
+    ))
+    .unwrap();
+    let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
+    let scan = tokio::spawn(async move {
+        runner
+            .scan(
+                ScanAttempt {
+                    job: "job".into(),
+                    stage: 0,
+                    stage_attempt: 0,
+                    task: 0,
+                    task_attempt: 0,
+                    scan: 1,
+                    slice: 0,
+                },
+                ScanTask::V1(task),
+                Arc::new(Schema::empty()),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+        .await
+        .unwrap();
+    gate.reject("guest_scan_stopped");
+    let result = tokio::time::timeout(Duration::from_millis(500), scan)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(ScanError::Terminal)));
+    tokio::time::timeout(Duration::from_millis(500), server.disconnected.notified())
+        .await
+        .unwrap();
+    assert_eq!(gate.scan_sends(&identity(1, 0)), 1);
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hung_scan_connect_times_out_and_stays_charged() {
+    use crate::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+    use arrow::datatypes::Schema;
+    use axon_scan_task::{ScanTask, ScanTaskV1};
+
+    let started = Instant::now();
+    let gate = Arc::new(Gate::new(
+        Credentials::new(Door::Pending, "job", "attempt", "boot").unwrap(),
+        started + Duration::from_secs(90),
+        Limits {
+            metadata: 512,
+            scan: 256,
+            upload: 160,
+        },
+    ));
+    gate.reserve(1).unwrap();
+    let mut task = ScanTaskV1::from_json(include_str!(
+        "../../../../../crates/scan-task/tests/fixtures/plain.json"
+    ))
+    .unwrap();
+    task.limits.deadline_ms = 2000;
+    let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
+    let open = runner.scan(
+        ScanAttempt {
+            job: "job".into(),
+            stage: 0,
+            stage_attempt: 0,
+            task: 0,
+            task_attempt: 0,
+            scan: 1,
+            slice: 0,
+        },
+        ScanTask::V1(task),
+        Arc::new(Schema::empty()),
+    );
+    let mut open = std::pin::pin!(open);
+    assert!(futures::poll!(&mut open).is_pending());
+    assert_eq!(
+        gate.scan_sends(&identity(1, 0)),
+        1,
+        "charge before connecting"
+    );
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(futures::poll!(&mut open).is_pending());
+    assert!(matches!(open.await, Err(ScanError::Transient)));
+    assert!((Duration::from_secs(32)..Duration::from_secs(33)).contains(&started.elapsed()));
+    assert_eq!(gate.scan_sends(&identity(1, 0)), 1);
 }
 
 fn join_table_request(request: &str) -> Option<Vec<u8>> {

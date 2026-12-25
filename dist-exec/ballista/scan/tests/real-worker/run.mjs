@@ -42,7 +42,7 @@ let occupied;
 let waiters = new Map();
 const live = new Set();
 const common = {
-    compatibilityDate: "2026-11-01",
+    compatibilityDate: "2026-11-17",
     modulesRoot: artifact,
     outboundService: () => new Response(null, {status: 403}),
 };

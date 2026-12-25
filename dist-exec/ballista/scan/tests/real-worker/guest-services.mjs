@@ -13,7 +13,18 @@ export class ProofAuthority extends BallistaJobAuthority {
 
 export class ProofGate extends GuestGate {
     constructor(ctx, env) {
-        super(ctx, {...env, RESULTS: {
+        super(ctx, {...env, AUTHORITY: {
+            getByName(name) {
+                const authority = env.AUTHORITY.getByName(name);
+                return {async request(input) {
+                    const result = await authority.request(input);
+                    if (input.op === "debit" && input.kind === "scan" && result.ok) {
+                        await env.FAULT.fetch("http://fault/scan-debit");
+                    }
+                    return result;
+                }};
+            },
+        }, RESULTS: {
             async put(...args) {
                 await env.FAULT.fetch("http://fault/put");
                 return env.RESULTS.put(...args);
@@ -55,9 +66,9 @@ export class ProofScan extends WorkerEntrypoint {
                 await consuming;
             }
         }
-        if (fault === "stop") {
+        if (fault === "stop" || fault === "live-cutoff") {
             const headers = new Headers(request.headers);
-            headers.set("x-axon-stage-c", "occupy");
+            headers.set("x-axon-stage-c", fault === "stop" ? "occupy" : "live-cutoff");
             request = new Request(request, {headers});
         }
         return this.env.LEAF.fetch(request);
@@ -72,6 +83,18 @@ export default {
             if (url.pathname === "/test/manifest") return Response.json(await env.READER.describe(...args));
             const part = await env.READER.read(...args, Number(url.searchParams.get("part")));
             return part.ok ? new Response(part.bytes) : Response.json(part, {status: 404});
+        }
+        if (url.pathname === "/test/scan-permit") {
+            const plan = await request.json();
+            plan.identity.job = "guest-slot-probe";
+            const probe = await env.LEAF.fetch("https://scan.internal/v1/scan-stream", {
+                method: "POST",
+                headers: {"content-type": "application/json", "x-leaf-shared-secret": env.LEAF_SHARED_SECRET},
+                body: JSON.stringify(plan),
+            });
+            if (probe.status !== 200) return probe;
+            await probe.body.pipeTo(new WritableStream());
+            return Response.json({ok: true});
         }
         return env.GATE.fetch(request);
     },
