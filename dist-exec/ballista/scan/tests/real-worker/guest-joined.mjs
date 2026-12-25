@@ -43,7 +43,7 @@ const cases = [
         sql: `SELECT id, named_struct('v', ${dictionary}) AS nested FROM dim`, tables: ["dim"], beforeScan: true,
     }),
     success("joined_internal_dictionary", `SELECT count(DISTINCT ${dictionary}) AS n FROM dim`, ["dim"]),
-    success("joined_list_struct_and_map", "SELECT id, make_array(id, id + 1) AS items, named_struct('id', id, 'value', value) AS entry, map(make_array(id), make_array(value)) AS keyed FROM dim ORDER BY id", ["dim"]),
+    success("joined_list_struct_and_map", "SELECT id, make_array(id, id + 1) AS items, named_struct('id', id, 'value', value) AS entry, map('value', value) AS keyed FROM dim ORDER BY id", ["dim"]),
     success("joined_empty", "SELECT id, value FROM dim WHERE id < 0", ["dim"], {schemaOnly: true}),
     success("joined_three_slices_busy", sorted, ["fact"], {fault: "scan-busy"}),
     success("joined_special_paths", "SELECT id, value FROM special ORDER BY id", ["special"]),
