@@ -19,7 +19,7 @@ use axon_scan_task::stream::{Identity, Metrics};
 use ballista_core::BALLISTA_PROTOCOL_VERSION;
 use ballista_core::config::{
     BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_CLIENT_PULL, BALLISTA_EXECUTION_MODE,
-    BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, TaskSchedulingPolicy,
+    BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, BALLISTA_SEMI_JOIN_REDUCTION, TaskSchedulingPolicy,
 };
 use ballista_core::execution_plans::DistributedQueryExec;
 use ballista_core::extension::SessionConfigExt;
@@ -364,7 +364,7 @@ async fn cancel_reason(cancelled: &mut watch::Receiver<Option<&'static str>>) ->
 }
 
 fn host_config(adaptive: bool, one_slice: bool, guest: bool) -> SessionConfig {
-    SessionConfig::new_with_ballista()
+    let config = SessionConfig::new_with_ballista()
         .with_target_partitions(VCORES)
         .set_bool("datafusion.optimizer.expand_views_at_output", guest)
         .set_str(BALLISTA_EXECUTION_MODE, "staged")
@@ -373,7 +373,15 @@ fn host_config(adaptive: bool, one_slice: bool, guest: bool) -> SessionConfig {
         .set_str(
             BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK,
             if one_slice { "1" } else { "0" },
-        )
+        );
+    if guest {
+        // The scheduler runs this rewrite after the guest has reserved its scans.
+        config
+            .with_batch_size(1024)
+            .set_bool(BALLISTA_SEMI_JOIN_REDUCTION, false)
+    } else {
+        config
+    }
 }
 
 fn query_runtime(scratch: &str) -> Result<Arc<RuntimeEnv>> {

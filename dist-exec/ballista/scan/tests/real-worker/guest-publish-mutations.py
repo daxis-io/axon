@@ -81,6 +81,7 @@ mutations = {
         .map_err(|_| rejected("cannot finalize guest result schema"))?;""",
         "    let _ = state;",
     ),
+    "large-batches": (host, ".with_batch_size(1024)", ".with_batch_size(8192)"),
     "omit-marker": (result, "const END_BYTES: usize = 8;", "const END_BYTES: usize = 0;"),
 }
 path, original, mutated = mutations[sys.argv[1]]

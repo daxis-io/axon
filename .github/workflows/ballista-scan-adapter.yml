@@ -67,6 +67,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/ballista-worker-proof
+      - name: Instrument the wide sort shuffle input in the disposable CI checkout
+        run: |
+          cargo +1.95.0 metadata --locked --manifest-path dist-exec/ballista/Cargo.toml --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$AXON_STAGE_C/cargo-metadata.json"
+          python3 dist-exec/ballista/scan/tests/real-worker/guest-shuffle-batch-probe.py "$AXON_STAGE_C/cargo-metadata.json"
       - name: Build the native proof binary
         working-directory: dist-exec/ballista
         run: |

@@ -1462,6 +1462,9 @@ async fn guest_published_matches_native() {
             output
         );
     }
+    let expected_rows = std::env::var("AXON_GUEST_EXPECTED_ROWS")
+        .ok()
+        .map(|rows| rows.parse::<usize>().unwrap());
     let parts = std::fs::read_dir(&saved).unwrap().count();
     let readers = (0..parts).map(|number| {
         let file = File::open(saved.join(format!("{number}.arrow"))).unwrap();
@@ -1486,6 +1489,13 @@ async fn guest_published_matches_native() {
             .flatten()
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
+        if let Some(rows) = expected_rows {
+            assert_eq!(
+                actual.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rows,
+                "published row count"
+            );
+        }
         let expected = expected.try_collect().await.unwrap();
         assert_eq!(sorted(actual), sorted(expected));
         return;
@@ -1528,8 +1538,12 @@ async fn guest_published_matches_native() {
     let mut next = expected.try_next().await.unwrap();
     let mut position = 0;
     let mut rows = 0;
+    let mut nonempty_batches = 0;
+    let mut largest_batch = 0;
     for received in readers.flatten() {
         let received = received.unwrap();
+        nonempty_batches += usize::from(received.num_rows() > 0);
+        largest_batch = largest_batch.max(received.num_rows());
         let mut offset = 0;
         while offset < received.num_rows() {
             while next
@@ -1555,6 +1569,19 @@ async fn guest_published_matches_native() {
         next = expected.try_next().await.unwrap();
     }
     assert!(next.is_none(), "published rows missing");
+    if let Ok(limit) = std::env::var("AXON_GUEST_MAX_BATCH_ROWS") {
+        println!(
+            "guest_published_batch_shape rows={rows} batches={nonempty_batches} max_batch_rows={largest_batch} parts={parts}"
+        );
+        assert!(nonempty_batches > 1, "expected multiple published batches");
+        assert!(
+            largest_batch <= limit.parse::<usize>().unwrap(),
+            "published batch exceeds row limit"
+        );
+    }
+    if let Some(expected) = expected_rows {
+        assert_eq!(rows, expected, "published row count");
+    }
     if std::env::var("AXON_GUEST_SCHEMA_ONLY").as_deref() == Ok("1") {
         assert_eq!((parts, rows), (1, 0));
     } else {

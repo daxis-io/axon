@@ -137,6 +137,10 @@ async fn guest_result_plan_is_stable_and_matches_physical_types() {
             DataType::LargeUtf8,
         ),
         ("SELECT md5(raw) AS v FROM input", DataType::LargeUtf8),
+        (
+            "SELECT arrow_cast(raw, 'BinaryView') AS v FROM input UNION ALL SELECT arrow_cast(raw, 'BinaryView') AS v FROM input",
+            DataType::BinaryView,
+        ),
     ] {
         let initial = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
         let plan = finalize_guest_plan(&state, initial).unwrap();
@@ -151,6 +155,41 @@ async fn guest_result_plan_is_stable_and_matches_physical_types() {
         validate_guest_result_types(&plan, &physical.schema())
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
+}
+
+#[tokio::test]
+async fn guest_declared_view_rejects_large_utf8_physical_type() {
+    use arrow::datatypes::Field;
+
+    let ctx = SessionContext::new_with_config(host_config(false, false, true));
+    let plan = ctx
+        .sql("SELECT arrow_cast('value', 'Utf8View') AS v")
+        .await
+        .unwrap()
+        .into_unoptimized_plan();
+    assert_eq!(
+        plan.schema().as_arrow().field(0).data_type(),
+        &DataType::Utf8View
+    );
+    let physical = Schema::new(vec![Field::new("v", DataType::LargeUtf8, false)]);
+    assert!(matches!(
+        validate_guest_result_types(&plan, &physical),
+        Err(DataFusionError::Execution(code)) if code == "guest_result_schema_mismatch"
+    ));
+}
+
+#[test]
+fn guest_scheduler_uses_small_batches_without_semi_join_reduction() {
+    let scratch = tempfile::tempdir().unwrap();
+    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
+    let scheduler = scheduler_session(host_config(false, false, true), runtime).unwrap();
+    assert_eq!(scheduler.config().batch_size(), 1024);
+    assert!(
+        !scheduler
+            .config()
+            .ballista_config()
+            .semi_join_reduction_enabled()
+    );
 }
 
 #[test]

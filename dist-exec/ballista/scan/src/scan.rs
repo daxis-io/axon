@@ -200,6 +200,7 @@ impl ExecutionPlan for Scan {
             .runner
             .clone()
             .ok_or_else(|| rejected("Delta scan runner is missing"))?;
+        let batch_size = ctx.session_config().batch_size();
         let schema = self.schema();
         let expected = schema.clone();
         let output = stream::once(async move {
@@ -225,8 +226,21 @@ impl ExecutionPlan for Scan {
                 },
             ))
         })
-        .try_flatten()
-        .map_err(DataFusionError::from);
+        .try_flatten();
+        let output = output
+            .map_ok(move |batch| {
+                let rows = batch.num_rows();
+                if rows <= batch_size {
+                    stream::iter([Ok::<_, ScanError>(batch)]).left_stream()
+                } else {
+                    stream::iter((0..rows).step_by(batch_size).map(move |offset| {
+                        Ok(batch.slice(offset, (rows - offset).min(batch_size)))
+                    }))
+                    .right_stream()
+                }
+            })
+            .try_flatten()
+            .map_err(DataFusionError::from);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
     }
 }
