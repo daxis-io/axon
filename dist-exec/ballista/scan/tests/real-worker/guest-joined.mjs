@@ -24,9 +24,7 @@ const cases = [
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5}),
-    failure("joined_wide_utf8_view_flight_limit", "guest_result_flight_limit", {
-        sql: sortedViews("wide"), tables: ["wide"], flightLimit: true,
-    }),
+    success("joined_wide_utf8_view_flight_limit", sortedViews("wide"), ["wide"], {parts: 4, viewOutput: "LargeUtf8"}),
     failure("joined_dictionary_output", "guest_result_dictionary_unsupported", {
         sql: `SELECT id, ${dictionary} AS v FROM dim`, tables: ["dim"], beforeScan: true,
     }),
@@ -351,6 +349,7 @@ async function oracle(test, saved, fixtures) {
     const child = spawn(binary, [...args, "--nocapture"], {stdio: "inherit", env: {
         ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
         AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
+        ...(test.viewOutput && {AXON_GUEST_VIEW_OUTPUT: test.viewOutput}),
         AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : "0",
     }});
     assert.equal((await once(child, "close"))[0], 0, test.name);

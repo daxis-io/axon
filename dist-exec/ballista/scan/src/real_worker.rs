@@ -1421,6 +1421,7 @@ async fn logs(rig: &Rig) {
 #[ignore = "requires the joined guest, authority, and ResultReader rig"]
 async fn guest_published_matches_native() {
     use arrow::ipc::reader::StreamReader;
+    use datafusion::prelude::SessionConfig;
     use std::collections::BTreeMap;
     use std::fs::File;
 
@@ -1428,7 +1429,9 @@ async fn guest_published_matches_native() {
     let saved = PathBuf::from(std::env::var("AXON_GUEST_PARTS").unwrap());
     let tables: BTreeMap<String, (String, u64)> =
         serde_json::from_str(&std::env::var("AXON_GUEST_ORACLE").unwrap()).unwrap();
-    let ctx = SessionContext::new();
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new().set_bool("datafusion.optimizer.expand_views_at_output", true),
+    );
     for (name, (folder, pin)) in tables {
         let (_, native) = oracle(&fixture.join(folder), pin);
         ctx.register_table(name, native).unwrap();
@@ -1441,6 +1444,12 @@ async fn guest_published_matches_native() {
         .await
         .unwrap();
     let schema = expected.schema();
+    if let Ok(output) = std::env::var("AXON_GUEST_VIEW_OUTPUT") {
+        assert_eq!(
+            schema.field_with_name("v").unwrap().data_type().to_string(),
+            output
+        );
+    }
     let parts = std::fs::read_dir(&saved).unwrap().count();
     let readers = (0..parts).map(|number| {
         let file = File::open(saved.join(format!("{number}.arrow"))).unwrap();

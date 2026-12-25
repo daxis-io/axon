@@ -360,9 +360,10 @@ async fn cancel_reason(cancelled: &mut watch::Receiver<Option<&'static str>>) ->
     }
 }
 
-fn host_config(adaptive: bool, one_slice: bool) -> SessionConfig {
+fn host_config(adaptive: bool, one_slice: bool, guest: bool) -> SessionConfig {
     SessionConfig::new_with_ballista()
         .with_target_partitions(VCORES)
+        .set_bool("datafusion.optimizer.expand_views_at_output", guest)
         .set_str(BALLISTA_EXECUTION_MODE, "staged")
         .set_bool(BALLISTA_CLIENT_PULL, false)
         .set_bool(BALLISTA_ADAPTIVE_PLANNER_ENABLED, adaptive)
@@ -469,7 +470,7 @@ async fn run(
     };
     let registry = Arc::new(AdmissionRegistry::for_host(planning.clone(), gate.clone()));
     let runner = Arc::new(HostRunner { http, stopped });
-    let config = host_config(query.adaptive, query.one_slice_per_task);
+    let config = host_config(query.adaptive, query.one_slice_per_task, gate.is_some());
     let submitter = Uuid::new_v4().to_string();
     let client_config = config
         .clone()
