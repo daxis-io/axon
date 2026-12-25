@@ -1437,13 +1437,21 @@ async fn guest_published_matches_native() {
         let (_, native) = oracle(&fixture.join(folder), pin);
         ctx.register_table(name, native).unwrap();
     }
-    let mut expected = ctx
+    let unordered = std::env::var("AXON_GUEST_UNORDERED");
+    let df = ctx
         .sql(&std::env::var("AXON_GUEST_SQL").unwrap())
         .await
-        .unwrap()
-        .execute_stream()
-        .await
         .unwrap();
+    // The scheduler optimizes a logical plan the client has already optimized.
+    // Match that sequence for the native schema and execute the original SQL.
+    let df = if unordered.as_deref() == Ok("by-value") {
+        ctx.execute_logical_plan(df.into_optimized_plan().unwrap())
+            .await
+            .unwrap()
+    } else {
+        df
+    };
+    let mut expected = df.execute_stream().await.unwrap();
     let schema = expected.schema();
     if let Ok(output) = std::env::var("AXON_GUEST_VIEW_OUTPUT") {
         assert_eq!(
@@ -1458,14 +1466,17 @@ async fn guest_published_matches_native() {
         assert_eq!(reader.schema(), schema);
         reader
     });
-    let unordered = std::env::var("AXON_GUEST_UNORDERED");
-    if unordered.as_deref() == Ok("by-id") {
-        // These fixtures have unique IDs. Normalize the order while comparing
-        // every column value and the schema, independent of batch boundaries.
-        let by_id = |batches: Vec<RecordBatch>| {
+    if let Some(key) = match unordered.as_deref() {
+        Ok("by-id") => Some("id"),
+        Ok("by-value") => Some("v"),
+        _ => None,
+    } {
+        // By-id fixtures have unique IDs. By-value cases have one column;
+        // sorting on it compares the full multiset, including duplicates.
+        let sorted = |batches: Vec<RecordBatch>| {
             let batch = concat_batches(&schema, &batches).unwrap();
-            let id = batch.column_by_name("id").unwrap();
-            let order = sort_to_indices(id.as_ref(), None, None).unwrap();
+            let column = batch.column_by_name(key).unwrap();
+            let order = sort_to_indices(column.as_ref(), None, None).unwrap();
             take_record_batch(&batch, &order).unwrap()
         };
         let actual = readers
@@ -1473,7 +1484,7 @@ async fn guest_published_matches_native() {
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
         let expected = expected.try_collect().await.unwrap();
-        assert_eq!(by_id(actual), by_id(expected));
+        assert_eq!(sorted(actual), sorted(expected));
         return;
     }
     if unordered.as_deref() == Ok("1") {

@@ -44,6 +44,8 @@ const cases = [
     }),
     success("joined_internal_dictionary", `SELECT count(DISTINCT ${dictionary}) AS n FROM dim`, ["dim"]),
     success("joined_list_struct_and_map", "SELECT id, make_array(1, 2) AS items, named_struct('id', id, 'value', value) AS entry, map('value', 'test') AS keyed FROM dim ORDER BY id", ["dim"]),
+    success("joined_distinct_md5", "SELECT DISTINCT md5(value) AS v FROM dim", ["dim"], {compareByValue: true, viewOutput: "LargeUtf8"}),
+    success("joined_union_md5", "SELECT md5(value) AS v FROM dim UNION SELECT md5(concat(value, '!')) AS v FROM dim", ["dim"], {compareByValue: true, viewOutput: "LargeUtf8"}),
     success("joined_empty", "SELECT id, value FROM dim WHERE id < 0", ["dim"], {schemaOnly: true}),
     success("joined_three_slices_busy", sorted, ["fact"], {fault: "scan-busy"}),
     success("joined_special_paths", "SELECT id, value FROM special ORDER BY id", ["special"]),
@@ -72,7 +74,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 36, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 38, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
@@ -362,7 +364,7 @@ async function oracle(test, saved, fixtures) {
         ...process.env, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: test.sql, AXON_GUEST_FIXTURES: fixtures,
         AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(test.tables.map(alias => [alias, source[alias]]))),
         ...(test.viewOutput && {AXON_GUEST_VIEW_OUTPUT: test.viewOutput}),
-        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : test.compareById ? "by-id" : "0",
+        AXON_GUEST_SCHEMA_ONLY: test.schemaOnly ? "1" : "0", AXON_GUEST_UNORDERED: test.peak ? "1" : test.compareById ? "by-id" : test.compareByValue ? "by-value" : "0",
     }});
     assert.equal((await once(child, "close"))[0], 0, test.name);
 }
