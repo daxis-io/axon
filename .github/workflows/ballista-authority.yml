@@ -6,6 +6,7 @@ on:
       - 'dist-exec/qualification/ballista-joined-proof/**'
       - 'dist-exec/ballista-authority/**'
       - 'dist-exec/ballista/scan/src/guest/**'
+      - 'dist-exec/ballista/scan/src/host.rs'
       - '.github/workflows/ballista-authority.yml'
 
 permissions:

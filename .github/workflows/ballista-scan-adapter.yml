@@ -110,3 +110,24 @@ jobs:
         if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
         timeout-minutes: 10
         run: node dist-exec/ballista/scan/tests/real-worker/run.mjs cpu-expanded
+      - name: Prove the old executor registry breaks planner parity
+        run: |
+          source=dist-exec/ballista/scan/src/host.rs
+          cp "$source" "$AXON_STAGE_C/registry-original.rs"
+          trap 'cp "$AXON_STAGE_C/registry-original.rs" "$source"' EXIT
+          test=host::tests::executor_function_sets_match_planners
+          run_parity() {
+            cargo +1.95.0 test --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --lib "$test" -- --exact --nocapture
+          }
+          run_parity
+          sed -i 's/BallistaFunctionRegistry::from(planner)/{ let _ = planner; BallistaFunctionRegistry::default() }/' "$source"
+          if cmp -s "$source" "$AXON_STAGE_C/registry-original.rs"; then exit 1; fi
+          log="$AXON_STAGE_C/old-registry.log"
+          if run_parity > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          grep -Fq "test $test ... FAILED" "$log"
+          grep -Fq 'executor function sets differ:' "$log"
+          grep -Eq 'missing=\{.*"make_array"' "$log"
