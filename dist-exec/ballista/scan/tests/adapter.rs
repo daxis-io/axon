@@ -310,11 +310,37 @@ async fn dropping_a_scan_stream_releases_the_runner_permit() {
 #[tokio::test]
 async fn scan_slices_batches_without_reordering_or_rescanning() {
     use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use arrow::array::RecordBatch;
     use arrow::compute::concat_batches;
+    use arrow::datatypes::SchemaRef;
+    use axon_ballista_scan::{ScanAttempt, ScanError, ScanRunner};
+    use axon_scan_task::ScanTask;
     use datafusion::execution::TaskContext;
     use datafusion::prelude::SessionConfig;
-    use futures::TryStreamExt;
+    use futures::{
+        TryStreamExt,
+        stream::{self, BoxStream},
+    };
+
+    #[derive(Default)]
+    struct FixedBatchRunner(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl ScanRunner for FixedBatchRunner {
+        async fn scan(
+            &self,
+            _: ScanAttempt,
+            _: ScanTask,
+            schema: SchemaRef,
+        ) -> Result<BoxStream<'static, Result<RecordBatch, ScanError>>, ScanError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let ids = Int64Array::from(vec![Some(7), None, Some(-3), Some(11), None]);
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(ids)]).unwrap();
+            Ok(Box::pin(stream::iter([Ok(batch)])))
+        }
+    }
 
     let registry = Arc::new(AdmissionRegistry::default());
     let table = admit(
@@ -327,7 +353,7 @@ async fn scan_slices_batches_without_reordering_or_rescanning() {
     .await;
     let state = SessionContext::new().state();
     let plan = table.scan(&state, Some(&[0]), &[], None).await.unwrap();
-    let runner = Arc::new(LocalRunner::default());
+    let runner = Arc::new(FixedBatchRunner::default());
     let codec = ScanPhysicalCodec::new(registry).with_runner(runner.clone(), NonZeroUsize::MIN);
     let converter = DefaultPhysicalProtoConverter {};
     let mut bytes = Vec::new();
@@ -345,20 +371,23 @@ async fn scan_slices_batches_without_reordering_or_rescanning() {
                 .try_decode(bytes, &[], &task, &DefaultPhysicalProtoConverter {})
                 .unwrap();
             let batches: Vec<_> = scan.execute(0, task).unwrap().try_collect().await.unwrap();
-            assert_eq!(runner.take_calls().len(), 1);
+            assert_eq!(runner.0.swap(0, Ordering::Relaxed), 1);
             batches
         }
     };
     let original = run(8192).await;
-    let sliced = run(1).await;
-    assert!(original.iter().any(|batch| batch.num_rows() > 1));
-    assert!(sliced.iter().all(|batch| batch.num_rows() <= 1));
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].column(0).null_count(), 2);
     let schema = original[0].schema();
-    assert!(sliced.iter().all(|batch| batch.schema() == schema));
-    assert_eq!(
-        concat_batches(&schema, &original).unwrap(),
-        concat_batches(&schema, &sliced).unwrap(),
-    );
+    for (size, lengths) in [(1, &[1, 1, 1, 1, 1][..]), (2, &[2, 2, 1][..])] {
+        let sliced = run(size).await;
+        assert_eq!(
+            sliced.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(),
+            lengths,
+        );
+        assert!(sliced.iter().all(|batch| batch.schema() == schema));
+        assert_eq!(original[0], concat_batches(&schema, &sliced).unwrap());
+    }
 }
 
 #[tokio::test]
