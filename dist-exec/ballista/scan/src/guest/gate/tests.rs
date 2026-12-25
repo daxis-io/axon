@@ -843,6 +843,56 @@ async fn stop_during_silent_scan_closes_the_charged_send() {
     assert_eq!(server.calls.lock().unwrap().len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn hung_scan_connect_times_out_and_stays_charged() {
+    use crate::{HttpScanRunner, ScanAttempt, ScanError, ScanRunner};
+    use arrow::datatypes::Schema;
+    use axon_scan_task::{ScanTask, ScanTaskV1};
+
+    let started = Instant::now();
+    let gate = Arc::new(Gate::new(
+        Credentials::new(Door::Pending, "job", "attempt", "boot").unwrap(),
+        started + Duration::from_secs(90),
+        Limits {
+            metadata: 512,
+            scan: 256,
+            upload: 160,
+        },
+    ));
+    gate.reserve(1).unwrap();
+    let mut task = ScanTaskV1::from_json(include_str!(
+        "../../../../../crates/scan-task/tests/fixtures/plain.json"
+    ))
+    .unwrap();
+    task.limits.deadline_ms = 2000;
+    let runner = HttpScanRunner::through_guest_gate(gate.clone(), |_, _| {});
+    let open = runner.scan(
+        ScanAttempt {
+            job: "job".into(),
+            stage: 0,
+            stage_attempt: 0,
+            task: 0,
+            task_attempt: 0,
+            scan: 1,
+            slice: 0,
+        },
+        ScanTask::V1(task),
+        Arc::new(Schema::empty()),
+    );
+    let mut open = std::pin::pin!(open);
+    assert!(futures::poll!(&mut open).is_pending());
+    assert_eq!(
+        gate.scan_sends(&identity(1, 0)),
+        1,
+        "charge before connecting"
+    );
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(futures::poll!(&mut open).is_pending());
+    assert!(matches!(open.await, Err(ScanError::Transient)));
+    assert!((Duration::from_secs(32)..Duration::from_secs(33)).contains(&started.elapsed()));
+    assert_eq!(gate.scan_sends(&identity(1, 0)), 1);
+}
+
 fn join_table_request(request: &str) -> Option<Vec<u8>> {
     let uri = request
         .lines()

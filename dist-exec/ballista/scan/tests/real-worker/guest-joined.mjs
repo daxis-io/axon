@@ -42,8 +42,11 @@ const cases = [
     success("scan_cutoff_retries_exact_rows_after_busy", oneSlice, ["dim"], {
         fault: "scan-cutoff-retry", duration: 130_000,
     }),
+    success("live_scan_cutoff_releases_slot_and_retries_exact_rows", "SELECT id, payload FROM payload ORDER BY id", ["payload"], {
+        fault: "scan-cutoff-live", duration: 135_000, parts: 2,
+    }),
     failure("four_silent_scan_sends_publish_nothing", "guest_query_failed", {
-        sql: oneSlice, tables: ["dim"], fault: "scan-cutoff-exhaust", duration: 450_000,
+        sql: oneSlice, tables: ["dim"], fault: "scan-cutoff-exhaust", duration: 25_000, shortCutoff: true,
     }),
     success("joined_special_paths", "SELECT id, value FROM special ORDER BY id", ["special"]),
     success("joined_deletion_vector", "SELECT id, value FROM dv ORDER BY id", ["dv"]),
@@ -69,7 +72,7 @@ const cases = [
 
 export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
-    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
+    const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined && !test.shortCutoff);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
     assert.equal(pick.length, selected || memory ? 1 : 32, "missing joined test");
     let job, authority;
@@ -83,6 +86,7 @@ export async function guestJoined(rig, selected, memory = false) {
             job.toWorker++;
             if ((job.fault === "scan-busy" && job.toWorker === 1) ||
                 (job.fault === "scan-cutoff-retry" && job.toWorker === 2)) return new Response("busy");
+            if (job.fault === "scan-cutoff-live" && job.toWorker === 1) return new Response("live-cutoff");
             return new Response(job.fault === "scan-stop" ? "stop" : "");
         }
         if (route === "/scan-debit") {
@@ -90,6 +94,10 @@ export async function guestJoined(rig, selected, memory = false) {
                 const start = performance.now();
                 await delay(10_000);
                 job.debitWaitMs = performance.now() - start;
+            }
+            if (job.fault === "scan-cutoff-live" && job.toWorker === 0) {
+                // Keep the real Worker's deadline later than the guest's cutoff.
+                await delay(37_000);
             }
             return new Response(null, {status: 204});
         }
@@ -132,7 +140,19 @@ export async function guestJoined(rig, selected, memory = false) {
                 r2Buckets: {TABLES: "tables", OUTPUT: "output"},
                 serviceBindings: {STOP_STATUS: {name: "authority", entrypoint: "StopStatus"},
                     TEST_CONTROL: async request => {
-                        assert.equal(new URL(request.url).pathname, "/occupy");
+                        const path = new URL(request.url).pathname;
+                        if (path === "/body" || path === "/body-cancelled") {
+                            assert.equal(job.fault, "scan-cutoff-live");
+                            if (path === "/body") {
+                                job.bodyReached = true;
+                                job.liveBody.resolve();
+                                await job.release.promise;
+                            } else {
+                                job.cancelledAt = performance.now();
+                            }
+                            return new Response(null, {status: 204});
+                        }
+                        assert.equal(path, "/occupy");
                         if (["scan-busy", "scan-cutoff-retry"].includes(job.fault)) {
                             job.slotReady.resolve();
                             await job.releaseSlot.promise;
@@ -165,7 +185,27 @@ export async function guestJoined(rig, selected, memory = false) {
             if (url.pathname.startsWith("/v1/metadata/")) job.metadata++;
             const scan = url.pathname === "/v1/scan-stream";
             const scanNumber = scan ? ++job.scans : 0;
-            if (scan) job.identities.push(JSON.parse(body).identity);
+            const current = job;
+            const live = scan && current.fault === "scan-cutoff-live";
+            if (scan) {
+                const plan = JSON.parse(body);
+                job.identities.push(plan.identity);
+                if (current.shortCutoff) assert.equal(plan.task.limits.deadline_ms, 2000);
+                if (live && scanNumber === 1) {
+                    job.liveStarted = started;
+                    job.liveProbe = (async () => {
+                        await Promise.race([current.liveBody.promise, current.release.promise]);
+                        if (!current.bodyReached) return {error: "first batch never reached the hold"};
+                        await delay(Math.max(0, started + 98_000 - performance.now()));
+                        // Probe the real permit, outside the guest's charged sends.
+                        const check = await fetch(new URL("/test/scan-permit", target), {
+                            method: "POST", body, signal: AbortSignal.timeout(2000),
+                        });
+                        const refusal = await check.json();
+                        return {status: check.status, error: refusal.error, at: performance.now()};
+                    })().catch(error => ({error: error.message}));
+                }
+            }
             if (url.pathname === "/v1/fail") {
                 job.fails++;
                 assert.deepEqual(JSON.parse(body), {reason: "job_failed"});
@@ -204,8 +244,28 @@ export async function guestJoined(rig, selected, memory = false) {
                 if (job.fault === "publish-stop") await stop();
                 lost = job.fault === "publish-all" || (job.fault === "publish-after" && job.publishes === 1);
             }
+            const abort = new AbortController();
+            if (live && scanNumber === 1) {
+                response.once("close", () => {
+                    if (!response.writableFinished) {
+                        current.disconnectedAt = performance.now();
+                        abort.abort();
+                    }
+                });
+            }
+            const timeout = AbortSignal.timeout(live ? 130_000 : 70_000);
             const upstream = await fetch(url, {method: request.method, headers,
-                ...(request.method !== "GET" && {body}), signal: AbortSignal.timeout(70_000)});
+                ...(request.method !== "GET" && {body}), signal: AbortSignal.any([timeout, abort.signal])});
+            if (live && scanNumber > 1) {
+                current.liveRetries.push({
+                    status: upstream.status,
+                    afterMs: Math.round(performance.now() - current.disconnectedAt),
+                });
+                if (upstream.status === 503) {
+                    assert.equal(upstream.headers.get("x-axon-debited"), "1");
+                    assert.equal((await upstream.clone().json()).error, "busy");
+                }
+            }
             if (lost) {
                 assert.equal(upstream.status, 200, "fault must follow a successful commit");
                 await upstream.arrayBuffer();
@@ -236,7 +296,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 });
                 if (job.fault === "scan-cutoff-exhaust") return;
                 response.write(bytes.subarray(0, terminal));
-                await delay(Math.max(0, started + 106_000 - performance.now()));
+                await delay(Math.max(0, started + 110_000 - performance.now()));
                 const disconnected = response.destroyed;
                 job.lateCompletion.resolve(disconnected);
                 if (!disconnected) response.end(bytes.subarray(terminal));
@@ -244,7 +304,8 @@ export async function guestJoined(rig, selected, memory = false) {
             }
             await pipeline(Readable.fromWeb(upstream.body), response);
         } catch (err) {
-            if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET"].includes(err.code)) job.error ??= err;
+            if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET"].includes(err.code) &&
+                !(err.name === "AbortError" && response.destroyed && job.fault === "scan-cutoff-live")) job.error ??= err;
             response.destroy();
         }
     });
@@ -275,6 +336,7 @@ export async function guestJoined(rig, selected, memory = false) {
                 job = {...test, id: admitted.job.id, token: admitted.token, metadata: 0, scans: 0, toWorker: 0,
                     uploads: 0, busy: 0, fails: 0, publishes: 0, parts: new Map(),
                     identities: [], scanBusy: 0, cutoffs: [], lateCompletion: Promise.withResolvers(),
+                    liveBody: Promise.withResolvers(), liveRetries: [],
                     release: Promise.withResolvers(), slotReady: Promise.withResolvers(), releaseSlot: Promise.withResolvers()};
                 await runGuest(test, job, target, fixtures);
             } catch (error) {
@@ -319,6 +381,16 @@ export async function guestJoined(rig, selected, memory = false) {
         const timer = setInterval(sample, 10);
         try {
             const [code] = await once(child, "close");
+            if (test.fault === "scan-cutoff-live") {
+                const probe = job.bodyReached ? await job.liveProbe : undefined;
+                const cutoffMs = Math.round(job.disconnectedAt - job.liveStarted);
+                const cancelMs = Math.round(job.cancelledAt - job.disconnectedAt);
+                console.log(`${test.name} probe=${JSON.stringify(probe)} cutoff_ms=${cutoffMs} cancel_ms=${cancelMs} retries=${JSON.stringify(job.liveRetries)}`);
+                assert.ok(probe && probe.status === 503 && probe.error === "busy", "real Worker must still own its slot shortly before cutoff");
+                assert.ok(probe.at < job.disconnectedAt);
+                assert.ok(cutoffMs >= 104_000 && cutoffMs < 110_000, cutoffMs);
+                assert.equal(job.liveRetries.at(-1)?.status, 200, "real Worker stayed busy through the charged retry window");
+            }
             job.release.resolve();
             if (job.error) throw job.error;
             assert.ok(!stdout.includes(job.token) && !stderr.includes(job.token));
@@ -351,15 +423,21 @@ export async function guestJoined(rig, selected, memory = false) {
                 assert.deepEqual([slices, sends, job.scans, counts.scan, job.scanBusy], [1, 3, 3, 3, 1]);
                 assert.deepEqual(job.identities.map(id => id.task_attempt), [0, 1, 1]);
                 assert.equal(job.cutoffs.length, 1);
-                assert.ok(job.cutoffs[0] >= 104_000 && job.cutoffs[0] < 106_000, job.cutoffs);
+                assert.ok(job.cutoffs[0] >= 104_000 && job.cutoffs[0] < 110_000, job.cutoffs);
                 assert.equal(await job.lateCompletion.promise, true, "the original attempt must miss its terminal frame");
                 console.log(`${test.name} sends=${sends} authority_scan=${counts.scan} busy=${job.scanBusy} first_cutoff_ms=${Math.round(job.cutoffs[0])}`);
+            }
+            if (test.fault === "scan-cutoff-live") {
+                assert.ok(sends >= 2 && sends <= 4);
+                assert.deepEqual([slices, job.scans, counts.scan, job.publishes], [1, sends, sends, 1]);
+                assert.deepEqual(job.identities.map(id => id.task_attempt), [0, ...Array(sends - 1).fill(1)]);
             }
             if (test.fault === "scan-cutoff-exhaust") {
                 assert.deepEqual([slices, sends, job.scans, counts.scan, job.uploads, job.publishes], [1, 4, 4, 4, 0, 0]);
                 assert.deepEqual(job.identities.map(id => id.task_attempt), [0, 1, 2, 3]);
                 assert.equal(job.cutoffs.length, 4);
-                for (const ms of job.cutoffs) assert.ok(ms >= 104_000 && ms < 108_000, ms);
+                for (const ms of job.cutoffs) assert.ok(ms >= 2900 && ms < 6000, ms);
+                console.log(`${test.name} cutoff_ms=${job.cutoffs.map(Math.round).join(",")} sends=${sends} debits=${counts.scan}`);
             }
             if (["put-after", "put-before"].includes(test.fault)) assert.equal(job.uploads, 2);
             if (test.fault === "put-busy") {

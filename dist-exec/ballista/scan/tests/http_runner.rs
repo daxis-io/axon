@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use datafusion::common::DataFusionError;
 use futures::TryStreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
@@ -972,6 +973,120 @@ async fn healthy_scan_finishes_just_inside_send_cutoff() {
 #[tokio::test]
 async fn slow_scan_reader_keeps_frames_available_after_send_cutoff() {
     read_late_scan(true).await;
+}
+
+#[tokio::test]
+async fn socket_backpressure_after_cutoff_retries_with_exact_rows() {
+    const BATCHES: usize = 64;
+    let listener = TcpSocket::new_v4().unwrap();
+    listener.set_send_buffer_size(4096).unwrap();
+    listener.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let listener = listener.listen(2).unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let next = RecordBatch::try_new(
+        schema(),
+        vec![Arc::new(Int64Array::from(vec![Some(9); BATCH_ROWS]))],
+    )
+    .unwrap();
+    let bytes = frame(BATCH, &ipc(&next.schema(), std::slice::from_ref(&next))).repeat(BATCHES);
+    let bytes_len = bytes.len();
+    let mut done = success();
+    done["rows"] = json!(2 + BATCHES * BATCH_ROWS);
+    done["batches"] = json!(1 + BATCHES);
+    let (release, released) = oneshot::channel();
+    let (blocked, confirmed) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        for (send, barrier) in (0..).zip([Some((released, blocked)), None]) {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (_, body) = read_request(&mut socket).await;
+            let request: Request = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request.identity.task_attempt, attempt().task_attempt + send);
+            let prefix = [schema_frame(), batch_frame()].concat();
+            done["identity"] = serde_json::to_value(&request.identity).unwrap();
+            let terminal = control(SUCCESS, &done);
+            let length = prefix.len() + bytes.len() + terminal.len();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&prefix).await.unwrap();
+            if let Some((released, blocked)) = barrier {
+                released.await.unwrap();
+                socket.writable().await.unwrap();
+                let mut sent = 0;
+                loop {
+                    match socket.try_write(&bytes[sent..]) {
+                        Ok(written) => {
+                            sent += written;
+                            assert!(
+                                written > 0 && sent < bytes.len(),
+                                "reply fit in the socket buffers"
+                            );
+                        }
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("first scan write: {error}"),
+                    }
+                }
+                blocked.send(sent).unwrap();
+                // Model the rest of the response remaining upstream as the slow
+                // reader resumes. Never turn a socket stall into an early EOF.
+                match socket.read(&mut [0; 1]).await {
+                    Ok(0) => {}
+                    Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                    result => panic!("expected the cut-off connection to close: {result:?}"),
+                }
+            } else {
+                socket.write_all(&bytes).await.unwrap();
+                socket.write_all(&terminal).await.unwrap();
+            }
+        }
+    });
+
+    let runner =
+        HttpScanRunner::new(address, SECRET, Instant::now() + QUERY_TIME, |_, _| {}).unwrap();
+    let ScanTask::V1(mut task) = short_task() else {
+        unreachable!("test uses a version 1 scan task");
+    };
+    task.limits.max_output_bytes = 8 << 20;
+    let mut stream = runner
+        .scan(attempt(), ScanTask::V1(task.clone()), schema())
+        .await
+        .unwrap();
+    assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
+    release.send(()).unwrap();
+    let queued = timeout(TEST_TIME, confirmed).await.unwrap().unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(33)).await;
+    tokio::time::resume();
+    let mut partial_batches = 1;
+    loop {
+        match timeout(TEST_TIME, stream.try_next()).await.unwrap() {
+            Ok(Some(_)) => partial_batches += 1,
+            Err(ScanError::Transient) => break,
+            result => panic!("expected a retryable cutoff after socket backpressure: {result:?}"),
+        }
+    }
+    drop(stream);
+
+    let mut retry = attempt();
+    retry.task_attempt += 1;
+    task.attempt = retry.task_attempt;
+    let mut stream = runner
+        .scan(retry, ScanTask::V1(task), schema())
+        .await
+        .unwrap();
+    assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
+    for _ in 0..BATCHES {
+        assert_eq!(stream.try_next().await.unwrap().unwrap(), next);
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
+    server.await.unwrap();
+    eprintln!(
+        "slow reader retried after socket backpressure: queued_bytes={queued} reply_tail_bytes={bytes_len} partial_batches={partial_batches} result_rows={}",
+        2 + BATCHES * BATCH_ROWS
+    );
 }
 
 #[tokio::test]

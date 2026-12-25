@@ -34,12 +34,16 @@ pub(super) enum Door {
     Private,
     #[cfg(test)]
     Loopback(std::net::SocketAddr),
+    #[cfg(test)]
+    Pending,
 }
 
 impl Door {
     pub(crate) async fn connect(self) -> std::io::Result<TcpStream> {
         match self {
             Self::Private => TcpStream::connect(("gate.internal", 80)).await,
+            #[cfg(test)]
+            Self::Pending => std::future::pending().await,
             #[cfg(test)]
             Self::Loopback(address) => {
                 assert!(address.ip().is_loopback());

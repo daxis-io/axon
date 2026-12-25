@@ -41,8 +41,9 @@ const MAX_CONTROL: usize = 1024;
 const MAX_HTTP_BUFFER: usize = 64 << 10;
 const BUSY_DELAY: Duration = Duration::from_secs(1);
 const TRANSIENT_DELAY: Duration = Duration::from_millis(200);
-// Allow for the gate debit, Worker admission, and permit release grace. This
-// margin is a judgment about normal latency, not a bound on gate or network time.
+// Allow for connection setup, the gate debit, admission, and ordinary I/O latency.
+// This is a judgment, not a slot-release guarantee: before sending a reply the
+// Worker can still hold its 120-second admission lease.
 const SEND_MARGIN: Duration = Duration::from_secs(30);
 const IPC_END: [u8; 8] = [255, 255, 255, 255, 0, 0, 0, 0];
 
@@ -273,25 +274,35 @@ impl HttpScanRunner {
         body: &mut RequestBody,
     ) -> ScanResult<(hyper::http::response::Parts, Body)> {
         request.remaining_ms = self.remaining_ms()?;
-        let tcp = match &self.target {
-            Target::Loopback(worker, _) => TcpStream::connect(worker).await,
-            Target::Gate(gate) => {
-                gate.charge_scan(&request.identity)
-                    .map_err(|_| ScanError::Terminal)?;
-                gate.connect().await
-            }
+        if let Target::Gate(gate) = &self.target {
+            gate.charge_scan(&request.identity)
+                .map_err(|_| ScanError::Terminal)?;
         }
-        .map_err(|_| ScanError::Transient)?;
-        let (mut sender, connection) = http1::Builder::new()
-            .max_buf_size(MAX_HTTP_BUFFER)
-            .handshake(TokioIo::new(tcp))
-            .await
-            .map_err(transport_error)?;
         let deadline = self.deadline;
+        let budget = Duration::from_millis(request.task.deadline_ms()).saturating_add(SEND_MARGIN);
+        let now = Instant::now();
+        let cutoff = now + budget.min(deadline.saturating_duration_since(now));
+        let tcp = wait_for_scan_io(deadline, cutoff, async {
+            match &self.target {
+                Target::Loopback(worker, _) => TcpStream::connect(worker).await,
+                Target::Gate(gate) => gate.connect().await,
+            }
+        })
+        .await?
+        .map_err(|_| ScanError::Transient)?;
+        let (mut sender, connection) = wait_for_scan_io(
+            deadline,
+            cutoff,
+            http1::Builder::new()
+                .max_buf_size(MAX_HTTP_BUFFER)
+                .handshake(TokioIo::new(tcp)),
+        )
+        .await?
+        .map_err(transport_error)?;
         let connection = Connection::new(connection, deadline);
 
         #[cfg(test)]
-        crate::real_worker::before_send().await;
+        wait_for_scan_io(deadline, cutoff, crate::real_worker::before_send()).await?;
         request.remaining_ms = self.remaining_ms()?;
         encode_request(request, body)?;
         let mut builder = Request::builder()
@@ -310,12 +321,9 @@ impl HttpScanRunner {
                 gate.authenticate(builder.headers_mut().ok_or(ScanError::Terminal)?);
             }
         }
-        let budget = Duration::from_millis(request.task.deadline_ms()).saturating_add(SEND_MARGIN);
         let request = builder
             .body(Full::new(Bytes::from(std::mem::take(&mut body.0))))
             .map_err(|_| ScanError::Terminal)?;
-        let now = Instant::now();
-        let cutoff = now + budget.min(deadline.saturating_duration_since(now));
         let response = wait_for_scan_io(
             deadline,
             cutoff,

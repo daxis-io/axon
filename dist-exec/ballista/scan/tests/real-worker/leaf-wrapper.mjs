@@ -6,7 +6,7 @@ async function rendezvous(env, action) {
     if (!reply.ok) throw new Error("fixture barrier failed");
 }
 
-function firstBatchGate(response, env) {
+function firstBatchGate(response, env, observeCancel) {
     const reader = response.body.getReader();
     const header = new Uint8Array(5);
     let used = 0, left = 0, tag = 0, reached = false, released = false, pending;
@@ -52,7 +52,10 @@ function firstBatchGate(response, env) {
             }
             controller.enqueue(value);
         },
-        cancel(reason) { return reader.cancel(reason); },
+        async cancel(reason) {
+            await reader.cancel(reason);
+            if (observeCancel) await rendezvous(env, "body-cancelled");
+        },
     }, {highWaterMark: 0});
     return new Response(stream, response);
 }
@@ -94,6 +97,7 @@ export default {
             })};
         }
         const reply = await new Leaf(ctx, env).fetch(request);
-        return mode === "body" && reply.ok ? firstBatchGate(reply, env) : reply;
+        return (mode === "body" || mode === "live-cutoff") && reply.ok
+            ? firstBatchGate(reply, env, mode === "live-cutoff") : reply;
     },
 };

@@ -54,6 +54,10 @@ jobs:
       - run: cargo +1.95.0 fmt --all --check
       - run: cargo +1.95.0 clippy --locked --offline --all-targets -- -D warnings
       - run: cargo +1.95.0 test --locked --offline
+      - name: Record the slow-reader retry after socket backpressure
+        run: |
+          cargo +1.95.0 test --locked --offline -p axon-ballista-scan --test http_runner \
+            socket_backpressure_after_cutoff_retries_with_exact_rows -- --exact --nocapture
       - name: Prove removing the scan send cutoff breaks the regression test
         run: |
           source=scan/src/http.rs
@@ -104,6 +108,23 @@ jobs:
       - name: Measure guest RSS with uploads enabled
         if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
         run: bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish-memory
+      - name: Prove four silent sends with a short-lived test binary
+        if: ${{ !cancelled() && env.AXON_STAGE_C_BINARY != '' }}
+        run: |
+          scan=dist-exec/ballista/scan/src
+          binary=dist-exec/ballista/target/debug/axon-ballista-guest
+          original=$(mktemp -d "$AXON_STAGE_C/short-guest.XXXXXXXX")
+          cp "$scan/http.rs" "$scan/guest.rs" "$binary" "$original"
+          restore() {
+            cp "$original/http.rs" "$original/guest.rs" "$scan/"
+            mv "$original/axon-ballista-guest" "$binary"
+          }
+          trap restore EXIT
+          sed -i 's/const SEND_MARGIN: Duration = Duration::from_secs(30);/const SEND_MARGIN: Duration = Duration::from_secs(1);/' "$scan/http.rs"
+          sed -i 's/deadline_ms: 75_000,/deadline_ms: 2000,/' "$scan/guest.rs"
+          if cmp -s "$scan/http.rs" "$original/http.rs" || cmp -s "$scan/guest.rs" "$original/guest.rs"; then exit 1; fi
+          cargo +1.95.0 build --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --bin axon-ballista-guest
+          AXON_GUEST_CASE=four_silent_scan_sends_publish_nothing bash dist-exec/ballista/scan/tests/real-worker/guest-namespace.sh publish-one
       - name: Prove the publishing tests catch regressions
         run: bash dist-exec/ballista/scan/tests/real-worker/guest-publish-mutations.sh
       - name: Prove removing scan reservation breaks the guest test
