@@ -140,7 +140,7 @@ async fn planner_refuses_sql_function_registration() {
     let planner = planner_context(host_config(false, false), runtime);
     let error = planner
         .sql_with_options(
-            "CREATE FUNCTION guest_test (DOUBLE) RETURNS DOUBLE RETURN $1 + $2",
+            "CREATE FUNCTION guest_test (DOUBLE) RETURNS DOUBLE RETURN $1 + 1.0",
             read_only_sql_options(),
         )
         .await
