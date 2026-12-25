@@ -16,10 +16,10 @@ export class JoinedAuthority extends BallistaJobAuthority {
             await checkpoint(this.env, "admitted", {job: answer.job.id});
         }
         if (answer.ok && args.op === "publish") {
-            await checkpoint(this.env, "committed");
+            await checkpoint(this.env, "committed", {job: args.job});
         }
         if (answer.ok && args.op === "debit") {
-            await checkpoint(this.env, "debit", {kind: args.kind, units: args.units});
+            await checkpoint(this.env, "debit", {job: args.job, kind: args.kind, units: args.units});
         }
         if (answer.ok && args.op === "confirmStopped") {
             await checkpoint(this.env, "confirm-recorded", {job: args.job});
@@ -29,7 +29,7 @@ export class JoinedAuthority extends BallistaJobAuthority {
 
     evidence(job) {
         const row = this.ctx.storage.sql.exec(
-            `SELECT state, counts, limits, boot IS NOT NULL AS bound, container_stopped,
+            `SELECT state, reason, counts, limits, boot IS NOT NULL AS bound, container_stopped,
                 (SELECT count(*) FROM parts WHERE parts.job = jobs.id) AS recorded_parts
               FROM jobs WHERE id = ?`,
             job,
@@ -41,13 +41,14 @@ export class JoinedAuthority extends BallistaJobAuthority {
 // Report what the real Runner is told about its container. Every call is forwarded unchanged.
 function observed(ctx, env) {
     const box = ctx.container;
+    let hold = false;
     const tell = (op, data = {}) => {
         const [row] = ctx.storage.sql.exec("SELECT job FROM launch").toArray();
         const sent = checkpoint(env, "runner-box", {op, job: row?.job, running: box.running, ...data}).catch(() => {});
         ctx.waitUntil(sent);
         return sent;
     };
-    return {tell, box: {
+    return {tell, holdDestroy: () => { hold = true; }, box: {
         get running() { return box.running; },
         get images() { return box.images; },
         start(options) {
@@ -63,7 +64,16 @@ function observed(ctx, env) {
                 throw error;
             });
         },
-        destroy() {
+        async destroy() {
+            if (hold) {
+                // In a STOP case the guest must end because of STOP, so the Runner's destroy waits its turn.
+                const [row] = ctx.storage.sql.exec("SELECT job FROM launch").toArray();
+                const {allow} = await (await checkpoint(env, "may-destroy", {job: row?.job})).json();
+                if (!allow) {
+                    tell("destroy-held");
+                    throw new Error("destroy held by the STOP case");
+                }
+            }
             tell("destroy-called");
             return box.destroy();
         },
@@ -74,7 +84,7 @@ function observed(ctx, env) {
 
 export class JoinedRunner extends BallistaJobRunner {
     constructor(ctx, env) {
-        const {tell, box} = observed(ctx, env);
+        const {tell, holdDestroy, box} = observed(ctx, env);
         super(ctx, {...env, AUTHORITY: {
             getByName(name) {
                 const real = env.AUTHORITY.getByName(name);
@@ -83,7 +93,8 @@ export class JoinedRunner extends BallistaJobRunner {
                         const [row] = ctx.storage.sql.exec("SELECT phase, attempted FROM launch").toArray();
                         if (row?.phase === "starting") {
                             if (row.attempted !== 1) throw new Error("start mark missing");
-                            await checkpoint(env, "armed");
+                            const {hold} = await (await checkpoint(env, "armed", {job: args.job})).json();
+                            if (hold) holdDestroy();
                         }
                     }
                     return real.request(args);
@@ -96,36 +107,55 @@ export class JoinedRunner extends BallistaJobRunner {
 
 export class JoinedGate extends GuestGate {
     constructor(ctx, env) {
-        super(ctx, {...env, METADATA: {
+        // Each request has its own entrypoint, so its reports can carry that request's job.
+        const current = {job: undefined};
+        const tell = (event, data) => checkpoint(env, event, {job: current.job, ...data});
+        super(ctx, {...env, SCAN: {
+            async fetch(url, init) {
+                const send = crypto.randomUUID();
+                const {identity} = JSON.parse(new TextDecoder().decode(init.body));
+                const {fault} = await (await tell("scan-send", {send, scan: identity})).json();
+                init.headers.set("x-axon-proof", JSON.stringify({job: current.job, send, fault}));
+                const reply = await env.SCAN.fetch(url, init);
+                await tell("scan-reply", {send, status: reply.status, run: reply.headers.get("x-axon-proof-run")});
+                return reply;
+            },
+        }, METADATA: {
             async list(...args) {
-                await checkpoint(env, "metadata-send");
+                await tell("metadata-send");
                 return env.METADATA.list(...args);
             },
             async get(...args) {
-                await checkpoint(env, "metadata-send");
+                await tell("metadata-send");
                 return env.METADATA.get(...args);
             },
         }, RESULTS: {
             async put(...args) {
-                await checkpoint(env, "put-before");
+                await tell("put-before");
                 const result = await env.RESULTS.put(...args);
-                if (result !== null) await checkpoint(env, "put-after");
+                if (result !== null) await tell("put-after");
                 return result;
             },
             get: (...args) => env.RESULTS.get(...args),
         }});
+        this.current = current;
+        this.tell = tell;
     }
 
     async fetch(request) {
         const path = new URL(request.url).pathname;
-        if (path === "/v1/bind" && !(await checkpoint(this.env, "before-bind")).ok) {
+        const job = request.headers.get("x-axon-job");
+        if (this.current.job !== undefined && this.current.job !== job) throw new Error("gate entrypoint was shared between jobs");
+        this.current.job = job;
+        if (path === "/v1/bind" && !(await this.tell("before-bind")).ok) {
             return Response.json({error: "rehearsal_check_failed"}, {status: 503});
         }
-        if (path.startsWith("/v1/metadata/")) await checkpoint(this.env, "planning");
+        if (path.startsWith("/v1/metadata/")) await this.tell("planning");
         if (path === "/v1/publish") {
-            const {before, after} = await (await checkpoint(this.env, "before-publish")).json();
+            const {before, after} = await (await this.tell("before-publish")).json();
             if (before) return Response.json({error: "upstream_unavailable"}, {status: 502});
             const real = await super.fetch(request);
+            await this.tell("publish-reply", {status: real.status});
             if (after) {
                 if (real.status !== 200) throw new Error("reply-loss checkpoint has no commit");
                 await real.arrayBuffer();
@@ -133,9 +163,9 @@ export class JoinedGate extends GuestGate {
             }
             return real;
         }
-        if (path === "/v1/fail") await checkpoint(this.env, "fail-arrival");
+        if (path === "/v1/fail") await this.tell("fail-arrival");
         if (path.startsWith("/v1/parts/")) {
-            const controls = await (await checkpoint(this.env, "upload-arrival")).json();
+            const controls = await (await this.tell("upload-arrival")).json();
             if (controls.fail) return Response.json({error: "invalid_request"}, {status: 422});
             if (controls.busy) {
                 const uploads = Array.from({length: 2}, () => {
@@ -158,7 +188,7 @@ export class JoinedGate extends GuestGate {
                     if (response.status !== 503 || (await response.clone().json()).error !== "busy") {
                         throw new Error("both upload slots held without a real busy reply");
                     }
-                    await checkpoint(this.env, "upload-busy");
+                    await this.tell("upload-busy");
                     return response;
                 } finally {
                     for (const upload of uploads) upload.held.resolve();
@@ -172,8 +202,7 @@ export class JoinedGate extends GuestGate {
 
 // Both endpoints belong to disposable loopback Wrangler processes.
 export class JoinedScanDoor extends WorkerEntrypoint {
-    async fetch(request) {
-        await checkpoint(this.env, "scan-send");
+    fetch(request) {
         return fetch(new URL("/v1/scan-stream", this.env.LEAF_ORIGIN), {
             method: request.method, headers: request.headers, body: request.body, signal: request.signal,
         });

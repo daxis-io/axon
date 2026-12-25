@@ -19,9 +19,12 @@ run_group() {
 }
 export -f run_group
 
-# The proof runs without arguments. The restart demonstration runs separately, by name.
-if (($# == 0)); then
-  set -- measure retry publish compute scan launch deadline refused normal network contact
-fi
 # Three groups at a time leave the guests enough CPU to bind within five seconds.
-printf '%s\n' "$@" | xargs -P 3 -I '{}' bash -c 'run_group "$1" || exit 1' _ '{}'
+if (($#)); then
+  run_group "$1"
+  exit
+fi
+status=0
+node "$here/inventory.mjs" list | xargs -P 3 -I '{}' bash -c 'run_group "$1" || exit 1' _ '{}' || status=1
+node "$here/inventory.mjs" compare || status=1
+exit "$status"

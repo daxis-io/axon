@@ -4,10 +4,16 @@ export const fixed = {
     normal: ["joined_image_query", "joined_image_list", "joined_image_struct", "joined_image_map",
         "joined_image_nested", "joined_image_upload_busy"],
     network: ["joined_image_network"],
-    measure: ["joined_image_gib", "joined_image_sort", "joined_image_join", "joined_image_sort_random_text"],
+    measure: ["joined_image_gib", "joined_image_sort", "joined_image_join", "joined_image_sort_random_text",
+        "joined_image_random_projection"],
     deadline: ["joined_image_publish_deadline"],
     refused: ["joined_image_dictionary", "joined_image_wide_views"],
 };
+
+// Each of these breaks one promise on purpose. It passes only if the proof's own check reports it.
+export const checks = "checks";
+fixed[checks] = ["check_late_second_start", "check_late_start_after_none", "check_17th_stop_attempt",
+    "check_lost_stop_report", "check_scan_ignores_stop", "check_docker_observer_lost"];
 
 // Documents local workerd. It is not part of the proof and is the only group that keeps Docker's restart policy.
 export const demonstration = "workerd-restart-demo";
@@ -61,5 +67,10 @@ export function cases(group) {
 
 // A group passes only when each of these names has passed.
 export function expected(group) {
-    return fixed[group] ?? cases(group).flatMap(({name}) => [name, name + "-next", name + "-recovery"]);
+    return fixed[group] ?? cases(group).flatMap(({name, victim}) =>
+        // After STOP an operator reopens the service. Only the other faults show automatic recovery.
+        [name, name + "-next", name + (victim === "stop" ? "-after-reopen" : "-recovery")]);
 }
+
+export const proof = ["measure", "retry", "publish", "compute", "scan", "launch", "deadline", "refused", "normal",
+    "network", "contact", checks];

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {execFileSync, spawn} from "node:child_process";
+import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {once} from "node:events";
 import {readFile, readdir, writeFile} from "node:fs/promises";
 import {homedir} from "node:os";
@@ -78,6 +78,7 @@ export async function breakpoint(point, pid, folder, root, hit) {
     });
     const exited = once(child, "close");
     const armed = Promise.withResolvers();
+    let stopped = false;
     let seen = false;
     let matched = false;
     let diagnostic = "";
@@ -85,7 +86,9 @@ export async function breakpoint(point, pid, folder, root, hit) {
     output.on("line", text => {
         diagnostic = (diagnostic + text + "\n").slice(-1500);
         if (text.includes("AXON_BREAK_ARMED")) armed.resolve();
-        if (text.includes("AXON_BREAK_HIT")) seen = true;
+        // GDB reports a real stop at breakpoint 1. The marker alone would also follow any other end of "continue".
+        if (/(?:^|hit )Breakpoint 1(\.\d+)?, /.test(text)) stopped = true;
+        if (text.includes("AXON_BREAK_HIT")) seen = stopped;
         const [, name, number] = /([^/ ]+):(\d+)$/.exec(text.trim()) ?? [];
         if (seen && !matched && name === source.split("/").at(-1) && Number(number) >= line && Number(number) <= last) {
             matched = true;
@@ -111,11 +114,17 @@ export async function breakpoint(point, pid, folder, root, hit) {
             catch (cause) { if (cause.status !== 1) throw cause; }
             await exited;
         },
+        // Release the guest and prove it, so that a frozen guest cannot pass for a fault's effect.
         async detach() {
             if (child.exitCode !== null || child.signalCode !== null) return;
-            if (matched) child.stdin.end("detach\nquit\n");
-            else child.kill();
-            await Promise.race([exited, delay(4000, undefined, {ref: false})]);
+            assert.ok(matched, "detach before the breakpoint was hit");
+            child.stdin.end("detach\nquit\n");
+            await Promise.race([exited, delay(4000, undefined, {ref: false}).then(() => {
+                throw new Error("the debugger did not detach");
+            })]);
+            assert.match(diagnostic, /\[Inferior 1 \(process \d+\) detached\]/, "the debugger did not confirm its detach");
+            const status = spawnSync("sudo", ["cat", `/proc/${pid}/status`], {encoding: "utf8", timeout: 5000}).stdout;
+            if (status) assert.match(status, /^TracerPid:\s+0$/m, "the guest is still traced");
         },
     };
 }

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import {execFileSync, spawn, spawnSync} from "node:child_process";
+import {execFile, execFileSync, spawn, spawnSync} from "node:child_process";
 import {breakpoint} from "./breakpoint.mjs";
-import {cases, debuggerPoints, demonstration, expected, fixed, groups} from "./matrix.mjs";
-import {randomBytes} from "node:crypto";
+import {STOP_CAP, runs, startViolations, violations} from "./evidence.mjs";
+import {cases, checks, debuggerPoints, demonstration, expected, fixed, groups} from "./matrix.mjs";
+import {randomBytes, randomUUID} from "node:crypto";
+import {createSocket} from "node:dgram";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
 import {createWriteStream, openSync, closeSync} from "node:fs";
-import {chmod, mkdir, mkdtemp, readFile, readdir, writeFile} from "node:fs/promises";
+import {chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises";
 import {createServer} from "node:http";
 import {connect, createServer as tcpServer} from "node:net";
 import {join} from "node:path";
@@ -14,6 +16,7 @@ import {Readable} from "node:stream";
 import {pipeline} from "node:stream/promises";
 import {setTimeout as delay} from "node:timers/promises";
 import {fileURLToPath} from "node:url";
+import {promisify} from "node:util";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const root = fileURLToPath(new URL("../../..", import.meta.url));
@@ -35,6 +38,8 @@ const image = "axon-ballista-guest:joined-ci";
 const docker = (...args) => execFileSync("docker", args, {
     encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"],
 }).trim();
+// Work that Workers wait for must not block this process.
+const dockerAsync = (...args) => promisify(execFile)("docker", args, {encoding: "utf8", timeout: 10_000});
 const inspect = id => JSON.parse(docker("inspect", id))[0];
 function inspectIfPresent(id) {
     try { return inspect(id); }
@@ -112,6 +117,10 @@ function applyLimits(app, job, leafSecret, keepPolicy) {
     assert.equal(env.MALLOC_ARENA_MAX, "2");
     assert.equal(app.Config.User, "65532:65532");
     assert.notEqual(app.HostConfig.PidMode, "host", "guest shares the host PID namespace");
+    // Withhold the values: a failed check must not print a credential.
+    assert.ok(!JSON.stringify(app).includes(leafSecret), "scan credential is visible in the guest's Docker record");
+    assert.deepEqual(app.Args, [], "the guest has command arguments");
+    assert.deepEqual([app.Mounts.length, app.HostConfig.Binds ?? [], app.HostConfig.Mounts ?? []], [0, [], []], "the guest has mounts");
     assert.deepEqual(app.HostConfig.PortBindings ?? {}, {});
     assert.equal(app.HostConfig.PublishAllPorts, false);
     const expected = JSON.parse(docker("image", "inspect", image))[0];
@@ -133,6 +142,8 @@ function applyLimits(app, job, leafSecret, keepPolicy) {
     const runtimeEnv = envObject(sudo("cat", `/proc/${pid}/environ`).split("\0").filter(Boolean));
     assert.equal(runtimeEnv.MALLOC_ARENA_MAX, "2");
     checkEnv(runtimeEnv);
+    assert.deepEqual(sudo("cat", `/proc/${pid}/cmdline`).split("\0").filter(Boolean), ["/axon-ballista-guest"],
+        "the running guest has command arguments");
     assert.match(sudo("cat", `/proc/${pid}/status`), /^Uid:\s+65532\s+65532\s/m);
     const membership = sudo("cat", `/proc/${pid}/cgroup`);
     assert.match(membership, /^0::\//);
@@ -153,39 +164,90 @@ function applyLimits(app, job, leafSecret, keepPolicy) {
     return {id: limited.Id, name: limited.Name, pid, cgroup, cap, fsType, policy: limited.HostConfig.RestartPolicy.Name};
 }
 
+// A container on a normal bridge can reach every witness here. The guest must reach none of them.
 async function networkCheck(app, probe) {
-    const host = "198.18.0.1";
-    let received = 0;
-    const server = tcpServer(socket => socket.once("data", () => {
-        received++;
-        socket.end("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\naxon-host-witness");
-    }));
-    server.listen(0, host);
-    await once(server, "listening");
-    const port = String(server.address().port);
+    const host = "198.18.0.1", host6 = "fd00:4c::1", answer = "axon-host-witness";
+    const received = {tcp: 0, udp: 0, dns: 0, tcp6: 0, udp6: 0};
+    const closing = [];
+    const stream = async (kind, address) => {
+        const server = tcpServer(socket => {
+            socket.on("error", () => {});
+            socket.once("data", () => {
+                received[kind]++;
+                socket.end(`HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${answer.length}\r\n\r\n${answer}`);
+            });
+        });
+        server.listen({host: address, port: 0, ipv6Only: address === "::"});
+        await once(server, "listening");
+        closing.push(() => server.close());
+        return server.address().port;
+    };
+    const datagram = async (kind, address, number = 0) => {
+        const socket = createSocket({type: address === "::" ? "udp6" : "udp4", ipv6Only: address === "::"});
+        socket.on("message", (_, from) => {
+            received[kind]++;
+            socket.send(answer, from.port, from.address);
+        });
+        socket.bind(number, address);
+        await once(socket, "listening");
+        closing.push(() => socket.close());
+        return socket.address().port;
+    };
+    const run = async args => {
+        const child = spawn("docker", args, {stdio: ["ignore", "ignore", "pipe"]});
+        let errors = "";
+        child.stderr.on("data", chunk => { errors += chunk; });
+        const [status, signal] = await once(child, "close");
+        return {status, signal, errors};
+    };
+    const network = "axon-joined-control6";
     try {
-        const control = spawn("docker", ["run", "--rm", "--network", "bridge",
-            "-v", `${probe}:/probe:ro`, "--entrypoint", "/probe", image, host, port], {stdio: "ignore"});
-        assert.equal((await once(control, "close"))[0], 0, "loopback witness positive control");
-        assert.equal(received, 1);
+        sudo("sysctl", "-w", "net.ipv4.ip_unprivileged_port_start=53");
+        docker("network", "create", "--ipv6", "--subnet", "fd00:4c::/64", network);
+        closing.push(() => docker("network", "rm", network));
+        const targets = [
+            ["tcp", "tcp", host, await stream("tcp", host)], ["udp", "udp", host, await datagram("udp", host)],
+            ["dns", "dns", host, await datagram("dns", host, 53)],
+            ["tcp6", "tcp", host6, await stream("tcp6", "::")], ["udp6", "udp", host6, await datagram("udp6", "::")],
+        ];
+        for (const [kind, protocol, address, number] of targets) {
+            const control = await run(["run", "--rm", "--network", address === host6 ? network : "bridge",
+                "-v", `${probe}:/probe:ro`, "--entrypoint", "/probe", image, protocol, address, String(number)]);
+            assert.deepEqual([control.status, received[kind]], [0, 1], `${kind} witness positive control: ${control.errors.trim()}`);
+        }
         docker("cp", probe, `${app.id}:/axon-network-probe`);
-        const blocked = spawnSync("docker", ["exec", "--user", "65532:65532", app.id,
-            "/axon-network-probe", host, port], {timeout: 7000, encoding: "utf8"});
-        assert.ok((blocked.status === 1 || blocked.status === 142) &&
-            !/Error response from daemon|OCI runtime exec failed/.test(blocked.stderr),
-        `guest egress probe did not show refusal (exit ${blocked.status}, signal ${blocked.signal})`);
-        assert.equal(received, 1, "guest traffic reached the direct witness");
+        const blocked = await Promise.all(targets.map(([, protocol, address, number]) => run(["exec", "--user", "65532:65532",
+            app.id, "/axon-network-probe", protocol, address, String(number)])));
+        for (const [i, [kind]] of targets.entries()) {
+            const {status, signal, errors} = blocked[i];
+            assert.ok((status === 1 || status === 142) && !/Error response from daemon|OCI runtime exec failed/.test(errors),
+                `guest ${kind} probe did not show refusal (exit ${status}, signal ${signal})`);
+            assert.equal(received[kind], 1, `guest ${kind} traffic reached the direct witness`);
+        }
+        return targets.map(([kind]) => kind);
     } finally {
-        await new Promise(done => server.close(done));
+        for (const close of closing.reverse()) close();
     }
 }
 
-function countsStayInBudget(row, observed) {
-    for (const kind of ["metadata", "scan", "upload"]) {
-        const spent = row.counts[kind] ?? 0;
-        assert.ok(spent >= observed[kind], "authorized send lacks durable debit");
-        assert.ok(spent <= row.limits[kind], "authority exceeded its limit");
-    }
+// Sample the guest's cgroup and scratch until it ends. The last peak is the kernel's own high-water mark.
+function sampleMemory(app) {
+    const script = `while peak=$(cat "$1/memory.peak" 2>/dev/null); do
+        echo "peak $peak scratch $(du -sb "$2" 2>/dev/null | cut -f1 | grep . || echo 0) $(awk '$1 ~ /^(anon|file|kernel|file_mapped|inactive_file|active_file)$/ {printf "%s %s ", $1, $2}' "$1/memory.stat" 2>/dev/null)"
+        sleep 0.25
+    done`;
+    const child = spawn("sudo", ["bash", "-c", script, "_", app.cgroup, `/proc/${app.pid}/root/scratch`],
+        {stdio: ["ignore", "pipe", "ignore"]});
+    const most = {}, atPeak = {};
+    let samples = 0;
+    createInterface({input: child.stdout}).on("line", line => {
+        const words = line.trim().split(/\s+/), now = {};
+        for (let i = 0; i + 1 < words.length; i += 2) if (/^\d+$/.test(words[i + 1])) now[words[i]] = Number(words[i + 1]);
+        samples++;
+        if ((now.peak ?? 0) > (most.peak ?? 0)) Object.assign(atPeak, now);
+        for (const [key, value] of Object.entries(now)) most[key] = Math.max(most[key] ?? 0, value);
+    });
+    return () => ({samples, most, atPeak});
 }
 
 // A byte relay to the real Docker socket. It can drop one container's monitoring connection.
@@ -263,6 +325,7 @@ class Wrangler {
             .map(([pid]) => Number(pid));
     }
 
+    // Returns when the replacement existed and when it answered.
     async crash() {
         const workers = this.workers();
         assert.equal(workers.length, 1, "expected exactly one running workerd for the victim");
@@ -273,7 +336,9 @@ class Wrangler {
             const replacement = this.workers();
             return replacement.length === 1 && replacement[0] !== victim;
         }, `${this.label} workerd replaced`, 15_000);
+        const replaced = Date.now();
         await this.healthy();
+        return {replaced, healthy: Date.now()};
     }
 
     async stop() {
@@ -289,10 +354,20 @@ class Wrangler {
         const reply = await fetch(this.origin + "/" + route, {
             method: "POST", body: JSON.stringify(body ?? {}), signal: AbortSignal.timeout(180_000),
         });
-        assert.equal(reply.status, 200, route);
+        if (reply.status !== 200) throw new HttpFailure(route, reply.status, (await reply.text()).slice(0, 200));
         return reply.json();
     }
 }
+
+class HttpFailure extends Error {
+    constructor(route, status, body) {
+        super(`${route} answered ${status}: ${body}`);
+        this.status = status;
+    }
+}
+// What Wrangler's proxy or the socket reports when workerd dies under a request. A timeout is neither.
+const cutOff = cause => cause instanceof HttpFailure ? cause.status >= 500 :
+    cause instanceof TypeError && /fetch failed|terminated/.test(cause.message);
 
 async function main() {
     assert.equal(process.env.GITHUB_ACTIONS, "true");
@@ -314,92 +389,138 @@ async function main() {
     // Keep the first error with the job that caused it, so one failure cannot end or hide another case.
     const raise = (subject, cause) => { subject.error ??= cause; };
     const note = (subject, event, data = {}, at = Date.now()) => subject?.timeline.push({at, event, ...data});
+    const print = data => console.log(JSON.stringify(data));
     function pass(name, data = {}) {
+        // A deliberately broken job passes only at the end, once the check has reported it.
+        if (job.breaks && name === job.name) return;
         passed.add(name);
-        console.log(JSON.stringify({test: name, result: "pass", ...data}));
+        print({test: name, result: "pass", ...data});
     }
     function timeline(subject) {
         const from = subject.timeline[0]?.at ?? 0;
-        console.log(JSON.stringify({test: subject.name, timeline: subject.timeline.sort((a, b) => a.at - b.at)
-            .map(({at, ...rest}) => ({ms: Math.round(at - from), ...rest}))}));
+        print({test: subject.name, timeline: subject.timeline.sort((a, b) => a.at - b.at)
+            .map(({at, ...rest}) => ({ms: Math.round(at - from), ...rest}))});
     }
     const probe = join(folder, "network-probe");
     execFileSync("cc", ["-static", "-O2", "-Wall", "-Wextra", "-Werror", join(here, "probe.c"), "-o", probe]);
-    const owned = new Set();
-    const started = new Map();
-    const unidentified = new Map();
+
+    // Docker's own event stream decides how often each guest started. Losing it fails the proof.
+    const owned = new Set(), ownerOf = new Map(), unidentified = new Map(), drained = new Set();
+    let observerFailure, closing = false;
     const dockerEvents = spawn("docker", ["events", "--filter", "type=container",
         "--filter", "event=start", "--filter", "event=die",
         "--filter", "event=kill", "--filter", "event=destroy", "--format", "{{json .}}"], {stdio: ["ignore", "pipe", "ignore"]});
-    const events = createInterface({input: dockerEvents.stdout});
-    events.on("line", line => {
-        const {Action, Actor, timeNano} = JSON.parse(line);
-        const id = Actor.ID;
+    dockerEvents.on("close", () => { if (!closing) observerFailure ??= new Error("the Docker event observer stopped"); });
+    const observerHealthy = () => { if (observerFailure) throw observerFailure; };
+    let handled = Promise.resolve();
+    createInterface({input: dockerEvents.stdout}).on("line", line => {
+        handled = handled.then(() => dockerEvent(JSON.parse(line))).catch(cause => { observerFailure ??= cause; });
+    });
+    async function dockerEvent({Action, Actor, timeNano}) {
+        const id = Actor.ID, at = timeNano / 1e6;
         const name = Actor.Attributes.name ?? "";
+        if (name.startsWith("axon-drain-")) drained.add(name);
         if (!name.startsWith("workerd-") || name.endsWith("-proxy")) return;
         let app;
-        try {
-            app = inspect(id);
-        } catch {
+        if (Action === "start" || Action === "die") {
+            app = await dockerAsync("inspect", id).then(({stdout}) => JSON.parse(stdout)[0], () => undefined);
             const tag = Actor.Attributes.image;
-            if (tag && Action === "start") unidentified.set(id, tag);
+            if (!app && tag && Action === "start" && !ownerOf.has(id)) unidentified.set(id, tag);
         }
-        const execution = app?.Path === "/axon-ballista-guest" ? envObject(app.Config.Env).BALLISTA_JOB : undefined;
-        const owner = jobs.get(execution) ?? [...jobs.values()].find(one => one.app?.id === id || started.get(one.id)?.includes(id));
-        note(owner, `docker-${Action}`, Action === "die" ? {exitCode: Number(Actor.Attributes.exitCode)} :
-            Action === "kill" ? {signal: Actor.Attributes.signal} : {}, timeNano / 1e6);
-        if (Action === "kill" || Action === "destroy") return;
-        if (Action === "die") {
-            if (owner) {
-                const status = spawnSync("docker", ["logs", "--tail", "12", id], {encoding: "utf8", timeout: 1000});
-                const lines = `${status.stdout ?? ""}\n${status.stderr ?? ""}`.split("\n")
-                    .filter(text => /^(guest_[a-z_]+|\d+ \d+ \d+ \d+)$/.test(text));
-                const exit = {code: Number(Actor.Attributes.exitCode), lines, policy: app?.HostConfig.RestartPolicy.Name};
-                owner.exits.push(exit);
-                if (!owner.events.includes("planning")) {
-                    console.error(JSON.stringify({test: owner.name, event: "guest-exit-before-planning", ...exit}));
-                }
+        const named = app?.Path === "/axon-ballista-guest" ? jobs.get(envObject(app.Config.Env).BALLISTA_JOB) : undefined;
+        const owner = named ?? ownerOf.get(id);
+        if (!owner) return;
+        ownerOf.set(id, owner);
+        owned.add(id);
+        const code = Number(Actor.Attributes.exitCode);
+        note(owner, `docker-${Action}`, {...(Action === "die" ? {exitCode: code} : {}),
+            ...(Action === "kill" ? {signal: Actor.Attributes.signal} : {}),
+            ...(owner.app && owner.app.id !== id ? {otherGuest: true} : {})}, at);
+        if (Action === "start") {
+            owner.starts.push({id, at});
+            // The expected count holds for every later start too, also after the job has passed.
+            if (owner.settled && !demonstrating) {
+                raise(owner, new Error(`after the verdict: ${startViolations(owner).join("; ") || "unexpected start"}`));
             }
-            return;
         }
-        const key = execution ?? id;
-        const starts = started.get(key) ?? [];
-        starts.push(id);
-        started.set(key, starts);
-        if (jobs.has(execution)) owned.add(id);
-    });
-    function hit(event) {
-        if (job.scenario?.point === event && !job.hit) {
-            job.hit = event;
-            job.injectedAt = performance.now();
-            job.injection = inject(job);
-            return job.injection;
+        if (Action === "kill") owner.kills.push({id, at, signal: Actor.Attributes.signal});
+        if (Action === "die") {
+            const logs = await dockerAsync("logs", "--tail", "12", id).catch(() => undefined);
+            const lines = `${logs?.stdout ?? ""}\n${logs?.stderr ?? ""}`.split("\n")
+                .filter(text => /^(guest_[a-z_]+|\d+ \d+ \d+ \d+)$/.test(text));
+            const exit = {id, at, code, lines, unread: !logs, policy: app?.HostConfig.RestartPolicy.Name};
+            owner.exits.push(exit);
+            if (!owner.events.includes("planning")) {
+                console.error(JSON.stringify({test: owner.name, event: "guest-exit-before-planning", code, lines}));
+            }
+        }
+    }
+    // Docker reports events in order, so seeing this marker means every earlier event has arrived.
+    async function drain() {
+        const name = `axon-drain-${randomUUID()}`;
+        docker("create", "--name", name, image);
+        docker("rm", name);
+        await until(() => {
+            observerHealthy();
+            return drained.has(name);
+        }, "Docker event observer drained", 15_000);
+        await handled;
+        observerHealthy();
+    }
+
+    function hit(event, subject) {
+        if (subject.scenario?.point === event && !subject.hit) {
+            subject.hit = event;
+            subject.injectedAt = Date.now();
+            subject.injection = inject(subject);
+            return subject.injection;
+        }
+    }
+    // One lookup, off this process's main thread: the Runner waits two seconds at most for the whole confirmation.
+    async function liveGuest(subject) {
+        const {stdout} = await dockerAsync("ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}");
+        for (const row of stdout.split("\n").filter(Boolean)) {
+            const [id, name] = row.split(" ");
+            if (!name.startsWith("workerd-") || name.endsWith("-proxy")) continue;
+            if (ownerOf.has(id) && ownerOf.get(id) !== subject) continue;
+            const app = inspectIfPresent(id);
+            if (app?.State.Running && app.Path === "/axon-ballista-guest"
+                && envObject(app.Config.Env).BALLISTA_JOB === subject.id) return app;
         }
     }
 
     const witness = await listen(async (request, response) => {
         let subject = job;
+        const reply = data => response.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify(data));
         try {
             const event = request.url.slice(1);
             const input = [];
             for await (const chunk of request) input.push(chunk);
             const data = JSON.parse(Buffer.concat(input));
             assert.ok(job, "unsolicited rehearsal checkpoint");
+            if (event === "admitted") {
+                assert.ok(job.id === undefined || job.id === data.job, "checkpoint belongs to another job");
+                job.id = data.job;
+                jobs.set(job.id, job);
+            }
+            // Every report names its job, so a late one is checked and charged to that job.
+            subject = jobs.get(data.job);
+            if (!subject) {
+                subject = job;
+                throw new Error(`${event} report for an unknown job`);
+            }
             if (event === "runner-box") {
-                note(jobs.get(data.job), `runner-${data.op}`, {running: data.running, exitCode: data.exitCode});
-                response.writeHead(204).end();
-                return;
+                note(subject, `runner-${data.op}`, {running: data.running, exitCode: data.exitCode});
+                return response.writeHead(204).end();
+            }
+            if (event === "may-destroy") {
+                return reply({allow: subject.exits.length > 0 || Date.now() > (subject.stoppedAt ?? 0) + 45_000});
             }
             if (event === "confirm-stop" || event === "confirm-recorded") {
-                // A late retry for an earlier job is checked and charged to that job.
-                subject = jobs.get(data.job);
-                if (!subject) {
-                    subject = job;
-                    throw new Error("stop confirmation for an unknown job");
-                }
-                const active = container(data.job);
-                note(subject, event, {live: Boolean(active?.State.Running)});
-                if (active?.State.Running) {
+                const active = await liveGuest(subject);
+                note(subject, event, {live: Boolean(active)});
+                if (event === "confirm-recorded") subject.confirmedAt ??= Date.now();
+                if (active) {
                     const {Status, Restarting, Pid} = active.State;
                     if (demonstrating) subject.early ??= {event, status: Status, restarting: Restarting,
                         sameContainer: active.Id === subject.app?.id, policy: active.HostConfig.RestartPolicy.Name};
@@ -409,84 +530,89 @@ async function main() {
                         restartPolicy: active.HostConfig.RestartPolicy}));
                     if (!demonstrating) throw new Error(`${subject.name}: ${event} while Docker still showed a live guest`);
                 }
-                response.writeHead(204).end();
-                return;
+                return response.writeHead(204).end();
             }
-            job.events.push(event);
-            if (event === "admitted") {
-                assert.ok(job.id === undefined || job.id === data.job, "checkpoint belongs to another job");
-                job.id = data.job;
-                jobs.set(job.id, job);
+            if (!["metadata-send", "debit", "planning"].includes(event) || !subject.events.includes(event)) {
+                note(subject, event, data.status === undefined ? {} : {status: data.status});
             }
+            subject.events.push(event);
             if (event === "before-bind") {
-                const app = await until(() => container(job.id), "Docker guest", 2500);
+                const app = await until(() => container(subject.id), "Docker guest", 2500);
                 owned.add(app.Id);
-                job.app ??= applyLimits(app, job, leafSecret, demonstrating);
+                if (!subject.app) {
+                    subject.app = applyLimits(app, subject, leafSecret, demonstrating);
+                    if (group === "measure") subject.memory = sampleMemory(subject.app);
+                }
             }
-            if (event === "planning" && job.network) {
-                job.network = false;
-                await networkCheck(job.app, probe);
-                const {denied} = await authority.call("runner-confirm-probe", {job: job.id});
+            if (event === "planning" && subject.network) {
+                subject.network = false;
+                subject.refusedNetwork = await networkCheck(subject.app, probe);
+                const {denied} = await authority.call("runner-confirm-probe", {job: subject.id});
                 assert.equal(denied, true, "Runner ingress exposed confirmStopped");
-                const current = await authority.call("evidence", {job: job.id});
+                const current = await authority.call("evidence", {job: subject.id});
                 assert.equal(current.container_stopped, 0);
             }
-            const point = job.scenario?.point ?? (job.name === "joined_image_sort_random_text" ? "compaction" :
-                job.name === "joined_image_publish_deadline" ? "publish-deadline" : undefined);
-            if (event === "planning" && (debuggerPoints.has(point) || point === "publish-deadline") && !job.debugger) {
-                const current = job;
-                job.debugger = breakpoint(point, job.app.pid, folder, root, () => {
-                    if (job.scenario) {
-                        void hit(point)?.catch(cause => raise(current, cause));
+            const point = subject.scenario?.point ?? (subject.name === "joined_image_sort_random_text" ? "compaction" :
+                subject.name === "joined_image_publish_deadline" ? "publish-deadline" : undefined);
+            if (event === "planning" && (debuggerPoints.has(point) || point === "publish-deadline") && !subject.debugger) {
+                subject.debugger = breakpoint(point, subject.app.pid, folder, root, () => {
+                    if (subject.scenario) {
+                        void hit(point, subject)?.catch(cause => raise(subject, cause));
                     } else {
-                        void job.debugger.then(async debuggerHandle => {
-                            if (point === "compaction") job.compacted = true;
+                        void subject.debugger.then(async debuggerHandle => {
+                            if (point === "compaction") subject.compacted = true;
                             else {
-                                assert.ok(Date.now() < job.deadline, "publish breakpoint arrived after the deadline");
-                                const state = await authority.call("evidence", {job: job.id});
-                                assert.ok(state.recorded_parts > 0 && job.publishSends === 0);
-                                job.publishPaused = true;
-                                await delay(Math.max(0, job.deadline + 50 - Date.now()));
+                                assert.ok(Date.now() < subject.deadline, "publish breakpoint arrived after the deadline");
+                                const state = await authority.call("evidence", {job: subject.id});
+                                assert.ok(state.recorded_parts > 0 && subject.publishSends === 0);
+                                subject.publishPaused = true;
+                                await delay(Math.max(0, subject.deadline + 50 - Date.now()));
                             }
                             await debuggerHandle.detach();
-                        }).catch(cause => raise(current, cause));
+                        }).catch(cause => raise(subject, cause));
                     }
                 });
-                await job.debugger;
+                await subject.debugger;
             }
-            if (event === "stop-call") {
-                const {scan, calls, status, ms} = data;
-                job.stopReads.push({calls, status, ms});
-                const seen = job.stopCalls.get(scan) ?? new Set();
-                assert.ok(Number.isInteger(calls) && calls >= 1 && calls <= 16, "Worker STOP budget exceeded");
-                assert.ok(!seen.has(calls), "duplicate STOP observation");
-                seen.add(calls);
-                job.stopCalls.set(scan, seen);
-                job.maxStop = Math.max(job.maxStop, calls);
+            if (event === "debit") subject.debits[data.kind] += data.units;
+            if (event === "metadata-send") subject.storageSends.metadata++;
+            if (event === "put-before") subject.storageSends.upload++;
+            if (event === "publish-reply") subject.publishStatus = data.status;
+            if (event === "scan-send") {
+                subject.storageSends.scan++;
+                subject.sends.set(data.send, {at: Date.now(), scan: data.scan});
+                return reply({fault: subject.fault});
             }
-            if (event === "debit") job.debits[data.kind] += data.units;
-            if (event === "metadata-send") job.storageSends.metadata++;
-            if (event === "scan-send") job.storageSends.scan++;
-            if (event === "put-before") job.storageSends.upload++;
+            if (event === "scan-reply") {
+                assert.ok(subject.sends.has(data.send), "reply for an unknown scan send");
+                Object.assign(subject.sends.get(data.send), {status: data.status, run: data.run});
+            }
+            if (event === "batch") {
+                assert.ok(subject.sends.has(data.send), "the first batch came from a scan this job did not send");
+                if (subject.scenario?.point === "batch" && !subject.hit) subject.batchSend = data.send;
+                await hit(event, subject);
+                // One read a second keeps the stopped scan reading until its next STOP check is due.
+                const paced = subject.batchSend === data.send && subject.scenario.victim === "stop";
+                return reply({pace: paced ? 1000 : 0});
+            }
             if (event === "upload-arrival") {
-                const busy = (job.name === "joined_image_upload_busy" || job.scenario?.point === "busy-wait") && job.uploads === 0;
-                const fail = job.scenario?.point === "cancel-joining" && job.uploads === 0;
-                job.uploads++;
-                response.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({busy, fail}));
-                return;
+                const busy = (subject.name === "joined_image_upload_busy" || subject.scenario?.point === "busy-wait") && subject.uploads === 0;
+                const fail = subject.scenario?.point === "cancel-joining" && subject.uploads === 0;
+                subject.uploads++;
+                return reply({busy, fail});
             }
             if (event === "before-publish") {
                 // The Runner may already have removed the guest when a later attempt arrives.
-                if (!job.publishSends) job.peak = Number(sudo("cat", join(job.app.cgroup, "memory.peak")));
-                assert.ok(job.peak <= job.app.cap);
-                const first = job.publishSends++ === 0;
-                const before = first && job.scenario?.point === "retry-uncommitted";
-                const after = first && job.scenario?.point === "retry-committed";
-                await hit(event);
-                response.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({before, after}));
-                return;
+                if (!subject.publishSends) subject.peak = Number(sudo("cat", join(subject.app.cgroup, "memory.peak")));
+                assert.ok(subject.peak <= subject.app.cap);
+                const first = subject.publishSends++ === 0;
+                const before = first && subject.scenario?.point === "retry-uncommitted";
+                const after = first && subject.scenario?.point === "retry-committed";
+                await hit(event, subject);
+                return reply({before, after});
             }
-            await hit(event);
+            await hit(event, subject);
+            if (event === "armed") return reply({hold: subject.scenario?.victim === "stop" && !demonstrating});
             response.writeHead(204).end();
         } catch (cause) {
             if (subject) raise(subject, cause);
@@ -494,13 +620,26 @@ async function main() {
         }
     });
     const witnessOrigin = `http://127.0.0.1:${witness.address().port}`;
+
+    // The STOP observer is its own process: it outlives both Workers and never waits for this one.
+    const stopObserver = spawn(process.execPath, [join(here, "observer.mjs"), `http://127.0.0.1:${authorityPort}`],
+        {stdio: ["pipe", "pipe", "inherit"]});
+    stopObserver.on("close", () => { if (!closing) observerFailure ??= new Error("the STOP observer stopped"); });
+    const [stopPort] = await once(createInterface({input: stopObserver.stdout}), "line");
+    const observerOrigin = `http://127.0.0.1:${stopPort}`;
+    const readLedger = async () => (await fetch(observerOrigin + "/ledger", {signal: AbortSignal.timeout(5000)})).json();
+
     const authorityConfig = join(folder, "authority.json");
     const leafConfig = join(folder, "leaf.json");
     const wrapper = join(folder, "Dockerfile");
     await writeFile(wrapper, `FROM ${image}\n`);
-    const tables = {fact: ["guest-three", 0], huge: ["guest-publish-memory", 0],
+    const seeds = {measure: ["huge", "views", "rows", "keys", "bulk"], refused: ["dim", "wide"], normal: ["fact", "dim"],
+        compute: ["fact", "payload", "views"]}[group] ?? (faults.length ? ["fact", "payload"] : ["fact"]);
+    const every = {fact: ["guest-three", 0], huge: ["guest-publish-memory", 0],
         payload: ["guest-publish-data", 0], dim: ["guest-dim", 0], views: ["joined-random-text", 0],
-        wide: ["guest-publish-wide-views", 0]};
+        wide: ["guest-publish-wide-views", 0], rows: ["joined-random-rows", 0], keys: ["joined-random-keys", 0],
+        bulk: ["joined-random-bulk", 0]};
+    const tables = Object.fromEntries(seeds.map(alias => [alias, every[alias]]));
     const roots = Object.fromEntries(Object.entries(tables).map(([name, [fixture]]) => [name, `s3://tables/fixtures/${fixture}/`]));
     const output = "s3://output/control/";
     const scanProfile = JSON.parse(await readFile(join(root, "dist-exec/ballista-authority/config/wrangler.scan.example.json")));
@@ -525,7 +664,8 @@ async function main() {
     });
     await wrangler(leafConfig, {
         name: leafName, main: join(here, "leaf.mjs"),
-        vars: {...scanProfile.vars, WITNESS: witnessOrigin, AUTHORITY_ORIGIN: `http://127.0.0.1:${authorityPort}`,
+        vars: {...scanProfile.vars, WITNESS: witnessOrigin, OBSERVER: observerOrigin,
+            AUTHORITY_ORIGIN: `http://127.0.0.1:${authorityPort}`,
             TABLE_URI_PREFIX: "s3://tables/fixtures/", OUTPUT_URI_PREFIX: output,
             ENABLE_SCAN_STREAM: "1", LEAF_SHARED_SECRET: leafSecret},
         services: [{binding: "STOP_STATUS", service: leafName, entrypoint: "JoinedStopDoor"}],
@@ -535,6 +675,8 @@ async function main() {
     const relay = group === "contact" ? await dockerRelay(relaySocket) : undefined;
     const authority = new Wrangler(folder, authorityConfig, "authority", authorityPort, relay && relaySocket);
     const leaf = new Wrangler(folder, leafConfig, "leaf", leafPort);
+    const reopen = async () => assert.equal((await authority.call("open")).ok, true, "operator reopen refused");
+
     async function inject(current) {
         assert.equal(current.hit, current.scenario.point);
         const {victim, point} = current.scenario;
@@ -562,6 +704,8 @@ async function main() {
             assert.equal(row.counts.upload ?? 0, 0);
         }
         if (point.startsWith("retry-")) assert.equal(current.publishSends, 1, "retry already arrived");
+        // Timed from here: the checks above are not part of any recovery.
+        current.injectedAt = Date.now();
         note(current, `inject-${victim}`, {point});
         if (victim === "contact") {
             // A stopped process cannot exit, so only the Runner can end this container.
@@ -570,18 +714,30 @@ async function main() {
         } else if (victim === "stop") {
             const result = await authority.call("stop", {job: current.id});
             assert.equal(result.ok, true);
+            current.stoppedAt = Date.now();
+            note(current, "stop-acknowledged");
+            if (!demonstrating) {
+                // Both take effect at once, while the stopped guest is still running.
+                const refused = await authority.call("submit", {key: current.name + "-refused", digest: "refused", duration: 60_000});
+                current.refusedAdmission = refused.ok ? "admitted" : refused.error;
+                current.countsAtStop = (await authority.call("evidence", {job: current.id})).counts;
+            }
         } else if (victim === "guest") {
             assert.ok(current.app);
             const active = inspect(current.app.id);
             assert.equal(active.State.Pid, current.app.pid, "wrong guest victim");
             const kill = once(spawn("docker", ["kill", "--signal=KILL", current.app.id], {stdio: "ignore"}), "close");
             // A traced process cannot finish dying, so release it once the signal has been sent.
-            await until(() => current.timeline.some(({event}) => event === "docker-kill"), "guest killed", 5000);
+            await until(() => current.kills.some(({id}) => id === current.app.id), "guest killed", 5000);
             await (await current.debugger)?.abort();
             assert.equal((await kill)[0], 0, "guest kill failed");
         } else {
             const process = victim === "authority" ? authority : leaf;
-            const restored = process.crash();
+            const restored = process.crash().then(times => {
+                Object.assign(current, times);
+                note(current, `${victim}-replaced`, {}, times.replaced);
+                note(current, `${victim}-healthy`, {}, times.healthy);
+            });
             if (point === "armed" && victim === "leaf") {
                 // Waiting here would outlast the Runner's two-second limit for the authority's reply.
                 current.restored = restored;
@@ -605,7 +761,7 @@ async function main() {
             }
         }
     }
-    let witnessAssigned = false, recoveryFrom;
+    let witnessAssigned = false;
     try {
         if (group === "network") {
             sudo("ip", "address", "add", "198.18.0.1/32", "dev", "lo");
@@ -613,47 +769,49 @@ async function main() {
         }
         await leaf.start();
         await authority.start();
-        const seeds = group === "measure" ? ["huge", "payload", "dim", "views"] :
-            group === "refused" ? ["dim", "wide"] : group === "normal" ? ["fact", "dim"] : ["fact"];
-        if (faults.length) seeds.push("payload");
-        if (group === "compute") seeds.push("views");
         for (const alias of seeds) await seed(alias);
-        assert.equal((await authority.call("open")).ok, true);
+        await reopen();
+        const fact = [["fact"], sqlFor("fact")];
         const single = {
-            joined_image_query: [["fact"], sqlFor("fact")],
-            local_workerd_restarts_failed_guest: [["fact"], sqlFor("fact"), false,
-                {name: "local_workerd_restarts_failed_guest", point: "planning", victim: "stop"}],
-            joined_image_upload_busy: [["fact"], sqlFor("fact")],
-            joined_image_network: [["fact"], sqlFor("fact")],
-            joined_image_publish_deadline: [["fact"], sqlFor("fact"), false, undefined, publishDeadline],
+            joined_image_query: fact,
+            joined_image_upload_busy: fact,
+            joined_image_network: fact,
+            joined_image_publish_deadline: [...fact, {refused: publishDeadline, duration: 15_000}],
             joined_image_dictionary: [["dim"], "SELECT id, arrow_cast(value, 'Dictionary(Int32, Utf8)') AS v FROM dim",
-                false, undefined, dictionaryRefused],
-            joined_image_wide_views: [["wide"], viewSort.replace("FROM views", "FROM wide"), false, undefined, flightLimit],
+                {refused: dictionaryRefused}],
+            joined_image_wide_views: [["wide"], viewSort.replace("FROM views", "FROM wide"), {refused: flightLimit}],
             joined_image_list: [["dim"], nested(list)],
             joined_image_struct: [["dim"], nested(struct)],
             joined_image_map: [["dim"], nested(map)],
             joined_image_nested: [["dim"], nested(list, struct, map)],
-            joined_image_gib: [["huge"], "SELECT payload FROM huge", true],
-            joined_image_sort: [["payload"], "SELECT id, payload FROM payload ORDER BY id DESC"],
-            joined_image_join: [["payload", "dim"],
-                "SELECT f.id, f.payload FROM payload f JOIN dim d ON f.id = d.id ORDER BY f.id"],
+            joined_image_gib: [["huge"], "SELECT payload FROM huge", {totalBytes: 1 << 30, unordered: true, duration: 240_000}],
+            joined_image_sort: [["rows"], "SELECT id, payload FROM rows ORDER BY id DESC", {duration: 240_000}],
+            joined_image_join: [["rows", "keys"],
+                "SELECT f.id, f.payload FROM rows f JOIN keys d ON f.id = d.id ORDER BY f.id", {duration: 240_000}],
             joined_image_sort_random_text: [["views"], viewSort],
+            joined_image_random_projection: [["bulk"], "SELECT payload FROM bulk", {projection: true, duration: 600_000}],
+            local_workerd_restarts_failed_guest: [...fact,
+                {scenario: {name: "local_workerd_restarts_failed_guest", point: "planning", victim: "stop"}}],
+            check_late_second_start: [...fact, {breaks: /Docker started 2 times across 2 guests, expected 1/}],
+            check_late_start_after_none: [...fact, {breaks: /Docker started 1 times across 1 guests, expected 0/, unlaunched: true}],
+            check_17th_stop_attempt: [...fact, {breaks: /a scan made 17 STOP attempts, above 16/, fault: "too-many-stops"}],
+            check_lost_stop_report: [...fact, {breaks: /STOP report missing: recorded 1,2,3 of 4/, fault: "lost-report"}],
+            check_scan_ignores_stop: [...fact, {breaks: /a scan ignored STOP and finished.*the targeted scan ended with success/,
+                fault: "ignore-stop", scenario: {name: "check_scan_ignores_stop", point: "batch", victim: "stop"}}],
         };
-        for (const name of fixed[group] ?? []) await attempt(name, () => query(name, ...single[name]));
-        for (const scenario of faults) {
-            await attempt(scenario.name, async () => {
-                const alias = scenario.point === "compaction" ? "views" :
-                    ["put-before", "put-after", "finish-running", "cancel-joining"].includes(scenario.moment) ? "payload" : "fact";
-                const sql = scenario.point === "compute" ? "SELECT sum(n) AS total FROM (VALUES (1), (2), (3)) AS q(n)" :
-                    alias === "views" ? viewSort : sqlFor(alias);
-                await query(scenario.name, [alias], sql, false, scenario);
-                if (scenario.victim === "stop") assert.equal((await authority.call("open")).ok, true);
-                await query(scenario.name + "-next", ["fact"], sqlFor("fact"));
-                pass(scenario.name + "-recovery", {recoveredMs: Math.round(performance.now() - recoveryFrom)});
-            });
+        for (const name of fixed[group] ?? []) {
+            if (!single[name]) continue;
+            await attempt(name, () => query(name, ...single[name]));
+            if (!demonstrating && (await authority.call("overview")).stopped) await reopen();
+            if (name === "check_late_second_start" || name === "check_late_start_after_none") await startLate(job);
         }
+        for (const scenario of faults) await attempt(scenario.name, () => fault(scenario));
+
+        // A provider start that lands late, after its job passed, must still be seen and counted.
+        await delay(12_000);
+        await drain();
         for (const [id, tag] of unidentified) {
-            if (owned.has(id)) continue;
+            if (ownerOf.has(id)) continue;
             // Never treat a disappeared guest as evidence that a start did not happen.
             try {
                 const config = JSON.parse(docker("image", "inspect", tag))[0].Config;
@@ -663,19 +821,53 @@ async function main() {
                 if (tag.includes("joinedrunner") || tag.includes("axon-ballista-guest")) throw new Error("unattributed guest start");
             }
         }
+        const ledger = await readLedger();
+        const strays = [...ledger.stops, ...ledger.ends].filter(({job: id}) => !jobs.has(id));
+        assert.equal(strays.length, 0, "STOP evidence for an unknown job");
         for (const one of jobs.values()) {
-            if (!one.error || failed.has(one.name)) continue;
-            failed.add(one.name);
-            console.log(JSON.stringify({test: one.name, result: "fail", reason: redact(one.error.message)}));
-            timeline(one);
+            if (!demonstrating && !one.error && !failed.has(one.name)) {
+                const found = violations(one, await authority.call("evidence", {job: one.id}), ledger);
+                if (found.length) one.error = new Error(`at the end of the proof: ${found.join("; ")}`);
+            }
         }
+        await authority.stop();
+        await leaf.stop();
+        await drain();
+        for (const one of jobs.values()) {
+            if (!demonstrating && !failed.has(one.name)) {
+                const found = startViolations(one);
+                if (found.length) raise(one, new Error(`after shutdown: ${found.join("; ")}`));
+            }
+            if (one.breaks) {
+                const reason = redact(one.error?.message ?? "nothing was reported");
+                const caught = one.breaks.test(reason);
+                (caught ? passed : failed).add(one.name);
+                print({test: one.name, result: caught ? "pass" : "fail", [caught ? "caught" : "reason"]: reason});
+                if (!caught) timeline(one);
+            } else if (one.error && !failed.has(one.name)) {
+                failed.add(one.name);
+                passed.delete(one.name);
+                print({test: one.name, result: "fail", reason: redact(one.error.message)});
+                timeline(one);
+            }
+        }
+        if (group === checks) {
+            const name = "check_docker_observer_lost";
+            dockerEvents.kill();
+            const reason = await drain().then(() => "nothing was reported", cause => cause.message);
+            const caught = /the Docker event observer stopped/.test(reason);
+            (caught ? passed : failed).add(name);
+            print({test: name, result: caught ? "pass" : "fail", caught: reason});
+        } else observerHealthy();
         const missing = expected(group).filter(name => !passed.has(name));
+        // The inventory check compares these names with the whole required matrix.
+        await writeFile(join(process.env.RUNNER_TEMP, `axon-joined-${group}.json`), JSON.stringify([...passed]));
         if (failed.size || missing.length) {
-            console.log(JSON.stringify({group, failed: [...failed], notPassed: missing}));
+            print({group, failed: [...failed], notPassed: missing});
             process.exitCode = 1;
         } else console.log(`group complete: ${group}`);
     } catch (cause) {
-        console.log(JSON.stringify({group, notPassed: expected(group).filter(name => !passed.has(name))}));
+        print({group, notPassed: expected(group).filter(name => !passed.has(name))});
         // Wrangler logs contain synthetic bindings. Keep raw logs local to the runner.
         console.error(redact(cause.message));
         for (const label of ["authority", "leaf"]) {
@@ -684,9 +876,11 @@ async function main() {
         }
         process.exitCode = 1;
     } finally {
-        if (job?.debugger) await (await job.debugger.catch(() => undefined))?.detach();
+        closing = true;
+        if (job?.debugger) await (await job.debugger.catch(() => undefined))?.abort();
         const stopped = await Promise.allSettled([authority.stop(), leaf.stop()]);
         dockerEvents.kill();
+        stopObserver.stdin.end();
         await removeGuests();
         relay?.close();
         witness.closeAllConnections();
@@ -712,17 +906,62 @@ async function main() {
         }
     }
 
+    // Stand in for a provider start that takes effect after its job was confirmed stopped.
+    async function startLate(subject) {
+        await until(() => subject.settled, "verdict before the late start", 1000);
+        docker("run", "-d", "--name", `workerd-late-${randomUUID()}`, "--network", "none", "-e", `BALLISTA_JOB=${subject.id}`, image);
+        note(subject, "late-start-injected");
+    }
+
+    // Run one fault, then a second query, and time each step from the fault.
+    async function fault(scenario) {
+        const alias = scenario.point === "compaction" ? "views" :
+            ["put-before", "put-after", "finish-running", "cancel-joining"].includes(scenario.moment) ? "payload" : "fact";
+        const sql = scenario.point === "compute" ? "SELECT sum(n) AS total FROM (VALUES (1), (2), (3)) AS q(n)" :
+            alias === "views" ? viewSort : sqlFor(alias);
+        await query(scenario.name, [alias], sql, {scenario});
+        const broken = job;
+        let from = broken.injectedAt, reopened;
+        if (scenario.victim === "stop") {
+            const refused = await authority.call("submit", {key: scenario.name + "-still-refused", digest: "refused", duration: 60_000});
+            assert.equal(refused.error, "stopped", "the service reopened by itself after STOP");
+            await reopen();
+            from = reopened = Date.now();
+            print({test: scenario.name, step: "operator-reopen", msAfterStop: reopened - broken.stoppedAt});
+        }
+        const submitted = Date.now();
+        await query(scenario.name + "-next", ["fact"], sqlFor("fact"));
+        const finished = Date.now();
+        const first = event => job.timeline.find(one => one.event === event)?.at;
+        const steps = Object.fromEntries(Object.entries({
+            workerReplaced: broken.replaced, workerHealthy: broken.healthy, guestExit: broken.exits[0]?.at,
+            stopRecorded: broken.confirmedAt, operatorReopen: reopened, nextSubmitted: submitted, nextStarted: first("docker-start"),
+            nextBind: first("before-bind"), nextFirstScan: first("scan-send"), nextPublished: first("committed"),
+            nextStopRecorded: job.confirmedAt, nextVerified: finished,
+        }).filter(([, at]) => at !== undefined).map(([name, at]) => [name, Math.round(at - broken.injectedAt)]));
+        if (finished - submitted > 30_000 || finished - from > 60_000) {
+            timeline(broken);
+            timeline(job);
+        }
+        pass(scenario.name + (reopened ? "-after-reopen" : "-recovery"), {recoveredMs: finished - from, steps});
+    }
+
     // Record a failure, then clean up so that the remaining cases still run.
     async function attempt(name, run) {
         try {
             await run();
             return;
         } catch (cause) {
-            failed.add(name).add(job.name);
-            console.log(JSON.stringify({test: job.name, result: "fail", hit: job.hit,
-                victim: job.scenario?.victim, reason: redact(cause.message), exits: job.exits,
-                storageSends: job.storageSends, stopReads: job.stopReads}));
-            if (job.nativeCheck) console.log(JSON.stringify({test: job.name, native: await job.nativeCheck()}));
+            if (job.breaks) raise(job, cause);
+            else {
+                failed.add(name).add(job.name);
+                const ledger = await readLedger().catch(() => ({stops: [], ends: []}));
+                print({test: job.name, result: "fail", hit: job.hit, victim: job.scenario?.victim, reason: redact(cause.message),
+                    exits: job.exits.map(({code, lines, policy}) => ({code, lines, policy})), storageSends: job.storageSends,
+                    scans: runs(job, ledger).map(({stops, ends}) => ({stops: stops.map(({status, ms}) => [status, ms]),
+                        ends: ends.map(({outcome, code, calls}) => ({outcome, code, calls}))}))});
+                if (job.nativeCheck) print({test: job.name, native: await job.nativeCheck()});
+            }
         }
         await job.injection?.catch(() => {});
         const gdb = await job.debugger?.catch(() => undefined);
@@ -737,8 +976,8 @@ async function main() {
                 return (await authority.call("evidence", {job: id})).container_stopped;
             }, name + " cleanup", 240_000);
         }
-        timeline(job);
-        if ((await authority.call("overview")).stopped) assert.equal((await authority.call("open")).ok, true);
+        if (!job.breaks) timeline(job);
+        if ((await authority.call("overview")).stopped) await reopen();
     }
 
     function sqlFor(alias) {
@@ -746,33 +985,41 @@ async function main() {
             "SELECT id FROM fact WHERE id >= 103 ORDER BY id";
     }
 
-    async function query(name, aliases, sql, memory = false, scenario, refusedCode) {
-        job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0},
-            storageSends: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
-            network: name === "joined_image_network", stopCalls: new Map(), stopReads: [], exits: [], timeline: []};
-        if (aliases[0] === "dim" && !refusedCode) {
+    async function query(name, aliases, sql, {scenario, refused, totalBytes, unordered, projection, breaks, fault: broken,
+        unlaunched, duration = name.endsWith("-next") ? 180_000 : 65_000} = {}) {
+        job = {name, scenario, refused, breaks, fault: broken, uploads: 0, publishSends: 0, events: [],
+            debits: {metadata: 0, scan: 0, upload: 0}, storageSends: {metadata: 0, scan: 0, upload: 0},
+            sends: new Map(), starts: [], exits: [], kills: [], timeline: [], network: name === "joined_image_network"};
+        const subject = job;
+        const oracleTables = JSON.stringify(Object.fromEntries(aliases.map(alias => [alias, tables[alias]])));
+        if (aliases[0] === "dim" && !refused) {
             // With no parts to compare, the oracle reports missing rows if native accepts the query.
             job.nativeCheck = async () => {
                 const empty = await mkdtemp(join(folder, "native."));
                 const run = spawnSync(process.env.AXON_STAGE_C_BINARY,
                     ["--ignored", "--exact", "real_worker::guest_published_matches_native"], {encoding: "utf8", timeout: 60_000,
                         env: {...process.env, AXON_GUEST_FIXTURES: fixtures, AXON_GUEST_PARTS: empty, AXON_GUEST_SQL: sql,
-                            AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(aliases.map(alias => [alias, tables[alias]])))}});
+                            AXON_GUEST_ORACLE: oracleTables}});
                 return (run.stdout + run.stderr).split("\n").filter(line => /panicked|rror|missing|ok$/.test(line)).slice(0, 6);
             };
         }
-        async function maybeDisconnected(call) {
-            try { return await call(); }
-            catch (cause) {
-                if (scenario?.victim !== "authority" || !job.injection) throw cause;
+        // Killing the authority may cut off only the one call that its kill point holds open.
+        async function interruptible(points, route, body) {
+            note(job, `${route}-called`);
+            try {
+                const answer = await authority.call(route, body);
+                note(job, `${route}-returned`);
+                return answer;
+            } catch (cause) {
+                if (scenario?.victim !== "authority" || !points.includes(scenario.point) || !job.injection || !cutOff(cause)) throw cause;
+                note(job, `${route}-cut-off`);
+                print({test: name, interrupted: route, reason: redact(cause.message)});
                 await job.injection;
                 return null;
             }
         }
-        const accepted = await maybeDisconnected(() => authority.call("submit", {
-            key: name, digest: name, duration: refusedCode === publishDeadline ? 15_000 :
-                memory ? 240_000 : name.endsWith("-next") ? 180_000 : 65_000,
-        }));
+        note(job, "query");
+        const accepted = await interruptible(["admitted"], "submit", {key: name, digest: name, duration});
         if (accepted) {
             assert.equal(accepted.ok, true, "admission refused " + (accepted.error ?? ""));
             job.id = accepted.job.id;
@@ -780,10 +1027,10 @@ async function main() {
             job.deadline = accepted.job.deadline;
             job.token = accepted.token;
             const versions = Object.fromEntries(aliases.map(alias => [alias, tables[alias][1]]));
-            const launched = await maybeDisconnected(() => authority.call("launch", {
-                job: job.id, token: job.token, sql, tables: versions,
-            }));
-            if (launched) assert.equal(launched.ok, true, "Runner refused start " + (launched.error ?? ""));
+            if (!unlaunched) {
+                const launched = await interruptible(["armed", "before-bind"], "launch", {job: job.id, token: job.token, sql, tables: versions});
+                if (launched) assert.equal(launched.ok, true, "Runner refused start " + (launched.error ?? ""));
+            }
         }
         if (scenario) {
             await until(() => {
@@ -793,48 +1040,54 @@ async function main() {
             await job.injection;
             await job.restored;
             assert.equal(job.hit, scenario.point);
-            recoveryFrom = job.injectedAt;
         }
         const terminal = await until(async () => {
             if (job.error) throw job.error;
+            observerHealthy();
             const row = await authority.call("evidence", {job: job.id});
             return row.container_stopped && row;
-        }, name + " physical stop", memory ? 300_000 : name.endsWith("-next") ? 240_000 : 150_000);
-        const startsOf = () => [...(started.get(job.id) ?? []), ...(started.get(job.app?.id) ?? [])];
+        }, name + " physical stop", duration + (name.endsWith("-next") ? 60_000 : 85_000));
         if (demonstrating) {
             // Pass only if one failed guest was started again and its stop was confirmed while Docker had it live.
-            await until(() => startsOf().length > 1, "Docker restarted the failed guest", 10_000);
-            assert.equal(new Set(startsOf()).size, 1, "Docker started a different guest");
+            await until(() => job.starts.length > 1, "Docker restarted the failed guest", 10_000);
+            assert.equal(new Set(job.starts.map(({id}) => id)).size, 1, "Docker started a different guest");
             const [first] = job.exits;
             assert.ok(first?.code > 0 && first.code !== 137, "the guest did not exit with an error by itself");
             const settled = job.timeline.find(({event}) => event === "runner-monitor-settled");
             assert.deepEqual([settled?.running, settled?.exitCode], [false, first.code], "the Runner did not see that exit");
-            assert.ok(job.early, "the stop was not confirmed while the guest was live");
+            const confirmed = job.timeline.find(({event, live}) => event === "confirm-stop" && live);
+            assert.ok(confirmed, "the stop was not about to be confirmed while the guest was live");
+            // The order this case claims. Whether the second start lands before the confirmation is recorded is chance.
+            assert.ok(first.at < settled.at && settled.at < confirmed.at, "exit, report and confirmation came in another order");
+            assert.ok(first.at < job.starts[1].at, "the second start did not follow the exit");
             assert.deepEqual([job.early.sameContainer, job.early.policy], [true, "on-failure"]);
             timeline(job);
-            pass(name, {firstExit: first.code, starts: startsOf().length, confirmedEarly: job.early});
+            pass(name, {firstExit: first.code, starts: job.starts.length, confirmedEarly: job.early});
             return;
         }
         assert.ok(!container(job.id)?.State.Running, "authority confirmed a live guest");
-        const starts = startsOf();
-        const distinct = new Set(starts).size;
-        // A guest that reached bind was started exactly once. Any other case never started one.
-        assert.deepEqual([starts.length, distinct], job.app ? [1, 1] : [0, 0],
-            `${name}: Docker journal recorded ${starts.length} starts across ${distinct} guests`);
+        if (job.app) await until(() => job.exits.length, "Docker reported the guest's exit", 10_000);
+        job.settled = true;
         if (job.app) assert.equal(job.app.policy, "no");
         for (const {policy} of job.exits) assert.ok([undefined, "no"].includes(policy), "a guest exited with Docker's restart policy on");
-        countsStayInBudget(terminal, job.debits);
-        countsStayInBudget(terminal, job.storageSends);
+        const ledger = await readLedger();
+        const found = violations(job, terminal, ledger);
+        assert.equal(found.length, 0, found.join("; "));
+        const scans = runs(job, ledger);
+        const stopCalls = scans.map(({stops}) => stops.length);
         const codes = new Set(job.exits.flatMap(exit => exit.lines).filter(line => resultCodes.includes(line)));
-        codes.delete(refusedCode);
+        codes.delete(refused);
         assert.deepEqual([...codes], [], "unexpected guest result or startup code");
         const manifest = await authority.call("manifest", {job: job.id});
         const publishedPoint = ["committed", "retry-committed", "before-stop"].includes(scenario?.point);
-        const mustBeHidden = Boolean(refusedCode) || ["stop", "contact"].includes(scenario?.victim) || (scenario?.victim === "guest" && !publishedPoint && scenario.point !== "before-publish");
+        const mustBeHidden = Boolean(refused) || unlaunched || ["stop", "contact"].includes(scenario?.victim)
+            // Cancellation has begun here, so no victim may turn it into a result.
+            || scenario?.point === "cancel-joining"
+            || (scenario?.victim === "guest" && !publishedPoint && scenario.point !== "before-publish");
         if (job.exits.some(exit => exit.lines.includes(publishDeadline))) {
             assert.ok(!job.events.includes("fail-arrival"), "guest sent fail after the publish deadline");
             assert.equal(manifest.ok, false);
-            console.log(JSON.stringify({test: name, guestCode: publishDeadline}));
+            print({test: name, guestCode: publishDeadline});
         }
         if (scenario?.victim === "contact") {
             const at = event => job.timeline.find(event)?.at;
@@ -844,7 +1097,7 @@ async function main() {
             assert.ok(lost, "the Runner never lost contact");
             assert.ok(destroyed > lost && destroyed < confirmed, "confirmation did not follow a real destroy");
         }
-        if (scenario?.victim === "authority" || scenario?.victim === "contact") timeline(job);
+        if (["authority", "contact", "stop"].includes(scenario?.victim)) timeline(job);
         if (scenario) {
             assert.equal(manifest.ok, terminal.state === "Published");
             if (publishedPoint) assert.equal(manifest.ok, true);
@@ -852,9 +1105,9 @@ async function main() {
                 assert.equal(manifest.ok, false);
                 assert.equal(job.app, undefined);
             }
-        } else if (!refusedCode) {
+        } else if (!refused && !unlaunched) {
             assert.equal(manifest.ok, true, `guest ended in state ${terminal.state}`);
-            assert.ok(job.app && job.peak > 0 && job.maxStop > 0 && job.maxStop <= 16);
+            assert.ok(job.app && job.peak > 0 && stopCalls.length > 0 && Math.max(...stopCalls) <= STOP_CAP);
             assert.ok(job.events.includes("armed") && job.events.includes("before-bind") && job.events.includes("committed"));
             assert.deepEqual(terminal.counts, job.debits);
             if (name === "joined_image_upload_busy") {
@@ -863,27 +1116,33 @@ async function main() {
                 assert.equal(terminal.counts.upload, 1);
             }
             if (name === "joined_image_sort_random_text") assert.equal(job.compacted, true, "sort never compacted Arrow data");
+            if (name === "joined_image_network") assert.equal(job.refusedNetwork.length, 5);
         }
+        const common = {restartPolicy: job.app?.policy, starts: job.starts.length, exitCode: job.exits[0]?.code, stopCallsPerScan: stopCalls};
         if (!manifest.ok) {
             assert.equal(manifest.error, "not_published");
-            if (refusedCode) {
-                await until(() => job.exits.some(exit => exit.code === 1 && exit.lines.includes(refusedCode)), "fixed refusal exit code", 5000);
+            if (refused) {
+                assert.ok(job.exits[0].code === 1 && job.exits[0].lines.includes(refused), "fixed refusal exit code");
                 assert.equal(job.publishSends, 0);
-                if (refusedCode === publishDeadline) {
-                    assert.equal(job.publishPaused, true);
-                    assert.ok(!job.events.includes("fail-arrival"), "guest sent fail after the publish deadline");
-                } else if (refusedCode === dictionaryRefused) {
-                    assert.deepEqual([terminal.counts.scan ?? 0, job.storageSends.scan, job.uploads], [0, 0, 0]);
-                } else {
-                    assert.ok(job.storageSends.scan > 0, "the wide result must reach Flight after scanning");
+                if (refused === publishDeadline) assert.equal(job.publishPaused, true);
+                else {
+                    assert.deepEqual([terminal.counts.upload ?? 0, job.storageSends.upload, job.uploads], [0, 0, 0],
+                        "a refused result was uploaded");
+                    if (refused === dictionaryRefused) assert.deepEqual([terminal.counts.scan ?? 0, job.storageSends.scan], [0, 0]);
+                    else assert.ok(job.storageSends.scan > 0, "the wide result must reach Flight after scanning");
                 }
             }
-            pass(name, {hit: job.hit, victim: scenario?.victim, guestCode: refusedCode, state: terminal.state,
-                restartPolicy: job.app?.policy, starts: starts.length,
-                stopCallsPerScan: [...job.stopCalls.values()].map(calls => calls.size),
-                authorized: terminal.counts, storageSends: job.storageSends});
+            const target = scans.find(({send}) => send === job.batchSend)?.ends[0];
+            pass(name, {hit: job.hit, victim: scenario?.victim, guestCode: refused ?? job.exits[0]?.lines.at(-1), state: terminal.state,
+                ...common, authorized: terminal.counts, storageSends: job.storageSends,
+                ...(scenario?.victim === "stop" ? {stopToGuestExitMs: Math.round(job.exits[0].at - job.stoppedAt),
+                    stopToRecordedMs: job.confirmedAt - job.stoppedAt, refusedAdmission: job.refusedAdmission} : {}),
+                ...(target && scenario.victim === "stop" ? {scanEndedBy: target.code, stopToScanEndMs: target.at - job.stoppedAt,
+                    readsAfterStop: target.reads.filter(at => at > job.stoppedAt).length,
+                    lastReadAfterStopMs: Math.max(...target.reads) - job.stoppedAt} : {})});
             return;
         }
+        assert.ok(!mustBeHidden, "a result that should be private was published");
         const saved = join(folder, name);
         await mkdir(saved);
         for (const [number, part] of manifest.parts.entries()) {
@@ -894,22 +1153,27 @@ async function main() {
             assert.equal(reply.status, 200);
             await pipeline(Readable.fromWeb(reply.body), createWriteStream(join(saved, `${number}.arrow`)));
         }
-        if (memory) assert.equal(manifest.totalBytes, 1 << 30);
-        const native = "real_worker::guest_published_matches_native";
-        const flags = ["--ignored", "--exact", native];
-        const bin = process.env.AXON_STAGE_C_BINARY;
-        assert.match(execFileSync(bin, [...flags, "--list"], {encoding: "utf8"}), new RegExp(`^${native}: test$`, "m"));
-        const oracle = spawn(bin, flags, {stdio: "inherit", env: {...process.env,
-            AXON_GUEST_FIXTURES: fixtures, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: sql,
-            AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(aliases.map(alias => [alias, tables[alias]]))),
-            AXON_GUEST_UNORDERED: memory ? "1" : "0",
-        }});
-        assert.equal((await once(oracle, "close"))[0], 0, "native oracle mismatch");
-        assert.ok(!mustBeHidden, "a result that should be private was published");
+        if (totalBytes) assert.equal(manifest.totalBytes, totalBytes);
+        if (projection) {
+            // The native oracle's unordered mode expects two distinct values. Here every row differs.
+            const check = spawn("python3", [join(here, "check-projection.py"), join(fixtures, tables[aliases[0]][0]), saved], {stdio: "inherit"});
+            assert.equal((await once(check, "close"))[0], 0, "projection mismatch");
+        } else {
+            const native = "real_worker::guest_published_matches_native";
+            const flags = ["--ignored", "--exact", native];
+            const bin = process.env.AXON_STAGE_C_BINARY;
+            assert.match(execFileSync(bin, [...flags, "--list"], {encoding: "utf8"}), new RegExp(`^${native}: test$`, "m"));
+            const oracle = spawn(bin, flags, {stdio: "inherit", env: {...process.env,
+                AXON_GUEST_FIXTURES: fixtures, AXON_GUEST_PARTS: saved, AXON_GUEST_SQL: sql,
+                AXON_GUEST_ORACLE: oracleTables, AXON_GUEST_UNORDERED: unordered ? "1" : "0",
+            }});
+            assert.equal((await once(oracle, "close"))[0], 0, "native oracle mismatch");
+        }
+        await rm(saved, {recursive: true});
+        assert.equal(subject, job);
         pass(name, {resultBytes: manifest.totalBytes, parts: manifest.parts.length,
-            hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap,
-            stopCallsPerScan: [...job.stopCalls.values()].map(calls => calls.size),
-            restartPolicy: job.app?.policy, starts: starts.length, disk: job.app?.fsType, compacted: job.compacted});
+            hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap, ...common,
+            disk: job.app?.fsType, compacted: job.compacted, refusedNetwork: job.refusedNetwork, memory: job.memory?.()});
     }
 }
 

@@ -1,12 +1,7 @@
 {
-  "name": "ballista-hosted-workers-rehearsal",
+  "name": "ballista-joined-proof",
   "private": true,
   "type": "module",
-  "scripts": {
-    "check": "for file in *.mjs rehearsal/*.mjs; do node --check \"$file\" || exit; done",
-    "test": "node --test *.test.mjs",
-    "format:check": "prettier --check '*.mjs' 'rehearsal/*.mjs' package.json README.md ../../.github/workflows/ballista-hosted-workers.yml"
-  },
   "devDependencies": {
     "prettier": "3.8.1",
     "wrangler": "4.177.0"
