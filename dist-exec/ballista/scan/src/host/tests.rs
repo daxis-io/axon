@@ -105,6 +105,40 @@ async fn guest_view_expansion_skips_a_bare_union() {
     );
 }
 
+#[tokio::test]
+async fn nested_output_plans_report_execution_errors() {
+    let worker = Worker::start(Mode::Normal).await;
+    let mut failures = Vec::new();
+    for (name, sql) in [
+        (
+            "list",
+            "SELECT id, make_array(id, id + 1) AS items FROM fact ORDER BY id",
+        ),
+        (
+            "struct",
+            "SELECT id, named_struct('id', id, 'value', value) AS entry FROM fact ORDER BY id",
+        ),
+        (
+            "ordered map",
+            "SELECT id, map('value', value) AS keyed FROM fact ORDER BY id",
+        ),
+        (
+            "unordered map",
+            "SELECT id, map('value', value) AS keyed FROM fact",
+        ),
+        (
+            "constant map",
+            "SELECT id, map('value', 'test') AS keyed FROM fact ORDER BY id",
+        ),
+    ] {
+        let query = TrustedQuery::start_loopback_test(options(sql, &worker), |_, _| {}).unwrap();
+        if let Err(error) = collect(query).await {
+            failures.push(format!("{name}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[test]
 fn query_sessions_compete_for_one_memory_pool() {
     use datafusion::execution::memory_pool::MemoryConsumer;
