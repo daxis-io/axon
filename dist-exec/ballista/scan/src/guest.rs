@@ -233,6 +233,7 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
             | "host scheduler initialization failed"
             | "host scheduler connection failed"
             | "host executor initialization failed" => "guest_host_startup",
+            "guest_result_schema_mismatch" => "guest_result_schema_mismatch",
             "guest_result_dictionary_unsupported" => "guest_result_dictionary_unsupported",
             "guest_allocator_invalid" => "guest_allocator_invalid",
             "guest_logging_unavailable" => "guest_logging_unavailable",
@@ -260,13 +261,21 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
 #[test]
 fn guest_reports_host_startup_failures() {
     for message in [
+        "host runtime failed",
+        "host query slot closed",
+        "host work directory must be UTF-8",
+        "guest_query_runtime_failed",
         "host listener bind failed",
+        "host listener address failed",
+        "host cluster initialization failed",
+        "host scheduler initialization failed",
         "host scheduler connection failed",
         "host executor initialization failed",
     ] {
         assert_eq!(
             query_failure(crate::host::host_error(message)),
-            "guest_host_startup"
+            "guest_host_startup",
+            "{message}",
         );
     }
 }
