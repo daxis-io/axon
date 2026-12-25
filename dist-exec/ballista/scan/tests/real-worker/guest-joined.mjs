@@ -16,12 +16,23 @@ const source = {fact: ["guest-three", 0], dim: ["guest-dim", 0], special: ["gues
 const sorted = "SELECT id FROM fact WHERE id >= 102 ORDER BY id";
 const payload = "SELECT id, payload FROM payload";
 const sortedViews = table => `SELECT id, concat(md5(CAST(id AS VARCHAR)), body) AS v FROM ${table} ORDER BY id`;
+const nullableId = "CASE WHEN id % 2 = 0 THEN id END";
+const groupedArray = `array_agg(${nullableId} ORDER BY id)`;
 const dictionary = "arrow_cast(value, 'Dictionary(Int32, Utf8)')";
 const success = (name, sql, tables, extra = {}) => ({name, sql, tables, ...extra});
 const failure = (name, code, extra) => ({...success(name, sorted, ["fact"]), code, ...extra});
 const cases = [
     success("joined_filter", sorted, ["fact"]),
     success("joined_equality", "SELECT f.id, d.value FROM fact f JOIN dim d ON f.id=d.id ORDER BY 1,2", ["fact", "dim"]),
+    success("joined_make_array", `SELECT id, make_array(${nullableId}) AS items FROM dim ORDER BY id`, ["dim"]),
+    success("joined_map_constant_key", `SELECT id, map('k', ${nullableId}) AS entry FROM dim ORDER BY id`, ["dim"]),
+    success("joined_map_column_key", `SELECT id, map(id, ${nullableId}) AS entry FROM dim ORDER BY id`, ["dim"]),
+    success("joined_array_access", `SELECT id, array_length(arr) AS n, arr[1] AS first
+        FROM (SELECT id, make_array(${nullableId}, id) AS arr FROM dim) ORDER BY id`, ["dim"]),
+    success("joined_array_agg", `SELECT id % 3 AS bucket, ${groupedArray} AS items
+        FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
+    success("joined_array_to_string_after_group", `SELECT id % 3 AS bucket, array_to_string(${groupedArray}, ',') AS items
+        FROM fact GROUP BY 1 ORDER BY 1`, ["fact"]),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5}),
     failure("joined_wide_utf8_view_flight_limit", "guest_result_flight_limit", {
@@ -62,7 +73,7 @@ export async function guestJoined(rig, selected, memory = false) {
     const {Miniflare, convertV4MiniflareOptions, leafModules, artifact, common, fixtures, secret, output, authorityRoot} = rig;
     const pick = cases.filter(test => selected ? test.name === selected : test.peak === undefined);
     if (memory) pick.splice(0, pick.length, ...cases.filter(test => test.peak));
-    assert.equal(pick.length, selected || memory ? 1 : 29, "missing joined test");
+    assert.equal(pick.length, selected || memory ? 1 : 35, "missing joined test");
     let job, authority;
     const control = (op, args = {}) => authority.request({protocol: 1, op, ...args});
     const stop = async () => assert.equal((await control("stop", {
