@@ -2,9 +2,12 @@
 set -euo pipefail
 rig=dist-exec/ballista/scan/tests/real-worker
 guest=dist-exec/ballista/scan/src/guest
+host=dist-exec/ballista/scan/src/host.rs
+cp "$host" "$AXON_STAGE_C/publish-host-original.rs"
 cp "$guest/result.rs" "$AXON_STAGE_C/publish-result-original.rs"
 cp "$guest.rs" "$AXON_STAGE_C/publish-guest-original.rs"
 restore() {
+    cp "$AXON_STAGE_C/publish-host-original.rs" "$host"
     cp "$AXON_STAGE_C/publish-result-original.rs" "$guest/result.rs"
     cp "$AXON_STAGE_C/publish-guest-original.rs" "$guest.rs"
 }
@@ -28,6 +31,9 @@ while read -r mutation test proof; do
     cat "$log"
     grep -Fq "$test" "$log"
     grep -Fq "$proof" "$log"
+    if [[ "$mutation" == omit-guest-second-pass ]]; then
+        grep -Fq 'guest stderr must match the expected code (scans=0, uploads=0, publishes=0)' "$log"
+    fi
     printf 'mutation caught: %s by %s\n' "$mutation" "$test"
 done <<'CASES'
 early-publish finish_fails_after_parts published
@@ -38,4 +44,5 @@ fail-after-publish all_publish_replies_lost fail must stay unsent after publicat
 omit-marker guest::result::tests::eight_mib_includes_the_end_marker the end marker must count toward the part limit
 omit-type-check guest::result::tests::refuses_batch_with_mismatched_types_before_encoding batch types must match the declared result schema
 omit-compaction joined_sort_nested_view_parts guest_row_too_large
+omit-guest-second-pass joined_distinct_md5 guest_result_schema_mismatch
 CASES

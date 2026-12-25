@@ -5,6 +5,7 @@ from pathlib import Path
 root = Path("dist-exec/ballista/scan/src")
 result = root / "guest/result.rs"
 guest = root / "guest.rs"
+host = root / "host.rs"
 mutations = {
     "early-publish": (
         result,
@@ -72,6 +73,13 @@ mutations = {
         }
 """,
         "",
+    ),
+    "omit-guest-second-pass": (
+        host,
+        """    let plan = state
+        .optimize(&plan)
+        .map_err(|_| rejected("cannot finalize guest result schema"))?;""",
+        "    let _ = state;",
     ),
     "omit-marker": (result, "const END_BYTES: usize = 8;", "const END_BYTES: usize = 0;"),
 }

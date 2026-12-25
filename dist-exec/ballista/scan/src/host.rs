@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow_flight::flight_service_server::FlightServiceServer;
 use axon_scan_task::ScanTask;
 use axon_scan_task::stream::{Identity, Metrics};
@@ -44,6 +44,7 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
@@ -401,6 +402,28 @@ async fn bind_loopback() -> Result<(TcpListener, SocketAddr)> {
     Ok((listener, address))
 }
 
+fn finalize_guest_plan(state: &SessionState, plan: LogicalPlan) -> Result<LogicalPlan> {
+    // The scheduler optimizes again, which can expand views only exposed by the first pass.
+    let plan = state
+        .optimize(&plan)
+        .map_err(|_| rejected("cannot finalize guest result schema"))?;
+    validate_result_schema(plan.schema().as_arrow()).map_err(host_error)?;
+    Ok(plan)
+}
+
+fn validate_guest_result_types(plan: &LogicalPlan, physical: &Schema) -> Result<()> {
+    let declared = plan
+        .schema()
+        .as_arrow()
+        .fields()
+        .iter()
+        .map(|field| field.data_type());
+    if !declared.eq(physical.fields().iter().map(|field| field.data_type())) {
+        return Err(host_error("guest_result_schema_mismatch"));
+    }
+    Ok(())
+}
+
 fn guest_scan_count(
     plan: Arc<dyn ExecutionPlan>,
     config: &datafusion::common::config::ConfigOptions,
@@ -503,14 +526,18 @@ async fn run(
             let plan = ctx.sql_with_options(&query.sql, read_only_sql_options()).await
                 .and_then(|frame| frame.into_optimized_plan())
                 .map_err(|_| rejected("cannot plan read-only SQL"))?;
-            if gate.is_some() {
-                validate_result_schema(plan.schema().as_arrow()).map_err(host_error)?;
-            }
+            let state = ctx.state();
+            let plan = if gate.is_some() {
+                finalize_guest_plan(&state, plan)?
+            } else {
+                plan
+            };
             // Plan every scan before opening a Worker connection. The scheduler
             // independently validates the projected scans it creates on decode.
-            let physical = ctx.state().create_physical_plan(&plan).await
+            let physical = state.create_physical_plan(&plan).await
                 .map_err(|_| rejected("query cannot use the admitted Worker slices"))?;
             if let Some(gate) = &gate {
+                validate_guest_result_types(&plan, &physical.schema())?;
                 let slices = guest_scan_count(physical, config.options())?;
                 gate.reserve(slices).map_err(host_error)?;
             }

@@ -233,6 +233,7 @@ fn query_failure(error: datafusion::common::DataFusionError) -> &'static str {
             | "host scheduler initialization failed"
             | "host scheduler connection failed"
             | "host executor initialization failed" => "guest_host_startup",
+            "guest_result_schema_mismatch" => "guest_result_schema_mismatch",
             "guest_result_dictionary_unsupported" => "guest_result_dictionary_unsupported",
             "guest_allocator_invalid" => "guest_allocator_invalid",
             "guest_logging_unavailable" => "guest_logging_unavailable",
