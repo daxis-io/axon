@@ -92,6 +92,8 @@ export function stopViolations(job, row, ledger) {
         const target = scans.find(({send}) => send === job.batchSend), end = target?.ends[0];
         const told = target?.stops.find(({status}) => status === 423);
         if (!told) found.push("STOP never reached the targeted scan");
+        // Otherwise the case would not show how long a running scan may continue.
+        if (end && !end.reads.some(at => at > job.stoppedAt)) found.push("the targeted scan had no reads left at STOP");
         if (end?.outcome !== "failure" || end.code !== "stopped") {
             found.push(`the targeted scan ended with ${end?.outcome} ${end?.code}, expected failure stopped`);
         } else if (!(told?.at <= end.at && end.at <= exit?.at)) {

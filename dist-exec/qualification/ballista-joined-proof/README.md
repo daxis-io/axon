@@ -50,7 +50,7 @@ at the end of the proof.
   Runner destroys it. In these cases the proof holds the Runner's destroy until
   the guest has exited, for at most 45 seconds after STOP, because the Runner
   would otherwise be a second explanation. `batch--stop` also requires that the
-  targeted scan read STOP and ended with `stopped`. A scan may start reads for
+  targeted scan was still reading, then read STOP and ended with `stopped`. A scan may start reads for
   about ten seconds after STOP; the check allows 13. The stop must be confirmed
   by the deadline plus two minutes.
 - **Reopening.** After STOP the service stays closed until the operator reopens
@@ -133,14 +133,14 @@ Use an isolated, capped trial with the exact release image. Go in this order.
 10. **Run large data that does not compress:** a 1 GiB projection, a sort, a
     join and a compaction. Record memory and disk.
 
-## Known failure: the type of VARCHAR casts
+## Type of VARCHAR casts
 
-`joined_image_map` and `joined_image_nested` publish a result whose map key is
-`Utf8`, while native DataFusion returns `Utf8View`. Ballista's session settings
-turn off `datafusion.sql_parser.map_string_types_to_utf8view`, and the native
-check uses DataFusion's defaults. Any result column typed by
-`CAST(... AS VARCHAR)` differs in the same way. `joined_image_map_fixed_key` is
-the same map with its key type fixed, so it does not depend on that setting.
+An ordinary `CAST(... AS VARCHAR)` publishes plain `Utf8`. Ballista's session
+turns off `datafusion.sql_parser.map_string_types_to_utf8view`, which DataFusion
+turns on by default, so the native check sets that one option to match. Schemas
+and values are still compared exactly. `joined_image_map` and
+`joined_image_nested` also read the key type from the published file and require
+`Utf8`, because a shared setting alone could hide a later change.
 
 ## Proof boundaries
 

@@ -591,7 +591,7 @@ async function main() {
             if (event === "publish-reply") subject.publishStatus = data.status;
             if (event === "scan-send") {
                 subject.storageSends.scan++;
-                subject.sends.set(data.send, {at: Date.now(), scan: data.scan});
+                subject.sends.set(data.send, {at: Date.now(), scan: data.scan, files: data.files});
                 return reply({fault: subject.fault});
             }
             if (event === "scan-reply") {
@@ -600,8 +600,12 @@ async function main() {
             }
             if (event === "batch") {
                 assert.ok(subject.sends.has(data.send), "the first batch came from a scan this job did not send");
-                if (subject.scenario?.point === "batch" && !subject.hit) subject.batchSend = data.send;
-                await hit(event, subject);
+                // Slices hold 32, 32 and 1 of the table's 65 files and may run in any order. STOP needs a long one.
+                const long = subject.sends.get(data.send).files > 1;
+                if (subject.scenario?.point === "batch" && !subject.hit && (long || subject.scenario.victim !== "stop")) {
+                    subject.batchSend = data.send;
+                    await hit(event, subject);
+                }
                 // One read a second keeps the stopped scan reading until its next STOP check is due.
                 // A scan told to ignore STOP reads faster, so that it finishes well after the limit but within the hold.
                 const paced = subject.batchSend === data.send && subject.scenario.victim === "stop";
@@ -794,10 +798,8 @@ async function main() {
             joined_image_wide_views: [["wide"], viewSort.replace("FROM views", "FROM wide"), {refused: flightLimit}],
             joined_image_list: [["dim"], nested(list)],
             joined_image_struct: [["dim"], nested(struct)],
-            joined_image_map: [["dim"], nested(map)],
-            joined_image_nested: [["dim"], nested(list, struct, map)],
-            // The same map with its key type fixed, so that Ballista's VARCHAR mapping plays no part.
-            joined_image_map_fixed_key: [["dim"], nested(map.replace("CAST(id AS VARCHAR)", "arrow_cast(id, 'Utf8')"))],
+            joined_image_map: [["dim"], nested(map), {mapKey: "string"}],
+            joined_image_nested: [["dim"], nested(list, struct, map), {mapKey: "string"}],
             joined_image_gib: [["huge"], "SELECT payload FROM huge", {totalBytes: 1 << 30, unordered: true, duration: 240_000}],
             joined_image_sort: [["rows"], "SELECT id, payload FROM rows ORDER BY id DESC", {duration: 240_000}],
             joined_image_join: [["rows", "keys"],
@@ -999,7 +1001,7 @@ async function main() {
             "SELECT id FROM fact WHERE id >= 103 ORDER BY id";
     }
 
-    async function query(name, aliases, sql, {scenario, refused, totalBytes, unordered, projection, breaks, fault: broken,
+    async function query(name, aliases, sql, {scenario, refused, totalBytes, unordered, projection, mapKey, breaks, fault: broken,
         unlaunched, duration = name.endsWith("-next") ? 180_000 : 65_000} = {}) {
         job = {name, scenario, refused, breaks, fault: broken, uploads: 0, publishSends: 0, events: [],
             debits: {metadata: 0, scan: 0, upload: 0}, storageSends: {metadata: 0, scan: 0, upload: 0},
@@ -1183,11 +1185,17 @@ async function main() {
             }});
             assert.equal((await once(oracle, "close"))[0], 0, "native oracle mismatch");
         }
+        if (mapKey) {
+            // Checked without the oracle, which shares Ballista's VARCHAR setting. Arrow calls Utf8 "string".
+            const read = "import sys, pyarrow as pa; print(pa.ipc.open_stream(sys.argv[1]).schema.field('m').type.key_type)";
+            const type = execFileSync("python3", ["-c", read, join(saved, "0.arrow")], {encoding: "utf8"}).trim();
+            assert.equal(type, mapKey, "published map key type");
+        }
         await rm(saved, {recursive: true});
         assert.equal(subject, job);
         pass(name, {resultBytes: manifest.totalBytes, parts: manifest.parts.length,
             hit: job.hit, victim: scenario?.victim, peakCgroupBytes: job.peak, capBytes: job.app?.cap, ...common,
-            disk: job.app?.fsType, compacted: job.compacted, guestNetwork: job.guestNetwork, memory: job.memory?.()});
+            mapKey, disk: job.app?.fsType, compacted: job.compacted, guestNetwork: job.guestNetwork, memory: job.memory?.()});
     }
 }
 

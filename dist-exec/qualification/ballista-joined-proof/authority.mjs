@@ -113,8 +113,8 @@ export class JoinedGate extends GuestGate {
         super(ctx, {...env, SCAN: {
             async fetch(url, init) {
                 const send = crypto.randomUUID();
-                const {identity} = JSON.parse(new TextDecoder().decode(init.body));
-                const {fault} = await (await tell("scan-send", {send, scan: identity})).json();
+                const {identity, task} = JSON.parse(new TextDecoder().decode(init.body));
+                const {fault} = await (await tell("scan-send", {send, scan: identity, files: task.files.length})).json();
                 init.headers.set("x-axon-proof", JSON.stringify({job: current.job, send, fault}));
                 const reply = await env.SCAN.fetch(url, init);
                 await tell("scan-reply", {send, status: reply.status, run: reply.headers.get("x-axon-proof-run")});
