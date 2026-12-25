@@ -1,0 +1,98 @@
+name: Chromium OPFS delete timing probe
+
+on:
+  push:
+    branches: [polly/opfs-delete-timing-probe]
+    paths:
+      - .github/workflows/opfs-delete-timing-probe.yml
+      - apps/axon-web/src/opfs-delete-timing.test.ts
+      - apps/axon-web/tests/support/opfs-delete-timing*.ts
+      - apps/axon-web/tests/editor-smoke.spec.ts
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: chromium-opfs-delete-timing
+  cancel-in-progress: true
+
+jobs:
+  corpus:
+    if: github.repository == 'daxis-io/axon' && github.ref == 'refs/heads/polly/opfs-delete-timing-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/axon-web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/axon-web/package-lock.json
+
+      - name: Verify retained WASM and native oracle inputs from run 51172232412
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fetch_artifact() {
+            local id="$1" digest="$2" destination="$3"
+            local archive="$RUNNER_TEMP/$id.zip"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$archive"
+            printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+            unzip -q "$archive" -d "$destination"
+          }
+          fetch_artifact 17597341529 164a857d13d50f29802e24f2359965edaa2bb9f4dd3f333940d56a4cf4dcab35 src/wasm
+          fetch_artifact 17597853370 5b20d8a320bbefc49270e9b23e33b5db23f2afd697614e93ce99a0236da3f7bc "$RUNNER_TEMP/spill-fixture"
+          (
+            cd src/wasm
+            sha256sum -c SHA256SUMS
+            cat SHA256SUMS
+          )
+          (
+            cd "$RUNNER_TEMP/spill-fixture"
+            jq -e '[.queries[].id] == ["aggregate", "aggregate_states", "external_sort"] and (.objects | length == 17)' fixture-manifest.json
+            jq -r '.objects[] | "\(.sha256)  table/\(.relative_path)"' fixture-manifest.json | sha256sum -c -
+            sha256sum fixture-manifest.json native-oracle.json
+          )
+
+      - name: Install Chromium v1228 and verify the observer
+        run: |
+          npm ci
+          node -e 'const b = require("./node_modules/playwright-core/browsers.json").browsers.find(b => b.name === "chromium"); if (b?.revision !== "1228") process.exit(1); console.log(b);'
+          npx --no-install playwright install --with-deps chromium
+          npx --no-install vitest run src/opfs-delete-timing.test.ts
+
+      - name: Run the existing 64 MiB native-oracle Chromium corpus once
+        id: corpus
+        env:
+          AXON_OPFS_DELETE_TIMING: "1"
+          AXON_BROWSER_MEMORY_PROFILE_MIB: "64"
+          AXON_SPILL_WARM_REPEAT_COUNT: "1"
+          AXON_EDITOR_BROWSER_MATRIX: "1"
+          PLAYWRIGHT_BASE_URL: https://127.0.0.1:5174
+        run: |
+          npm run dev:server -- --port 5174 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" || true' EXIT
+          curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
+          curl --insecure --fail --silent --show-error "$PLAYWRIGHT_BASE_URL/src/wasm/axon_web_wasm_bg.wasm" |
+            cmp src/wasm/axon_web_wasm_bg.wasm -
+          AXON_SPILL_CONFORMANCE_PATH="$RUNNER_TEMP/spill-fixture/table" \
+            npx --no-install playwright test --config playwright.editor-smoke.config.ts \
+            --project=chromium --grep 'external-memory conformance corpus' --retries=0 \
+            --output "$RUNNER_TEMP/opfs-delete-timing" | tee "$RUNNER_TEMP/opfs-corpus.log"
+          grep -Eq 'OPFS delete timing sampled [1-2]/[0-9]+ children, [1-9][0-9]* events retained' "$RUNNER_TEMP/opfs-corpus.log"
+
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.corpus.outcome == 'failure'
+        with:
+          name: opfs-delete-timing-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/opfs-delete-timing/*/opfs-delete-timing.json
+          if-no-files-found: warn
+          retention-days: 7
