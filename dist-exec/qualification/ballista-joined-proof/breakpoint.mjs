@@ -33,7 +33,9 @@ async function sourceLocation(point, root) {
             assert.ok(aggregate >= 0 && execute > aggregate);
             const body = text.indexOf(") -> Result<SendableRecordBatchStream> {", execute);
             assert.ok(body >= 0 && body - execute < 500);
-            return [source, text.slice(0, body).split("\n").length + 1];
+            const first = text.slice(0, body).split("\n").length;
+            // The compiler may keep no code for the first body line. Accept any line of this short body.
+            return [source, first + 1, text.slice(0, text.indexOf("\n    }", body)).split("\n").length + 1];
         }
         throw new Error("pinned aggregate executor source is missing");
     }
@@ -46,7 +48,7 @@ async function sourceLocation(point, root) {
 }
 
 export async function breakpoint(point, pid, folder, root, hit) {
-    const [source, line] = await sourceLocation(point, root);
+    const [source, line, last = line] = await sourceLocation(point, root);
     // The image holds a stripped copy, so place the symbols at the address the guest runs from.
     const maps = execFileSync("sudo", ["cat", `/proc/${pid}/maps`], {encoding: "utf8", timeout: 5000});
     const base = maps.split("\n").map(text => text.trim().split(/\s+/))
@@ -84,7 +86,8 @@ export async function breakpoint(point, pid, folder, root, hit) {
         diagnostic = (diagnostic + text + "\n").slice(-1500);
         if (text.includes("AXON_BREAK_ARMED")) armed.resolve();
         if (text.includes("AXON_BREAK_HIT")) seen = true;
-        if (seen && !matched && text.includes(`:${line}`) && text.includes(source.split("/").at(-1))) {
+        const [, name, number] = /([^/ ]+):(\d+)$/.exec(text.trim()) ?? [];
+        if (seen && !matched && name === source.split("/").at(-1) && Number(number) >= line && Number(number) <= last) {
             matched = true;
             hit();
         }
@@ -102,6 +105,12 @@ export async function breakpoint(point, pid, folder, root, hit) {
     }
     return {
         transcript: () => diagnostic.trim(),
+        // End the debugger outright. The kernel then releases a guest that is already dying.
+        async abort() {
+            try { execFileSync("sudo", ["pkill", "-KILL", "-f", `[b]reak-${pid}\\.gdb`], {timeout: 5000}); }
+            catch (cause) { if (cause.status !== 1) throw cause; }
+            await exited;
+        },
         async detach() {
             if (child.exitCode !== null || child.signalCode !== null) return;
             if (matched) child.stdin.end("detach\nquit\n");

@@ -14,35 +14,72 @@ The Docker image, Wrangler settings, and proof runner are specific to the
 current guest and Runner. Local CI builds the image without pushing or
 publishing it.
 
+## Results
+
+CI runs the proof as two jobs. `joined (workerd-policy)` keeps the Docker
+restart policy that workerd sets and is the proof. `joined (no-restart)` is a
+control that changes only that policy. A passing control never stands in for a
+failing proof.
+
+`matrix.mjs` lists every case. A group completes only when each of its named
+cases has passed. A failed case is cleaned up so that the later ones still run.
+Failures print a timeline that puts the Runner's own view of its container
+beside Docker's events.
+
+## Known failure: Docker restarts a guest that exits with an error
+
+Under `workerd-policy`, a guest that exits with a nonzero code can be running
+again when the Runner confirms its stop:
+
+1. workerd creates the container with Docker's `on-failure` restart policy and
+   no retry limit (`server/container/client.rs`, `create_container`).
+2. The guest exits with an error. Docker starts the same container again.
+3. workerd reports the first exit through `monitor()` and marks the container
+   as not running. `destroy()` then returns without contacting Docker.
+4. The Runner sees a numeric exit code and `running === false`, so it confirms.
+
+The authority and Runner need not have restarted. Once a guest has bound, each
+restarted copy is a new boot and is refused at bind. A guest that had not bound
+yet can still bind after a restart and run the whole query, as
+`before-bind--authority` shows. The affected cases stay red, because the check is
+right to object to a live container or a second start.
+
+Cloudflare documents that an instance returns to the stopped state when its
+process exits, and that a Durable Object must start it again after an
+out-of-memory stop. It does not state in general that nothing restarts a
+container after an error. The hosted trial must check that.
+
 ## Proof boundaries
 
 - Wrangler enables outbound interception with Internet disabled. A direct
   bridge container proves the local witness is reachable, then the same probe
-  in the guest network namespace runs with the guest's user and must fail.
+  inside the guest container runs with the guest's user and must fail.
 - A bind checkpoint checks the live process, its environment and its Docker
   image layers. It applies and verifies the 4 GiB cgroup limit and a quota of
   half a CPU before letting bind proceed. It observes the scratch filesystem,
   free space, ownership and mode. This cannot qualify the hosted 8 GB disk.
-- Each group enumerates its case names in `matrix.mjs`. The real request
-  checkpoints and debugger source locations must be reached. The debugger
-  attaches to release code built with line tables. It does not inject an
-  environment override or change the executable. A missing breakpoint is a
-  failure.
+- Each case must reach its request checkpoint or debugger source line. The
+  debugger attaches to release code built with line tables. It does not inject
+  an environment override or change the executable. A missed point is a failure.
 - Runner/authority and scan failures kill the corresponding workerd process.
-  Wrangler restarts it under the same supervisor. The independent Docker
-  journal checks for surviving guests and restarts even if the Runner loses
-  track of the process.
+  Wrangler restarts it under the same supervisor.
+- `planning--contact` drops the Runner's Docker monitoring connection while the
+  guest is frozen but alive. The Runner must destroy it before it confirms.
 - There is no guest process to kill at the two pre-start checkpoints. Those
-  rows run only with the Runner/authority and scan process victims. For an
-  admitted, never-started job, a lost submission reply also means the
-  launcher has no token to retry.
-- The authority must durably debit an authorized storage operation. Raw
-  requests that are refused, arrive after STOP, or lose contact before the
-  debit are not authorized operations. The proof compares recorded debit
-  transitions with persisted per-job totals and limits.
-- During a staged upload the scan stage has already completed. A killed
-  idle scan process can allow a valid publication after recovery. A killed
-  guest before commit must leave the result invisible.
+  rows run only with the Runner/authority and scan process victims.
+- The authority must durably debit an authorized storage operation. Requests
+  that are refused or lose contact before the debit are not authorized. The
+  proof compares recorded debits with persisted per-job totals and limits.
+- A guest killed before it sends publish (`publish-start--guest`) must leave the
+  result invisible. Once the gate holds the request (`before-publish--guest`),
+  the gate can still commit it, so the reader must see nothing or the exact
+  result. A lost scan process after the last scan allows a valid publication.
+- A list, a struct and a map must match native DataFusion. A dictionary result
+  must be refused before any scan. A wide view result over the Flight limit must
+  be refused with nothing published. The random-text sort stays under that limit
+  to reach compaction. Any other result refusal, a schema mismatch or a host
+  startup failure fails its case. `guest_result_split_unsupported` has no case
+  here and is covered only by the guest's unit tests.
 - The job uses emulated storage and Docker's local behavior. It cannot
   qualify managed-runtime placement, split-brain or restart-survival
   guarantees, late provider starts, real R2 conditional PUT behavior,

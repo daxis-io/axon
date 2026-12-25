@@ -50,8 +50,10 @@ const flightLimit = "guest_result_flight_limit";
 // Each is a bug unless it is the exact refusal the case expects.
 const resultCodes = [dictionaryRefused, flightLimit, "guest_result_split_unsupported",
     "guest_result_schema_mismatch", "guest_host_startup"];
-const nested = `SELECT id, make_array(value, 'x') AS l, named_struct('id', id, 'v', value) AS s,
-    map(make_array(CAST(id AS VARCHAR)), make_array(value)) AS m FROM dim ORDER BY id, value`;
+const list = "make_array(value, 'x') AS l";
+const struct = "named_struct('id', id, 'v', value) AS s";
+const map = "map(make_array(CAST(id AS VARCHAR)), make_array(value)) AS m";
+const nested = (...columns) => `SELECT id, ${columns.join(", ")} FROM dim ORDER BY id, value`;
 
 function envObject(entries) {
     return Object.fromEntries(entries.map(value => {
@@ -471,7 +473,8 @@ async function main() {
                 return;
             }
             if (event === "before-publish") {
-                job.peak = Number(execFileSync("sudo", ["cat", join(job.app.cgroup, "memory.peak")], {encoding: "utf8"}));
+                // The Runner may already have removed the guest when a later attempt arrives.
+                if (!job.publishSends) job.peak = Number(sudo("cat", join(job.app.cgroup, "memory.peak")));
                 assert.ok(job.peak <= job.app.cap);
                 const first = job.publishSends++ === 0;
                 const before = first && job.scenario?.point === "retry-uncommitted";
@@ -571,11 +574,16 @@ async function main() {
             const kill = once(spawn("docker", ["kill", "--signal=KILL", current.app.id], {stdio: "ignore"}), "close");
             // A traced process cannot finish dying, so release it once the signal has been sent.
             await until(() => current.timeline.some(({event}) => event === "docker-kill"), "guest killed", 5000);
-            await (await current.debugger)?.detach();
+            await (await current.debugger)?.abort();
             assert.equal((await kill)[0], 0, "guest kill failed");
         } else {
             const process = victim === "authority" ? authority : leaf;
-            await process.crash();
+            const restored = process.crash();
+            if (point === "armed" && victim === "leaf") {
+                // Waiting here would outlast the Runner's two-second limit for the authority's reply.
+                current.restored = restored;
+                restored.catch(() => {});
+            } else await restored;
         }
         await (await current.debugger)?.detach();
     }
@@ -616,7 +624,10 @@ async function main() {
             joined_image_dictionary: [["dim"], "SELECT id, arrow_cast(value, 'Dictionary(Int32, Utf8)') AS v FROM dim",
                 false, undefined, dictionaryRefused],
             joined_image_wide_views: [["wide"], viewSort.replace("FROM views", "FROM wide"), false, undefined, flightLimit],
-            joined_image_nested: [["dim"], nested],
+            joined_image_list: [["dim"], nested(list)],
+            joined_image_struct: [["dim"], nested(struct)],
+            joined_image_map: [["dim"], nested(map)],
+            joined_image_nested: [["dim"], nested(list, struct, map)],
             joined_image_gib: [["huge"], "SELECT payload FROM huge", true],
             joined_image_sort: [["payload"], "SELECT id, payload FROM payload ORDER BY id DESC"],
             joined_image_join: [["payload", "dim"],
@@ -704,12 +715,14 @@ async function main() {
         } catch (cause) {
             failed.add(name).add(job.name);
             console.log(JSON.stringify({test: job.name, result: "fail", mode, hit: job.hit,
-                victim: job.scenario?.victim, reason: redact(cause.message), exits: job.exits}));
+                victim: job.scenario?.victim, reason: redact(cause.message), exits: job.exits,
+                storageSends: job.storageSends}));
+            if (job.nativeCheck) console.log(JSON.stringify({test: job.name, native: await job.nativeCheck()}));
         }
         await job.injection?.catch(() => {});
         const gdb = await job.debugger?.catch(() => undefined);
         if (gdb) console.log(`debugger for ${job.name}:\n${redact(gdb.transcript())}`);
-        await gdb?.detach();
+        await gdb?.abort();
         await removeGuests();
         await Promise.all([authority.healthy(), leaf.healthy()]);
         const id = job.id;
@@ -732,6 +745,17 @@ async function main() {
         job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0},
             storageSends: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
             network: name === "joined_image_network", stopCalls: new Map(), exits: [], timeline: []};
+        if (aliases[0] === "dim" && !refusedCode) {
+            // With no parts to compare, the oracle reports missing rows if native accepts the query.
+            job.nativeCheck = async () => {
+                const empty = await mkdtemp(join(folder, "native."));
+                const run = spawnSync(process.env.AXON_STAGE_C_BINARY,
+                    ["--ignored", "--exact", "real_worker::guest_published_matches_native"], {encoding: "utf8", timeout: 60_000,
+                        env: {...process.env, AXON_GUEST_FIXTURES: fixtures, AXON_GUEST_PARTS: empty, AXON_GUEST_SQL: sql,
+                            AXON_GUEST_ORACLE: JSON.stringify(Object.fromEntries(aliases.map(alias => [alias, tables[alias]])))}});
+                return (run.stdout + run.stderr).split("\n").filter(line => /panicked|rror|missing|ok$/.test(line)).slice(0, 6);
+            };
+        }
         async function maybeDisconnected(call) {
             try { return await call(); }
             catch (cause) {
@@ -762,6 +786,7 @@ async function main() {
                 return Boolean(job.injection);
             }, scenario.name + " checkpoint", 65_000);
             await job.injection;
+            await job.restored;
             assert.equal(job.hit, scenario.point);
             recoveryFrom = job.injectedAt;
         }

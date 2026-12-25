@@ -1,7 +1,8 @@
 // The barrier names refer to operations on the real request path.
 const all = ["guest", "authority", "leaf"];
 export const fixed = {
-    normal: ["joined_image_query", "joined_image_nested", "joined_image_upload_busy"],
+    normal: ["joined_image_query", "joined_image_list", "joined_image_struct", "joined_image_map",
+        "joined_image_nested", "joined_image_upload_busy"],
     network: ["joined_image_network"],
     measure: ["joined_image_gib", "joined_image_sort", "joined_image_join", "joined_image_sort_random_text"],
     deadline: ["joined_image_publish_deadline"],
