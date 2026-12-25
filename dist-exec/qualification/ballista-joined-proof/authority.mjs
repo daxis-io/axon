@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { BallistaJobAuthority, BallistaJobRunner, GuestGate } from "../../ballista-authority/src/authority.js";
+import { frameParser, terminal } from "./frames.mjs";
 export { Operator, Runner, RunnerReconciler, ResultReader, StopStatus } from "../../ballista-authority/src/authority.js";
 
 const owner = {tenant: "joined-tenant", principal: "joined-principal"};
@@ -9,7 +10,39 @@ const checkpoint = (env, event, data = {}) => fetch(env.WITNESS + "/" + event, {
 const ask = (env, op, args) => env.AUTHORITY.getByName("authority").request({protocol: 1, op, ...args});
 
 export class JoinedAuthority extends BallistaJobAuthority {
+    atStop = new Map();
+
+    #job(id) {
+        const {counts, ...row} = this.ctx.storage.sql.exec("SELECT state, token, boot, counts FROM jobs WHERE id = ?", id).one();
+        return {...row, counts: JSON.parse(counts)};
+    }
+
+    // Read the charges in the same turn that applies STOP, so nothing can run in between. A valid
+    // charge is already waiting at that moment and goes to the authority right after.
+    async #stop(args) {
+        const job = args.requestId;
+        const {fault} = await (await checkpoint(this.env, "stopping", {job})).json();
+        const before = this.#job(job);
+        const charge = {protocol: 1, op: "debit", job, token: before.token, boot: before.boot, kind: "metadata", units: 1};
+        const held = Promise.withResolvers();
+        const released = held.promise.then(() => super.request(charge));
+        const stopping = super.request(args);
+        const after = this.#job(job);
+        held.resolve();
+        const refused = await released;
+        const record = {state: [before.state, after.state], counts: before.counts, charge: refused.ok ? "accepted" : refused.error};
+        if (fault === "late-charge") {
+            // Deliberate fault for the checks group: an authority that lets the waiting charge through.
+            this.ctx.storage.sql.exec("UPDATE jobs SET counts = ? WHERE id = ?",
+                JSON.stringify({...after.counts, metadata: (after.counts.metadata ?? 0) + 1}), job);
+            record.charge = "accepted";
+        }
+        this.atStop.set(job, record);
+        return stopping;
+    }
+
     async request(args) {
+        if (args.op === "stop") return this.#stop(args);
         if (args.op === "confirmStopped") await checkpoint(this.env, "confirm-stop", {job: args.job});
         const answer = await super.request(args);
         if (answer.ok && args.op === "runnerSubmit") {
@@ -34,8 +67,37 @@ export class JoinedAuthority extends BallistaJobAuthority {
               FROM jobs WHERE id = ?`,
             job,
         ).one();
-        return {...row, counts: JSON.parse(row.counts), limits: JSON.parse(row.limits)};
+        return {...row, counts: JSON.parse(row.counts), limits: JSON.parse(row.limits), atStop: this.atStop.get(job)};
     }
+}
+
+// Tell the witness how the guest's side of a scan ended. A finished scan is recorded before the guest sees its last frame.
+function watched(body, tell) {
+    const reader = body.getReader();
+    const parse = frameParser();
+    let over = false;
+    const report = async outcome => {
+        if (over) return;
+        over = true;
+        if (!(await tell(outcome)).ok) throw new Error("the scan's outcome was not recorded");
+    };
+    return new ReadableStream({
+        async pull(controller) {
+            let part;
+            try { part = await reader.read(); }
+            catch (cause) {
+                await report("cut");
+                throw cause;
+            }
+            if (part.done) {
+                await report("cut");
+                return controller.close();
+            }
+            for (const {tag} of parse(part.value)) if (terminal(tag)) await report("complete");
+            controller.enqueue(part.value);
+        },
+        cancel: reason => reader.cancel(reason),
+    }, {highWaterMark: 0});
 }
 
 // Report what the real Runner is told about its container. Every call is forwarded unchanged.
@@ -114,11 +176,12 @@ export class JoinedGate extends GuestGate {
             async fetch(url, init) {
                 const send = crypto.randomUUID();
                 const {identity, task} = JSON.parse(new TextDecoder().decode(init.body));
-                const {fault} = await (await tell("scan-send", {send, scan: identity, files: task.files.length})).json();
+                const {fault} = await (await tell("scan-send", {send, scan: identity, files: task.files.length, at: Date.now()})).json();
                 init.headers.set("x-axon-proof", JSON.stringify({job: current.job, send, fault}));
                 const reply = await env.SCAN.fetch(url, init);
-                await tell("scan-reply", {send, status: reply.status, run: reply.headers.get("x-axon-proof-run")});
-                return reply;
+                await tell("scan-reply", {send, at: Date.now(), status: reply.status, run: reply.headers.get("x-axon-proof-run")});
+                if (reply.status !== 200 || !reply.body) return reply;
+                return new Response(watched(reply.body, outcome => tell("scan-outcome", {send, outcome, at: Date.now()})), reply);
             },
         }, METADATA: {
             async list(...args) {
@@ -147,10 +210,22 @@ export class JoinedGate extends GuestGate {
         const job = request.headers.get("x-axon-job");
         if (this.current.job !== undefined && this.current.job !== job) throw new Error("gate entrypoint was shared between jobs");
         this.current.job = job;
-        if (path === "/v1/bind" && !(await this.tell("before-bind")).ok) {
-            return Response.json({error: "rehearsal_check_failed"}, {status: 503});
+        // Timing notes never hold up the guest.
+        const later = (event, data) => this.ctx.waitUntil(this.tell(event, data).catch(() => {}));
+        if (path === "/v1/bind") {
+            if (!(await this.tell("before-bind")).ok) return Response.json({error: "rehearsal_check_failed"}, {status: 503});
+            const real = await super.fetch(request);
+            later("bound", {status: real.status});
+            return real;
         }
-        if (path.startsWith("/v1/metadata/")) await this.tell("planning");
+        if (path.startsWith("/v1/metadata/")) {
+            await this.tell("planning");
+            const started = Date.now();
+            const real = await super.fetch(request);
+            const asked = `${request.url} ${request.headers.get("range") ?? ""}`;
+            later("metadata-reply", {asked, status: real.status, ms: Date.now() - started});
+            return real;
+        }
         if (path === "/v1/publish") {
             const {before, after} = await (await this.tell("before-publish")).json();
             if (before) return Response.json({error: "upstream_unavailable"}, {status: 502});

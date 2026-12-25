@@ -41,24 +41,45 @@ export function runs(job, ledger) {
     return [...byRun.values()];
 }
 
+// A fault excuses a scan's missing records only if it cut off that very scan: the scan was open
+// when the fault struck, the guest's side never saw it finish, and the process that ended is known.
+function cutByFault(job, sent) {
+    if (!job.hit || !sent) return false;
+    const {victim} = job.scenario;
+    const worker = victim === "leaf" || victim === "authority";
+    const over = worker ? job.healthy : job.exits[0]?.at;
+    // An answer without a run ID came from Wrangler's proxy and not from the scan Worker.
+    const closed = sent.outcomeAt ?? (sent.run && sent.status === 200 ? undefined : sent.repliedAt);
+    if (sent.outcome === "complete" || (sent.run && sent.status !== 200)) return false;
+    // The gate outlives the scan Worker, so it must have seen that stream break.
+    if (victim === "leaf" && sent.run && sent.outcome !== "cut") return false;
+    // The request may leave the gate just after its guest has died.
+    return sent.at <= over + 1000 && (closed === undefined || closed >= job.injectedAt);
+}
+
 export function scanViolations(job, ledger) {
     const found = [], scans = runs(job, ledger);
-    for (const {send, stops, ends} of scans) {
+    for (const {run, send, stops, ends} of scans) {
+        const sent = job.sends.get(send);
         const calls = stops.map(({call}) => call).sort((a, b) => a - b);
         const most = Math.max(calls.length, ...calls, ...ends.map(end => end.calls));
-        if (!job.sends.has(send)) found.push("a scan ran without a recorded send");
+        if (!sent) found.push("a scan ran without a recorded send");
+        if (sent?.run && sent.run !== run) found.push("a scan's records and its answer carry different run IDs");
         if (most > STOP_CAP) found.push(`a scan made ${most} STOP attempts, above ${STOP_CAP}`);
         if (calls.some((call, i) => call !== i + 1) || ends.some(end => end.calls !== calls.length)) {
             found.push(`STOP report missing: recorded ${calls.join()} of ${ends[0]?.calls ?? "unknown"}`);
         }
         if (ends.length > 1) found.push("a scan ended twice");
-        // Only a fault or a refusal can cut a scan off before it reports its end.
-        if (!ends.length && !job.hit && !job.refused) found.push("scan end report missing");
+        if (!ends.length && !cutByFault(job, sent)) {
+            found.push(`scan end report missing${sent?.outcome === "complete" ? " for a completed scan" : ""}`);
+        }
+        if (ends.length && sent?.outcome === "complete" && !["success", "failure"].includes(ends[0].outcome)) {
+            found.push(`a completed scan was recorded as ${ends[0].outcome}`);
+        }
     }
-    for (const [send, {run}] of job.sends) {
-        const seen = scans.some(scan => scan.send === send && scan.stops.length);
-        // Wrangler's proxy may answer for a killed Worker. That scan never ran.
-        if (!seen && (run || !job.hit)) found.push("STOP report missing for an answered scan");
+    for (const [send, sent] of job.sends) {
+        const seen = scans.some(scan => scan.send === send && (!sent.run || scan.run === sent.run) && scan.stops.length);
+        if (!seen && !cutByFault(job, sent)) found.push("STOP report missing for a scan that no fault cut off");
     }
     return found;
 }
@@ -70,7 +91,10 @@ export function stopViolations(job, row, ledger) {
     const found = [], {point} = job.scenario;
     if (row.state !== "Stopped") found.push(`STOP left the job ${row.state}`);
     if (job.refusedAdmission !== "stopped") found.push("STOP did not refuse a new admission");
-    if (JSON.stringify(row.counts) !== JSON.stringify(job.countsAtStop)) found.push("work was authorized after STOP");
+    // The charges were read at the moment STOP took effect, with one valid charge waiting.
+    if (job.atStop?.state.join() !== "Active,Stopped") found.push("the charges were not read at the STOP transition");
+    if (JSON.stringify(row.counts) !== JSON.stringify(job.atStop?.counts)) found.push("work was authorized after STOP");
+    if (job.atStop?.charge !== "not_active") found.push(`a valid charge after STOP was answered ${job.atStop?.charge}`);
     if (point === "before-publish" && job.publishStatus !== 409) found.push("STOP did not refuse the waiting publish");
     const exit = job.exits[0];
     if (exit?.code !== 1 || !exit.lines.includes(endings[point])) {

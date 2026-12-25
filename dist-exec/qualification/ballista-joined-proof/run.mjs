@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {execFile, execFileSync, spawn, spawnSync} from "node:child_process";
 import {breakpoint} from "./breakpoint.mjs";
 import {STOP_CAP, runs, startViolations, violations} from "./evidence.mjs";
-import {cases, checks, debuggerPoints, demonstration, expected, fixed, groups} from "./matrix.mjs";
+import {cases, checks, debuggerPoints, demonstration, expected, fixed, groups, proof} from "./matrix.mjs";
 import {randomBytes, randomUUID} from "node:crypto";
 import {createSocket} from "node:dgram";
 import {once} from "node:events";
@@ -170,9 +170,12 @@ const reachable = ["udp"];
 async function networkCheck(app, probe) {
     const host = "198.18.0.1", host6 = "fd00:4c::1", answer = "axon-host-witness";
     const received = {tcp: 0, udp: 0, dns: 0, tcp6: 0, udp6: 0};
+    // A connection counts even if the guest never completes an exchange on it.
+    const accepted = {tcp: 0, tcp6: 0};
     const closing = [];
     const stream = async (kind, address) => {
         const server = tcpServer(socket => {
+            accepted[kind]++;
             socket.on("error", () => {});
             socket.once("data", () => {
                 received[kind]++;
@@ -213,18 +216,20 @@ async function networkCheck(app, probe) {
             ["tcp6", "tcp", host6, await stream("tcp6", "::")], ["udp6", "udp", host6, await datagram("udp6", "::")],
         ];
         for (const [kind, protocol, address, number] of targets) {
-            const control = await run(["run", "--rm", "--network", address === host6 ? network : "bridge",
+            const control = await run(["run", "--rm", "--name", `axon-probe-${randomUUID()}`, "--network", address === host6 ? network : "bridge",
                 "-v", `${probe}:/probe:ro`, "--entrypoint", "/probe", image, protocol, address, String(number)]);
-            assert.deepEqual([control.status, received[kind]], [0, 1], `${kind} witness positive control: ${control.errors.trim()}`);
+            assert.deepEqual([control.status, received[kind], accepted[kind] ?? 1], [0, 1, 1], `${kind} witness positive control: ${control.errors.trim()}`);
         }
         docker("cp", probe, `${app.id}:/axon-network-probe`);
         const blocked = await Promise.all(targets.map(([, protocol, address, number]) => run(["exec", "--user", "65532:65532",
             app.id, "/axon-network-probe", protocol, address, String(number)])));
+        // Let the last connections reach this process before they are counted.
+        await delay(250);
         const found = Object.fromEntries(targets.map(([kind], i) => {
             const {status, signal, errors} = blocked[i];
             assert.ok([0, 1, 142].includes(status) && !/Error response from daemon|OCI runtime exec failed/.test(errors),
                 `guest ${kind} probe did not run (exit ${status}, signal ${signal})`);
-            return [kind, status === 0 || received[kind] !== 1 ? "reached" : "blocked"];
+            return [kind, status === 0 || received[kind] !== 1 || (accepted[kind] ?? 1) !== 1 ? "reached" : "blocked"];
         }));
         console.log(JSON.stringify({test: "joined_image_network", guestNetwork: found}));
         for (const [kind, result] of Object.entries(found)) {
@@ -412,7 +417,7 @@ async function main() {
     execFileSync("cc", ["-static", "-O2", "-Wall", "-Wextra", "-Werror", join(here, "probe.c"), "-o", probe]);
 
     // Docker's own event stream decides how often each guest started. Losing it fails the proof.
-    const owned = new Set(), ownerOf = new Map(), unidentified = new Map(), drained = new Set();
+    const owned = new Set(), ownerOf = new Map(), dockerStarts = [], drained = new Set();
     let observerFailure, closing = false;
     const dockerEvents = spawn("docker", ["events", "--filter", "type=container",
         "--filter", "event=start", "--filter", "event=die",
@@ -427,12 +432,13 @@ async function main() {
         const id = Actor.ID, at = timeNano / 1e6;
         const name = Actor.Attributes.name ?? "";
         if (name.startsWith("axon-drain-")) drained.add(name);
+        const started = {id, name, image: Actor.Attributes.image ?? "", gone: false};
+        if (Action === "start") dockerStarts.push(started);
         if (!name.startsWith("workerd-") || name.endsWith("-proxy")) return;
         let app;
         if (Action === "start" || Action === "die") {
             app = await dockerAsync("inspect", id).then(({stdout}) => JSON.parse(stdout)[0], () => undefined);
-            const tag = Actor.Attributes.image;
-            if (!app && tag && Action === "start" && !ownerOf.has(id)) unidentified.set(id, tag);
+            started.gone = !app;
         }
         const named = app?.Path === "/axon-ballista-guest" ? jobs.get(envObject(app.Config.Env).BALLISTA_JOB) : undefined;
         const owner = named ?? ownerOf.get(id);
@@ -461,6 +467,15 @@ async function main() {
                 console.error(JSON.stringify({test: owner.name, event: "guest-exit-before-planning", code, lines}));
             }
         }
+    }
+    // Every start on this host needs a job of ours, or a name that shows whose it is. The name is
+    // in the event itself, so a container that is already gone cannot escape this.
+    const runnerName = name => `joined-authority-${name}-JoinedRunner-`;
+    function explain({id, name, image: tag}) {
+        if (ownerOf.has(id)) return "job";
+        if (name.startsWith("axon-probe-")) return "probe";
+        if (name.startsWith("workerd-") && name.endsWith("-proxy") && !/joinedrunner|axon-ballista-guest/i.test(tag)) return "helper";
+        if ([...proof, demonstration].some(other => other !== group && name.includes(runnerName(other)))) return "other group";
     }
     // Docker reports events in order, so seeing this marker means every earlier event has arrived.
     async function drain() {
@@ -520,6 +535,11 @@ async function main() {
             }
             if (event === "runner-box") {
                 note(subject, `runner-${data.op}`, {running: data.running, exitCode: data.exitCode});
+                return response.writeHead(204).end();
+            }
+            if (event === "stopping") return reply({fault: subject.fault});
+            if (event === "metadata-reply") {
+                subject.metadata.push({asked: data.asked, status: data.status, ms: data.ms, at: Date.now()});
                 return response.writeHead(204).end();
             }
             if (event === "may-destroy") {
@@ -591,12 +611,13 @@ async function main() {
             if (event === "publish-reply") subject.publishStatus = data.status;
             if (event === "scan-send") {
                 subject.storageSends.scan++;
-                subject.sends.set(data.send, {at: Date.now(), scan: data.scan, files: data.files});
+                subject.sends.set(data.send, {at: data.at, scan: data.scan, files: data.files});
                 return reply({fault: subject.fault});
             }
-            if (event === "scan-reply") {
-                assert.ok(subject.sends.has(data.send), "reply for an unknown scan send");
-                Object.assign(subject.sends.get(data.send), {status: data.status, run: data.run});
+            if (event === "scan-reply" || event === "scan-outcome") {
+                assert.ok(subject.sends.has(data.send), "report for an unknown scan send");
+                Object.assign(subject.sends.get(data.send), event === "scan-reply" ?
+                    {status: data.status, run: data.run, repliedAt: data.at} : {outcome: data.outcome, outcomeAt: data.at});
             }
             if (event === "batch") {
                 assert.ok(subject.sends.has(data.send), "the first batch came from a scan this job did not send");
@@ -736,7 +757,7 @@ async function main() {
                 // Both take effect at once, while the stopped guest is still running.
                 const refused = await authority.call("submit", {key: current.name + "-refused", digest: "refused", duration: 60_000});
                 current.refusedAdmission = refused.ok ? "admitted" : refused.error;
-                current.countsAtStop = (await authority.call("evidence", {job: current.id})).counts;
+                current.atStop = (await authority.call("evidence", {job: current.id})).atStop;
             }
         } else if (victim === "guest") {
             assert.ok(current.app);
@@ -812,6 +833,11 @@ async function main() {
             check_late_start_after_none: [...fact, {breaks: /Docker started 1 times across 1 guests, expected 0/, unlaunched: true}],
             check_17th_stop_attempt: [...fact, {breaks: /a scan made 17 STOP attempts, above 16/, fault: "too-many-stops"}],
             check_lost_stop_report: [...fact, {breaks: /STOP report missing: recorded 1,2,3 of 4/, fault: "lost-report"}],
+            // The guest dies at its upload, long after these scans finished, so the fault excuses nothing.
+            check_lost_stop_tail: [...fact, {breaks: /scan end report missing for a completed scan/, fault: "lost-tail",
+                scenario: {name: "check_lost_stop_tail", point: "put-before", victim: "guest"}}],
+            check_charge_after_stop: [...fact, {breaks: /work was authorized after STOP; a valid charge after STOP was answered accepted/,
+                fault: "late-charge", scenario: {name: "check_charge_after_stop", point: "planning", victim: "stop"}}],
             check_scan_ignores_stop: [...fact, {breaks: /a scan ignored STOP and finished.*a scan started a read \d+ ms after STOP.*the targeted scan ended with success/,
                 fault: "ignore-stop", scenario: {name: "check_scan_ignores_stop", point: "batch", victim: "stop"}}],
         };
@@ -826,33 +852,33 @@ async function main() {
         // A provider start that lands late, after its job passed, must still be seen and counted.
         await delay(12_000);
         await drain();
-        for (const [id, tag] of unidentified) {
-            if (ownerOf.has(id)) continue;
-            // Never treat a disappeared guest as evidence that a start did not happen.
-            try {
-                const config = JSON.parse(docker("image", "inspect", tag))[0].Config;
-                assert.notDeepEqual(config.Entrypoint, ["/axon-ballista-guest"], "unattributed guest start");
-            } catch (cause) {
-                if (cause.code === "ERR_ASSERTION") throw cause;
-                if (tag.includes("joinedrunner") || tag.includes("axon-ballista-guest")) throw new Error("unattributed guest start");
-            }
+        // Judge every job only once nothing can add evidence: first the scans stop, then the authority.
+        await leaf.stop();
+        const rows = new Map();
+        for (const id of jobs.keys()) rows.set(id, await authority.call("evidence", {job: id}));
+        await authority.stop();
+        const vanished = group === checks ? startAndVanish() : undefined;
+        await drain();
+        const unexplained = dockerStarts.filter(start => !explain(start));
+        const kinds = dockerStarts.map(start => explain(start) ?? "unexplained");
+        print({group, dockerStarts: Object.fromEntries([...new Set(kinds)].map(kind => [kind, kinds.filter(one => one === kind).length]))});
+        if (vanished) {
+            const name = "check_late_start_container_gone";
+            const [start] = unexplained.filter(one => one.name === vanished);
+            const caught = start?.gone === true;
+            (caught ? passed : failed).add(name);
+            print({test: name, result: caught ? "pass" : "fail",
+                caught: caught ? "a start that no job explains, from a container that was gone before it could be inspected" : "nothing was reported"});
         }
+        const others = unexplained.filter(({name}) => name !== vanished);
+        assert.equal(others.length, 0, `guest starts that no job explains: ${others.map(({name}) => name).join()}`);
         const ledger = await readLedger();
         const strays = [...ledger.stops, ...ledger.ends].filter(({job: id}) => !jobs.has(id));
         assert.equal(strays.length, 0, "STOP evidence for an unknown job");
         for (const one of jobs.values()) {
             if (!demonstrating && !one.error && !failed.has(one.name)) {
-                const found = violations(one, await authority.call("evidence", {job: one.id}), ledger);
+                const found = violations(one, rows.get(one.id), ledger);
                 if (found.length) one.error = new Error(`at the end of the proof: ${found.join("; ")}`);
-            }
-        }
-        await authority.stop();
-        await leaf.stop();
-        await drain();
-        for (const one of jobs.values()) {
-            if (!demonstrating && !failed.has(one.name)) {
-                const found = startViolations(one);
-                if (found.length) raise(one, new Error(`after shutdown: ${found.join("; ")}`));
             }
             if (one.breaks) {
                 const reason = redact(one.error?.message ?? "nothing was reported");
@@ -925,8 +951,17 @@ async function main() {
     // Stand in for a provider start that takes effect after its job was confirmed stopped.
     async function startLate(subject) {
         await until(() => subject.settled, "verdict before the late start", 1000);
-        docker("run", "-d", "--name", `workerd-late-${randomUUID()}`, "--network", "none", "-e", `BALLISTA_JOB=${subject.id}`, image);
+        docker("run", "-d", "--name", `workerd-${runnerName(group)}late-${randomUUID()}`, "--network", "none", "-e", `BALLISTA_JOB=${subject.id}`, image);
         note(subject, "late-start-injected");
+    }
+
+    // This call blocks the event reader until the container has run and is gone, so nobody can inspect it.
+    function startAndVanish() {
+        const name = `workerd-${runnerName(group)}gone-${randomUUID()}`;
+        const run = spawnSync("docker", ["run", "--rm", "--name", name, "--network", "none", image], {encoding: "utf8", timeout: 10_000});
+        assert.equal(run.status, 1, "the vanishing guest did not run");
+        assert.ok(!docker("ps", "-a", "--format", "{{.Names}}").split("\n").includes(name), "the vanishing guest is still there");
+        return name;
     }
 
     // Run one fault, then a second query, and time each step from the fault.
@@ -952,14 +987,18 @@ async function main() {
         const steps = Object.fromEntries(Object.entries({
             workerReplaced: broken.replaced, workerHealthy: broken.healthy, guestExit: broken.exits[0]?.at,
             stopRecorded: broken.confirmedAt, operatorReopen: reopened, nextSubmitted: submitted, nextStarted: first("docker-start"),
-            nextBind: first("before-bind"), nextFirstScan: first("scan-send"), nextPublished: first("committed"),
+            nextBind: first("before-bind"), nextBound: first("bound"), nextPlanning: first("planning"),
+            nextLastMetadata: job.metadata.filter(({at}) => !(at > first("scan-send"))).at(-1)?.at, nextFirstScan: first("scan-send"), nextPublished: first("committed"),
             nextStopRecorded: job.confirmedAt, nextVerified: finished,
         }).filter(([, at]) => at !== undefined).map(([name, at]) => [name, Math.round(at - broken.injectedAt)]));
         if (finished - submitted > 30_000 || finished - from > 60_000) {
             timeline(broken);
             timeline(job);
         }
-        pass(scenario.name + (reopened ? "-after-reopen" : "-recovery"), {recoveredMs: finished - from, steps});
+        // The same request twice is a retry by the guest.
+        const metadata = {requests: job.metadata.length, retries: job.metadata.length - new Set(job.metadata.map(({asked}) => asked)).size,
+            failed: job.metadata.filter(({status}) => status >= 400).length, slowestMs: Math.max(0, ...job.metadata.map(({ms}) => ms))};
+        pass(scenario.name + (reopened ? "-after-reopen" : "-recovery"), {recoveredMs: finished - from, steps, metadata});
     }
 
     // Record a failure, then clean up so that the remaining cases still run.
@@ -1005,7 +1044,7 @@ async function main() {
         unlaunched, duration = name.endsWith("-next") ? 180_000 : 65_000} = {}) {
         job = {name, scenario, refused, breaks, fault: broken, uploads: 0, publishSends: 0, events: [],
             debits: {metadata: 0, scan: 0, upload: 0}, storageSends: {metadata: 0, scan: 0, upload: 0},
-            sends: new Map(), starts: [], exits: [], kills: [], timeline: [], network: name === "joined_image_network"};
+            sends: new Map(), metadata: [], starts: [], exits: [], kills: [], timeline: [], network: name === "joined_image_network"};
         const subject = job;
         const oracleTables = JSON.stringify(Object.fromEntries(aliases.map(alias => [alias, tables[alias]])));
         if (aliases[0] === "dim" && !refused) {
@@ -1152,7 +1191,8 @@ async function main() {
             pass(name, {hit: job.hit, victim: scenario?.victim, guestCode: refused ?? job.exits[0]?.lines.at(-1), state: terminal.state,
                 ...common, authorized: terminal.counts, storageSends: job.storageSends,
                 ...(scenario?.victim === "stop" ? {stopToGuestExitMs: Math.round(job.exits[0].at - job.stoppedAt),
-                    stopToRecordedMs: job.confirmedAt - job.stoppedAt, refusedAdmission: job.refusedAdmission} : {}),
+                    stopToRecordedMs: job.confirmedAt - job.stoppedAt, refusedAdmission: job.refusedAdmission,
+                    chargeAfterStop: job.atStop.charge, chargedAtStop: job.atStop.counts, destroyHeldBack: true} : {}),
                 ...(target && scenario.victim === "stop" ? {scanEndedBy: target.code, stopToScanEndMs: target.at - job.stoppedAt,
                     readsAfterStop: target.reads.filter(at => at > job.stoppedAt).length,
                     lastReadAfterStopMs: Math.max(...target.reads) - job.stoppedAt} : {})});

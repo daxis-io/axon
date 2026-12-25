@@ -27,7 +27,8 @@ cases has passed, and `inventory.mjs` then compares everything that passed with
 the whole matrix. A failed case is cleaned up so that the later ones still run.
 Failures, and any follow-up query over 30 seconds, print a timeline that puts the
 Runner's own view of its container beside Docker's events. Each fault case prints
-the time from the fault to every later step.
+the time from the fault to every later step, and how long the next query's
+metadata requests took, how many were repeated and how many failed.
 
 ## How the evidence is checked
 
@@ -38,29 +39,50 @@ at the end of the proof.
   count holds until both Workers have stopped, so a late start fails a job that
   had already passed. Starts, kills and exits are matched by container ID, and a
   killed guest must show signal 9 and exit code 137. The proof fails if the
-  event stream ends. Before the last check it waits for a marker event, so
-  nothing earlier is still unread.
+  event stream ends. After both Workers have stopped it waits for a marker
+  event, so nothing earlier is still unread. Then every container start on the
+  host must belong to a job, or its name must show that it is a helper, one of
+  our network probes or another group's guest. The name comes with the event, so
+  a container that is already gone cannot escape this.
 - **STOP reads.** `observer.mjs` is a separate process that no case kills. Each
   STOP read goes through it and is recorded, with its job and scan, before the
   authority is asked. This adds one local hop inside the Worker's one-second
-  limit. Each scan also reports its own count when it ends. A gap, a different
-  count or a 17th attempt fails the case, even when the scan failed.
-- **STOP cases.** STOP must refuse a new submission at once and no work may be
-  authorized after it. The guest must end with the expected code before the
-  Runner destroys it. In these cases the proof holds the Runner's destroy until
-  the guest has exited, for at most 45 seconds after STOP, because the Runner
-  would otherwise be a second explanation. `batch--stop` also requires that the
-  targeted scan was still reading, then read STOP and ended with `stopped`. A scan may start reads for
-  about ten seconds after STOP; the check allows 13. The stop must be confirmed
-  by the deadline plus two minutes.
+  limit. A gap, a different count or a 17th attempt fails the case, even when
+  the scan failed.
+- **Scan ends.** Every scan must have a final record under the run ID that its
+  answer carried. The scan Worker records the end, and the gate separately
+  records that it saw the last frame, before the guest can see it. A fault
+  excuses a missing record only for a scan that was open when the fault struck
+  and never finished. If the scan Worker was killed, the gate must also have
+  seen that stream break. The records are judged again after both Workers have
+  stopped.
+- **STOP cases.** STOP must refuse a new submission at once. The authority's
+  charges are read in the same turn that applies STOP, and they may not change
+  after it. One charge with the guest's own credentials waits at that moment and
+  is released right after; it must be refused with `not_active`. The guest must
+  end with the expected code before the Runner destroys it. `batch--stop` also
+  requires that the targeted scan was still reading, then read STOP and ended
+  with `stopped`. A scan may start reads for about ten seconds after STOP; the
+  check allows 13. The stop must be confirmed by the deadline plus two minutes.
+- **The destroy is held back in STOP cases.** The Runner's destroy would be a
+  second explanation for the guest's end. So the proof refuses it until the
+  guest has exited, for at most 45 seconds after STOP. All STOP timings are
+  measured this way. In `batch--stop` the Runner retries at its next alarm, which
+  adds about ten seconds to the recorded stop. These cases do not show that a
+  guest that ignores STOP is ended by force.
 - **Reopening.** After STOP the service stays closed until the operator reopens
   it. The proof prints this as `operator-reopen` and names the next result
   `-after-reopen`. Only the other faults report `-recovery`.
 
 The `checks` group breaks these promises on purpose. Each case passes only if the
-proof reports the matching fault: a late second start, a late start for a job
-that never launched, a 17th STOP attempt, a lost STOP report, a scan that ignores
-STOP, and a lost Docker event stream.
+proof reports the matching fault:
+
+- a late second start, a late start for a job that never launched, and a start
+  during shutdown whose container is gone before it can be inspected;
+- a 17th STOP attempt, a lost STOP report, and a scan that finished before an
+  unrelated fault but whose last STOP read and end record are both missing;
+- a scan that ignores STOP, and an authority that accepts a charge after STOP;
+- a lost Docker event stream.
 
 ## Local workerd restarts a failed guest
 
@@ -85,13 +107,14 @@ Durable Object must start it again after an out-of-memory stop. With the policy
 on, the proof would test Docker's restarts and not our stop protocol. The check
 that no stop is confirmed while the guest is live is unchanged.
 
-`local_workerd_restarts_failed_guest` keeps workerd's policy. It passes only when
-Docker starts the failed guest again and the Runner asks to confirm its stop
-while Docker still has it live. The order it checks is exit, then the Runner's
-report of that exit, then the confirmation request. Whether the second start
-lands before or after the request varies. If it fails, a workerd or Runner change may have altered this
-behavior, so review this section and the policy change. It documents a local tool
-and proves nothing about Cloudflare.
+`local_workerd_restarts_failed_guest` keeps workerd's policy. It passes only
+when Docker starts the failed guest again and the Runner asks to confirm its
+stop while Docker still shows it running or restarting. The order it checks is
+exit, then the Runner's report of that exit, then the confirmation request.
+Whether the second start lands before or after the request varies. If it fails,
+a workerd or Runner change may have altered this behavior, so review this
+section and the policy change. It documents a local tool and proves nothing
+about Cloudflare.
 
 ## Checklist for the first hosted trial
 
@@ -111,26 +134,28 @@ Use an isolated, capped trial with the exact release image. Go in this order.
    list what the provider still has running.
 4. **Check other endings:** a clean exit, an out-of-memory stop and a forced
    destroy.
-5. **Check the instance.** User, `MALLOC_ARENA_MAX`, half a CPU, 4 GiB, scratch
-   type and free space on the 8 GB disk with the image installed. Check that the
-   guest cannot reach UDP, DNS, IPv6 or a public address. Local workerd lets the
-   guest's UDP out, so test UDP first.
-6. **Run a small query** of about 30 slices. Measure cold start against the
+5. **Check the network before any general query or private data.** The guest must
+   not reach UDP, DNS, IPv6 or a public address. Test UDP first, because local
+   workerd lets it out. If a hosted guest can send UDP, stop: that blocks the
+   product until it is closed.
+6. **Check the instance.** User, `MALLOC_ARENA_MAX`, half a CPU, 4 GiB, scratch
+   type and free space on the 8 GB disk with the image installed.
+7. **Run a small query** of about 30 slices. Measure cold start against the
    5-second bind and 30-second launch windows. Compare the bill with the price
    table.
-7. **Check real R2.** Create-only and conditional writes and readback, with
+8. **Check real R2.** Create-only and conditional writes and readback, with
    ambiguous, duplicate, conflicting and lost replies. Read results across
    faults. Confirm that debits precede charged operations.
-8. **Check scans.** One scan that uses all 16 STOP reads, within the 32-call
+9. **Check scans.** One scan that uses all 16 STOP reads, within the 32-call
    subrequest limit. STOP timeouts and late replies. Worker CPU time and the
    128 MB limit. Drop a connection mid-scan, then check slot release and the
    next query. Measure STOP to the scan's end and to the physical stop.
-9. **Move the Runner.** Restart or move its Durable Object with a live guest, a
+10. **Move the Runner.** Restart or move its Durable Object with a live guest, a
    frozen guest, and just after `start`. Look for a lost reply, a second copy or
    overlapping placement. Compare late alarms with the inactivity timeout, and
    the physical stop with new admissions. Confirm that the guest's own watchdog
    bounds a stray.
-10. **Run large data that does not compress:** a 1 GiB projection, a sort, a
+11. **Run large data that does not compress:** a 1 GiB projection, a sort, a
     join and a compaction. Record memory and disk.
 
 ## Type of VARCHAR casts
@@ -147,24 +172,29 @@ and values are still compared exactly. `joined_image_map` and
 - Wrangler enables outbound interception with Internet disabled. A container on
   a normal bridge first reaches each witness on the runner: IPv4 TCP and UDP, a
   DNS question on port 53, and IPv6 TCP and UDP. The same probe then runs in the
-  guest's container as the guest's user, and only the UDP witness
-  may hear from it. **Local workerd does not block the guest's IPv4 UDP**, even
-  with Internet disabled: its helper container sits on Docker's normal bridge
-  and intercepts TCP. The case states this result exactly, so it fails if either
-  side changes. TCP, DNS and IPv6 must be blocked. IPv6 may fail there only
-  because the guest has no IPv6 route. No outside host is
-  contacted, so this says nothing about a public address or Cloudflare's network.
+  guest's container as the guest's user, and only the IPv4 UDP witness may hear
+  from it. A TCP connection counts even without any data. **Local workerd does
+  not block the guest's IPv4 UDP**, even with Internet disabled: its helper
+  container sits on Docker's normal bridge and intercepts TCP. The case states
+  this result exactly, so it fails if either side changes. Refusing UDP is still
+  required: the first hosted trial must show it before any general query or
+  private data runs there. TCP, DNS and IPv6 must be blocked here. IPv6 may fail
+  there only because the guest has no IPv6 route. No outside host is contacted,
+  so this says nothing about a public address or Cloudflare's network.
 - The scan credential must not appear in the guest's Docker record, which holds
   its environment, arguments, mounts and labels, or in the running process's
   environment and arguments. The guest must have no arguments and no mounts.
   Guest memory and files inside the image are not searched.
-- A bind checkpoint checks the live process and its Docker image layers. It applies and verifies the 4 GiB cgroup limit and a quota of
-  half a CPU before letting bind proceed. The `measure` cases use different
-  random data in every row, except `joined_image_gib`, whose 1 GiB repeats one
-  value. The random projection returns about 870 MB: at this row size a part
-  holds 4,096 rows and a result holds 128 parts, so 1 GiB cannot fit. Each case
-  records `memory.peak`, `memory.stat` and scratch use four times a second. It observes the scratch filesystem,
-  free space, ownership and mode. This cannot qualify the hosted 8 GB disk.
+- A bind checkpoint checks the live process and its Docker image layers. It
+  applies and verifies the 4 GiB cgroup limit and a quota of half a CPU before
+  letting bind proceed. The `measure` cases use different random data in every
+  row, except `joined_image_gib`, whose 1 GiB repeats one value. The random
+  projection returns about 870 MB: at this row size a part holds 4,096 rows and
+  a result holds 128 parts, so 1 GiB cannot fit. Each case records
+  `memory.peak`, the cgroup's own high-water mark. It also samples `memory.stat`
+  and scratch about four times a second and prints the largest sampled values.
+  It observes the scratch filesystem, free space, ownership and mode. This
+  cannot qualify the hosted 8 GB disk.
 - Each case must reach its request checkpoint or debugger source line. The
   debugger attaches to release code built with line tables. It does not inject
   an environment override or change the executable. A missed point is a failure.

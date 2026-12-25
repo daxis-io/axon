@@ -1,8 +1,8 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import Leaf from "../../crates/scan-leaf-worker/build/index.js";
+import { BATCH, SUCCESS, frameParser, terminal } from "./frames.mjs";
 
 const PROOF = "x-axon-proof";
-const BATCH = 2, SUCCESS = 3, FAILURE = 4;
 
 // The observer records each STOP attempt before it asks the authority.
 export class JoinedStopDoor extends WorkerEntrypoint {
@@ -32,17 +32,20 @@ export default {
         const finish = async (outcome, code) => {
             if (ended) return;
             ended = true;
-            await fetch(env.OBSERVER + "/scan-end", {
+            if (fault === "lost-tail") return;
+            const kept = await fetch(env.OBSERVER + "/scan-end", {
                 method: "POST", body: JSON.stringify({job, send, run, calls, outcome, code, reads}),
             });
+            // Without a kept record the guest must not see this scan complete.
+            if (!kept.ok) throw new Error("the scan's end was not recorded");
         };
         const stop = new Proxy(env.STOP_STATUS, {
             get(target, key) {
                 if (key !== "fetch") return Reflect.get(target, key);
                 return async (...args) => {
                     const call = ++calls;
-                    // Deliberate faults for the checks group: hide one attempt, or ignore a STOP.
-                    if (fault === "lost-report" && call === 4) return fetch(env.AUTHORITY_ORIGIN + "/stop-status");
+                    // Deliberate faults for the checks group: hide an attempt or the end, or ignore a STOP.
+                    if (["lost-report", "lost-tail"].includes(fault) && call === 4) return fetch(env.AUTHORITY_ORIGIN + "/stop-status");
                     const asked = new Request(...args);
                     asked.headers.set(PROOF, JSON.stringify({job, send, run, call}));
                     const reply = await target.fetch(asked);
@@ -80,8 +83,8 @@ export default {
         }
 
         const reader = response.body.getReader();
-        const header = new Uint8Array(5);
-        let used = 0, left = 0, tag = 0, first = true, control = [];
+        const parse = frameParser();
+        let first = true;
         const body = new ReadableStream({
             async pull(controller) {
                 let part;
@@ -95,27 +98,11 @@ export default {
                     await finish("closed");
                     return controller.close();
                 }
-                let from = 0, offset = 0;
-                while (offset < value.length) {
-                    if (used < 5) {
-                        const length = Math.min(5 - used, value.length - offset);
-                        header.set(value.subarray(offset, offset + length), used);
-                        offset += length;
-                        used += length;
-                        if (used < 5) break;
-                        tag = header[0];
-                        left = new DataView(header.buffer).getUint32(1, true);
-                    }
-                    const length = Math.min(left, value.length - offset);
-                    if (tag === SUCCESS || tag === FAILURE) control.push(...value.subarray(offset, offset + length));
-                    left -= length;
-                    offset += length;
-                    if (left) break;
-                    used = 0;
-                    if (tag === SUCCESS || tag === FAILURE) {
-                        // Report the end before the guest can act on it.
-                        const {code} = JSON.parse(new TextDecoder().decode(new Uint8Array(control)));
-                        await finish(tag === SUCCESS ? "success" : "failure", code);
+                let from = 0;
+                for (const {tag, offset, control} of parse(value)) {
+                    // Report the end before the guest can act on it.
+                    if (terminal(tag)) {
+                        await finish(tag === SUCCESS ? "success" : "failure", JSON.parse(new TextDecoder().decode(control)).code);
                     }
                     if (tag === BATCH && first) {
                         first = false;
