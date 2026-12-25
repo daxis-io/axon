@@ -13,6 +13,7 @@ use axon_scan_task::stream::{
     BATCH, CONTENT_TYPE, FAILURE, Failure, FailureCode, Request, SCHEMA, SUCCESS, Success,
 };
 use axon_scan_task::{LeafPayloadV1, LeafPayloadV2, LeafResult, TaskLimitsV2};
+use ballista_core::extension::SessionConfigHelperExt;
 use ballista_core::serde::protobuf::{
     CreateUpdateSessionParams, ExecuteQueryParams, KeyValuePair, execute_query_params,
 };

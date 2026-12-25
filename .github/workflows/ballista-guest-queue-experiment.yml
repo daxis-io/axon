@@ -29,7 +29,7 @@ jobs:
           binary=$(jq -s -er '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon_ballista_scan" and .profile.test and .executable) | .executable] | if length == 1 then .[0] else error("expected one proof binary") end' "$AXON_STAGE_C/build.json")
           test -x "$binary"
           echo "AXON_STAGE_C_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Check the queue setting and build one guest for both capacities
+      - name: Verify task configuration and build one guest for both capacities
         run: |
           cargo +1.95.0 test --locked --manifest-path dist-exec/ballista/Cargo.toml -p axon-ballista-scan --lib host::tests::guest_scheduler_and_executor_use_small_batches_and_writer_queue -- --exact
           python3 .github/workflows/ballista-guest-queue-experiment.py
