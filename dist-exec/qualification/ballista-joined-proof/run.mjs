@@ -503,6 +503,8 @@ async function main() {
                 job.id = data.job;
                 jobs.set(job.id, job);
             }
+            // A new Runner attaches before it is given a job.
+            if (event === "runner-box" && data.op === "attached" && data.job === undefined) return response.writeHead(204).end();
             // Every report names its job, so a late one is checked and charged to that job.
             subject = jobs.get(data.job);
             if (!subject) {
@@ -539,6 +541,8 @@ async function main() {
             if (event === "before-bind") {
                 const app = await until(() => container(subject.id), "Docker guest", 2500);
                 owned.add(app.Id);
+                // Docker's event may be read only after a short-lived guest is gone.
+                ownerOf.set(app.Id, subject);
                 if (!subject.app) {
                     subject.app = applyLimits(app, subject, leafSecret, demonstrating);
                     if (group === "measure") subject.memory = sampleMemory(subject.app);
