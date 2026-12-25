@@ -796,6 +796,8 @@ async function main() {
             joined_image_struct: [["dim"], nested(struct)],
             joined_image_map: [["dim"], nested(map)],
             joined_image_nested: [["dim"], nested(list, struct, map)],
+            // The same map with its key type fixed, so that Ballista's VARCHAR mapping plays no part.
+            joined_image_map_fixed_key: [["dim"], nested(map.replace("CAST(id AS VARCHAR)", "arrow_cast(id, 'Utf8')"))],
             joined_image_gib: [["huge"], "SELECT payload FROM huge", {totalBytes: 1 << 30, unordered: true, duration: 240_000}],
             joined_image_sort: [["rows"], "SELECT id, payload FROM rows ORDER BY id DESC", {duration: 240_000}],
             joined_image_join: [["rows", "keys"],

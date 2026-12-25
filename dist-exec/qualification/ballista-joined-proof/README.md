@@ -133,6 +133,15 @@ Use an isolated, capped trial with the exact release image. Go in this order.
 10. **Run large data that does not compress:** a 1 GiB projection, a sort, a
     join and a compaction. Record memory and disk.
 
+## Known failure: the type of VARCHAR casts
+
+`joined_image_map` and `joined_image_nested` publish a result whose map key is
+`Utf8`, while native DataFusion returns `Utf8View`. Ballista's session settings
+turn off `datafusion.sql_parser.map_string_types_to_utf8view`, and the native
+check uses DataFusion's defaults. Any result column typed by
+`CAST(... AS VARCHAR)` differs in the same way. `joined_image_map_fixed_key` is
+the same map with its key type fixed, so it does not depend on that setting.
+
 ## Proof boundaries
 
 - Wrangler enables outbound interception with Internet disabled. A container on
