@@ -1,7 +1,10 @@
 use std::error::Error;
+use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
@@ -38,6 +41,9 @@ const MAX_CONTROL: usize = 1024;
 const MAX_HTTP_BUFFER: usize = 64 << 10;
 const BUSY_DELAY: Duration = Duration::from_secs(1);
 const TRANSIENT_DELAY: Duration = Duration::from_millis(200);
+// Allow for the gate debit, Worker admission, and permit release grace. This
+// margin is a judgment about normal latency, not a bound on gate or network time.
+const SEND_MARGIN: Duration = Duration::from_secs(30);
 const IPC_END: [u8; 8] = [255, 255, 255, 255, 0, 0, 0, 0];
 
 type ScanResult<T> = Result<T, ScanError>;
@@ -282,13 +288,7 @@ impl HttpScanRunner {
             .await
             .map_err(transport_error)?;
         let deadline = self.deadline;
-        let connection = Connection(tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = sleep_until(deadline) => {}
-                _ = connection => {}
-            }
-        }));
+        let connection = Connection::new(connection, deadline);
 
         #[cfg(test)]
         crate::real_worker::before_send().await;
@@ -310,10 +310,18 @@ impl HttpScanRunner {
                 gate.authenticate(builder.headers_mut().ok_or(ScanError::Terminal)?);
             }
         }
+        let budget = Duration::from_millis(request.task.deadline_ms()).saturating_add(SEND_MARGIN);
         let request = builder
             .body(Full::new(Bytes::from(std::mem::take(&mut body.0))))
             .map_err(|_| ScanError::Terminal)?;
-        let response = send(&mut sender, request, self.deadline).await?;
+        let now = Instant::now();
+        let cutoff = now + budget.min(deadline.saturating_duration_since(now));
+        let response = wait_for_scan_io(
+            deadline,
+            cutoff,
+            connection.drive(send(&mut sender, request, deadline)),
+        )
+        .await??;
         let (parts, body) = response.into_parts();
         Ok((
             parts,
@@ -321,7 +329,8 @@ impl HttpScanRunner {
                 incoming: body,
                 pending: Bytes::new(),
                 deadline,
-                _connection: connection,
+                cutoff,
+                connection,
             },
         ))
     }
@@ -390,12 +399,65 @@ fn encode_request(request: &ScanRequest, body: &mut RequestBody) -> ScanResult<(
     serde_json::to_writer(body, request).map_err(|_| ScanError::Terminal)
 }
 
-struct Connection(JoinHandle<()>);
+type HttpConnection = http1::Connection<TokioIo<TcpStream>, Full<Bytes>>;
+
+struct Connection {
+    io: Arc<Mutex<Option<Pin<Box<HttpConnection>>>>>,
+    close_at_deadline: JoinHandle<()>,
+}
+
+impl Connection {
+    fn new(connection: HttpConnection, deadline: Instant) -> Self {
+        let io = Arc::new(Mutex::new(Some(Box::pin(connection))));
+        let close = Arc::downgrade(&io);
+        let close_at_deadline = tokio::spawn(async move {
+            sleep_until(deadline).await;
+            if let Some(io) = close.upgrade() {
+                io.lock().unwrap().take();
+            }
+        });
+        Self {
+            io,
+            close_at_deadline,
+        }
+    }
+
+    async fn drive<F: Future>(&self, future: F) -> F::Output {
+        let mut future = pin!(future);
+        poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(output);
+            }
+            // Let Hyper drain ready socket data before treating a late body poll
+            // as a wait. Its body channel can hold only one HTTP chunk.
+            let mut io = self.io.lock().unwrap();
+            if let Some(connection) = io.as_mut()
+                && connection.as_mut().poll(cx).is_ready()
+            {
+                io.take();
+            }
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+}
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.0.abort();
+        self.close_at_deadline.abort();
     }
+}
+
+async fn wait_for_scan_io<T>(
+    deadline: Instant,
+    cutoff: Instant,
+    io: impl Future<Output = T>,
+) -> ScanResult<T> {
+    check_deadline(deadline)?;
+    // Tokio polls the I/O first, even if the send cutoff has passed.
+    let result = timeout_at(cutoff, io).await;
+    check_deadline(deadline)?;
+    result.map_err(|_| ScanError::Transient)
 }
 
 async fn send(
@@ -451,7 +513,8 @@ struct Body {
     incoming: Incoming,
     pending: Bytes,
     deadline: Instant,
-    _connection: Connection,
+    cutoff: Instant,
+    connection: Connection,
 }
 
 impl Body {
@@ -460,12 +523,14 @@ impl Body {
     }
 
     async fn available(&mut self) -> ScanResult<bool> {
+        self.check_deadline()?;
         while self.pending.is_empty() {
-            self.check_deadline()?;
-            let next = timeout_at(self.deadline, self.incoming.frame())
-                .await
-                .map_err(|_| ScanError::Terminal)?;
-            self.check_deadline()?;
+            let next = wait_for_scan_io(
+                self.deadline,
+                self.cutoff,
+                self.connection.drive(self.incoming.frame()),
+            )
+            .await?;
             let Some(frame) = next.transpose().map_err(transport_error)? else {
                 return Ok(false);
             };

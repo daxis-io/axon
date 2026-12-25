@@ -13,7 +13,18 @@ export class ProofAuthority extends BallistaJobAuthority {
 
 export class ProofGate extends GuestGate {
     constructor(ctx, env) {
-        super(ctx, {...env, RESULTS: {
+        super(ctx, {...env, AUTHORITY: {
+            getByName(name) {
+                const authority = env.AUTHORITY.getByName(name);
+                return {async request(input) {
+                    const result = await authority.request(input);
+                    if (input.op === "debit" && input.kind === "scan" && result.ok) {
+                        await env.FAULT.fetch("http://fault/scan-debit");
+                    }
+                    return result;
+                }};
+            },
+        }, RESULTS: {
             async put(...args) {
                 await env.FAULT.fetch("http://fault/put");
                 return env.RESULTS.put(...args);

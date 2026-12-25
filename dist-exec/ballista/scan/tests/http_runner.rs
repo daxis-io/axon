@@ -833,56 +833,140 @@ async fn silent_headers_close_at_deadline() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn silent_reply_headers_fail_attempt_before_query_deadline() {
+const TASK_TIME: Duration = Duration::from_secs(2);
+const QUERY_TIME: Duration = Duration::from_secs(90);
+
+fn short_task() -> ScanTask {
+    let mut task = task();
+    task.set_deadline_ms(TASK_TIME.as_millis() as u64);
+    task
+}
+
+async fn assert_send_expires(after_frames: usize) {
     let listener = listener().await;
     let address = listener.local_addr().unwrap();
+    let (accepted, sent) = oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request(&mut socket).await;
+        if after_frames > 0 {
+            let frames = valid_frames();
+            write_incomplete_http_body(&mut socket, &frames[..after_frames].concat()).await;
+        }
+        accepted.send(()).unwrap();
         assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
     });
 
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + QUERY_TIME;
     let runner = HttpScanRunner::new(address, SECRET, deadline, |_, _| {}).unwrap();
-    let error = collect(&runner).await.unwrap_err();
-    let before_deadline = Instant::now() < deadline;
+    let scan = tokio::spawn(async move {
+        let mut stream = runner.scan(attempt(), short_task(), schema()).await?;
+        if after_frames == 2 {
+            assert_eq!(stream.try_next().await?.unwrap(), batch());
+        }
+        stream.try_next().await
+    });
+    timeout(TEST_TIME, sent).await.unwrap().unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!server.is_finished(), "scan closed before its send cutoff");
+    assert!(!scan.is_finished(), "scan ended before its send cutoff");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let error = timeout(Duration::from_secs(2), scan)
+        .await
+        .expect("send cutoff did not end the attempt")
+        .unwrap()
+        .unwrap_err();
+    assert!(Instant::now() < deadline);
+    assert_eq!(error, ScanError::Transient);
     timeout(Duration::from_secs(2), server)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((error, before_deadline), (ScanError::Transient, true));
 }
 
-async fn assert_silent_body_fails_attempt(after_batch: bool) {
-    let mut prefix = schema_frame();
-    if after_batch {
-        prefix.extend(batch_frame());
-    }
-    let (address, server) = hold_open(prefix).await;
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let runner = HttpScanRunner::new(address, SECRET, deadline, |_, _| {}).unwrap();
-    let mut stream = runner.scan(attempt(), task(), schema()).await.unwrap();
-    if after_batch {
-        assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
-    }
-    let error = stream.try_next().await.unwrap_err();
-    let before_deadline = Instant::now() < deadline;
-    timeout(Duration::from_secs(2), server)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((error, before_deadline), (ScanError::Transient, true));
+#[tokio::test]
+async fn silent_reply_headers_fail_attempt_before_query_deadline() {
+    assert_send_expires(0).await;
 }
 
 #[tokio::test]
 async fn silence_before_first_batch_fails_attempt_before_query_deadline() {
-    assert_silent_body_fails_attempt(false).await;
+    assert_send_expires(1).await;
 }
 
 #[tokio::test]
 async fn silence_after_batch_fails_attempt_before_query_deadline() {
-    assert_silent_body_fails_attempt(true).await;
+    assert_send_expires(2).await;
+}
+
+async fn read_late_scan(slow_reader: bool) {
+    let listener = listener().await;
+    let address = listener.local_addr().unwrap();
+    let schema_bytes = schema_frame();
+    let first = batch_frame();
+    let next = RecordBatch::try_new(
+        schema(),
+        vec![Arc::new(Int64Array::from(vec![Some(9); BATCH_ROWS]))],
+    )
+    .unwrap();
+    let mut done = success();
+    done["rows"] = json!(2 + BATCH_ROWS);
+    done["batches"] = json!(2);
+    let rest = [
+        frame(BATCH, &ipc(&next.schema(), &[next.clone()])),
+        control(SUCCESS, &done),
+    ]
+    .concat();
+    let (release, released) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        let length = schema_bytes.len() + first.len() + rest.len();
+        socket
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(&schema_bytes).await.unwrap();
+        socket.write_all(&first).await.unwrap();
+        released.await.unwrap();
+        socket.write_all(&rest).await.unwrap();
+    });
+    let runner =
+        HttpScanRunner::new(address, SECRET, Instant::now() + QUERY_TIME, |_, _| {}).unwrap();
+    let mut stream = runner
+        .scan(attempt(), short_task(), schema())
+        .await
+        .unwrap();
+    assert_eq!(stream.try_next().await.unwrap().unwrap(), batch());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    release.send(()).unwrap();
+    if slow_reader {
+        server.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+    }
+    assert_eq!(stream.try_collect::<Vec<_>>().await.unwrap(), [next]);
+}
+
+#[tokio::test]
+async fn healthy_scan_finishes_just_inside_send_cutoff() {
+    read_late_scan(false).await;
+}
+
+#[tokio::test]
+async fn slow_scan_reader_keeps_frames_available_after_send_cutoff() {
+    read_late_scan(true).await;
 }
 
 #[tokio::test]

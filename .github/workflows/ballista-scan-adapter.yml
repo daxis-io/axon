@@ -54,6 +54,23 @@ jobs:
       - run: cargo +1.95.0 fmt --all --check
       - run: cargo +1.95.0 clippy --locked --offline --all-targets -- -D warnings
       - run: cargo +1.95.0 test --locked --offline
+      - name: Prove removing the scan send cutoff breaks the regression test
+        run: |
+          source=scan/src/http.rs
+          original=$(mktemp)
+          log=$(mktemp)
+          cp "$source" "$original"
+          trap 'cp "$original" "$source"' EXIT
+          sed -i 's/let cutoff = now + budget.min(deadline.saturating_duration_since(now));/let cutoff = deadline;/' "$source"
+          if cmp -s "$source" "$original"; then exit 1; fi
+          if cargo +1.95.0 test --locked --offline -p axon-ballista-scan --test http_runner \
+              silent_reply_headers_fail_attempt_before_query_deadline -- --exact > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          grep -q 'test silent_reply_headers_fail_attempt_before_query_deadline .* FAILED' "$log"
+          grep -q 'send cutoff did not end the attempt' "$log"
 
   real-worker:
     runs-on: ubuntu-24.04
