@@ -179,16 +179,51 @@ async fn guest_declared_view_rejects_large_utf8_physical_type() {
 }
 
 #[test]
-fn guest_scheduler_uses_small_batches_without_semi_join_reduction() {
-    let scratch = tempfile::tempdir().unwrap();
-    let runtime = query_runtime(scratch.path().to_str().unwrap()).unwrap();
-    let scheduler = scheduler_session(host_config(false, false, true), runtime).unwrap();
+fn guest_scheduler_and_executor_use_small_batches_and_writer_queue() {
+    let scratch = tempdir().unwrap();
+    let scratch = scratch.path().to_str().unwrap();
+    let config = host_config(false, false, true);
+    let runtime = query_runtime(scratch).unwrap();
+    let scheduler = scheduler_session(config, runtime.clone()).unwrap();
     assert_eq!(scheduler.config().batch_size(), 1024);
     assert!(
         !scheduler
             .config()
             .ballista_config()
             .semi_join_reduction_enabled()
+    );
+    assert_eq!(
+        scheduler
+            .config()
+            .ballista_config()
+            .shuffle_writer_channel_capacity(),
+        1
+    );
+
+    // Recreate the executor's task config from the scheduler's task properties.
+    let config = host_config(false, false, false);
+    let planner = planner_context(config.clone(), runtime.clone()).state();
+    let executor = query_executor(
+        ExecutorRegistration::default(),
+        scratch,
+        runtime,
+        config,
+        &planner,
+    );
+    let executor_config = executor.produce_config();
+    assert_eq!(
+        executor_config
+            .ballista_config()
+            .shuffle_writer_channel_capacity(),
+        8
+    );
+    let task_config =
+        executor_config.update_from_key_value_pair(&scheduler.config().to_key_value_pairs());
+    assert_eq!(
+        task_config
+            .ballista_config()
+            .shuffle_writer_channel_capacity(),
+        1
     );
 }
 

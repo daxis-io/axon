@@ -19,7 +19,8 @@ use axon_scan_task::stream::{Identity, Metrics};
 use ballista_core::BALLISTA_PROTOCOL_VERSION;
 use ballista_core::config::{
     BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_CLIENT_PULL, BALLISTA_EXECUTION_MODE,
-    BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, BALLISTA_SEMI_JOIN_REDUCTION, TaskSchedulingPolicy,
+    BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, BALLISTA_SEMI_JOIN_REDUCTION,
+    BALLISTA_SHUFFLE_WRITER_CHANNEL_CAPACITY, TaskSchedulingPolicy,
 };
 use ballista_core::execution_plans::DistributedQueryExec;
 use ballista_core::extension::SessionConfigExt;
@@ -378,6 +379,7 @@ fn host_config(adaptive: bool, one_slice: bool, guest: bool) -> SessionConfig {
         // The scheduler runs this rewrite after the guest has reserved its scans.
         config
             .with_batch_size(1024)
+            .set_str(BALLISTA_SHUFFLE_WRITER_CHANNEL_CAPACITY, "1")
             .set_bool(BALLISTA_SEMI_JOIN_REDUCTION, false)
     } else {
         config

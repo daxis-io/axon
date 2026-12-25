@@ -44,12 +44,12 @@ const cases = [
     success("joined_empty_and_null_lists", `SELECT id, array_repeat(id, CASE WHEN id % 2 = 0 THEN 0 END) AS items
         FROM dim ORDER BY id`, ["dim"]),
     success("joined_sliced_lists_and_maps", `SELECT id, items, array_to_string(items, ',') AS text,
-        map(id, array_length(items)) AS lengths FROM (
+        map(id, array_length(items)) AS lengths, direct FROM (
             SELECT id, CASE id % 4
                 WHEN 0 THEN array_repeat(id, 0)
                 WHEN 1 THEN NULL
                 ELSE array_agg(CASE WHEN id % 4 <> 2 THEN id END)
-            END AS items FROM wide GROUP BY id
+            END AS items, array_to_string(array_agg(id), ',') AS direct FROM wide GROUP BY id
         ) ORDER BY id`, ["wide"], {rows: 8192, maxBatchRows: 1024, maxParts: 1}),
     success("joined_sort_parts", "SELECT id, payload FROM payload ORDER BY id DESC", ["payload"], {parts: 2}),
     success("joined_sort_utf8_view_parts", sortedViews("t"), ["t"], {parts: 2, maxParts: 5, viewOutput: "LargeUtf8"}),
