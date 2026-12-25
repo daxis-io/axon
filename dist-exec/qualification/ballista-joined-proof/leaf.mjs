@@ -21,12 +21,20 @@ export default {
             get(target, key) {
                 if (key !== "fetch") return Reflect.get(target, key);
                 return async (...args) => {
-                    calls++;
-                    const observed = await fetch(env.WITNESS + "/stop-call", {
-                        method: "POST", body: JSON.stringify({scan, calls}),
-                    });
-                    if (calls > 16 || !observed.ok) throw new Error("STOP call cap exceeded");
-                    return target.fetch(...args);
+                    const call = ++calls;
+                    const started = Date.now();
+                    let status = null;
+                    try {
+                        if (call > 16) throw new Error("STOP call cap exceeded");
+                        const reply = await target.fetch(...args);
+                        status = reply.status;
+                        return reply;
+                    } finally {
+                        // The Worker allows this read one second. Report it without using that time.
+                        ctx.waitUntil(fetch(env.WITNESS + "/stop-call", {
+                            method: "POST", body: JSON.stringify({scan, calls: call, status, ms: Date.now() - started}),
+                        }));
+                    }
                 };
             },
         });

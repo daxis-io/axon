@@ -453,7 +453,8 @@ async function main() {
                 await job.debugger;
             }
             if (event === "stop-call") {
-                const {scan, calls} = data;
+                const {scan, calls, status, ms} = data;
+                job.stopReads.push({calls, status, ms});
                 const seen = job.stopCalls.get(scan) ?? new Set();
                 assert.ok(Number.isInteger(calls) && calls >= 1 && calls <= 16, "Worker STOP budget exceeded");
                 assert.ok(!seen.has(calls), "duplicate STOP observation");
@@ -716,7 +717,7 @@ async function main() {
             failed.add(name).add(job.name);
             console.log(JSON.stringify({test: job.name, result: "fail", mode, hit: job.hit,
                 victim: job.scenario?.victim, reason: redact(cause.message), exits: job.exits,
-                storageSends: job.storageSends}));
+                storageSends: job.storageSends, stopReads: job.stopReads}));
             if (job.nativeCheck) console.log(JSON.stringify({test: job.name, native: await job.nativeCheck()}));
         }
         await job.injection?.catch(() => {});
@@ -744,7 +745,7 @@ async function main() {
     async function query(name, aliases, sql, memory = false, scenario, refusedCode) {
         job = {name, scenario, uploads: 0, publishSends: 0, events: [], debits: {metadata: 0, scan: 0, upload: 0},
             storageSends: {metadata: 0, scan: 0, upload: 0}, maxStop: 0,
-            network: name === "joined_image_network", stopCalls: new Map(), exits: [], timeline: []};
+            network: name === "joined_image_network", stopCalls: new Map(), stopReads: [], exits: [], timeline: []};
         if (aliases[0] === "dim" && !refusedCode) {
             // With no parts to compare, the oracle reports missing rows if native accepts the query.
             job.nativeCheck = async () => {

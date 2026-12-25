@@ -49,6 +49,14 @@ process exits, and that a Durable Object must start it again after an
 out-of-memory stop. It does not state in general that nothing restarts a
 container after an error. The hosted trial must check that.
 
+## Known failure: list and map functions
+
+`joined_image_list`, `joined_image_map` and `joined_image_nested` end with
+`guest_query_failed`, while native DataFusion accepts the same SQL.
+`Executor::new_basic` in the guest's `host.rs` uses Ballista's default function
+registry, which omits DataFusion's nested functions such as `make_array` and
+`map`. `joined_image_struct` passes because `named_struct` is a core function.
+
 ## Proof boundaries
 
 - Wrangler enables outbound interception with Internet disabled. A direct
@@ -74,6 +82,8 @@ container after an error. The hosted trial must check that.
   result invisible. Once the gate holds the request (`before-publish--guest`),
   the gate can still commit it, so the reader must see nothing or the exact
   result. A lost scan process after the last scan allows a valid publication.
+- The scan Worker stops a scan when it cannot read STOP within one second. The
+  proof times each read and reports it after the reply, outside that second.
 - A list, a struct and a map must match native DataFusion. A dictionary result
   must be refused before any scan. A wide view result over the Flight limit must
   be refused with nothing published. The random-text sort stays under that limit
