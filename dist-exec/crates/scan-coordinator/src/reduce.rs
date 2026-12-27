@@ -27,7 +27,7 @@ use axon_scan_task::v3::{
     CONTRACT_VERSION_V3, PARTITIONING_VERSION_V3,
 };
 use axon_scan_task::{
-    KeyHashV2, OutputPartitioningV2, ScanTask, ScanTaskV1, ScanTaskV2, CONTRACT_VERSION_V2,
+    KeyHashV2, OutputPartitioningV2, ScanTask, ScanTaskV2, CONTRACT_VERSION_V2,
     MAX_OUTPUT_PARTITIONS,
 };
 use sha2::{Digest, Sha256};
@@ -275,44 +275,6 @@ impl ReducePlan {
     }
 }
 
-/// The version 2 shape of a planned aggregate task.
-fn as_v2(task: ScanTask, limits: &axon_scan_task::TaskLimitsV2) -> ScanTaskV2 {
-    match task {
-        ScanTask::V2(task) => task,
-        ScanTask::V1(task) => {
-            let ScanTaskV1 {
-                query_id,
-                task_id,
-                table,
-                physical_schema,
-                logical_schema,
-                physical_predicate,
-                files,
-                projection,
-                residual_filter,
-                aggregate,
-                ..
-            } = task;
-            ScanTaskV2 {
-                contract_version: CONTRACT_VERSION_V2,
-                query_id,
-                task_id,
-                attempt: 0,
-                table,
-                physical_schema,
-                logical_schema,
-                physical_predicate,
-                files,
-                projection,
-                residual_filter,
-                aggregate: aggregate.map(Into::into),
-                output_partitioning: None,
-                limits: limits.clone(),
-            }
-        }
-    }
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -432,7 +394,10 @@ impl ScanCoordinator {
         };
         let mut partial = Vec::with_capacity(plan.tasks.len());
         for planned in plan.tasks {
-            let mut scan = as_v2(planned.task, &limits);
+            let mut scan = match planned.task {
+                ScanTask::V1(task) => task.into_v2(limits.clone()),
+                ScanTask::V2(task) => task,
+            };
             scan.output_partitioning = output_partitioning;
             partial.push(PartialTask {
                 sink: partial_sink(planned.placement),

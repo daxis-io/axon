@@ -182,22 +182,8 @@ pub(crate) fn empty_metrics() -> LeafMetricsV1 {
 /// A version 1 task in the version 2 shape the executor runs. Version 1 has no distinct
 /// aggregates or partitioning, so the distinct limit is never consulted.
 fn upcast(task: &ScanTaskV1) -> ScanTaskV2 {
-    ScanTaskV2 {
-        contract_version: CONTRACT_VERSION_V2,
-        query_id: task.query_id.clone(),
-        task_id: task.task_id.clone(),
-        attempt: task.attempt,
-        table: task.table.clone(),
-        physical_schema: task.physical_schema.clone(),
-        logical_schema: task.logical_schema.clone(),
-        physical_predicate: task.physical_predicate.clone(),
-        files: task.files.clone(),
-        projection: task.projection.clone(),
-        residual_filter: task.residual_filter.clone(),
-        aggregate: task.aggregate.clone().map(Into::into),
-        output_partitioning: None,
-        limits: TaskLimitsV2::from_v1(&task.limits, u64::MAX),
-    }
+    task.clone()
+        .into_v2(TaskLimitsV2::from_v1(&task.limits, u64::MAX))
 }
 
 async fn run_v1(

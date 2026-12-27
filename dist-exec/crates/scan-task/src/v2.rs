@@ -58,6 +58,28 @@ pub struct ScanTaskV2 {
     pub limits: TaskLimitsV2,
 }
 
+impl ScanTaskV1 {
+    /// Upgrade the task without changing its identity, snapshot or scan semantics.
+    pub fn into_v2(self, limits: TaskLimitsV2) -> ScanTaskV2 {
+        ScanTaskV2 {
+            contract_version: CONTRACT_VERSION_V2,
+            query_id: self.query_id,
+            task_id: self.task_id,
+            attempt: self.attempt,
+            table: self.table,
+            physical_schema: self.physical_schema,
+            logical_schema: self.logical_schema,
+            physical_predicate: self.physical_predicate,
+            files: self.files,
+            projection: self.projection,
+            residual_filter: self.residual_filter,
+            aggregate: self.aggregate.map(Into::into),
+            output_partitioning: None,
+            limits,
+        }
+    }
+}
+
 /// Each group goes to partition `hash(keys) % num_partitions` (see [`crate::key_hash`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -666,7 +688,7 @@ impl LeafPayloadV2 {
 }
 
 /// A scan task of any supported contract version. Serializes as the inner task's JSON.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ScanTask {
     V1(ScanTaskV1),

@@ -32,8 +32,7 @@ use axon_scan_task::v3::{
     TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, CONTRACT_VERSION_V3, PARTITIONING_VERSION_V3,
 };
 use axon_scan_task::{
-    KeyHashV2, LeafErrorKindV1, ScanTask, ScanTaskV1, ScanTaskV2, CONTRACT_VERSION_V2,
-    MAX_OUTPUT_PARTITIONS,
+    KeyHashV2, LeafErrorKindV1, ScanTask, ScanTaskV2, CONTRACT_VERSION_V2, MAX_OUTPUT_PARTITIONS,
 };
 use sha2::{Digest, Sha256};
 
@@ -397,26 +396,6 @@ impl JoinPlan {
     }
 }
 
-/// The version 2 scan of a planned version 1 row task (rows only, no partitioning).
-fn as_v2(task: ScanTaskV1, limits: &axon_scan_task::TaskLimitsV2) -> ScanTaskV2 {
-    ScanTaskV2 {
-        contract_version: CONTRACT_VERSION_V2,
-        query_id: task.query_id,
-        task_id: task.task_id,
-        attempt: 0,
-        table: task.table,
-        physical_schema: task.physical_schema,
-        logical_schema: task.logical_schema,
-        physical_predicate: task.physical_predicate,
-        files: task.files,
-        projection: task.projection,
-        residual_filter: task.residual_filter,
-        aggregate: None,
-        output_partitioning: None,
-        limits: limits.clone(),
-    }
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -514,7 +493,9 @@ impl ScannedSide {
             .tasks
             .iter()
             .map(|planned| match &planned.task {
-                ScanTask::V1(task) => Ok((as_v2(task.clone(), &self.limits), planned.placement)),
+                ScanTask::V1(task) => {
+                    Ok((task.clone().into_v2(self.limits.clone()), planned.placement))
+                }
                 ScanTask::V2(_) => Err(PlanError::Internal(
                     "a row plan produced a version 2 task".into(),
                 )),

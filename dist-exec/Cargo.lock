@@ -812,12 +812,17 @@ dependencies = [
 name = "axon-scan-leaf-worker"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
  "axon-object-commit",
  "axon-scan-leaf",
  "axon-scan-task",
  "bytes",
  "futures",
  "js-sys",
+ "serde",
+ "serde_json",
  "subtle",
  "worker",
 ]

@@ -18,7 +18,12 @@ axon-object-commit = { path = "../object-commit" }
 futures.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+arrow-array.workspace = true
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
 axon-scan-leaf = { path = "../scan-leaf" }
 bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 worker.workspace = true
 js-sys = "0.3"

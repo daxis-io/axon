@@ -338,6 +338,7 @@ pub struct ScanCoordinator {
     footer_prefetch_bytes: u64,
     footer_concurrency: usize,
     extended_leaf_json: bool,
+    max_row_groups_per_task: usize,
 }
 
 impl std::fmt::Debug for ScanCoordinator {
@@ -381,6 +382,7 @@ impl ScanCoordinator {
             footer_prefetch_bytes: DEFAULT_FOOTER_PREFETCH_BYTES,
             footer_concurrency: DEFAULT_FOOTER_CONCURRENCY,
             extended_leaf_json: false,
+            max_row_groups_per_task: usize::MAX,
         }
     }
 
@@ -393,6 +395,12 @@ impl ScanCoordinator {
     /// Number of footers read concurrently (at least 1).
     pub fn with_footer_concurrency(mut self, concurrency: usize) -> Self {
         self.footer_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Bound each task even when its projected columns cost zero compressed bytes.
+    pub fn with_max_row_groups_per_task(mut self, max: usize) -> Self {
+        self.max_row_groups_per_task = max.max(1);
         self
     }
 
@@ -460,7 +468,7 @@ impl ScanCoordinator {
                 .try_collect()
                 .await?;
 
-        build_plan(&request, resolved, footers)
+        build_plan(&request, resolved, footers, self.max_row_groups_per_task)
     }
 }
 
@@ -1071,6 +1079,7 @@ fn build_plan(
     request: &ScanRequest,
     resolved: Resolved,
     footers: Vec<FooterInfo>,
+    max_row_groups_per_task: usize,
 ) -> Result<ScanPlan, PlanError> {
     let mut stats = PlanStats {
         files: resolved.files.len() as u64,
@@ -1092,6 +1101,7 @@ fn build_plan(
         &row_groups,
         request.target_task_bytes,
         request.limits.max_buffered_bytes,
+        max_row_groups_per_task,
     );
 
     let table = TableRefV1 {
