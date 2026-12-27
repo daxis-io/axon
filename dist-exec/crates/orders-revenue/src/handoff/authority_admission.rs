@@ -186,23 +186,6 @@ pub(super) fn bind_ack(reply: &[u8]) -> std::result::Result<(), Rejection> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requires_exact_bind_acknowledgement() {
-        assert_eq!(bind_ack(br#"{"ok":true,"bound":true}"#), Ok(()));
-        for reply in [
-            br#"{"ok":false,"ok":true,"bound":true}"#.as_slice(),
-            br#"{"ok":true}"#,
-            br#"{"ok":true,"bound":true,"extra":null}"#,
-        ] {
-            assert_eq!(bind_ack(reply), Err(Rejection::OutcomeUnknown));
-        }
-    }
-}
-
 pub(super) fn admit_request(
     root: &OutputRootV3,
     execution: &str,
@@ -452,5 +435,22 @@ impl AuthorityAdmission {
             return Err(Rejection::OutcomeUnknown);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_exact_bind_acknowledgement() {
+        assert_eq!(bind_ack(br#"{"ok":true,"bound":true}"#), Ok(()));
+        for reply in [
+            br#"{"ok":false,"ok":true,"bound":true}"#.as_slice(),
+            br#"{"ok":true}"#,
+            br#"{"ok":true,"bound":true,"extra":null}"#,
+        ] {
+            assert_eq!(bind_ack(reply), Err(Rejection::OutcomeUnknown));
+        }
     }
 }
