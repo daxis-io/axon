@@ -139,6 +139,23 @@ function setup({ budgetMs = 2_000, probeBudgetMs = 2_000 } = {}) {
   return { launcher, live, begin, probe };
 }
 
+test("authority mode registers only CountEgress and requires the named coordinator before start", async () => {
+  const settings = { ...pins(), COUNT_AUTHORITY_ADMISSION: "1", COUNT_COORDINATOR_STORE: undefined };
+  const coordinator = { admit() {}, bindDispatch() {} };
+  for (const extra of [{}, { COUNT_ADMISSION_AUTHORITY: coordinator, CONTROL: {} },
+    { COUNT_ADMISSION_AUTHORITY: coordinator, COUNT_COORDINATOR_STORE: STORE }]) {
+    const h = fakeHandle();
+    assert.deepEqual(await setup().begin(h, launchFor(), { ...settings, ...extra }), { ok: false });
+    assert.deepEqual(h.interceptCalls, []);
+    assert.deepEqual(h.startCalls, []);
+  }
+  const h = fakeHandle();
+  assert.deepEqual(await setup().begin(h, launchFor(), { ...settings, COUNT_ADMISSION_AUTHORITY: coordinator }),
+    { ok: true, bootId: h.boot });
+  assert.deepEqual(h.interceptCalls, ["axon-count-dispatch.invalid"]);
+  assert.equal(h.startCalls[0].env.COUNT_AUTHORITY_ADMISSION, "1");
+});
+
 test("the image is read once: a getter that flips after validation starts only the pinned image, or refuses", async () => {
   const s = setup();
   const h = fakeHandle();

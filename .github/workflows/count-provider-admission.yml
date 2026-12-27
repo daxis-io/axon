@@ -112,7 +112,7 @@ jobs:
         if: ${{ !cancelled() && env.COUNT_CONTROL_LEAF_BUILD != '' }}
         run: |
           set -eo pipefail
-          node --test --test-reporter=tap crates/front-door/worker/test/{count-control-authority,count-egress,count-role-bootstrap,count-receiver-startup,count-receiver-supervisor,front-door}.test.mjs \
+          node --test --test-reporter=tap crates/front-door/worker/test/{count-control-authority,count-egress,count-role-bootstrap,count-receiver-launcher,count-receiver-startup,count-receiver-supervisor,front-door}.test.mjs \
             | tee "$COUNT_CONTROL_RECEIPTS/workers.tap"
           grep -Fx '# skipped 0' "$COUNT_CONTROL_RECEIPTS/workers.tap"
       - name: Hash all available receipts

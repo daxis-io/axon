@@ -44,8 +44,6 @@
 // point-in-time observation only: it admits no traffic, probes no query endpoint, does not start, restart, signal or
 // destroy a Container, mutates no storage, and is not readiness. Once an observation begins, any refusal is sticky.
 //
-import { countAuthorityMode } from "./count-egress.js";
-
 // Exact hosts accepted by the existing egress handlers.
 const COUNT_DISPATCH_HOST = "axon-count-dispatch.invalid";
 const countStoreHost = (role) => `axon-count-store-${role}.invalid`;
@@ -69,6 +67,17 @@ const ROLES = {
     requires: [["COUNT_EXECUTOR_STORE", "binding"]],
     forbids: ["COUNT_DISPATCH", "COUNT_COORDINATOR_STORE", "COUNT_ADMISSION_AUTHORITY"],
   },
+};
+
+const AUTHORITY_COORDINATOR = {
+  ...ROLES.coordinator,
+  intercepts: [[COUNT_DISPATCH_HOST, "CountEgress"]],
+  requires: [
+    ["COUNT_DISPATCH", "fetch"],
+    ["COUNT_ADMISSION_AUTHORITY", "admit"],
+    ["COUNT_ADMISSION_AUTHORITY", "bindDispatch"],
+  ],
+  forbids: ["CONTROL", "COUNT_COORDINATOR_STORE", "COUNT_EXECUTOR_STORE"],
 };
 
 // Container handle -> { phase, effects, snap, label, observing, inspectable }. phase: "idle", "attempting", "started",
@@ -130,7 +139,12 @@ function startOptions(options) {
 
 // Synchronous. Returns the immutable snapshot, or throws; has no side effect.
 function snapshot(ctx, env, role, receiverEnv, options) {
-  const spec = typeof role === "string" && Object.hasOwn(ROLES, role) ? ROLES[role] : null;
+  const mode = env?.COUNT_AUTHORITY_ADMISSION;
+  if (mode !== undefined && mode !== "0" && mode !== "1") throw unavailable();
+  const authority = mode === "1";
+  const spec = authority
+    ? (role === "coordinator" ? AUTHORITY_COORDINATOR : null)
+    : (typeof role === "string" && Object.hasOwn(ROLES, role) ? ROLES[role] : null);
   const container = ctx?.container;
   if (!spec || env?.COUNT_STAGING_ENABLED !== "1" || !container || container.running !== false) throw unavailable();
   const intercept = container.interceptOutboundHttp;
@@ -147,15 +161,12 @@ function snapshot(ctx, env, role, receiverEnv, options) {
   if (spec.forbids.some((name) => env[name] !== undefined && env[name] !== null)) throw unavailable();
   const handlers = spec.intercepts.map(([, entrypoint]) => ctx.exports?.[entrypoint]);
   if (!handlers.every((handler) => typeof handler?.fetch === "function")) throw unavailable();
-  const authority = countAuthorityMode(env);
-  if (authority && role !== "coordinator") throw unavailable();
-  const admission = env.COUNT_ADMISSION_AUTHORITY;
   const snapEnv = denseEnv(receiverEnv, authority);
   const { entrypoint, admit } = startOpts;
   return Object.freeze({
     role, spec, container, name: mine, mine, other, image, intercept, start, inspect, handlers,
     services: spec.requires.map(([name]) => env[name]),
-    receiverEnv: snapEnv, authority, admission,
+    receiverEnv: snapEnv, mode,
     entrypoint,
     admit,
   });
@@ -164,8 +175,7 @@ function snapshot(ctx, env, role, receiverEnv, options) {
 // Synchronous. True only while the live ctx/env still carry exactly the snapshotted identity.
 function holds(snap, ctx, env, running) {
   const { spec, container } = snap;
-  return countAuthorityMode(env) === snap.authority && env.COUNT_ADMISSION_AUTHORITY === snap.admission &&
-    env?.COUNT_STAGING_ENABLED === "1" && ctx?.container === container &&
+  return env?.COUNT_STAGING_ENABLED === "1" && env.COUNT_AUTHORITY_ADMISSION === snap.mode && ctx?.container === container &&
     (running === undefined || container.running === running) && ctx.id?.name === snap.name &&
     pin(env[spec.authority]) === snap.mine && pin(env[spec.other]) === snap.other &&
     container.interceptOutboundHttp === snap.intercept && container.start === snap.start &&

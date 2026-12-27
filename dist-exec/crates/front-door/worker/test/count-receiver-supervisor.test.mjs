@@ -279,7 +279,7 @@ async function fixture(t, budget = 5_000, durable = false) {
   assert.equal(require("workerd/package.json").version, "1.20261127.1");
   const names = [
     "count-receiver-startup.js", "count-role-bootstrap.js", "count-receiver-readiness.js",
-    "count-receiver-supervisor.js", "count-egress.js", "lib.js",
+    "count-receiver-supervisor.js", "lib.js",
   ];
   const modules = await Promise.all(names.map(async path => ({
     type: "ESModule", path, contents: await readFile(new URL("../src/" + path, import.meta.url), "utf8"),

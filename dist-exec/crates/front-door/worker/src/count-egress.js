@@ -39,7 +39,7 @@ async function readBounded(message, limit) {
   return bytes;
 }
 
-export function countAuthorityMode(env) {
+function countAuthorityMode(env) {
   const mode = env.COUNT_AUTHORITY_ADMISSION;
   if (mode === undefined || mode === "0") return false;
   if (mode === "1" && env.CONTROL === undefined &&
