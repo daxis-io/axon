@@ -9,10 +9,10 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { linuxGuest } from "./linux-guest.mjs";
+import { pinOwnerSources } from "./source.mjs";
 
 const IMAGE_COMMIT = "2a4ed207e8dda9abfb7bd1baead4f845daf0e358";
 const IMAGE_TREE = "7f77af06551f5bf00ea91655c1d67ba8aaab3e17";
-const WORKER_BASE = "559a23a9058732d27b52dea952ee80e0747c0be8";
 const RECEIVER_PORT = 18081;
 const FORWARDER_PORT = 18080;
 const CLAIM_KEY = "count-receiver-supervised-activation";
@@ -38,19 +38,13 @@ await mkdir(dockerConfig);
 const dockerArgs = ["--config", dockerConfig, "--host", "unix:///var/run/docker.sock"];
 const docker = (...args) => command("docker", [...dockerArgs, ...args]);
 const git = (...args) => command("git", ["--no-replace-objects", ...args]).then(out => out.trim());
-const workerPaths = ["dist-exec/crates/front-door/worker/src", "dist-exec/crates/scan-leaf-worker/package-lock.json"];
-await git("merge-base", "--is-ancestor", WORKER_BASE, "HEAD");
-await git("diff", "--exit-code", WORKER_BASE, "--", ...workerPaths);
+const { modules, lineage } = await pinOwnerSources(process.env.AXON_COUNT_QUALIFICATION_HEAD);
 assert.equal(await git("status", "--porcelain", "--", "dist-exec/qualification/count-owner-image"), "");
 const source = {
-  base: WORKER_BASE,
-  baseTree: await git("rev-parse", WORKER_BASE + "^{tree}"),
-  head: await git("rev-parse", "HEAD"),
-  headTree: await git("rev-parse", "HEAD^{tree}"),
+  ...lineage,
   imageCommit: await git("-C", imageSource, "rev-parse", "HEAD"),
   imageTree: await git("-C", imageSource, "rev-parse", "HEAD^{tree}"),
 };
-assert.equal(source.head, process.env.AXON_COUNT_QUALIFICATION_HEAD, "pin the exact invocation checkout");
 const race = process.env.AXON_COUNT_STOP_DURING ?? null;
 assert.ok([null, "first-inspect", "pin-ready"].includes(race), "unknown launch hold");
 assert.equal(source.imageCommit, IMAGE_COMMIT);
@@ -265,15 +259,6 @@ const onControl = async request => {
       throw new Error("unexpected adapter operation " + action);
   }
 };
-
-const names = ["count-receiver-startup.js", "count-role-bootstrap.js", "count-authority-env.js", "count-receiver-readiness.js",
-  "count-receiver-supervisor.js", "lib.js", "count-lifecycle.js"];
-const modules = [{ type: "ESModule", path: "main.js", contents: await readFile(new URL("owner.mjs", import.meta.url), "utf8") }];
-modules.push({ type: "ESModule", path: "drain.mjs", contents: await readFile(new URL("drain.mjs", import.meta.url), "utf8") });
-for (const path of names) {
-  const url = new URL("../../crates/front-door/worker/src/" + path, import.meta.url);
-  modules.push({ type: "ESModule", path, contents: await readFile(url, "utf8") });
-}
 
 const runtime = () => new Miniflare(convertV4MiniflareOptions({
   host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },

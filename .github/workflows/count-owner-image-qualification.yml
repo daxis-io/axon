@@ -5,6 +5,15 @@ on:
     paths:
       - '.github/workflows/count-owner-image-qualification.yml'
       - 'dist-exec/qualification/count-owner-image/**'
+      - 'dist-exec/crates/front-door/worker/src/count-authority-env.js'
+      - 'dist-exec/crates/front-door/worker/src/count-lifecycle.js'
+      - 'dist-exec/crates/front-door/worker/src/count-receiver-readiness.js'
+      - 'dist-exec/crates/front-door/worker/src/count-receiver-startup.js'
+      - 'dist-exec/crates/front-door/worker/src/count-receiver-supervisor.js'
+      - 'dist-exec/crates/front-door/worker/src/count-role-bootstrap.js'
+      - 'dist-exec/crates/front-door/worker/src/lib.js'
+      - 'dist-exec/crates/scan-leaf-worker/package.json'
+      - 'dist-exec/crates/scan-leaf-worker/package-lock.json'
   workflow_dispatch:
 
 permissions:
@@ -47,6 +56,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Verify exact owner source inputs and pinned runtime lock
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-owner-image-evidence"
+          mkdir -p "$receipts"
+          node --test --test-reporter=tap dist-exec/qualification/count-owner-image/source.test.mjs |
+            tee "$receipts/source.tap"
       - name: Install pinned Workerd and Miniflare
         working-directory: dist-exec/crates/scan-leaf-worker
         run: npm ci --ignore-scripts --no-audit --no-fund
