@@ -1,0 +1,36 @@
+name: Prepare the local Ballista Worker proof
+description: Build the hosted scan Worker and generate its local fixtures
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: '25.4.0'
+    - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+      with:
+        python-version: '3.12'
+    - name: Install pinned build tools
+      shell: bash
+      run: |
+        echo "AXON_STAGE_C=$RUNNER_TEMP/axon-stage-c" >> "$GITHUB_ENV"
+        rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
+        sudo apt-get update
+        sudo apt-get install -y protobuf-compiler clang
+        cargo +1.95.0 install worker-build --version 0.9.0 --locked
+        cargo +1.95.0 install wasm-bindgen-cli --version 0.2.130 --locked
+    - name: Build the hosted scan Worker and install local workerd
+      working-directory: dist-exec/crates/scan-leaf-worker
+      shell: bash
+      run: |
+        npm ci
+        RUSTUP_TOOLCHAIN=1.95.0 worker-build --profile release-worker --no-opt -- --locked
+        wasm=build/index_bg.wasm
+        sha256sum "$wasm"
+        echo "Hosted Worker WASM raw: $(wc -c < "$wasm") bytes"
+        echo "Hosted Worker WASM gzip: $(gzip -nc "$wasm" | wc -c) bytes"
+    - name: Generate local Delta fixtures
+      shell: bash
+      run: |
+        python3 -m pip install --disable-pip-version-check --only-binary=:all: 'pyarrow==21.0.0'
+        mkdir -p "$AXON_STAGE_C/fixtures"
+        python3 -B dist-exec/ballista/scan/tests/real-worker/fixtures.py "$AXON_STAGE_C/fixtures"

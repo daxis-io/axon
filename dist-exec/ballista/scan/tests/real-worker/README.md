@@ -1,0 +1,88 @@
+# Local real Worker proof
+
+The pull request job builds the existing non-local-stop Worker. It uses local
+workerd and emulated R2. The named STOP service runs the production STOP
+handler against its own emulated R2 binding. The Rust process uses the normal
+host, codecs, runner and Kernel planner. A test-only S3 URL handler maps the
+fixture object keys to a local directory. The SQL oracle opens the separate
+file-URL path with Delta Kernel and queries the rows with native DataFusion.
+
+The loopback proxy observes complete batch frames and request identities.
+Faults are at the proxy, workerd process or R2 binding. A 423 reply is produced
+by the real STOP service, not synthesized by the proxy. Its binding gets the
+test STOP marker only after a data frame is observed.
+
+## Bounds
+
+- A normal test query has 75 seconds. Local control and frame barriers have
+  20 seconds each. A busy-cancel test has a two-second cleanup watchdog and
+  the busy-deadline test gives the query 1.5 seconds.
+- The test gives host shutdown 12 seconds and a stalled in-flight scan a
+  three-second query deadline. The stalled-planner case has a
+  1.5-second query deadline and a four-second cleanup watchdog. The following
+  query gets five seconds to acquire the host and Worker slots and finish.
+- Cancellation cases use the normal 75-second Worker task limit and pause at
+  the loopback proxy. The following query has a five-second proof bound, so
+  expiry alone cannot free the slot. After releasing the pause, the test
+  waits 150 ms and compares GETs against the following query's final receipt.
+  Busy tests use one host scan permit across the wait.
+- The RSS assertion is **175 MiB** for a plain staged projection on Linux
+  glibc with `MALLOC_ARENA_MAX=2`, with up to three configured and observed
+  concurrent scans, frames between 3.5 and 4 MiB, and a paced result reader. Linux `VmHWM` measures the isolated native test process, including
+  its scheduler, executor, IPC decode, result delivery and test driver.
+  workerd and the proxy are outside that process. Scratch high-water is
+  sampled every 25 ms and when the consumer reads a result batch.
+
+The hosted constructor and hosted deployment are separate work.
+
+## RSS diagnosis
+
+The original 175 MiB was a provisional CI ceiling introduced with the 720 MiB
+fixture. It made the payload over four times the ceiling. It was not a budget
+derived from the live allocations of the host or Ballista.
+
+The pull request memory job checks 360 and 1440 MiB with three concurrent
+scans. The on-demand workflow adds the 720 MiB concurrency sweep, runs each
+three-scan point three times, and checks growth. Both compile the native
+test binary with the optimized Cargo release profile and line tables, and
+start a fresh host process with `MALLOC_ARENA_MAX=2` at each point. Each file has
+the original 1,024-row near-4 MiB frame, now containing seeded random binary
+payloads. Sampled scratch must reach at least 95% of decoded payload bytes.
+The memory query gets a 180-second deadline.
+
+Calibration run 51208756003 had default-glibc maxima of 214, 238 and 231 MiB
+at 360, 720 and 1440 MiB. Two arenas reduced the 720 and 1440 MiB peaks to
+118 and 115 MiB. The CI bound applies to that two-arena profile, which the
+launcher must set before process startup. There is no allocator setting
+inside the query host.
+
+The 175 MiB bound budgets 90 MiB for the warm base (roughly 20 MiB cold,
+65 MiB residency gained as code and libraries run, and 5 MiB persistent
+anonymous state), 12 MiB per scan for the near-4 MiB wire frame, a possible
+decoded copy and staging work, 24 MiB for Flight and result queues and
+their working buffers, and 25 MiB of margin for allocator retention, plan
+metadata and scheduling overlap. These are budgeting allowances rather
+than individual allocator measurements. On the calibration runs, both
+two-arena peaks left over 56 MiB of headroom.
+
+The on-demand job compares the maximum of three 3-scan samples at each size and rejects
+a rise of more than **16 MiB** at either doubling. The bounds are for plain
+projections only. Shuffle disk use scales with the result. The 175 MiB
+process ceiling and the approximately 1,441 MiB of scratch at the largest
+point fit within 4 GiB even if all that scratch is resident as page cache.
+This is not a measurement of cgroup memory or a bound for joins, sorts or
+large groupings.
+
+The job retains JSONL at 25 ms intervals. It records Linux `VmHWM`, anonymous,
+file and shared RSS, DataFusion client and executor pool reservations, and
+scratch high-water. Idle, planned (before scheduler startup), first result,
+new high-water, and query-end samples also record `smaps_rollup` and glibc
+arena totals. Arena bytes minus free bytes plus allocator mmaps is an estimate
+that includes allocator overhead. The post-query `malloc_trim` sample isolates
+some retained free pages after the peak has already been recorded.
+
+The normal pull request job runs the seven main tests, the disconnect
+control and ten shutdown iterations. The on-demand job exercises the
+shutdown and slice/SQL refusal cases 50 times. Both capture backtraces
+for unexpected panics. The full proof passed on `a8a01258` in
+[run 51214762285](https://github.com/daxis-io/axon/actions/runs/51214762285).
