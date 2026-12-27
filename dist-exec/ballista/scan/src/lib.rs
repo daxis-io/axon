@@ -2,11 +2,13 @@
 
 mod admission;
 mod codec;
+mod http;
 mod ingress;
 mod scan;
 
 pub use admission::{AdmissionRegistry, TableSpec};
 pub use codec::{ScanLogicalCodec, ScanPhysicalCodec};
+pub use http::HttpScanRunner;
 pub use ingress::{ReadOnlyLogicalPlan, RejectClientPhysicalPlan, read_only_sql_options};
 pub use scan::{ScanAttempt, ScanError, ScanRunner, ScanSliceResolver};
 

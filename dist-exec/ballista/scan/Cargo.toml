@@ -15,10 +15,13 @@ bytes = "1"
 datafusion = "=56.0.0"
 datafusion-proto = "=56.0.0"
 futures = "0.3"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 axon-scan-coordinator = { path = "../../crates/scan-coordinator" }
 ballista-core = { git = "https://github.com/apache/datafusion-ballista.git", rev = "40a6197aa10cc899f540b6160a6a8b46aff745a7" }
 
