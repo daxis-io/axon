@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { snapshotAuthorityReceiverEnv } from "./count-authority-env.js";
 
 const HOST = "axon-count-dispatch.invalid";
 const TARGET = `http://${HOST}/v3/count`;
@@ -64,6 +65,7 @@ export async function startCountContainer(ctx, env, receiverEnv) {
       const image = container?.images?.base;
       const authority = countAuthorityMode(env);
       const coordinator = env.COUNT_ADMISSION_AUTHORITY;
+      const inputs = authority ? snapshotAuthorityReceiverEnv(receiverEnv) : receiverEnv;
       const canStart = () => configured(env) && countAuthorityMode(env) === authority &&
         env.COUNT_ADMISSION_AUTHORITY === coordinator && container?.running === false &&
         typeof container.interceptOutboundHttp === "function" && typeof container.start === "function";
@@ -73,7 +75,7 @@ export async function startCountContainer(ctx, env, receiverEnv) {
       await container.interceptOutboundHttp(HOST, handler);
       if (!canStart()) return false;
       container.start({
-        image, enableInternet: false, env: { ...receiverEnv, COUNT_STAGING_ENABLED: "1",
+        image, enableInternet: false, env: { ...inputs, COUNT_STAGING_ENABLED: "1",
           ...(authority && { COUNT_AUTHORITY_ADMISSION: "1" }) },
       });
       return true;

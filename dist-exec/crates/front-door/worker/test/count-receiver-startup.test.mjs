@@ -482,7 +482,7 @@ async function owner(t, prov, dispatches, launcher) {
         modules: [
           { type: "ESModule", path: "main.js", contents: OWNER_SOURCE },
           ...await Promise.all([
-            "count-receiver-startup.js", "count-role-bootstrap.js", "count-receiver-readiness.js", "lib.js",
+            "count-receiver-startup.js", "count-role-bootstrap.js", "count-authority-env.js", "count-receiver-readiness.js", "lib.js",
             "count-egress.js", "count-store-egress.js", "count-receiver-supervisor.js",
           ].map(read)),
         ],

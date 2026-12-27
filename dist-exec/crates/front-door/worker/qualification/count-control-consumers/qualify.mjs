@@ -135,7 +135,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
   const config = { modulesRoot: worker, compatibilityDate: "2026-11-01" };
   const providerWorkers = [
     {
-      ...config, name: "egress", modules: [module(join(worker, "src/count-egress.js"))],
+      ...config, name: "egress", modules: ["count-egress.js", "count-authority-env.js"].map(path => module(join(worker, "src", path))),
       bindings: { COUNT_STAGING_ENABLED: "1", COUNT_AUTHORITY_ADMISSION: "1" },
       serviceBindings: { COUNT_DISPATCH: service("dispatch", "CountDispatch"),
         COUNT_ADMISSION_AUTHORITY: service("authority", "CountControlCoordinator") },
@@ -453,6 +453,7 @@ async function boot(t, { admission = true, budget = false, profileCap = allowanc
           sql: "SELECT COUNT(*) AS row_count FROM axon_table" }),
         signal: AbortSignal.timeout(12_000),
       });
+      if (provider && reply.status === 202) return [202, await reply.text()];
       if (publication && reply.status === 200) {
         return [200, Buffer.from(await reply.arrayBuffer()), Object.fromEntries(reply.headers)];
       }
@@ -1231,10 +1232,13 @@ if (loopbackBin) {
     const s = await providerBoot(t);
     const { query } = await s.spawn();
     const deadline = Date.now() + 8500;
+    const initialGrant = entry => entry.headers["x-axon-count-epoch"] === "1" &&
+      entry.headers["x-axon-count-generation"] === "1";
     s.faults.beforeProvider = async entry => {
-      if (entry.route !== "dispatch" || entry.headers["x-axon-count-generation"] !== "1") return;
+      if (entry.route !== "dispatch" || !initialGrant(entry)) return;
       for (const [key, value, expected] of [
         ["x-axon-count-epoch", "", 401],
+        ["x-axon-count-epoch", "2", 403],
         ["x-axon-count-generation", "02", 401],
         ["x-axon-count-generation", "2", 403],
       ]) {
@@ -1246,23 +1250,52 @@ if (loopbackBin) {
       }
       assert.deepEqual(s.trace, []);
     };
-    assert.deepEqual(await query({ deadline }), [202, undefined], JSON.stringify(s.calls));
-    assert.deepEqual(await query(), used);
+    const response = await query({ deadline });
+    assert.deepEqual(response, [202, '{"state":"leaf_completed"}'], JSON.stringify(s.calls));
     const [admit, bind, ...dispatches] = s.calls;
-    const dispatch = dispatches.find(entry => entry.headers["x-axon-count-generation"] === "1");
+    const dispatch = dispatches.find(initialGrant);
     assert.deepEqual(admit.reply, fresh);
     assert.deepEqual(bind.reply, { ok: true, bound: true });
     assert.equal(bind.body.task_sha256, dispatch.sha256);
     assert.equal(bind.body.task_bytes, Buffer.byteLength(dispatch.wire));
     assert.deepEqual([admit.body.budget.deadline_at_ms, bind.body.deadline_at_ms, dispatch.body.deadline_at_ms], Array(3).fill(deadline));
     assert.deepEqual(s.trace, [{ wire: dispatch.wire, sha256: dispatch.sha256, deadline }]);
+    const beforeRestart = await s.snapshot();
+    assert.equal(beforeRestart.rows.control_dispatch[0].spent, 1);
+    puts(beforeRestart, [slot, marker]);
+    assert.deepEqual(beforeRestart.keys, [slot, marker].sort());
+
+    const receipt = dispatch.reply.outcome.Ok.ObjectsWritten.receipt.receipt.key;
+    assert.ok(receipt.startsWith(root + "x/" + execution + "/" + execution + "/partial/"));
+    assert.ok(receipt.endsWith("/_receipt.json"));
+    const partial = receipt.slice(0, -"_receipt.json".length);
+    assert.deepEqual(beforeRestart.claims, [
+      claim, partial + "0000000000/00000000000000000000.aggstate",
+      partial + "_manifest/0000000000.json", receipt,
+    ].sort());
+    const versions = () => Promise.all([
+      ...beforeRestart.keys.map(async key => (await s.control.head(key)).version),
+      ...beforeRestart.claims.map(async key => (await s.claims.head(key)).version),
+    ]);
+    const originalVersions = await versions();
+
+    const restart = await s.inspect("testAbort");
+    assert.equal(typeof restart.threw, "string");
+    assert.deepEqual(await s.inspect("testLog"), []);
     assert.deepEqual(await s.replay(), [403, "count_dispatch_refused"]);
-    const state = await s.snapshot();
-    assert.equal(state.rows.control_dispatch[0].spent, 1);
-    assert.ok(state.claims.includes(claim));
-    assert.ok(state.claims.some(key => key.endsWith(".aggstate")));
-    puts(state, [slot, marker]);
-    await s.record({ cap: allowance, deadline }, { localTableOpens: true });
+    assert.deepEqual(await query(), used);
+    const afterRestart = await s.snapshot();
+    assert.deepEqual(afterRestart.rows, beforeRestart.rows);
+    assert.deepEqual(afterRestart.keys, beforeRestart.keys);
+    assert.deepEqual(afterRestart.claims, beforeRestart.claims);
+    assert.deepEqual(afterRestart.trace, beforeRestart.trace);
+    assert.deepEqual(await versions(), originalVersions);
+    puts(afterRestart, []);
+    await s.record({ cap: allowance, deadline, response,
+      taskBytes: bind.body.task_bytes, taskSha256: bind.body.task_sha256,
+      restart: "durable object restarted on persisted SQLite and R2 state",
+      preRestartOperations: beforeRestart.operations,
+    }, { localTableOpens: true });
   });
 
   test("provider-stop-between-bind-and-spend", async t => {

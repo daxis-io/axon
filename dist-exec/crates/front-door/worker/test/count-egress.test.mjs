@@ -25,6 +25,11 @@ const task = (scenario = "success", deadline = Date.now() + 8_000) => Buffer.fro
 
 async function fixture(t) {
   const source = await readFile(new URL("../src/count-egress.js", import.meta.url), "utf8");
+  const envSource = await readFile(new URL("../src/count-authority-env.js", import.meta.url), "utf8");
+  const modules = (contents = source) => [
+    { type: "ESModule", path: "count-egress.js", contents },
+    { type: "ESModule", path: "count-authority-env.js", contents: envSource },
+  ];
   const calls = [];
   const accepted = [];
   const operations = [];
@@ -55,17 +60,19 @@ async function fixture(t) {
           start: { name: "launcher", entrypoint: "StartProbe" },
         },
       },
-      { ...common, name: "egress", script: source, serviceBindings: binding, bindings: enabled },
-      { ...common, name: "budget", script: source, bindings: authorityMode, serviceBindings: {
+      { ...common, name: "egress", modules: modules(), serviceBindings: binding, bindings: enabled },
+      { ...common, name: "budget", modules: modules(), bindings: authorityMode, serviceBindings: {
         ...binding, COUNT_ADMISSION_AUTHORITY: { name: "authority", entrypoint: "CountControlCoordinator" },
       } },
-      { ...common, name: "missing-coordinator", script: source, bindings: authorityMode, serviceBindings: binding },
-      { ...common, name: "disabled", script: source, serviceBindings: binding },
-      { ...common, name: "unbound", script: source, bindings: enabled },
+      { ...common, name: "missing-coordinator", modules: modules(), bindings: authorityMode, serviceBindings: binding },
+      { ...common, name: "disabled", modules: modules(), serviceBindings: binding },
+      { ...common, name: "unbound", modules: modules(), bindings: enabled },
       {
-        ...common, name: "launcher", serviceBindings: binding, bindings: enabled,
+        ...common, name: "launcher", bindings: enabled, serviceBindings: {
+          ...binding, COUNT_ADMISSION_AUTHORITY: { name: "authority", entrypoint: "CountControlCoordinator" },
+        },
         durableObjects: { START_STATE: { className: "StartState", useSQLite: true } },
-        script: source + `
+        modules: modules(source + `
           import { DurableObject } from "cloudflare:workers";
 
           export class StartProbe extends WorkerEntrypoint {
@@ -82,6 +89,13 @@ async function fixture(t) {
                 COUNT_STAGING_ENABLED: scenario === "off" ? "0" : this.env.COUNT_STAGING_ENABLED,
                 COUNT_DISPATCH: scenario === "unbound" ? undefined : this.env.COUNT_DISPATCH,
               };
+              if (scenario.startsWith("authority")) {
+                config.COUNT_AUTHORITY_ADMISSION = "1";
+                config.COUNT_ADMISSION_AUTHORITY = this.env.COUNT_ADMISSION_AUTHORITY;
+              }
+              const inputs = { COUNT_LOOPBACK_LISTEN: "127.0.0.1:49152" };
+              if (scenario === "authority-raw") inputs.CONTROL_AWS_ENDPOINT = "synthetic";
+              if (scenario === "authority-mutation") inputs.LEAF_SHARED_SECRET = "test-shared";
               const handler = this.ctx.exports.CountEgress;
               const container = {
                 images: { base: "test-image" },
@@ -101,15 +115,14 @@ async function fixture(t) {
                 container.interceptOutboundHttp = async (host, entrypoint) => {
                   calls.push(["intercept", host, entrypoint === handler ? "named-egress" : "wrong"]);
                   await new Promise(resolve => setTimeout(resolve, 1));
+                  if (scenario === "authority-mutation") inputs.CONTROL_AWS_ACCESS_KEY_ID = "synthetic";
                   if (scenario === "registration-fails") throw new Error("unsupported");
                   if (scenario === "running-during-registration") container.running = true;
                   if (scenario === "off-during-registration") config.COUNT_STAGING_ENABLED = "0";
                   if (scenario === "unbound-during-registration") delete config.COUNT_DISPATCH;
                 };
               }
-              const start = () => startCountContainer(ctx, config, {
-                COUNT_LOOPBACK_LISTEN: "127.0.0.1:49152",
-              });
+              const start = () => startCountContainer(ctx, config, inputs);
               if (scenario === "concurrent") {
                 const results = await Promise.allSettled([start(), start()]);
                 return Response.json({ calls, results: results.map(result => result.status) });
@@ -117,7 +130,7 @@ async function fixture(t) {
               const [result] = await Promise.allSettled([start()]);
               return Response.json(calls, { status: result.status === "fulfilled" ? 200 : 503 });
             }
-          }`,
+          }`),
       },
       {
         ...common, name: "authority",
@@ -292,6 +305,19 @@ test("Container startup rechecks running state and configuration after registrat
     assert.equal(denied.status, 503, scenario);
     assert.deepEqual(await denied.json(), [intercept], scenario);
   }
+});
+
+test("the standalone authority launcher refuses raw settings and snapshots approved inputs", async t => {
+  const { start, intercept } = await startupFixture(t);
+  const refused = await start("authority-raw");
+  assert.equal(refused.status, 503);
+  assert.deepEqual(await refused.json(), []);
+  const accepted = await start("authority-mutation");
+  assert.equal(accepted.status, 200);
+  const [registered, launch] = await accepted.json();
+  assert.deepEqual(registered, intercept);
+  assert.deepEqual(Object.keys(launch[1].env).sort(),
+    ["COUNT_AUTHORITY_ADMISSION", "COUNT_LOOPBACK_LISTEN", "COUNT_STAGING_ENABLED", "LEAF_SHARED_SECRET"]);
 });
 
 test("the owning Durable Object serializes two Container starts", async (t) => {

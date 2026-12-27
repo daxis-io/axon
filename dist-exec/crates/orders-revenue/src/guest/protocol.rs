@@ -24,7 +24,7 @@ pub const KILL_BOUND: Duration = Duration::from_secs(2);
 /// The only deployment keys the receiver may inherit from the supervisor's environment. Every
 /// other variable is dropped, so the receiver never sees proxy, AWS or ambient settings. These are
 /// the keys the receiver's readiness fixture reads; a production adapter must justify any addition.
-pub const RECEIVER_ENV: &[&str] = &[
+pub const LEGACY_RECEIVER_ENV: &[&str] = &[
     "TABLES",
     "OUTPUT_URI_PREFIX",
     "CONTROL_BUCKET",
@@ -37,6 +37,9 @@ pub const RECEIVER_ENV: &[&str] = &[
     "PRICING_CONFIG",
     "SPEND_GUARD_CONFIG",
 ];
+
+// The supervisor supplies the opt-in and its pinned loopback address separately.
+pub const AUTHORITY_RECEIVER_ENV: &[&str] = &["LEAF_SHARED_SECRET", "COUNT_DISPATCH_HMAC_KEY"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

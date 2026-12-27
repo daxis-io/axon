@@ -44,6 +44,8 @@
 // point-in-time observation only: it admits no traffic, probes no query endpoint, does not start, restart, signal or
 // destroy a Container, mutates no storage, and is not readiness. Once an observation begins, any refusal is sticky.
 //
+import { snapshotAuthorityReceiverEnv } from "./count-authority-env.js";
+
 // Exact hosts accepted by the existing egress handlers.
 const COUNT_DISPATCH_HOST = "axon-count-dispatch.invalid";
 const countStoreHost = (role) => `axon-count-store-${role}.invalid`;
@@ -108,6 +110,10 @@ function denseArgv(argv) {
 }
 
 function denseEnv(receiverEnv, authority) {
+  if (authority) {
+    return Object.freeze({ ...snapshotAuthorityReceiverEnv(receiverEnv), COUNT_STAGING_ENABLED: "1",
+      COUNT_AUTHORITY_ADMISSION: "1" });
+  }
   if (receiverEnv === null || typeof receiverEnv !== "object") throw unavailable();
   const out = {};
   for (const key of Object.keys(receiverEnv)) {
@@ -115,7 +121,7 @@ function denseEnv(receiverEnv, authority) {
     if (key === "COUNT_AUTHORITY_ADMISSION" || typeof value !== "string") throw unavailable();
     out[key] = value;
   }
-  return Object.freeze({ ...out, COUNT_STAGING_ENABLED: "1", ...(authority && { COUNT_AUTHORITY_ADMISSION: "1" }) });
+  return Object.freeze({ ...out, COUNT_STAGING_ENABLED: "1" });
 }
 
 // Optional options: { entrypoint: [argv...] } pins an exact start command (absent keeps the image's own), and

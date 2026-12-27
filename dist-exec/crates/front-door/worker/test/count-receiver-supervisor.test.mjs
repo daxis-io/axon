@@ -278,7 +278,7 @@ async function fixture(t, budget = 5_000, durable = false) {
   assert.equal(require("miniflare/package.json").version, "5.20261127.1-beta");
   assert.equal(require("workerd/package.json").version, "1.20261127.1");
   const names = [
-    "count-receiver-startup.js", "count-role-bootstrap.js", "count-receiver-readiness.js",
+    "count-receiver-startup.js", "count-role-bootstrap.js", "count-authority-env.js", "count-receiver-readiness.js",
     "count-receiver-supervisor.js", "lib.js",
   ];
   const modules = await Promise.all(names.map(async path => ({

@@ -1140,7 +1140,16 @@ pub(super) async fn serve(file: &str, sha: &str) -> Result<()> {
     {
         return Err("authorized handoff requires direct loopback transport".into());
     }
-    let state = Arc::new(load_ingress(file, sha, &|key| std::env::var(key).ok())?);
+    let authority = std::env::var_os("COUNT_AUTHORITY_ADMISSION");
+    let state = Arc::new(load_ingress(file, sha, &|key| {
+        if key == "COUNT_AUTHORITY_ADMISSION"
+            || authority.as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            std::env::var_os(key).map(|value| value.into_string().unwrap_or_default())
+        } else {
+            std::env::var(key).ok()
+        }
+    })?);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", state.profile.port)).await?;
     let router = receiver_router(state);
     println!("{}", listener.local_addr()?);

@@ -266,7 +266,7 @@ const onControl = async request => {
   }
 };
 
-const names = ["count-receiver-startup.js", "count-role-bootstrap.js", "count-receiver-readiness.js",
+const names = ["count-receiver-startup.js", "count-role-bootstrap.js", "count-authority-env.js", "count-receiver-readiness.js",
   "count-receiver-supervisor.js", "lib.js", "count-lifecycle.js"];
 const modules = [{ type: "ESModule", path: "main.js", contents: await readFile(new URL("owner.mjs", import.meta.url), "utf8") }];
 modules.push({ type: "ESModule", path: "drain.mjs", contents: await readFile(new URL("drain.mjs", import.meta.url), "utf8") });

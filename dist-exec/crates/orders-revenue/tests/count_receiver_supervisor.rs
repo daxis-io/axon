@@ -60,6 +60,36 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error + Send + Sync>> {
     })
 }
 
+fn authority_fixture() -> Result<Fixture, Box<dyn std::error::Error + Send + Sync>> {
+    let mut fx = fixture()?;
+    let mut profile: Value = serde_json::from_slice(&fx.profile)?;
+    let file_hash = sha256_hex(&[0; 548]);
+    let manifest = json!([
+        {"byte_size": 1, "path": "_delta_log/00000000000000000000.json", "sha256": sha256_hex(b"x")},
+        {"byte_size": 548, "path": "a.parquet", "sha256": file_hash}
+    ])
+    .to_string();
+    let manifest_sha = sha256_hex(manifest.as_bytes());
+    profile["manifest_json"] = json!(manifest);
+    profile["binding"]["manifest_sha256"] = json!(manifest_sha);
+    profile["binding"]["table_uri"] = json!(format!(
+        "r2://tables/synthetic-orders-v1/{manifest_sha}/{}/",
+        "b".repeat(64)
+    ));
+    profile["binding"]["active_snapshot_sha256"] = json!(sha256_hex(
+        json!([0, [["a.parquet", 548, file_hash]]])
+            .to_string()
+            .as_bytes()
+    ));
+    profile["hosted"]["planning_read_bytes"] = json!(16_384);
+    profile["hosted"]["output_root"] = json!("r2://exchange/test-count-authority/");
+    profile["max_scan_bytes"] = json!(33_316);
+    fx.profile = serde_json::to_vec(&profile)?;
+    fx.sha = sha256_hex(&fx.profile);
+    fx.config.insert("COUNT_AUTHORITY_ADMISSION", "1".into());
+    Ok(fx)
+}
+
 struct Supervisor {
     child: Child,
     ctl: PathBuf,
@@ -342,6 +372,112 @@ async fn exact_delivery_reaches_ready_and_stops_cleanly() -> TestResult {
     assert_closed(receiver);
     assert_scrubbed(&sup.ctl, fx.profile.len());
     assert_no_listener(&sup.ctl);
+    Ok(())
+}
+
+#[tokio::test]
+async fn authority_supervisor_forwards_only_private_receiver_settings() -> TestResult {
+    let mut fx = authority_fixture()?;
+    for key in [
+        "CONTROL_AWS_ENDPOINT",
+        "CONTROL_AWS_ACCESS_KEY_ID",
+        "CONTROL_AWS_SECRET_ACCESS_KEY",
+        "CONTROL_READ_SECRET_ACCESS_KEY",
+        "OUTPUT_AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ] {
+        fx.config.insert(key, "synthetic".into());
+    }
+    fx.config
+        .insert("COUNT_LOOPBACK_LISTEN", "127.0.0.1:1".into());
+    let mut sup = bound_supervisor(&fx).await;
+    assert!(deliver(&sup.ctl, "profile", &fx.profile).await.success);
+    let ready = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert!(ready.success, "authority receiver should reach readiness");
+    let pids = owned_children(sup.pid, "axon-orders-revenue");
+    assert_eq!(pids.len(), 1);
+    let wire = std::fs::read(format!("/proc/{}/environ", pids[0]))?;
+    let env: BTreeMap<_, _> = wire
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let entry = std::str::from_utf8(entry).expect("fixture environment is UTF-8");
+            entry
+                .split_once('=')
+                .expect("environment entry has a value")
+        })
+        .collect();
+    assert_eq!(
+        env.keys().copied().collect::<Vec<_>>(),
+        [
+            "COUNT_AUTHORITY_ADMISSION",
+            "COUNT_DISPATCH_HMAC_KEY",
+            "COUNT_LOOPBACK_LISTEN",
+            "LEAF_SHARED_SECRET"
+        ]
+    );
+    assert!(env["COUNT_AUTHORITY_ADMISSION"] == "1");
+    assert!(env["COUNT_LOOPBACK_LISTEN"] == sup.forwarder.to_string());
+    for key in ["COUNT_DISPATCH_HMAC_KEY", "LEAF_SHARED_SECRET"] {
+        assert!(
+            env[key] == fx.config[key],
+            "private input was not passed: {key}"
+        );
+    }
+    terminate(&sup.child);
+    assert!(wait_exit(&mut sup.child).await.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn authority_receiver_refuses_raw_control_settings_on_direct_launch() -> TestResult {
+    let fx = authority_fixture()?;
+    let path = fx.root.path().join("authority-profile.json");
+    let profile: Value = serde_json::from_slice(&fx.profile)?;
+    let sha = support::write_profile(&path, &profile)?;
+    for key in [
+        "CONTROL_BUCKET",
+        "CONTROL_LOCAL_STORE_ROOT",
+        "CONTROL_AWS_ENDPOINT",
+        "CONTROL_AWS_ACCESS_KEY_ID",
+        "CONTROL_AWS_SECRET_ACCESS_KEY",
+        "CONTROL_AWS_REGION",
+        "CONTROL_AWS_ALLOW_HTTP",
+        "CONTROL_READ_SECRET_ACCESS_KEY",
+        "OUTPUT_AWS_ENDPOINT",
+        "OUTPUT_URI_PREFIX",
+        "AWS_SESSION_TOKEN",
+        "AWS_SHARED_CREDENTIALS_FILE",
+    ] {
+        let child = Command::new(env!("CARGO_BIN_EXE_axon-orders-revenue"))
+            .arg("--authorized-handoff")
+            .arg(&path)
+            .arg(&sha)
+            .env_clear()
+            .env("COUNT_AUTHORITY_ADMISSION", "1")
+            .env("COUNT_LOOPBACK_LISTEN", "127.0.0.1:1")
+            .env("LEAF_SHARED_SECRET", &fx.config["LEAF_SHARED_SECRET"])
+            .env(
+                "COUNT_DISPATCH_HMAC_KEY",
+                &fx.config["COUNT_DISPATCH_HMAC_KEY"],
+            )
+            .env(key, "")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let result = timeout(Duration::from_secs(5), child.wait_with_output()).await??;
+        assert!(!result.status.success(), "accepted a raw setting: {key}");
+        assert!(
+            result.stdout.is_empty(),
+            "receiver bound with raw setting: {key}"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("COUNT authority admission forbids raw CONTROL settings"),
+            "unexpected refusal for {key}"
+        );
+    }
     Ok(())
 }
 

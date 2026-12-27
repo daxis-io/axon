@@ -230,6 +230,33 @@ pub(super) fn dispatch_binding(
     })
 }
 
+// deploy::with_control resolves CONTROL over OUTPUT over the shared AWS settings.
+const RAW_CONTROL_SETTINGS: &[&str] = &[
+    "CONTROL",
+    "CONTROL_BUCKET",
+    "CONTROL_LOCAL_STORE_ROOT",
+    "CONTROL_AWS_ENDPOINT",
+    "CONTROL_AWS_REGION",
+    "CONTROL_AWS_ACCESS_KEY_ID",
+    "CONTROL_AWS_SECRET_ACCESS_KEY",
+    "CONTROL_AWS_ALLOW_HTTP",
+    "CONTROL_ACCESS_KEY_ID",
+    "CONTROL_SECRET_ACCESS_KEY",
+    "CONTROL_READ_ACCESS_KEY_ID",
+    "CONTROL_READ_SECRET_ACCESS_KEY",
+    "ENABLE_TEST_LOCAL_STORE",
+    "OUTPUT_URI_PREFIX",
+    "OUTPUT_LOCAL_STORE_ROOT",
+    "OUTPUT_AWS_ENDPOINT",
+    "OUTPUT_AWS_REGION",
+    "OUTPUT_AWS_ACCESS_KEY_ID",
+    "OUTPUT_AWS_SECRET_ACCESS_KEY",
+    "OUTPUT_AWS_ALLOW_HTTP",
+    "OUTPUT_S3_ENDPOINT",
+    "OUTPUT_ACCESS_KEY_ID",
+    "OUTPUT_SECRET_ACCESS_KEY",
+];
+
 pub(super) struct AuthorityAdmission {
     pub(super) bytes: u64,
     root: OutputRootV3,
@@ -251,6 +278,15 @@ impl AuthorityAdmission {
             None | Some("0") => return Ok(None),
             Some("1") => {}
             _ => return Err("invalid COUNT authority admission opt-in".into()),
+        }
+        use axon_front_door::deploy::{AWS_SETTINGS, CREDENTIAL_DISCOVERY};
+        if RAW_CONTROL_SETTINGS
+            .iter()
+            .chain(AWS_SETTINGS)
+            .chain(CREDENTIAL_DISCOVERY)
+            .any(|name| deployment(name).is_some())
+        {
+            return Err("COUNT authority admission forbids raw CONTROL settings".into());
         }
         let hosted = profile
             .hosted

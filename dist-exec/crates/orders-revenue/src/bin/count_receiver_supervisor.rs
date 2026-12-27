@@ -32,7 +32,7 @@ mod protocol;
 use axon_object_commit::checksum::sha256_hex;
 use protocol::{
     bounded_detail, control_dir, is_canonical_v4_uuid, is_digest, probe_delay, startup_bound, Kind,
-    KILL_BOUND, PROFILE_NAME, RECEIVER_ENV, SOCKET_NAME, TERM_BOUND,
+    AUTHORITY_RECEIVER_ENV, KILL_BOUND, LEGACY_RECEIVER_ENV, PROFILE_NAME, SOCKET_NAME, TERM_BOUND,
 };
 use reqwest::StatusCode;
 use rustix::process::{geteuid, kill_process, Pid, Signal};
@@ -420,10 +420,14 @@ fn spawn_receiver(
     pins: &Pins,
     authority_admission: bool,
 ) -> Outcome<()> {
-    let env: Vec<(&str, String)> = RECEIVER_ENV
+    let allowed = if authority_admission {
+        AUTHORITY_RECEIVER_ENV
+    } else {
+        LEGACY_RECEIVER_ENV
+    };
+    let env = allowed
         .iter()
-        .filter_map(|key| std::env::var(key).ok().map(|value| (*key, value)))
-        .collect();
+        .filter_map(|key| std::env::var(key).ok().map(|value| (*key, value)));
     let mut child = Command::new(path)
         .arg("--authorized-handoff")
         .arg(profile)

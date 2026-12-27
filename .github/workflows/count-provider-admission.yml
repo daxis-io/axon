@@ -3,18 +3,31 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/count-provider-admission.yml'
+      - 'dist-exec/Cargo.*'
+      - 'dist-exec/crates/count-loopback/**'
+      - 'dist-exec/crates/front-door/**'
+      - 'dist-exec/crates/leaf-client/**'
+      - 'dist-exec/crates/object-commit/**'
+      - 'dist-exec/crates/orders-revenue/**'
+      - 'dist-exec/crates/scan-coordinator/**'
+      - 'dist-exec/crates/scan-leaf/**'
+      - 'dist-exec/crates/scan-leaf-worker/**'
+      - 'dist-exec/crates/scan-task/**'
 
 permissions:
   contents: read
 
 jobs:
   count-provider:
-    if: github.event.pull_request.head.ref == 'polly/wire-count-provider-admission' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
       PINNED_PARENT: 9491bc09b454d568d1c701b67093f64e3211a33e
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -35,13 +48,18 @@ jobs:
           mkdir -p "$receipts"
           printf 'COUNT_CONTROL_RECEIPTS=%s\n' "$receipts" >> "$GITHUB_ENV"
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
-          test "$(git merge-base HEAD "$BASE_SHA")" = "$PINNED_PARENT"
+          merge_base=$(git merge-base HEAD "$BASE_SHA")
+          pinned_parent=
+          if [[ "$HEAD_REF" == polly/wire-count-provider-admission ]]; then
+            test "$merge_base" = "$PINNED_PARENT"
+            pinned_parent=$PINNED_PARENT
+          fi
           test -z "$(git status --porcelain)"
           git ls-files -z | xargs -0 sha256sum > "$receipts/source.sha256"
           sha256sum ../.github/workflows/count-provider-admission.yml >> "$receipts/source.sha256"
-          jq -n --arg head "$HEAD_SHA" --arg base "$BASE_SHA" --arg parent "$PINNED_PARENT" \
+          jq -n --arg head "$HEAD_SHA" --arg base "$BASE_SHA" --arg parent "$pinned_parent" --arg merge_base "$merge_base" \
             --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            '{head:$head, base:$base, pinnedParent:$parent, tree:$tree, run:$run, attempt:$attempt}' > "$receipts/lineage.json"
+            '{head:$head, base:$base, pinnedParent:($parent | select(length > 0) // null), mergeBase:$merge_base, tree:$tree, run:$run, attempt:$attempt}' > "$receipts/lineage.json"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
@@ -52,7 +70,7 @@ jobs:
           node-version: '22'
       - name: Check, test and identify native artifacts
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           receipts="$COUNT_CONTROL_RECEIPTS"
           cargo fmt -p axon-orders-revenue -p axon-count-loopback --check
           cargo clippy --locked -p axon-orders-revenue -p axon-count-loopback --bins --features axon-orders-revenue/count-admission-qualification -- -D warnings
@@ -61,6 +79,8 @@ jobs:
           cargo build --locked -p axon-count-loopback --bin axon-count-loopback
           cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor -- --test-threads=1 \
             | tee "$receipts/supervisor-tests.tap"
+          grep -Fx 'test authority_receiver_refuses_raw_control_settings_on_direct_launch ... ok' "$receipts/supervisor-tests.tap"
+          grep -Fx 'test authority_supervisor_forwards_only_private_receiver_settings ... ok' "$receipts/supervisor-tests.tap"
           cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics \
             > "$receipts/receiver-build.jsonl"
           cargo test --locked -p axon-count-loopback --bin axon-count-loopback --no-run --message-format=json-render-diagnostics \
@@ -73,7 +93,7 @@ jobs:
       - name: Build the production WASM leaf
         working-directory: dist-exec/crates/scan-leaf-worker
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           npm ci
           cargo install worker-build --version 0.9.0 --locked
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
@@ -90,7 +110,7 @@ jobs:
       - name: Prove the private path on loopback only
         timeout-minutes: 8
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           receipts="$COUNT_CONTROL_RECEIPTS"
           sha256sum -c "$receipts/source.sha256" --quiet
           sha256sum -c "$receipts/binaries.sha256"
