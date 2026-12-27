@@ -49,11 +49,17 @@ export class CountControlStop extends WorkerEntrypoint {
     }
     const started = Date.now();
     let timer;
-    let status = "unknown";
+    let result;
+    const config = controlConfig(this.env);
+    if (!config) return refuse(503, "stop_unknown", noStore);
     try {
-      status = await Promise.race([
-        new Promise((resolve) => { timer = setTimeout(() => resolve("unknown"), STOP_READ_WAIT_MS); }),
-        authority(this.env)?.readStop() ?? "unknown",
+      result = await Promise.race([
+        new Promise((resolve) => { timer = setTimeout(resolve, STOP_READ_WAIT_MS); }),
+        (async () => {
+          const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(config.owner));
+          const owner = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+          return { owner, status: await authority(this.env)?.readStop() };
+        })(),
       ]);
     } catch {
       // An unreachable authority is unknown, never clear.
@@ -61,12 +67,14 @@ export class CountControlStop extends WorkerEntrypoint {
       clearTimeout(timer);
     }
     const elapsed = Date.now() - started;
-    if (!["running", "stopped"].includes(status) || elapsed < 0 || elapsed >= STOP_READ_WAIT_MS) {
+    if (!["running", "stopped"].includes(result?.status) || elapsed < 0 || elapsed >= STOP_READ_WAIT_MS) {
       return refuse(503, "stop_unknown", noStore);
     }
+    const { owner, status } = result;
     return new Response(null, {
       status: status === "running" ? 204 : 423,
-      headers: { ...noStore, "x-axon-stop-root-v1": this.env.COUNT_CONTROL_SCOPE },
+      headers: { ...noStore, "x-axon-stop-root-v1": config.scope,
+        "x-axon-count-execution": config.execution_id, "x-axon-count-owner": owner },
     });
   }
 }

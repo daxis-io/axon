@@ -21,6 +21,10 @@ use tokio::{
 
 const HOST: &str = "axon-count-dispatch.invalid";
 const PATH: &str = "/v3/count";
+const ADMIT: &str = "/v1/count-admit";
+const BIND: &str = "/v1/count-bind";
+const MAX_OPERATION: usize = 4096;
+const GRANT_HEADERS: [&str; 2] = ["x-axon-count-epoch", "x-axon-count-generation"];
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -34,6 +38,7 @@ const SIGNED_HEADERS: [&str; 3] = [
 
 struct Forwarder {
     authority: String,
+    authority_admission: bool,
     client: reqwest::Client,
     slots: Semaphore,
     fingerprints: RandomState,
@@ -57,16 +62,25 @@ fn client() -> reqwest::ClientBuilder {
         .retry(reqwest::retry::never())
 }
 
-fn router(address: SocketAddr, client: reqwest::Client) -> Router {
+fn router(address: SocketAddr, client: reqwest::Client, authority_admission: bool) -> Router {
     Router::new()
         .fallback(forward)
         .with_state(Arc::new(Forwarder {
             authority: address.to_string(),
+            authority_admission,
             client,
             slots: Semaphore::new(8),
             fingerprints: RandomState::new(),
             sent: Mutex::new(HashMap::new()),
         }))
+}
+
+fn authority_admission() -> Result<bool, &'static str> {
+    match std::env::var("COUNT_AUTHORITY_ADMISSION").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1") => Ok(true),
+        _ => Err("invalid COUNT authority admission opt-in"),
+    }
 }
 
 #[tokio::main]
@@ -77,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = loopback_address(&std::env::var("COUNT_LOOPBACK_LISTEN")?)?;
     axum::serve(
         TcpListener::bind(address).await?,
-        router(address, client().build()?),
+        router(address, client().build()?, authority_admission()?),
     )
     .await?;
     Ok(())
@@ -96,6 +110,12 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     }
 }
 
+fn positive_decimal(value: &str) -> bool {
+    value
+        .parse::<u64>()
+        .is_ok_and(|n| n > 0 && n <= MAX_SAFE_INTEGER && n.to_string() == value)
+}
+
 fn digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -108,8 +128,10 @@ fn reject(status: StatusCode, error: &'static str) -> Response {
 }
 
 async fn forward(State(state): State<Arc<Forwarder>>, req: Request) -> Response {
+    let path = req.uri().path_and_query().map_or("", |part| part.as_str());
+    let operation = state.authority_admission && matches!(path, ADMIT | BIND);
     if req.method() != Method::POST
-        || req.uri().path_and_query().map(|part| part.as_str()) != Some(PATH)
+        || (path != PATH && !operation)
         || req.uri().scheme().is_some()
         || req.uri().authority().is_some()
         || single(req.headers(), "host") != state.authority
@@ -120,16 +142,23 @@ async fn forward(State(state): State<Arc<Forwarder>>, req: Request) -> Response 
         return reject(StatusCode::SERVICE_UNAVAILABLE, "count_transport_busy");
     };
     let (parts, body) = req.into_parts();
-    let [signature, profile, allowance] = SIGNED_HEADERS.map(|name| single(&parts.headers, name));
-    if !digest(signature)
-        || !digest(profile)
-        || !allowance
-            .parse::<u64>()
-            .is_ok_and(|n| n > 0 && n <= MAX_SAFE_INTEGER && n.to_string() == allowance)
+    let path = parts.uri.path();
+    let signed = SIGNED_HEADERS.map(|name| single(&parts.headers, name));
+    let grant = if state.authority_admission {
+        GRANT_HEADERS.map(|name| single(&parts.headers, name))
+    } else {
+        [""; 2]
+    };
+    if !operation
+        && (!digest(signed[0])
+            || !digest(signed[1])
+            || !positive_decimal(signed[2])
+            || (state.authority_admission && !grant.iter().all(|value| positive_decimal(value))))
     {
         return reject(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let body = match timeout(Duration::from_secs(5), to_bytes(body, MAX_BODY)).await {
+    let limit = if operation { MAX_OPERATION } else { MAX_BODY };
+    let body = match timeout(Duration::from_secs(5), to_bytes(body, limit)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return reject(StatusCode::PAYLOAD_TOO_LARGE, "invalid_body"),
         Err(_) => return reject(StatusCode::REQUEST_TIMEOUT, "count_expired"),
@@ -137,16 +166,22 @@ async fn forward(State(state): State<Arc<Forwarder>>, req: Request) -> Response 
     let Ok(task) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return reject(StatusCode::BAD_REQUEST, "invalid_task_json");
     };
-    let Some(deadline) = task["deadline_at_ms"]
+    let deadline = if path == ADMIT {
+        &task["budget"]["deadline_at_ms"]
+    } else {
+        &task["deadline_at_ms"]
+    };
+    let Some(deadline) = deadline
         .as_u64()
         .filter(|n| *n <= MAX_SAFE_INTEGER && *n > 0)
     else {
         return reject(StatusCode::BAD_REQUEST, "invalid_count_dispatch");
     };
-    if task["contract_version"].as_u64() != Some(3)
-        || !task["identity"]["execution_id"]
-            .as_str()
-            .is_some_and(digest)
+    if !operation
+        && (task["contract_version"].as_u64() != Some(3)
+            || !task["identity"]["execution_id"]
+                .as_str()
+                .is_some_and(digest))
     {
         return reject(StatusCode::BAD_REQUEST, "invalid_count_dispatch");
     }
@@ -162,10 +197,8 @@ async fn forward(State(state): State<Arc<Forwarder>>, req: Request) -> Response 
     if remaining > MAX_DEADLINE_LEAD_MS {
         return reject(StatusCode::BAD_REQUEST, "invalid_count_dispatch");
     }
-    let fingerprint = state
-        .fingerprints
-        .hash_one((signature, profile, allowance, &body));
-    {
+    let fingerprint = state.fingerprints.hash_one((path, signed, grant, &body));
+    if !operation {
         // shortcut: process-local suppression, durable execution claims belong to the COUNT leaf.
         let mut sent = state.sent.lock().expect("COUNT replay lock");
         sent.retain(|_, expires| *expires > now);
@@ -180,14 +213,18 @@ async fn forward(State(state): State<Arc<Forwarder>>, req: Request) -> Response 
 
     let mut outbound = state
         .client
-        .post(format!("http://{HOST}{PATH}"))
+        .post(format!("http://{HOST}{path}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body);
-    for (name, value) in SIGNED_HEADERS
-        .into_iter()
-        .zip([signature, profile, allowance])
-    {
-        outbound = outbound.header(name, value);
+    if !operation {
+        for (name, value) in SIGNED_HEADERS.into_iter().zip(signed) {
+            outbound = outbound.header(name, value);
+        }
+        if state.authority_admission {
+            for (name, value) in GRANT_HEADERS.into_iter().zip(grant) {
+                outbound = outbound.header(name, value);
+            }
+        }
     }
     match timeout_at(
         received + Duration::from_millis(remaining),
@@ -261,8 +298,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let client = client().resolve(HOST, target).build().unwrap();
         println!("COUNT_TEST_LISTEN={address}");
-        axum::serve(listener, router(address, client))
-            .await
-            .unwrap();
+        axum::serve(
+            listener,
+            router(address, client, authority_admission().unwrap()),
+        )
+        .await
+        .unwrap();
     }
 }

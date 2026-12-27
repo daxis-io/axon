@@ -51,8 +51,13 @@ export class CountDispatch extends WorkerEntrypoint {
     const budget = route === "authority-budget";
     if (!digest(owner) || !signingKey || !address || address.root !== env.OUTPUT_URI_PREFIX ||
         !env.COUNT_LEAF || (budget
-          ? env.CONTROL || !env.COUNT_DISPATCH_AUTHORITY || !env.STOP_STATUS
+          ? env.CONTROL !== undefined || typeof env.COUNT_LEAF.runCount !== "function" ||
+            typeof env.COUNT_DISPATCH_AUTHORITY?.spendDispatch !== "function" ||
+            typeof env.STOP_STATUS?.fetch !== "function"
           : route !== undefined || !env.CONTROL)) {
+      return refuse(503, "count_dispatch_not_configured");
+    }
+    if (!budget && ["x-axon-count-epoch", "x-axon-count-generation"].some(name => request.headers.has(name))) {
       return refuse(503, "count_dispatch_not_configured");
     }
     const signature = decodeDigest(request.headers.get("x-axon-count-signature-v1"));
@@ -157,7 +162,9 @@ export class CountDispatch extends WorkerEntrypoint {
             return refuse(403, "count_dispatch_refused");
           }
           const stop = await this.env.STOP_STATUS.fetch("https://stop.internal/v1/status");
-          if (Date.now() >= until || stop.headers.get("x-axon-stop-root-v1") !== proof.scope) {
+          if (Date.now() >= until || stop.headers.get("x-axon-stop-root-v1") !== proof.scope ||
+              stop.headers.get("x-axon-count-owner") !== proof.owner_sha256 ||
+              stop.headers.get("x-axon-count-execution") !== proof.identity.execution_id) {
             return refuse(503, "stop_unknown");
           }
           if (stop.status === 204) return null;

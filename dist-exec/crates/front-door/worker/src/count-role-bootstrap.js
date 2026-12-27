@@ -44,8 +44,9 @@
 // point-in-time observation only: it admits no traffic, probes no query endpoint, does not start, restart, signal or
 // destroy a Container, mutates no storage, and is not readiness. Once an observation begins, any refusal is sticky.
 //
-// Literal copies of the hosts the existing handlers accept (count-egress.js, count-store-egress.js); those
-// modules may export handler classes only, so the tests pin these literals against the real handlers.
+import { snapshotAuthorityReceiverEnv } from "./count-authority-env.js";
+
+// Exact hosts accepted by the existing egress handlers.
 const COUNT_DISPATCH_HOST = "axon-count-dispatch.invalid";
 const countStoreHost = (role) => `axon-count-store-${role}.invalid`;
 // 11 bytes (the pinned limit is 16); values are 36-byte UUIDs (the pinned limit is 64) with no control characters.
@@ -66,8 +67,19 @@ const ROLES = {
     other: "COUNT_COORDINATOR_CONTAINER_AUTHORITY",
     intercepts: [[countStoreHost("executor"), "CountExecutorStoreEgress"]],
     requires: [["COUNT_EXECUTOR_STORE", "binding"]],
-    forbids: ["COUNT_DISPATCH", "COUNT_COORDINATOR_STORE"],
+    forbids: ["COUNT_DISPATCH", "COUNT_COORDINATOR_STORE", "COUNT_ADMISSION_AUTHORITY"],
   },
+};
+
+const AUTHORITY_COORDINATOR = {
+  ...ROLES.coordinator,
+  intercepts: [[COUNT_DISPATCH_HOST, "CountEgress"]],
+  requires: [
+    ["COUNT_DISPATCH", "fetch"],
+    ["COUNT_ADMISSION_AUTHORITY", "admit"],
+    ["COUNT_ADMISSION_AUTHORITY", "bindDispatch"],
+  ],
+  forbids: ["CONTROL", "COUNT_COORDINATOR_STORE", "COUNT_EXECUTOR_STORE"],
 };
 
 // Container handle -> { phase, effects, snap, label, observing, inspectable }. phase: "idle", "attempting", "started",
@@ -97,12 +109,16 @@ function denseArgv(argv) {
   return Object.freeze(out);
 }
 
-function denseEnv(receiverEnv) {
+function denseEnv(receiverEnv, authority) {
+  if (authority) {
+    return Object.freeze({ ...snapshotAuthorityReceiverEnv(receiverEnv), COUNT_STAGING_ENABLED: "1",
+      COUNT_AUTHORITY_ADMISSION: "1" });
+  }
   if (receiverEnv === null || typeof receiverEnv !== "object") throw unavailable();
   const out = {};
   for (const key of Object.keys(receiverEnv)) {
     const value = receiverEnv[key];
-    if (typeof value !== "string") throw unavailable();
+    if (key === "COUNT_AUTHORITY_ADMISSION" || typeof value !== "string") throw unavailable();
     out[key] = value;
   }
   return Object.freeze({ ...out, COUNT_STAGING_ENABLED: "1" });
@@ -129,7 +145,12 @@ function startOptions(options) {
 
 // Synchronous. Returns the immutable snapshot, or throws; has no side effect.
 function snapshot(ctx, env, role, receiverEnv, options) {
-  const spec = typeof role === "string" && Object.hasOwn(ROLES, role) ? ROLES[role] : null;
+  const mode = env?.COUNT_AUTHORITY_ADMISSION;
+  if (mode !== undefined && mode !== "0" && mode !== "1") throw unavailable();
+  const authority = mode === "1";
+  const spec = authority
+    ? (role === "coordinator" ? AUTHORITY_COORDINATOR : null)
+    : (typeof role === "string" && Object.hasOwn(ROLES, role) ? ROLES[role] : null);
   const container = ctx?.container;
   if (!spec || env?.COUNT_STAGING_ENABLED !== "1" || !container || container.running !== false) throw unavailable();
   const intercept = container.interceptOutboundHttp;
@@ -146,12 +167,12 @@ function snapshot(ctx, env, role, receiverEnv, options) {
   if (spec.forbids.some((name) => env[name] !== undefined && env[name] !== null)) throw unavailable();
   const handlers = spec.intercepts.map(([, entrypoint]) => ctx.exports?.[entrypoint]);
   if (!handlers.every((handler) => typeof handler?.fetch === "function")) throw unavailable();
-  const snapEnv = denseEnv(receiverEnv);
+  const snapEnv = denseEnv(receiverEnv, authority);
   const { entrypoint, admit } = startOpts;
   return Object.freeze({
     role, spec, container, name: mine, mine, other, image, intercept, start, inspect, handlers,
     services: spec.requires.map(([name]) => env[name]),
-    receiverEnv: snapEnv,
+    receiverEnv: snapEnv, mode,
     entrypoint,
     admit,
   });
@@ -160,7 +181,7 @@ function snapshot(ctx, env, role, receiverEnv, options) {
 // Synchronous. True only while the live ctx/env still carry exactly the snapshotted identity.
 function holds(snap, ctx, env, running) {
   const { spec, container } = snap;
-  return env?.COUNT_STAGING_ENABLED === "1" && ctx?.container === container &&
+  return env?.COUNT_STAGING_ENABLED === "1" && env.COUNT_AUTHORITY_ADMISSION === snap.mode && ctx?.container === container &&
     (running === undefined || container.running === running) && ctx.id?.name === snap.name &&
     pin(env[spec.authority]) === snap.mine && pin(env[spec.other]) === snap.other &&
     container.interceptOutboundHttp === snap.intercept && container.start === snap.start &&

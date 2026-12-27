@@ -7,7 +7,7 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const unavailable = () => new Error("COUNT receiver launch is unavailable");
 
 // The supervisor inherits the image environment plus these receiver inputs. In particular, callers cannot
-// set loader variables or add a shell. Keep this list aligned with the pinned guest's RECEIVER_ENV.
+// set loader variables or add a shell. Keep this list aligned with the pinned guest's LEGACY_RECEIVER_ENV.
 const RECEIVER_ENV = new Set([
   "TABLES", "OUTPUT_URI_PREFIX", "CONTROL_BUCKET", "ENABLE_TEST_LOCAL_STORE", "CONTROL_LOCAL_STORE_ROOT",
   "LEAF_ENDPOINTS", "NATIVE_ENDPOINTS", "LEAF_SHARED_SECRET", "COUNT_DISPATCH_HMAC_KEY", "PRICING_CONFIG",

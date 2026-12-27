@@ -1,8 +1,13 @@
 # Offline COUNT owner and image qualification
 
-The hosted gate runs the merged COUNT launcher and STOP authority from Axon base
-`559a23a9058732d27b52dea952ee80e0747c0be8` in Workerd `1.20261127.1` with
-a named SQLite Durable Object. The independent [image PR #234][image-pr]
+The hosted gate runs the COUNT launcher and lifecycle from the exact qualification
+head in Workerd `1.20261127.1` with a named SQLite Durable Object. Axon base
+`559a23a9058732d27b52dea952ee80e0747c0be8` remains the required ancestor.
+The gate checks the supplied head, verifies each loaded module against its Git
+blob at that head, and records the byte length and SHA-256 of the module closure,
+host harness, and runtime manifests. Workerd resolves imports within that module
+set and its built-ins. The Workerd dependency lock remains byte-for-byte pinned
+to the original base. The independent [image PR #234][image-pr]
 supplies source commit `2a4ed207e8dda9abfb7bd1baead4f845daf0e358` and tree
 `7f77af06551f5bf00ea91655c1d67ba8aaab3e17`. The runner checks out that
 commit separately and runs its no-push `image-gate.sh`. Each run verifies that
@@ -86,11 +91,10 @@ remain outside this qualification.
 
 ## Hosted qualification
 
-The opt-in workflow runs on pull requests that change the workflow or
-qualification directory, and supports manual dispatch once available on the
-default branch. A qualification run requires every step of the joined image
-job to succeed. Worker-only pull requests do not trigger this path-filtered
-workflow. This workflow does not establish a repository merge requirement.
+The path-filtered workflow runs on pull requests that change the workflow,
+qualification directory, one of the seven Worker modules it loads, or the
+runtime manifests. It supports manual dispatch from the default branch. A
+qualification run requires every step of the joined image job to succeed.
 
 ## Reproduce on Linux/amd64
 

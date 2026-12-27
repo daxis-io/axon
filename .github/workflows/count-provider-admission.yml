@@ -1,0 +1,149 @@
+name: COUNT provider admission
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/count-provider-admission.yml'
+      - 'dist-exec/Cargo.*'
+      - 'dist-exec/crates/count-loopback/**'
+      - 'dist-exec/crates/front-door/**'
+      - 'dist-exec/crates/leaf-client/**'
+      - 'dist-exec/crates/object-commit/**'
+      - 'dist-exec/crates/orders-revenue/**'
+      - 'dist-exec/crates/scan-coordinator/**'
+      - 'dist-exec/crates/scan-leaf/**'
+      - 'dist-exec/crates/scan-leaf-worker/**'
+      - 'dist-exec/crates/scan-task/**'
+
+permissions:
+  contents: read
+
+jobs:
+  count-provider:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      PINNED_PARENT: 9491bc09b454d568d1c701b67093f64e3211a33e
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: dist-exec
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record source and lineage
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-provider"
+          mkdir -p "$receipts"
+          printf 'COUNT_CONTROL_RECEIPTS=%s\n' "$receipts" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          merge_base=$(git merge-base HEAD "$BASE_SHA")
+          pinned_parent=
+          if [[ "$HEAD_REF" == polly/wire-count-provider-admission ]]; then
+            test "$merge_base" = "$PINNED_PARENT"
+            pinned_parent=$PINNED_PARENT
+          fi
+          test -z "$(git status --porcelain)"
+          git ls-files -z | xargs -0 sha256sum > "$receipts/source.sha256"
+          sha256sum ../.github/workflows/count-provider-admission.yml >> "$receipts/source.sha256"
+          jq -n --arg head "$HEAD_SHA" --arg base "$BASE_SHA" --arg parent "$pinned_parent" --arg merge_base "$merge_base" \
+            --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{head:$head, base:$base, pinnedParent:($parent | select(length > 0) // null), mergeBase:$merge_base, tree:$tree, run:$run, attempt:$attempt}' > "$receipts/lineage.json"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check, test and identify native artifacts
+        run: |
+          set -euo pipefail
+          receipts="$COUNT_CONTROL_RECEIPTS"
+          cargo fmt -p axon-orders-revenue -p axon-count-loopback --check
+          cargo clippy --locked -p axon-orders-revenue -p axon-count-loopback --bins --features axon-orders-revenue/count-admission-qualification -- -D warnings
+          cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff:: \
+            | tee "$receipts/receiver-tests.tap"
+          cargo build --locked -p axon-count-loopback --bin axon-count-loopback
+          cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor -- --test-threads=1 \
+            | tee "$receipts/supervisor-tests.tap"
+          grep -Fx 'test authority_receiver_refuses_raw_control_settings_on_direct_launch ... ok' "$receipts/supervisor-tests.tap"
+          grep -Fx 'test authority_supervisor_forwards_only_private_receiver_settings ... ok' "$receipts/supervisor-tests.tap"
+          cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics \
+            > "$receipts/receiver-build.jsonl"
+          cargo test --locked -p axon-count-loopback --bin axon-count-loopback --no-run --message-format=json-render-diagnostics \
+            > "$receipts/loopback-build.jsonl"
+          receiver=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .executable != null)] | if length == 1 and .[0].features == [] then .[0].executable else error("stock receiver required") end' "$receipts/receiver-build.jsonl")
+          loopback=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon-count-loopback" and .profile.test and .executable != null)] | if length == 1 then .[0].executable else error("loopback test executable required") end' "$receipts/loopback-build.jsonl")
+          sha256sum "$receiver" "$loopback" > "$receipts/binaries.sha256"
+          printf 'COUNT_CONTROL_STOCK=%s\nCOUNT_CONTROL_NATIVE=%s\nCOUNT_PROVIDER_LOOPBACK=%s\nAXON_COUNT_LOOPBACK_TEST_BIN=%s\nAXON_ORDERS_REVENUE_TEST_BIN=%s\n' \
+            "$receiver" "$receiver" "$loopback" "$loopback" "$receiver" >> "$GITHUB_ENV"
+      - name: Build the production WASM leaf
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: |
+          set -euo pipefail
+          npm ci
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
+          WASM_BINDGEN_BIN=$(command -v wasm-bindgen)
+          export WASM_BINDGEN_BIN
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/count-provider-leaf-target"
+          out="$RUNNER_TEMP/count-provider-leaf"
+          worker-build --out-dir "$out/build" --profile release-worker --no-opt -- --locked \
+            2>&1 | tee "$COUNT_CONTROL_RECEIPTS/wasm-build.txt"
+          sha256sum "$out/build/index.js" "$out/build/index_bg.wasm" >> "$COUNT_CONTROL_RECEIPTS/binaries.sha256"
+          npm ls wrangler miniflare workerd --all --json > "$COUNT_CONTROL_RECEIPTS/runtime.json"
+          printf 'COUNT_CONTROL_LEAF_BUILD=%s\n' "$out" >> "$GITHUB_ENV"
+      - name: Prove the private path on loopback only
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          receipts="$COUNT_CONTROL_RECEIPTS"
+          sha256sum -c "$receipts/source.sha256" --quiet
+          sha256sum -c "$receipts/binaries.sha256"
+          offline() {
+            sudo --preserve-env=COUNT_CONTROL_RECEIPTS,COUNT_CONTROL_NATIVE,COUNT_CONTROL_STOCK,COUNT_CONTROL_LEAF_BUILD,COUNT_PROVIDER_LOOPBACK,AXON_COUNT_LOOPBACK_TEST_BIN \
+              unshare --net bash -euc 'ip link set lo up; test "$(ip -o link show | cut -d: -f2 | xargs)" = lo; exec setpriv --reuid "$1" --regid "$2" --init-groups "${@:3}"' \
+              bash "$(id -u)" "$(id -g)" "$(command -v node)" "$@"
+          }
+          offline --test --test-name-pattern '^provider-' crates/front-door/worker/qualification/count-control-consumers/qualify.mjs \
+            | tee "$receipts/provider.tap"
+          for case in cap-and-identity-before-any-effects exact-signed-leaf-once stop-between-bind-and-spend ambiguous-spend ambiguous-admit ambiguous-bind ambiguous-dispatch; do
+            grep -E "^ok [0-9]+ - provider-$case$" "$receipts/provider.tap"
+            jq -e --arg name "provider-$case" '.results | has($name)' "$receipts/cases.json" >/dev/null
+          done
+          grep -Fx '# fail 0' "$receipts/provider.tap"
+          sha256sum -c "$receipts/source.sha256" --quiet
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Check legacy routing and authority boundaries
+        if: ${{ !cancelled() && env.COUNT_CONTROL_LEAF_BUILD != '' }}
+        run: |
+          set -eo pipefail
+          node --test --test-reporter=tap crates/front-door/worker/test/{count-control-authority,count-egress,count-role-bootstrap,count-receiver-launcher,count-receiver-startup,count-receiver-supervisor,front-door}.test.mjs \
+            | tee "$COUNT_CONTROL_RECEIPTS/workers.tap"
+          grep -Fx '# skipped 0' "$COUNT_CONTROL_RECEIPTS/workers.tap"
+      - name: Hash all available receipts
+        if: always()
+        run: |
+          cd "$COUNT_CONTROL_RECEIPTS"
+          find . -maxdepth 1 -type f ! -name receipts.checksums -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/provider-receipts.checksums"
+          mv "$RUNNER_TEMP/provider-receipts.checksums" receipts.checksums
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: count-provider-admission-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/count-provider/*.*
+          if-no-files-found: error

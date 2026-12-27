@@ -1,7 +1,12 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { snapshotAuthorityReceiverEnv } from "./count-authority-env.js";
 
 const HOST = "axon-count-dispatch.invalid";
 const TARGET = `http://${HOST}/v3/count`;
+const ADMIT = `http://${HOST}/v1/count-admit`;
+const BIND = `http://${HOST}/v1/count-bind`;
+const MAX_OPERATION = 4096;
+const GRANT_HEADERS = ["x-axon-count-epoch", "x-axon-count-generation"];
 const MAX_BODY = 1024 * 1024;
 const MAX_REPLY = 64 * 1024;
 // The receiver caps COUNT at 10s. Allow for clock skew across the Container boundary.
@@ -15,6 +20,7 @@ const reject = (status, error) => Response.json({ error }, {
 });
 const digest = (value) => value?.length === 64 && /^[0-9a-f]{64}$/.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
+const decimal = (value) => positive(Number(value)) && String(Number(value)) === value;
 
 async function readBounded(message, limit) {
   if (Number(message.headers.get("content-length")) > limit) return null;
@@ -34,6 +40,15 @@ async function readBounded(message, limit) {
   return bytes;
 }
 
+function countAuthorityMode(env) {
+  const mode = env.COUNT_AUTHORITY_ADMISSION;
+  if (mode === undefined || mode === "0") return false;
+  if (mode === "1" && env.CONTROL === undefined &&
+      typeof env.COUNT_ADMISSION_AUTHORITY?.admit === "function" &&
+      typeof env.COUNT_ADMISSION_AUTHORITY?.bindDispatch === "function") return true;
+  throw new Error("COUNT admission authority is unavailable");
+}
+
 function configured(env) {
   return env.COUNT_STAGING_ENABLED === "1" && typeof env.COUNT_DISPATCH?.fetch === "function";
 }
@@ -48,14 +63,20 @@ export async function startCountContainer(ctx, env, receiverEnv) {
       const container = ctx.container;
       const handler = ctx.exports?.CountEgress;
       const image = container?.images?.base;
-      const canStart = () => configured(env) && container?.running === false &&
+      const authority = countAuthorityMode(env);
+      const coordinator = env.COUNT_ADMISSION_AUTHORITY;
+      const inputs = authority ? snapshotAuthorityReceiverEnv(receiverEnv) : receiverEnv;
+      const canStart = () => configured(env) && countAuthorityMode(env) === authority &&
+        env.COUNT_ADMISSION_AUTHORITY === coordinator && container?.running === false &&
         typeof container.interceptOutboundHttp === "function" && typeof container.start === "function";
+      if (receiverEnv?.COUNT_AUTHORITY_ADMISSION !== undefined) return false;
       if (typeof handler?.fetch !== "function" || !image || !canStart()) return false;
 
       await container.interceptOutboundHttp(HOST, handler);
       if (!canStart()) return false;
       container.start({
-        image, enableInternet: false, env: { ...receiverEnv, COUNT_STAGING_ENABLED: "1" },
+        image, enableInternet: false, env: { ...inputs, COUNT_STAGING_ENABLED: "1",
+          ...(authority && { COUNT_AUTHORITY_ADMISSION: "1" }) },
       });
       return true;
     } catch {
@@ -68,30 +89,45 @@ export async function startCountContainer(ctx, env, receiverEnv) {
 
 export class CountEgress extends WorkerEntrypoint {
   async fetch(request) {
-    if (request.method !== "POST" || request.url !== TARGET) {
+    const admit = request.url === ADMIT;
+    const operation = admit || request.url === BIND;
+    if (request.method !== "POST" || (!operation && request.url !== TARGET)) {
       return reject(404, "not_found");
     }
+    let authority;
+    try { authority = countAuthorityMode(this.env); }
+    catch { return reject(503, "count_transport_unavailable"); }
+    if (operation && !authority) return reject(404, "not_found");
     if (!configured(this.env)) return reject(503, "count_transport_unavailable");
 
-    const signature = request.headers.get(SIGNATURE);
-    const profile = request.headers.get(PROFILE);
-    const allowance = request.headers.get(ALLOWANCE);
-    if (!digest(signature) || !digest(profile) || !positive(Number(allowance)) ||
-        String(Number(allowance)) !== allowance) {
-      return reject(401, "unauthorized");
+    const headers = new Headers({ "content-type": "application/json" });
+    if (!operation) {
+      const signature = request.headers.get(SIGNATURE);
+      const profile = request.headers.get(PROFILE);
+      const allowance = request.headers.get(ALLOWANCE);
+      const grant = GRANT_HEADERS.map(name => request.headers.get(name));
+      if (!digest(signature) || !digest(profile) || !decimal(allowance) ||
+          (authority && !grant.every(decimal))) {
+        return reject(401, "unauthorized");
+      }
+      headers.set(SIGNATURE, signature);
+      headers.set(PROFILE, profile);
+      headers.set(ALLOWANCE, allowance);
+      if (authority) GRANT_HEADERS.forEach((name, i) => headers.set(name, grant[i]));
     }
 
     let body;
     let task;
     try {
-      body = await readBounded(request, MAX_BODY);
+      body = await readBounded(request, operation ? MAX_OPERATION : MAX_BODY);
       if (!body) return reject(413, "body_too_large");
       task = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
     } catch {
       return reject(400, "invalid_task_json");
     }
-    const deadline = task?.deadline_at_ms;
-    if (task?.contract_version !== 3 || !digest(task?.identity?.execution_id) || !positive(deadline)) {
+    const deadline = admit ? task?.budget?.deadline_at_ms : task?.deadline_at_ms;
+    if (!positive(deadline) ||
+        (!operation && (task?.contract_version !== 3 || !digest(task?.identity?.execution_id)))) {
       return reject(400, "invalid_count_dispatch");
     }
 
@@ -109,7 +145,9 @@ export class CountEgress extends WorkerEntrypoint {
       });
       const reply = await Promise.race([
         expired,
-        dispatch(this.env.COUNT_DISPATCH, body, signature, profile, allowance, controller.signal),
+        operation
+          ? relayOperation(this.env.COUNT_ADMISSION_AUTHORITY, admit, task)
+          : dispatch(this.env.COUNT_DISPATCH, body, headers, controller.signal),
       ]);
       return Date.now() >= deadline ? reject(408, "count_expired") : reply;
     } catch {
@@ -120,30 +158,32 @@ export class CountEgress extends WorkerEntrypoint {
   }
 }
 
-async function dispatch(binding, body, signature, profile, allowance, signal) {
+async function relayOperation(authority, admit, request) {
+  const reply = await (admit ? authority.admit(request) : authority.bindDispatch(request));
+  const wire = JSON.stringify(reply);
+  if (!wire || new TextEncoder().encode(wire).byteLength > 1024) {
+    return reject(502, "count_transport_failed");
+  }
+  return new Response(wire, {
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  });
+}
+
+async function dispatch(binding, body, headers, signal) {
   const reply = await binding.fetch(TARGET, {
-    method: "POST",
-    redirect: "manual",
-    headers: {
-      "content-type": "application/json",
-      [SIGNATURE]: signature,
-      [PROFILE]: profile,
-      [ALLOWANCE]: allowance,
-    },
-    body,
-    signal,
+    method: "POST", redirect: "manual", headers, body, signal,
   });
   if (reply.status !== 200 && (reply.status < 400 || reply.status >= 600)) {
     return reject(502, "count_transport_failed");
   }
   const bytes = await readBounded(reply, MAX_REPLY);
   if (!bytes) return reject(502, "count_transport_failed");
-  const headers = new Headers({ "content-type": "application/json", "cache-control": "no-store" });
+  const replyHeaders = new Headers({ "content-type": "application/json", "cache-control": "no-store" });
   for (const [name, max] of [["x-axon-export-metrics", 4096], ["retry-after", 10]]) {
     const value = reply.headers.get(name);
-    if (value && value.length <= max) headers.set(name, value);
+    if (value && value.length <= max) replyHeaders.set(name, value);
   }
-  return new Response(bytes, { status: reply.status, headers });
+  return new Response(bytes, { status: reply.status, headers: replyHeaders });
 }
 
 export default { fetch: () => reject(404, "not_found") };

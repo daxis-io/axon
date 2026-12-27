@@ -281,7 +281,7 @@ export default {async fetch(req,env) {
     return new Response(null, {status:404});
 }}`,
           serviceBindings: { TRACE: traceDispatch, NATIVE: forwardNative, EGRESS: { name: "egress", entrypoint: "CountEgress" } } },
-        { ...common, name: "egress", modulesRoot: workers, modules: moduleFiles(workers, ["count-egress.js"]),
+        { ...common, name: "egress", modulesRoot: workers, modules: moduleFiles(workers, ["count-egress.js", "count-authority-env.js"]),
           bindings: { COUNT_STAGING_ENABLED: "1" },
           serviceBindings: { COUNT_DISPATCH: { name: "dispatch", entrypoint: "CountDispatch" } } },
         { ...common, name: "dispatch", modulesRoot: workers, modules: moduleFiles(workers, ["count-dispatch.js", "lib.js"]),

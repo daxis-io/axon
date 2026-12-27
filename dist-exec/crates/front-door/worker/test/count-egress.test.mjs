@@ -25,11 +25,18 @@ const task = (scenario = "success", deadline = Date.now() + 8_000) => Buffer.fro
 
 async function fixture(t) {
   const source = await readFile(new URL("../src/count-egress.js", import.meta.url), "utf8");
+  const envSource = await readFile(new URL("../src/count-authority-env.js", import.meta.url), "utf8");
+  const modules = (contents = source) => [
+    { type: "ESModule", path: "count-egress.js", contents },
+    { type: "ESModule", path: "count-authority-env.js", contents: envSource },
+  ];
   const calls = [];
   const accepted = [];
+  const operations = [];
   const common = { compatibilityDate: "2026-11-01", modules: true };
   const binding = { COUNT_DISPATCH: { name: "authority", entrypoint: "CountDispatch" } };
   const enabled = { COUNT_STAGING_ENABLED: "1" };
+  const authorityMode = { ...enabled, COUNT_AUTHORITY_ADMISSION: "1" };
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
     workers: [
@@ -47,19 +54,25 @@ async function fixture(t) {
           return env[req.headers.get("test-target") ?? "egress"].fetch(req);
         } }`,
         serviceBindings: {
-          ...Object.fromEntries(["egress", "disabled", "unbound"].map(
+          ...Object.fromEntries(["egress", "disabled", "unbound", "budget", "missing-coordinator"].map(
             name => [name, { name, entrypoint: "CountEgress" }]
           )),
           start: { name: "launcher", entrypoint: "StartProbe" },
         },
       },
-      { ...common, name: "egress", script: source, serviceBindings: binding, bindings: enabled },
-      { ...common, name: "disabled", script: source, serviceBindings: binding },
-      { ...common, name: "unbound", script: source, bindings: enabled },
+      { ...common, name: "egress", modules: modules(), serviceBindings: binding, bindings: enabled },
+      { ...common, name: "budget", modules: modules(), bindings: authorityMode, serviceBindings: {
+        ...binding, COUNT_ADMISSION_AUTHORITY: { name: "authority", entrypoint: "CountControlCoordinator" },
+      } },
+      { ...common, name: "missing-coordinator", modules: modules(), bindings: authorityMode, serviceBindings: binding },
+      { ...common, name: "disabled", modules: modules(), serviceBindings: binding },
+      { ...common, name: "unbound", modules: modules(), bindings: enabled },
       {
-        ...common, name: "launcher", serviceBindings: binding, bindings: enabled,
+        ...common, name: "launcher", bindings: enabled, serviceBindings: {
+          ...binding, COUNT_ADMISSION_AUTHORITY: { name: "authority", entrypoint: "CountControlCoordinator" },
+        },
         durableObjects: { START_STATE: { className: "StartState", useSQLite: true } },
-        script: source + `
+        modules: modules(source + `
           import { DurableObject } from "cloudflare:workers";
 
           export class StartProbe extends WorkerEntrypoint {
@@ -76,6 +89,13 @@ async function fixture(t) {
                 COUNT_STAGING_ENABLED: scenario === "off" ? "0" : this.env.COUNT_STAGING_ENABLED,
                 COUNT_DISPATCH: scenario === "unbound" ? undefined : this.env.COUNT_DISPATCH,
               };
+              if (scenario.startsWith("authority")) {
+                config.COUNT_AUTHORITY_ADMISSION = "1";
+                config.COUNT_ADMISSION_AUTHORITY = this.env.COUNT_ADMISSION_AUTHORITY;
+              }
+              const inputs = { COUNT_LOOPBACK_LISTEN: "127.0.0.1:49152" };
+              if (scenario === "authority-raw") inputs.CONTROL_AWS_ENDPOINT = "synthetic";
+              if (scenario === "authority-mutation") inputs.LEAF_SHARED_SECRET = "test-shared";
               const handler = this.ctx.exports.CountEgress;
               const container = {
                 images: { base: "test-image" },
@@ -95,15 +115,14 @@ async function fixture(t) {
                 container.interceptOutboundHttp = async (host, entrypoint) => {
                   calls.push(["intercept", host, entrypoint === handler ? "named-egress" : "wrong"]);
                   await new Promise(resolve => setTimeout(resolve, 1));
+                  if (scenario === "authority-mutation") inputs.CONTROL_AWS_ACCESS_KEY_ID = "synthetic";
                   if (scenario === "registration-fails") throw new Error("unsupported");
                   if (scenario === "running-during-registration") container.running = true;
                   if (scenario === "off-during-registration") config.COUNT_STAGING_ENABLED = "0";
                   if (scenario === "unbound-during-registration") delete config.COUNT_DISPATCH;
                 };
               }
-              const start = () => startCountContainer(ctx, config, {
-                COUNT_LOOPBACK_LISTEN: "127.0.0.1:49152",
-              });
+              const start = () => startCountContainer(ctx, config, inputs);
               if (scenario === "concurrent") {
                 const results = await Promise.allSettled([start(), start()]);
                 return Response.json({ calls, results: results.map(result => result.status) });
@@ -111,7 +130,7 @@ async function fixture(t) {
               const [result] = await Promise.allSettled([start()]);
               return Response.json(calls, { status: result.status === "fulfilled" ? 200 : 503 });
             }
-          }`,
+          }`),
       },
       {
         ...common, name: "authority",
@@ -119,8 +138,21 @@ async function fixture(t) {
           export class CountDispatch extends WorkerEntrypoint {
             fetch(req) { return this.env.OBSERVE.fetch(req); }
           }
+          export class CountControlCoordinator extends WorkerEntrypoint {
+            async admit(request) { return this.operate("admit", request); }
+            async bindDispatch(request) { return this.operate("bind", request); }
+            async operate(route, request) {
+              return (await this.env.OPERATIONS.fetch("http://ops/" + route, {
+                method: "POST", body: JSON.stringify(request),
+              })).json();
+            }
+          }
           export default { fetch() { throw new Error("wrong entrypoint"); } };`,
         serviceBindings: {
+          OPERATIONS: async req => {
+            operations.push({ route: new URL(req.url).pathname, body: await req.json() });
+            return Response.json({ ok: true });
+          },
           OBSERVE: async (req) => {
             assert.equal(req.url, target);
             assert.equal(req.method, "POST");
@@ -134,6 +166,9 @@ async function fixture(t) {
               return Response.json({ error: "unauthorized" }, { status: 401 });
             }
             switch (JSON.parse(body).scenario) {
+              case "grant": return Response.json({
+                epoch: req.headers.get("x-axon-count-epoch"), generation: req.headers.get("x-axon-count-generation"),
+              });
               case "stop": return Response.json({ error: "stopped" }, { status: 503 });
               case "redirect": return Response.redirect("http://unreachable.invalid/");
               case "large": return new Response(new Uint8Array(65537));
@@ -149,7 +184,7 @@ async function fixture(t) {
     ],
   }));
   t.after(() => mf.dispose());
-  return { mf, calls, accepted };
+  return { mf, calls, accepted, operations };
 }
 
 function send(fetcher, url, body, headers = sign(body)) {
@@ -204,6 +239,36 @@ test("pinned workerd uses only the named COUNT binding and preserves signed byte
   assert.deepEqual(accepted, [body]);
 });
 
+test("authority mode relays only the fixed operations and preserves both grant headers", async t => {
+  const { mf, calls, operations } = await fixture(t);
+  const sendWorker = mf.dispatchFetch.bind(mf);
+  const deadline_at_ms = Date.now() + 8000;
+  for (const [route, body] of [
+    ["admit", { budget: { deadline_at_ms } }],
+    ["bind", { deadline_at_ms }],
+  ]) {
+    const url = new URL("/v1/count-" + route, target).href;
+    const wire = JSON.stringify(body);
+    assert.equal((await send(sendWorker, url, wire, { "test-target": "egress" })).status, 404);
+    assert.equal((await send(sendWorker, url, wire, { "test-target": "missing-coordinator" })).status, 503);
+    assert.equal((await send(sendWorker, url + "?extra", wire, { "test-target": "budget" })).status, 404);
+    assert.deepEqual(await (await send(sendWorker, url, wire, { "test-target": "budget" })).json(), { ok: true });
+  }
+  assert.deepEqual(operations, [
+    { route: "/admit", body: { budget: { deadline_at_ms } } },
+    { route: "/bind", body: { deadline_at_ms } },
+  ]);
+  const body = task("grant", deadline_at_ms);
+  const headers = { ...sign(body), "test-target": "budget" };
+  assert.equal((await send(sendWorker, target, body, headers)).status, 401);
+  assert.deepEqual(calls, []);
+  Object.assign(headers, { "x-axon-count-epoch": "2", "x-axon-count-generation": "7" });
+  assert.deepEqual(await (await send(sendWorker, target, body, headers)).json(), { epoch: "2", generation: "7" });
+  assert.deepEqual(await (await send(sendWorker, target, body, { ...headers, "test-target": "egress" })).json(),
+    { epoch: null, generation: null });
+  assert.deepEqual(calls, [body, body]);
+});
+
 async function startupFixture(t) {
   const { mf } = await fixture(t);
   const start = (scenario) => mf.dispatchFetch("http://local/" + scenario, {
@@ -240,6 +305,19 @@ test("Container startup rechecks running state and configuration after registrat
     assert.equal(denied.status, 503, scenario);
     assert.deepEqual(await denied.json(), [intercept], scenario);
   }
+});
+
+test("the standalone authority launcher refuses raw settings and snapshots approved inputs", async t => {
+  const { start, intercept } = await startupFixture(t);
+  const refused = await start("authority-raw");
+  assert.equal(refused.status, 503);
+  assert.deepEqual(await refused.json(), []);
+  const accepted = await start("authority-mutation");
+  assert.equal(accepted.status, 200);
+  const [registered, launch] = await accepted.json();
+  assert.deepEqual(registered, intercept);
+  assert.deepEqual(Object.keys(launch[1].env).sort(),
+    ["COUNT_AUTHORITY_ADMISSION", "COUNT_LOOPBACK_LISTEN", "COUNT_STAGING_ENABLED", "LEAF_SHARED_SECRET"]);
 });
 
 test("the owning Durable Object serializes two Container starts", async (t) => {

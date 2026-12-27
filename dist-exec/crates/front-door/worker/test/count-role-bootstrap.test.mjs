@@ -347,7 +347,7 @@ async function fixture(t) {
         ...common, name: "owner",
         modules: [
           { type: "ESModule", path: "main.js", contents: LAUNCHER },
-          ...await Promise.all(["count-role-bootstrap.js", "count-egress.js", "count-store-egress.js"].map(read)),
+          ...await Promise.all(["count-role-bootstrap.js", "count-authority-env.js", "count-egress.js", "count-store-egress.js"].map(read)),
         ],
         durableObjects: { OWNER: { className: "RoleOwner", useSQLite: true } },
         serviceBindings: {
