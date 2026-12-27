@@ -255,6 +255,29 @@ fn wire_identity(attempt: ScanAttempt) -> ScanResult<Identity> {
     Ok(identity)
 }
 
+pub(crate) fn preflight_request(task: &ScanTask) -> ScanResult<()> {
+    // Leave room for the real attempt identity and relative deadline, which do
+    // not exist until dispatch. Their largest encodings use ASCII digits.
+    let mut task = task.clone();
+    task.set_attempt(u32::MAX);
+    encode_request(
+        &ScanRequest {
+            identity: Identity {
+                job: "x".repeat(128),
+                stage: u32::MAX,
+                stage_attempt: u32::MAX,
+                task: u64::MAX,
+                task_attempt: u32::MAX,
+                scan: u64::MAX,
+                slice: u32::MAX,
+            },
+            remaining_ms: u64::MAX,
+            task,
+        },
+        &mut RequestBody(Vec::new()),
+    )
+}
+
 struct RequestBody(Vec<u8>);
 
 impl Write for RequestBody {
