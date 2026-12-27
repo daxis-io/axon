@@ -27,9 +27,11 @@ async function fixture(t) {
   const source = await readFile(new URL("../src/count-egress.js", import.meta.url), "utf8");
   const calls = [];
   const accepted = [];
+  const operations = [];
   const common = { compatibilityDate: "2026-11-01", modules: true };
   const binding = { COUNT_DISPATCH: { name: "authority", entrypoint: "CountDispatch" } };
   const enabled = { COUNT_STAGING_ENABLED: "1" };
+  const authorityMode = { ...enabled, COUNT_AUTHORITY_ADMISSION: "1" };
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
     workers: [
@@ -47,13 +49,17 @@ async function fixture(t) {
           return env[req.headers.get("test-target") ?? "egress"].fetch(req);
         } }`,
         serviceBindings: {
-          ...Object.fromEntries(["egress", "disabled", "unbound"].map(
+          ...Object.fromEntries(["egress", "disabled", "unbound", "budget", "missing-coordinator"].map(
             name => [name, { name, entrypoint: "CountEgress" }]
           )),
           start: { name: "launcher", entrypoint: "StartProbe" },
         },
       },
       { ...common, name: "egress", script: source, serviceBindings: binding, bindings: enabled },
+      { ...common, name: "budget", script: source, bindings: authorityMode, serviceBindings: {
+        ...binding, COUNT_ADMISSION_AUTHORITY: { name: "authority", entrypoint: "CountControlCoordinator" },
+      } },
+      { ...common, name: "missing-coordinator", script: source, bindings: authorityMode, serviceBindings: binding },
       { ...common, name: "disabled", script: source, serviceBindings: binding },
       { ...common, name: "unbound", script: source, bindings: enabled },
       {
@@ -119,8 +125,21 @@ async function fixture(t) {
           export class CountDispatch extends WorkerEntrypoint {
             fetch(req) { return this.env.OBSERVE.fetch(req); }
           }
+          export class CountControlCoordinator extends WorkerEntrypoint {
+            async admit(request) { return this.operate("admit", request); }
+            async bindDispatch(request) { return this.operate("bind", request); }
+            async operate(route, request) {
+              return (await this.env.OPERATIONS.fetch("http://ops/" + route, {
+                method: "POST", body: JSON.stringify(request),
+              })).json();
+            }
+          }
           export default { fetch() { throw new Error("wrong entrypoint"); } };`,
         serviceBindings: {
+          OPERATIONS: async req => {
+            operations.push({ route: new URL(req.url).pathname, body: await req.json() });
+            return Response.json({ ok: true });
+          },
           OBSERVE: async (req) => {
             assert.equal(req.url, target);
             assert.equal(req.method, "POST");
@@ -134,6 +153,9 @@ async function fixture(t) {
               return Response.json({ error: "unauthorized" }, { status: 401 });
             }
             switch (JSON.parse(body).scenario) {
+              case "grant": return Response.json({
+                epoch: req.headers.get("x-axon-count-epoch"), generation: req.headers.get("x-axon-count-generation"),
+              });
               case "stop": return Response.json({ error: "stopped" }, { status: 503 });
               case "redirect": return Response.redirect("http://unreachable.invalid/");
               case "large": return new Response(new Uint8Array(65537));
@@ -149,7 +171,7 @@ async function fixture(t) {
     ],
   }));
   t.after(() => mf.dispose());
-  return { mf, calls, accepted };
+  return { mf, calls, accepted, operations };
 }
 
 function send(fetcher, url, body, headers = sign(body)) {
@@ -202,6 +224,36 @@ test("pinned workerd uses only the named COUNT binding and preserves signed byte
   assert.equal((await send(sendWorker, target, task("redirect"))).status, 502);
   assert.equal((await send(sendWorker, target, task("large"))).status, 502);
   assert.deepEqual(accepted, [body]);
+});
+
+test("authority mode relays only the fixed operations and preserves both grant headers", async t => {
+  const { mf, calls, operations } = await fixture(t);
+  const sendWorker = mf.dispatchFetch.bind(mf);
+  const deadline_at_ms = Date.now() + 8000;
+  for (const [route, body] of [
+    ["admit", { budget: { deadline_at_ms } }],
+    ["bind", { deadline_at_ms }],
+  ]) {
+    const url = new URL("/v1/count-" + route, target).href;
+    const wire = JSON.stringify(body);
+    assert.equal((await send(sendWorker, url, wire, { "test-target": "egress" })).status, 404);
+    assert.equal((await send(sendWorker, url, wire, { "test-target": "missing-coordinator" })).status, 503);
+    assert.equal((await send(sendWorker, url + "?extra", wire, { "test-target": "budget" })).status, 404);
+    assert.deepEqual(await (await send(sendWorker, url, wire, { "test-target": "budget" })).json(), { ok: true });
+  }
+  assert.deepEqual(operations, [
+    { route: "/admit", body: { budget: { deadline_at_ms } } },
+    { route: "/bind", body: { deadline_at_ms } },
+  ]);
+  const body = task("grant", deadline_at_ms);
+  const headers = { ...sign(body), "test-target": "budget" };
+  assert.equal((await send(sendWorker, target, body, headers)).status, 401);
+  assert.deepEqual(calls, []);
+  Object.assign(headers, { "x-axon-count-epoch": "2", "x-axon-count-generation": "7" });
+  assert.deepEqual(await (await send(sendWorker, target, body, headers)).json(), { epoch: "2", generation: "7" });
+  assert.deepEqual(await (await send(sendWorker, target, body, { ...headers, "test-target": "egress" })).json(),
+    { epoch: null, generation: null });
+  assert.deepEqual(calls, [body, body]);
 });
 
 async function startupFixture(t) {

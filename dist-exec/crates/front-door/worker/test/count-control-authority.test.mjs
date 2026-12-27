@@ -154,7 +154,7 @@ test("flags alone do not open the committed placeholders, and valid pins alone d
   assert.deepEqual(await s.keys(), []);
 });
 
-test("no other checked-in Worker config names the authority's bucket, class or service, and only its entry imports it", async () => {
+test("authority consumers receive only their named services; no other Worker config has the raw bucket or class", async () => {
   const configs = (await readdir(distExec, { recursive: true }))
     .filter((p) => /(^|\/)wrangler[^/]*\.(toml|jsonc?)$/.test(p) && !p.includes("node_modules") && !p.includes("target/"));
   assert.ok(configs.length >= 11, `found ${configs.length} configs`);
@@ -162,9 +162,26 @@ test("no other checked-in Worker config names the authority's bucket, class or s
   assert.equal(own.r2_buckets.length, 1);
   assert.deepEqual(own.durable_objects.bindings, [{ name: "COUNT_CONTROL_AUTHORITY", class_name: "CountControlAuthority" }]);
   assert.deepEqual(own.migrations, [{ tag: "v1", new_sqlite_classes: ["CountControlAuthority"] }]);
+  const consumers = [
+    [join(worker, "wrangler.count-egress.toml"), ["CountControlCoordinator"]],
+    [join(worker, "wrangler.private-count.toml"), ["CountControlDispatch", "CountControlStop"]],
+    [join(distExec, "crates/scan-leaf-worker/wrangler.private-count.toml"), ["CountControlStop"]],
+  ];
+  for (const [config, entrypoints] of consumers) {
+    const { rawConfig } = experimental_readRawConfig({ config });
+    const { vars, r2_buckets = [], services } = rawConfig.env["authority-budget"];
+    assert.deepEqual(services.filter(service => service.service === own.name).map(service => service.entrypoint), entrypoints);
+    assert.ok(r2_buckets.every(bucket => bucket.binding !== "CONTROL"));
+    assert.equal(rawConfig.env["authority-budget"].workers_dev, false);
+    assert.equal(rawConfig.env["authority-budget"].preview_urls, false);
+    if (entrypoints.includes("CountControlCoordinator")) {
+      assert.deepEqual([vars.COUNT_STAGING_ENABLED, vars.COUNT_AUTHORITY_ADMISSION], ["0", "0"]);
+    }
+  }
   for (const path of configs.map((p) => join(distExec, p)).filter((p) => p !== CONFIG)) {
     const text = await readFile(path, "utf8");
-    for (const name of [own.r2_buckets[0].bucket_name, own.name, "CountControl", "COUNT_CONTROL_AUTHORITY"]) {
+    for (const name of [own.r2_buckets[0].bucket_name, "COUNT_CONTROL_AUTHORITY",
+      ...(consumers.some(([pathName]) => path === pathName) ? [] : [own.name, "CountControl"])]) {
       assert.ok(!text.includes(name), `${path} names ${name}`);
     }
   }

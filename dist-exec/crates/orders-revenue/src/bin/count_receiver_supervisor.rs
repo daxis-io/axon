@@ -365,14 +365,24 @@ async fn supervise(
     requests: &mut mpsc::Receiver<Delivery>,
     until: Instant,
 ) -> Outcome<()> {
-    children.forwarder = Some(spawn_forwarder(&sibling(FORWARDER)?, pins.forwarder)?);
+    let authority_admission = match std::env::var("COUNT_AUTHORITY_ADMISSION").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => return Err("invalid COUNT authority admission opt-in".into()),
+    };
+    children.forwarder = Some(spawn_forwarder(
+        &sibling(FORWARDER)?,
+        pins.forwarder,
+        authority_admission,
+    )?);
     forwarder_bound(pins.forwarder, children, until).await?;
     let profile = await_profile(pins, dir, children, requests, until).await?;
     spawn_receiver(
         children,
         &sibling(RECEIVER)?,
         &dir.join(PROFILE_NAME),
-        &pins.profile_sha,
+        pins,
+        authority_admission,
     )?;
     let address = receiver_address(children, until).await?;
     await_readiness(pins, children, requests, until, &profile, address).await?;
@@ -387,10 +397,14 @@ fn sibling(name: &str) -> Outcome<PathBuf> {
     Ok(dir.join(name))
 }
 
-fn spawn_forwarder(path: &Path, listen: SocketAddr) -> Outcome<Child> {
+fn spawn_forwarder(path: &Path, listen: SocketAddr, authority_admission: bool) -> Outcome<Child> {
     Ok(Command::new(path)
         .env_clear()
         .env("COUNT_STAGING_ENABLED", "1")
+        .env(
+            "COUNT_AUTHORITY_ADMISSION",
+            if authority_admission { "1" } else { "0" },
+        )
         .env("COUNT_LOOPBACK_LISTEN", listen.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -399,7 +413,13 @@ fn spawn_forwarder(path: &Path, listen: SocketAddr) -> Outcome<Child> {
         .spawn()?)
 }
 
-fn spawn_receiver(children: &mut Children, path: &Path, profile: &Path, sha: &str) -> Outcome<()> {
+fn spawn_receiver(
+    children: &mut Children,
+    path: &Path,
+    profile: &Path,
+    pins: &Pins,
+    authority_admission: bool,
+) -> Outcome<()> {
     let env: Vec<(&str, String)> = RECEIVER_ENV
         .iter()
         .filter_map(|key| std::env::var(key).ok().map(|value| (*key, value)))
@@ -407,9 +427,14 @@ fn spawn_receiver(children: &mut Children, path: &Path, profile: &Path, sha: &st
     let mut child = Command::new(path)
         .arg("--authorized-handoff")
         .arg(profile)
-        .arg(sha)
+        .arg(&pins.profile_sha)
         .env_clear()
         .envs(env)
+        .env(
+            "COUNT_AUTHORITY_ADMISSION",
+            if authority_admission { "1" } else { "0" },
+        )
+        .env("COUNT_LOOPBACK_LISTEN", pins.forwarder.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

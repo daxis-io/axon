@@ -13,3 +13,23 @@ COUNT_STAGING_ENABLED = "0"
 binding = "COUNT_DISPATCH"
 service = "axon-private-count-dispatch"
 entrypoint = "CountDispatch"
+
+# Copy these named bindings into the owning Container Worker when selecting this mode.
+[env.authority-budget]
+name = "axon-private-count-budget-egress"
+workers_dev = false
+preview_urls = false
+
+[env.authority-budget.vars]
+COUNT_STAGING_ENABLED = "0"
+COUNT_AUTHORITY_ADMISSION = "0"
+
+[[env.authority-budget.services]]
+binding = "COUNT_DISPATCH"
+service = "axon-private-count-budget-dispatch"
+entrypoint = "CountDispatch"
+
+[[env.authority-budget.services]]
+binding = "COUNT_ADMISSION_AUTHORITY"
+service = "axon-count-control-authority"
+entrypoint = "CountControlCoordinator"

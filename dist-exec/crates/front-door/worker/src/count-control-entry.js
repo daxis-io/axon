@@ -50,6 +50,7 @@ export class CountControlStop extends WorkerEntrypoint {
     const started = Date.now();
     let timer;
     let status = "unknown";
+    const config = controlConfig(this.env);
     try {
       status = await Promise.race([
         new Promise((resolve) => { timer = setTimeout(() => resolve("unknown"), STOP_READ_WAIT_MS); }),
@@ -60,13 +61,16 @@ export class CountControlStop extends WorkerEntrypoint {
     } finally {
       clearTimeout(timer);
     }
+    const owner = config && Array.from(new Uint8Array(await crypto.subtle.digest(
+      "SHA-256", new TextEncoder().encode(config.owner))), byte => byte.toString(16).padStart(2, "0")).join("");
     const elapsed = Date.now() - started;
-    if (!["running", "stopped"].includes(status) || elapsed < 0 || elapsed >= STOP_READ_WAIT_MS) {
+    if (!config || !["running", "stopped"].includes(status) || elapsed < 0 || elapsed >= STOP_READ_WAIT_MS) {
       return refuse(503, "stop_unknown", noStore);
     }
     return new Response(null, {
       status: status === "running" ? 204 : 423,
-      headers: { ...noStore, "x-axon-stop-root-v1": this.env.COUNT_CONTROL_SCOPE },
+      headers: { ...noStore, "x-axon-stop-root-v1": config.scope,
+        "x-axon-count-execution": config.execution_id, "x-axon-count-owner": owner },
     });
   }
 }

@@ -1,8 +1,9 @@
-# COUNT CONTROL AUTHORITY - PLACEHOLDERS ONLY. NOT DEPLOYED. CLOSED AS COMMITTED. NO CONSUMER IS WIRED.
+# COUNT CONTROL AUTHORITY - PLACEHOLDERS ONLY. NOT DEPLOYED. CLOSED AS COMMITTED.
 #
-# A private Worker with three named entrypoints, reached only through Service bindings:
+# A private Worker with four named entrypoints, reached only through Service bindings:
 #   CountControlOperator     install STOP, status
-#   CountControlCoordinator  admit one pinned execution, status
+#   CountControlCoordinator  admit one pinned execution, bind its exact task, status
+#   CountControlDispatch     spend one bound dispatch
 #   CountControlStop         GET /v1/status (204 / 423 / 503)
 # No route, no workers.dev, no preview URL, and its default handler answers 404. It alone binds the
 # bucket and the Durable Object class below. This file cannot stop an account administrator, another
@@ -19,6 +20,8 @@ preview_urls = false
 COUNT_CONTROL_ENABLED = "0"
 # Anything but "1" refuses admission and keeps an unstopped STOP read at 503. STOP still installs.
 COUNT_CONTROL_ADMISSION = "0"
+COUNT_CONTROL_BUDGET_DISPATCH = "0"
+COUNT_CONTROL_BUDGET_MAX_BYTES = "0"
 # The authorized root (trailing slash), one execution (64 hex) and its never-reused owner token.
 COUNT_CONTROL_SCOPE = "r2://<EXCHANGE_BUCKET>/<COUNT_ROOT>/"
 COUNT_CONTROL_EXECUTION_ID = "<EXECUTION_ID>"

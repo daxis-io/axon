@@ -16,6 +16,9 @@ use std::sync::atomic::Ordering;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+#[path = "handoff/authority_admission.rs"]
+mod authority_admission;
+
 #[cfg(feature = "count-admission-qualification")]
 #[path = "handoff/scoped_admission.rs"]
 mod scoped_admission;
@@ -315,6 +318,7 @@ struct Ingress {
     used_marker: PathBuf,
     profile_sha: String,
     hosted: Option<HostedAdmission>,
+    authority: Option<authority_admission::AuthorityAdmission>,
     #[cfg(feature = "count-admission-qualification")]
     scoped: Option<scoped_admission::ScopedAdmission>,
     manifest: Vec<Entry>,
@@ -338,7 +342,6 @@ enum Rejection {
     Stopped,
     #[cfg(feature = "count-admission-qualification")]
     QualificationAdmissionSettled,
-    #[cfg(feature = "count-admission-qualification")]
     ScopedAdmissionRefused,
     #[cfg(feature = "count-admission-qualification")]
     QualificationCaptureSettled,
@@ -355,9 +358,10 @@ impl IntoResponse for Rejection {
             Self::ExecutionFailed | Self::OutcomeUnknown => StatusCode::BAD_GATEWAY,
             Self::Stopped => StatusCode::SERVICE_UNAVAILABLE,
             #[cfg(feature = "count-admission-qualification")]
-            Self::QualificationAdmissionSettled
-            | Self::QualificationCaptureSettled
-            | Self::ScopedAdmissionRefused => StatusCode::SERVICE_UNAVAILABLE,
+            Self::QualificationAdmissionSettled | Self::QualificationCaptureSettled => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Self::ScopedAdmissionRefused => StatusCode::SERVICE_UNAVAILABLE,
         };
         (
             status,
@@ -520,7 +524,11 @@ async fn receive(
     {
         return Err(Rejection::ReadLimitExceeded);
     }
-    if scan_cap == 0
+    if state
+        .authority
+        .as_ref()
+        .is_some_and(|authority| authority.bytes > scan_cap)
+        || scan_cap == 0
         || state
             .hosted
             .as_ref()
@@ -536,6 +544,11 @@ async fn receive(
     }
     let request_deadline = body_deadline
         .min(tokio::time::Instant::now() + Duration::from_millis(deadline_at_ms - now));
+    if let Some(authority) = &state.authority {
+        return authority
+            .run(&state, deadline_at_ms, request_deadline)
+            .await;
+    }
     let preview_cap = request.max_preview_string_bytes.unwrap_or(u64::MAX);
     #[cfg(feature = "count-admission-qualification")]
     if let Some(scoped) = &state.scoped {
@@ -1033,7 +1046,13 @@ fn load_ingress(
     {
         return Err("COUNT writer qualification requires scoped exchange and readiness".into());
     }
-    let hosted_profile = profile.hosted.as_ref();
+    let authority =
+        authority_admission::AuthorityAdmission::configure(&profile, sha, &manifest, deployment)?;
+    #[cfg(feature = "count-admission-qualification")]
+    if authority.is_some() && scoped.is_some() {
+        return Err("COUNT authority admission and qualification transports are exclusive".into());
+    }
+    let hosted_profile = profile.hosted.as_ref().filter(|_| authority.is_none());
     #[cfg(feature = "count-admission-qualification")]
     let hosted_profile = hosted_profile.filter(|_| scoped.is_none());
     let hosted = hosted_profile
@@ -1041,7 +1060,7 @@ fn load_ingress(
         .transpose()?;
     let count_ipc_bytes = encode_count(0)?.len() as u64;
     let readiness = if let Some(config) = profile.readiness.take() {
-        let readiness_enabled = hosted.is_some();
+        let readiness_enabled = hosted.is_some() || authority.is_some();
         #[cfg(feature = "count-admission-qualification")]
         let readiness_enabled = readiness_enabled || writer_token.is_some();
         if !readiness_enabled
@@ -1082,6 +1101,7 @@ fn load_ingress(
         used_marker,
         profile_sha: sha.into(),
         hosted,
+        authority,
         #[cfg(feature = "count-admission-qualification")]
         scoped,
         manifest,
