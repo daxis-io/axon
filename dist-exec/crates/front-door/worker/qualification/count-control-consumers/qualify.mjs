@@ -1279,6 +1279,26 @@ if (loopbackBin) {
     await s.record({}, { localTableOpens: true });
   });
 
+  test("provider-ambiguous-spend", async t => {
+    const s = await providerBoot(t);
+    const { query } = await s.spawn();
+    await s.inspect("testArm", { op: "spent" });
+    const pending = query();
+    await untilPaused(s);
+    try {
+      assert.deepEqual(await pending, unknown);
+      assert.equal(s.calls.at(-1).reply.error, "count_dispatch_unknown");
+      assert.equal((await s.snapshot()).rows.control_dispatch[0].spent, 1);
+    } finally {
+      await s.inspect("testRelease");
+    }
+    assert.deepEqual(await s.replay(), [403, "count_dispatch_refused"]);
+    assert.deepEqual(await query(), used);
+    assert.deepEqual(s.trace, []);
+    assert.deepEqual((await s.snapshot()).claims, []);
+    await s.record({}, { localTableOpens: true });
+  });
+
   for (const phase of ["admit", "bind", "dispatch"]) {
     test("provider-ambiguous-" + phase, async t => {
       const s = await providerBoot(t);

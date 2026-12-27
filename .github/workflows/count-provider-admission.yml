@@ -58,6 +58,7 @@ jobs:
           cargo clippy --locked -p axon-orders-revenue -p axon-count-loopback --bins --features axon-orders-revenue/count-admission-qualification -- -D warnings
           cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff:: \
             | tee "$receipts/receiver-tests.tap"
+          cargo build --locked -p axon-count-loopback --bin axon-count-loopback
           cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor -- --test-threads=1 \
             | tee "$receipts/supervisor-tests.tap"
           cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics \
@@ -100,7 +101,7 @@ jobs:
           }
           offline --test --test-name-pattern '^provider-' crates/front-door/worker/qualification/count-control-consumers/qualify.mjs \
             | tee "$receipts/provider.tap"
-          for case in cap-and-identity-before-any-effects exact-signed-leaf-once stop-between-bind-and-spend ambiguous-admit ambiguous-bind ambiguous-dispatch; do
+          for case in cap-and-identity-before-any-effects exact-signed-leaf-once stop-between-bind-and-spend ambiguous-spend ambiguous-admit ambiguous-bind ambiguous-dispatch; do
             grep -E "^ok [0-9]+ - provider-$case$" "$receipts/provider.tap"
             jq -e --arg name "provider-$case" '.results | has($name)' "$receipts/cases.json" >/dev/null
           done
