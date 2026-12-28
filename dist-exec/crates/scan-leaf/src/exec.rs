@@ -51,8 +51,8 @@ pub const FETCH_CONCURRENCY: usize = 4;
 pub const FOOTER_PREFETCH: u64 = 64 * 1024;
 /// Rows per decoded batch.
 pub const BATCH_ROWS: usize = 8192;
-/// An export decodes, and reconstructs at once, at most `max_buffered_bytes / 16` of data.
-const EXPORT_BATCH_FRACTION: u64 = 16;
+/// Target size for decoding and reconstructing variable-width batches: `max_buffered_bytes / 16` of data.
+const SCAN_BATCH_FRACTION: u64 = 16;
 
 /// Executes one version 1 scan task. Never panics on bad input: every failure becomes a typed
 /// `LeafErrorV1`, and metrics reflect the work done up to that point.
@@ -753,13 +753,8 @@ async fn scan_file(
     );
 
     let covers_file = file.row_groups.len() == metadata.num_row_groups();
-    // A fused probe scan (`Sink::Stream`) decodes exactly as an export does: the same
-    // admissions, so the same memory contract.
-    let export = matches!(&*sink, Sink::Export(_) | Sink::Stream(_));
-    // An export admits what rebuilding a row allocates beyond its decoded columns (literals,
-    // missing columns, the row index) and decodes dictionary-encoded byte arrays as
-    // dictionaries, expanding them itself once their exact size is admitted.
-    let row_bytes = if export {
+    // Every sink can expand dictionary keys, literals and missing columns.
+    let row_bytes = {
         let missing = layout
             .iter()
             .filter(|(_, r)| matches!(r, Root::Missing))
@@ -770,9 +765,18 @@ async fn scan_file(
             .collect::<Result<Vec<_>>>()?;
         let row_index = layout.iter().any(|(_, r)| matches!(r, Root::RowIndex));
         dictionary::reconstruction_row_bytes(&fp.sources, &missing, row_index)
-    } else {
-        0
     };
+    // Keep the fixed-width inline path's batch boundaries and exact range accounting.
+    let descr = metadata.file_metadata().schema_descr();
+    let bounded = matches!(&*sink, Sink::Export(_) | Sink::Stream(_))
+        || row_bytes > 0
+        || (0..descr.num_columns()).any(|leaf| {
+            mask.leaf_included(leaf)
+                && matches!(
+                    descr.column(leaf).physical_type(),
+                    parquet::basic::Type::BYTE_ARRAY | parquet::basic::Type::FIXED_LEN_BYTE_ARRAY
+                )
+        });
     // Nested fields missing from this file (schema evolution), null-filled per range.
     let evolution = |range: &RecordBatch| evolution_bytes(range, plan, fp, &layout);
     let logical = |range: &RecordBatch| {
@@ -786,8 +790,7 @@ async fn scan_file(
     for rg in &file.row_groups {
         ctx.deadline.check(ctx.clock)?;
         let group = metadata.row_group(rg.index as usize);
-        let descr = metadata.file_metadata().schema_descr();
-        let (hint, hinted_leaves) = match if export {
+        let (hint, hinted_leaves) = match if bounded {
             dictionary::dictionary_hint(
                 reader_md.schema(),
                 &roots_needed,
@@ -810,13 +813,18 @@ async fn scan_file(
             Some((hint, leaves)) => (Some(hint), leaves),
             None => (None, Vec::new()),
         };
-        let hinted = hint.as_ref().and_then(|hint| {
-            ArrowReaderMetadata::try_new(
-                metadata.clone(),
-                ArrowReaderOptions::new().with_schema(hint.clone()),
-            )
-            .ok()
-        });
+        let hinted = hint
+            .as_ref()
+            .map(|hint| {
+                ArrowReaderMetadata::try_new(
+                    metadata.clone(),
+                    ArrowReaderOptions::new().with_schema(hint.clone()),
+                )
+                .map_err(|e| {
+                    LeafError::unsupported(format!("cannot preserve dictionary encoding: {e}"))
+                })
+            })
+            .transpose()?;
         let dictionaries = hinted.is_some();
         // A dictionary chunk whose pages are not all dictionary-encoded may fall back to plain
         // pages: the Parquet reader then expands the batch's dictionary rows itself (parquet 60's
@@ -860,28 +868,31 @@ async fn scan_file(
                 )));
             }
         }
-        let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(
-            hinted.unwrap_or_else(|| reader_md.clone()),
-        )
-        .with_projection(mask.clone())
-        .with_row_groups(vec![rg.index as usize])
-        .with_batch_size(if export {
+        let pages = if bounded {
+            dictionary::decode_reserve(group, &mask, &hinted_leaves)?
+        } else {
+            0
+        };
+        let batch_rows = if bounded {
+            // Leave room for the codec before choosing the batch size. Use only
+            // task and file metadata here so retries produce the same batches.
+            let available = ctx.limits.max_buffered_bytes.saturating_sub(pages);
             // The projected columns' decoded bytes (dictionary keys for dictionary
             // columns), plus what rebuilding each row adds.
             let projected: u64 = (0..descr.num_columns())
-                .filter(|c| roots_needed.contains(&descr.get_column_root_idx(*c)))
-                .map(|c| u64::try_from(group.column(c).uncompressed_size()).unwrap_or(0))
-                .sum();
+                .filter(|c| mask.leaf_included(*c))
+                .map(|c| u64::try_from(group.column(c).uncompressed_size()).unwrap_or(u64::MAX))
+                .fold(0, u64::saturating_add);
             let rows = u64::try_from(group.num_rows()).unwrap_or(0);
             let rows_per_batch = ExportSink::batch_rows(
-                ctx.limits.max_buffered_bytes,
+                available,
                 projected.saturating_add(rows.saturating_mul(row_bytes)),
                 rows,
             );
             // At most the per-batch allowance expanded by a fallback: the repeated leaves' fixed
             // bound plus `spill_row` a row (one row a batch once the fixed bound alone passes
             // the allowance; it fits what the budget leaves, checked above).
-            let allowance = ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION;
+            let allowance = available / SCAN_BATCH_FRACTION;
             let cap = if spill_fixed >= allowance && spill_fixed > 0 {
                 1
             } else {
@@ -895,12 +906,39 @@ async fn scan_file(
             rows_per_batch.min(cap)
         } else {
             BATCH_ROWS
-        })
+        };
+        let reserve = pages
+            .checked_add(spill_fixed)
+            .and_then(|n| n.checked_add(spill_row.checked_mul(rg.num_rows.min(batch_rows as u64))?))
+            .ok_or_else(|| LeafError::limit("Parquet decode reservation overflow"))?;
+        let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(
+            hinted.unwrap_or_else(|| reader_md.clone()),
+        )
+        .with_projection(mask.clone())
+        .with_row_groups(vec![rg.index as usize])
+        .with_batch_size(batch_rows)
         .build()?;
         let mut offset = 0u64;
         let mut deleted = 0u64;
         loop {
             ctx.deadline.check(ctx.clock)?;
+            // Re-check before entering the codec. Input buffers and retained
+            // aggregation / sink state may have grown since the previous call.
+            if reserve != 0 && offset < rg.num_rows {
+                let total = ctx
+                    .checked_held()
+                    .and_then(|n| n.checked_add(decoder.buffered_bytes()))
+                    .and_then(|n| n.checked_add(reserve))
+                    .filter(|&n| n <= ctx.limits.max_buffered_bytes)
+                    .ok_or_else(|| {
+                        LeafError::limit(format!(
+                            "{}: decompressing and reconstructing projected Parquet columns needs \
+                         {reserve} bytes plus live buffers, max_buffered_bytes {}",
+                            file.path, ctx.limits.max_buffered_bytes
+                        ))
+                    })?;
+                ctx.note_buffered(total);
+            }
             match decoder.try_decode()? {
                 DecodeResult::NeedsData(ranges) => {
                     let held = decoder.buffered_bytes();
@@ -920,7 +958,7 @@ async fn scan_file(
                     let n = batch.num_rows() as u64;
                     offset += n;
                     ctx.metrics.rows_read += n;
-                    if !export {
+                    if !bounded {
                         let (removed, _) = process_batch(
                             ctx,
                             plan,
@@ -931,6 +969,7 @@ async fn scan_file(
                             dv.as_ref(),
                             sink,
                             None,
+                            0,
                         )?;
                         deleted += removed;
                         continue;
@@ -938,7 +977,9 @@ async fn scan_file(
                     // Each row range is admitted (its dictionaries expanded and its literals
                     // rebuilt, exactly) before it is reconstructed; a batch whose
                     // reconstruction exceeds the per-batch allowance goes in smaller ranges.
-                    let batch_bytes = slice_cost(&batch);
+                    // A slice retains all backing buffers. Keep the reservation as
+                    // a floor while the decoder and aggregation state coexist.
+                    let batch_bytes = (batch.get_array_memory_size() as u64).max(reserve);
                     // Expanded dictionaries do not share the decoded batch's buffers: it stays
                     // held next to them.
                     let held = decoder.buffered_bytes().saturating_add(if dictionaries {
@@ -946,10 +987,10 @@ async fn scan_file(
                     } else {
                         0
                     });
-                    let allowance = (ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION).max(1);
+                    let allowance = (ctx.limits.max_buffered_bytes / SCAN_BATCH_FRACTION).max(1);
                     for (at, len) in dictionary::Ranges::new(&batch, allowance, &logical) {
                         let range = batch.slice(at, len);
-                        admit_reconstruction(
+                        let live = admit_reconstruction(
                             ctx,
                             &range,
                             row_bytes,
@@ -966,6 +1007,7 @@ async fn scan_file(
                             dv.as_ref(),
                             sink,
                             dictionaries.then_some(plain.as_slice()),
+                            live,
                         )?;
                         deleted += removed;
                         match (rows, &mut *sink) {
@@ -1013,7 +1055,7 @@ async fn scan_file(
     Ok(())
 }
 
-/// Admits reconstructing `range` (an export's decoded rows): its dictionaries expanded, its
+/// Admits reconstructing `range` (a scan's decoded rows): its dictionaries expanded, its
 /// literals rebuilt ([`dictionary::reconstruction_bytes`], exact) and its missing nested fields
 /// null-filled (`evolution`), next to what the task holds and `held` (the decoder's buffers and
 /// the decoded batch). Refused with `LimitExceeded` before anything is allocated.
@@ -1023,7 +1065,7 @@ fn admit_reconstruction(
     row_bytes: u64,
     evolution: u64,
     held: u64,
-) -> Result<()> {
+) -> Result<u64> {
     let extra = dictionary::reconstruction_bytes(range, row_bytes).saturating_add(evolution);
     let besides = ctx.held().saturating_add(held);
     let total = besides.saturating_add(extra);
@@ -1036,7 +1078,7 @@ fn admit_reconstruction(
         )));
     }
     ctx.note_buffered(total);
-    Ok(())
+    Ok(held.saturating_add(extra))
 }
 
 /// What null-filling the nested fields missing from this file allocates for `range`: every
@@ -1217,6 +1259,7 @@ fn process_batch(
     dv: Option<&RoaringTreemap>,
     sink: &mut Sink<'_>,
     plain: Option<&[arrow_schema::DataType]>,
+    live: u64,
 ) -> Result<(u64, Option<RecordBatch>)> {
     let n = batch.num_rows();
     let keep = dv.and_then(|b| dv_mask(b, start, n as u64));
@@ -1238,7 +1281,7 @@ fn process_batch(
             Some((mask, _)) => filter_array(col.as_ref(), mask)?,
             None => col,
         };
-        // Dictionaries (an export's hint) are expanded after the deletion vector, once the
+        // Dictionaries are expanded after the deletion vector, once the
         // caller admitted their size.
         let col = match (plain, root) {
             (Some(plain), Root::Column(c)) => dictionary::expand(col, &plain[*c])?,
@@ -1276,20 +1319,25 @@ fn process_batch(
         return Ok((deleted, Some(work)));
     }
     // New groups (version 2) and distinct values are checked against what the buffer budget
-    // leaves after retained file bytes before each is inserted.
-    sink.set_byte_budget(ctx.limits.max_buffered_bytes.saturating_sub(ctx.retained));
+    // leaves after retained file bytes and the active batch.
+    sink.set_byte_budget(
+        ctx.limits
+            .max_buffered_bytes
+            .saturating_sub(ctx.retained)
+            .saturating_sub(live),
+    );
     sink.push(&work)?;
     let state = sink.state_bytes();
     if state != ctx.state {
         // Distinct sets live for the whole task: charge them like retained bytes.
         ctx.state = state;
-        ctx.note_buffered(ctx.held());
-        if ctx.held() > ctx.limits.max_buffered_bytes {
+        let total = ctx.held().saturating_add(live);
+        ctx.note_buffered(total);
+        if total > ctx.limits.max_buffered_bytes {
             return Err(LeafError::limit(format!(
                 "aggregation state holds {state} bytes (holding {} total), \
                  max_buffered_bytes {}",
-                ctx.held(),
-                ctx.limits.max_buffered_bytes
+                total, ctx.limits.max_buffered_bytes
             )));
         }
     }
@@ -1704,7 +1752,7 @@ impl ExportSink<'_> {
     /// range after decoding, so a batch this underestimates is split, never over-allocated.
     fn batch_rows(max_buffered: u64, bytes: u64, rows: u64) -> usize {
         let width = (bytes / rows.max(1)).max(1);
-        usize::try_from((max_buffered / EXPORT_BATCH_FRACTION) / width)
+        usize::try_from((max_buffered / SCAN_BATCH_FRACTION) / width)
             .unwrap_or(BATCH_ROWS)
             .clamp(1, BATCH_ROWS)
     }

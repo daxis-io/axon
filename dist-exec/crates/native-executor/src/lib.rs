@@ -35,6 +35,9 @@ pub struct OutputConfig {
     pub store: Arc<dyn CommitStore>,
 }
 
+/// Aggregate task-buffer budget shared across all scan slots.
+pub const DEFAULT_MAX_BUFFERED_BYTES: u64 = 1 << 30;
+
 pub struct Config {
     pub secret: String,
     pub reader: ObjectStoreRangeReader,
@@ -121,7 +124,7 @@ impl Config {
             output: None,
             output_error: None,
             concurrency,
-            max_buffered_bytes: 1 << 30,
+            max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
             max_body_bytes: 1 << 20,
             timeout: Duration::from_secs(120),
             scratch_root: None,

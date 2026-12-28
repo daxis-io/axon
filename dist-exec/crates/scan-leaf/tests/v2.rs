@@ -202,7 +202,10 @@ fn distinct_sets_are_charged_against_the_buffer_budget() {
     let without = run_v2(&v2(&task, Some(counting), None, 3000), &io);
     let with = run_v2(&v2(&task, Some(distinct.clone()), None, 3000), &io);
     let charged = 3000 * (DISTINCT_VALUE_BYTES + 24);
-    assert!(without.metrics.peak_buffered_bytes <= file_size.max(64 * 1024));
+    // The decoder now reserves page and Arrow memory beyond the encoded input.
+    assert!(without.outcome.is_ok());
+    assert!(without.metrics.peak_buffered_bytes > file_size.max(64 * 1024));
+    assert!(without.metrics.peak_buffered_bytes < charged);
     assert!(
         with.metrics.peak_buffered_bytes >= charged,
         "{:?}",
@@ -217,7 +220,7 @@ fn distinct_sets_are_charged_against_the_buffer_budget() {
     assert_eq!(values.len(), 3000);
     // Fits the decoder easily, not the distinct set: LimitExceeded once the state outgrows it.
     let mut tight = v2(&task, Some(distinct.clone()), None, 3000);
-    tight.limits.max_buffered_bytes = charged / 2;
+    tight.limits.max_buffered_bytes = (without.metrics.peak_buffered_bytes + charged) / 2;
     assert!(tight.limits.max_buffered_bytes > without.metrics.peak_buffered_bytes);
     let r = run_v2(&tight, &io);
     let error = r.outcome.unwrap_err();
@@ -364,13 +367,16 @@ fn a_batch_crossing_the_budget_fails_before_the_crossing_value_is_held() {
     assert!(ok.outcome.is_ok(), "{:?}", ok.outcome);
     let per_value = DISTINCT_VALUE_BYTES + 1024;
     let global = GROUP_BYTES + GROUP_SLOT_BYTES;
-    // The single decoded batch holds all 1000 values; a budget for 300 of them (above the
-    // decoder's own peak) must stop the batch part way, before the 301st value is held.
+    // Allow the decoder to hold its pages and reconstructed range, with
+    // additional space for only part of the distinct set. Batch boundaries
+    // now depend on the budget, including for unfiltered aggregates.
     let counting = spec(&[], &[(AggFuncV2::CountStar, None)]);
-    let decoder_peak = run_v2(&v2(&task, Some(counting), None, 10_000), &io)
-        .metrics
-        .peak_buffered_bytes;
-    let limit = global + 300 * per_value + per_value / 2;
+    let mut baseline = v2(&task, Some(counting), None, 10_000);
+    baseline.limits.max_buffered_bytes = 3 << 20;
+    let counted = run_v2(&baseline, &io);
+    assert!(counted.outcome.is_ok(), "{:?}", counted.outcome);
+    let decoder_peak = counted.metrics.peak_buffered_bytes;
+    let limit = decoder_peak + global + 300 * per_value + per_value / 2;
     assert!(decoder_peak < limit, "decoder peak {decoder_peak}");
     let mut tight = v2(&task, Some(distinct), None, 10_000);
     tight.limits.max_buffered_bytes = limit;
@@ -378,10 +384,7 @@ fn a_batch_crossing_the_budget_fails_before_the_crossing_value_is_held() {
     let error = r.outcome.as_ref().unwrap_err();
     assert_eq!(error.kind, LeafErrorKindV1::LimitExceeded, "{error:?}");
     assert!(error.message.contains("new distinct value"), "{error:?}");
-    assert_eq!(
-        r.metrics.rows_read, 1000,
-        "one batch, refused part way through it"
-    );
+    assert!((1..1000).contains(&r.metrics.rows_read), "{:?}", r.metrics);
     assert!(
         r.metrics.peak_buffered_bytes <= limit,
         "peak {} over limit {limit}",
@@ -391,7 +394,7 @@ fn a_batch_crossing_the_budget_fails_before_the_crossing_value_is_held() {
     let grouped = spec(&["s"], &[(AggFuncV2::CountStar, None)]);
     let per_group = GROUP_BYTES + 2 * GROUP_SLOT_BYTES + 2 * 1024;
     let mut tight = v2(&task, Some(grouped), None, 10_000);
-    tight.limits.max_buffered_bytes = 300 * per_group + per_group / 2;
+    tight.limits.max_buffered_bytes = decoder_peak + 300 * per_group + per_group / 2;
     assert!(decoder_peak < tight.limits.max_buffered_bytes);
     let r = run_v2(&tight, &io);
     let error = r.outcome.as_ref().unwrap_err();

@@ -496,6 +496,28 @@ fn run(case: &Case) -> (TaskResultV3, axon_scan_leaf::ExportMetrics, u64) {
 
 #[test]
 fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
+    // Exercise an inline aggregate in the same isolated counting allocator.
+    // Expanding one batch eagerly would allocate 32 MiB for values alone.
+    let (dir, _) = write(
+        "mem-inline-count",
+        &Table::Dictionary {
+            rows: 8192,
+            value: 4096,
+        },
+    );
+    let (mut task, _) = table_task(&dir, &["v"]);
+    task.aggregate = Some(agg(&[], &[(AggFuncV1::Count, Some("v"))]));
+    task.limits.max_buffered_bytes = 1 << 20;
+    let io = memory_reader(&dir);
+    let (result, peak) = high_water(|| common::run(&task, &io));
+    let LeafPayloadV1::PartialAggregates { groups } = ok(&result) else {
+        panic!("expected inline count")
+    };
+    assert_eq!(groups[0].states, [AggStateV1::Count(8192)]);
+    eprintln!("inline dictionary count: heap high-water {peak} bytes");
+    assert!(peak <= 2 * task.limits.max_buffered_bytes + (8 << 20));
+    assert!(result.metrics.peak_buffered_bytes <= task.limits.max_buffered_bytes);
+
     let hash = |n| PartitioningSpecV3 {
         version: PARTITIONING_VERSION_V3,
         scheme: PartitionSchemeV3::Hash {

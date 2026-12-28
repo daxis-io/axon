@@ -1,6 +1,7 @@
 #[cfg(feature = "count-exchange-qualification")]
 mod count_exchange;
 
+mod process_limit;
 mod server;
 use axon_native_executor::{app, output_prefix_setting, validate_prefix, Config, OutputConfig};
 use axon_object_commit::native::ObjectStoreCommitStore;
@@ -232,8 +233,25 @@ fn with_control(
     )))
 }
 
+fn main() -> Result<(), Box<dyn Error>> {
+    let buffered = setting(
+        "MAX_BUFFERED_BYTES",
+        axon_native_executor::DEFAULT_MAX_BUFFERED_BYTES,
+    )?;
+    // Install the process-wide ceiling before Tokio starts any worker threads.
+    let limit = if env::var_os("MAX_PROCESS_BYTES").is_some() {
+        Some(process_limit::install(
+            setting("MAX_PROCESS_BYTES", 0u64)?,
+            buffered,
+        )?)
+    } else {
+        None
+    };
+    run(buffered, limit)
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn run(buffered: u64, limit: Option<u64>) -> Result<(), Box<dyn Error>> {
     let secret =
         env::var("LEAF_SHARED_SECRET").map_err(|_| "LEAF_SHARED_SECRET missing or invalid")?;
     if secret.is_empty() {
@@ -338,7 +356,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let concurrency = setting("MAX_CONCURRENT_SCANS", config.concurrency())?;
     config.set_concurrency(concurrency);
-    config.max_buffered_bytes = setting("MAX_BUFFERED_BYTES", config.max_buffered_bytes)?;
+    config.max_buffered_bytes = buffered;
     config.max_body_bytes = setting("MAX_BODY_BYTES", config.max_body_bytes)?;
     config.timeout = Duration::from_millis(setting("REQUEST_TIMEOUT_MS", 120_000)?);
     // The scratch root is dedicated to Axon: `SCRATCH_DIR`, or
@@ -385,6 +403,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         || config.timeout.is_zero()
     {
         return Err("invalid executor limits".into());
+    }
+    if let Some(limit) = limit {
+        // Mappings for Tokio, object stores and worker stacks now exist. Check again
+        // before serving, including one request body per execution slot.
+        let size = process_limit::verify(limit, buffered, concurrency, config.max_body_bytes)?;
+        eprintln!(
+            "MAX_PROCESS_BYTES effective={limit} mapped={size} MAX_BUFFERED_BYTES={buffered} slots={concurrency}"
+        );
     }
     let listener = tokio::net::TcpListener::bind(
         env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into()),

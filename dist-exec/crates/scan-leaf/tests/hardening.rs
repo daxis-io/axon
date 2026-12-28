@@ -2058,3 +2058,104 @@ fn footer_larger_than_the_speculative_suffix_falls_back_to_one_exact_read() {
     assert_eq!(reads.len(), 1, "only the speculative suffix: {reads:?}");
     assert_eq!(reads[0], size - prefetch..size);
 }
+
+// Compressed input size alone says little about the live buffers of a scan.
+// Keep the file small enough that the first suffix read contains the whole footer.
+fn compressed_strings(
+    name: &str,
+    rows: usize,
+    width: usize,
+    dictionary: bool,
+) -> (ScanTaskV1, MemoryRangeReader) {
+    let dir = scratch_dir(name);
+    let value = "x".repeat(width);
+    let values = Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+        value.as_str(),
+        rows,
+    )));
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, None),
+            field("a", DataType::Utf8, None),
+            field("b", DataType::Utf8, None),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+            values.clone(),
+            values,
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(dictionary)
+        .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        fs::File::create(dir.join(PARQUET)).unwrap(),
+        batch.schema(),
+        Some(props),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let fields = schema(vec![
+        delta_field("id", "long", json!({})),
+        delta_field("a", "string", json!({})),
+        delta_field("b", "string", json!({})),
+    ]);
+    let mut task = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        fields.clone(),
+        fields,
+        &["a"],
+    );
+    task.limits.max_buffered_bytes = 1 << 20;
+    assert!(task.files[0].size < 64 << 10);
+    (task, memory_reader(&dir))
+}
+
+#[test]
+fn refuses_oversized_plain_column_before_data_reads_for_rows_and_aggregates() {
+    let (mut task, reader) = compressed_strings("decode-oversized", 1, 2 << 20, false);
+    for aggregate in [None, Some(agg(&[], &[(AggFuncV1::Count, Some("a"))]))] {
+        task.aggregate = aggregate;
+        let before = reader.requests().len();
+        let result = run(&task, &reader);
+        assert_eq!(err(&result).kind, LeafErrorKindV1::LimitExceeded);
+        assert!(err(&result).message.contains("decompressing"));
+        assert_eq!(result.metrics.rows_read, 0);
+        assert!(result.metrics.peak_buffered_bytes <= task.limits.max_buffered_bytes);
+        assert_eq!(reader.requests().len() - before, 1, "footer only");
+    }
+    // An unprojected column must not be charged.
+    task.projection = vec!["id".into()];
+    task.aggregate = None;
+    assert_eq!(values(&run(&task, &reader)), ["0"]);
+}
+
+#[test]
+fn charges_projected_columns_together_before_decompression() {
+    let (mut task, reader) = compressed_strings("decode-projected", 1, 300 << 10, false);
+    let result = run(&task, &reader);
+    assert_eq!(total_rows(&ipc_batches(ok(&result))), 1);
+    assert!(result.metrics.peak_buffered_bytes >= 600 << 10);
+    task.projection.push("b".into());
+    let result = run(&task, &reader);
+    assert_eq!(err(&result).kind, LeafErrorKindV1::LimitExceeded);
+    assert_eq!(result.metrics.rows_read, 0);
+}
+
+#[test]
+fn inline_count_expands_repeated_dictionary_values_in_bounded_ranges() {
+    // A plain decode would expand a few KiB to 4 MiB under a 1 MiB budget.
+    let (mut task, reader) = compressed_strings("decode-dictionary", 1024, 4096, true);
+    task.aggregate = Some(agg(&[], &[(AggFuncV1::Count, Some("a"))]));
+    let result = run(&task, &reader);
+    let LeafPayloadV1::PartialAggregates { groups } = ok(&result) else {
+        panic!("expected count");
+    };
+    assert_eq!(groups[0].states, [AggStateV1::Count(1024)]);
+    assert!(result.metrics.peak_buffered_bytes > task.files[0].size);
+    assert!(result.metrics.peak_buffered_bytes <= task.limits.max_buffered_bytes);
+}
