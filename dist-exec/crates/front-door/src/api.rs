@@ -19,8 +19,9 @@ pub const MAX_REQUEST_BYTES: usize = 64 << 10;
 #[serde(deny_unknown_fields)]
 pub struct QueryRequestV1 {
     /// Client-chosen, unique per query (an identifier: 1–64 bytes of `[A-Za-z0-9_-]`, not
-    /// starting with `_`). Re-sending a finished id answers its recorded outcome; a running one
-    /// is `409 execution_in_progress`.
+    /// starting with `_`). An identical retry returns the recorded outcome. A
+    /// different request for a finished id is `409 execution_request_mismatch`.
+    /// A running id is `409 execution_in_progress`.
     pub execution_id: String,
     /// Relative deadline in milliseconds. It becomes an absolute instant when the query is
     /// received (queueing and planning count against it) and is propagated to every task.

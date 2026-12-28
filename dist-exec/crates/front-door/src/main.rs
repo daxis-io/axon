@@ -158,6 +158,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hosted,
             private_export_bound,
         } => {
+            let tenants = std::env::var_os("AXON_TENANTS")
+                .map(|raw| {
+                    raw.into_string()
+                        .map_err(|_| "invalid AXON_TENANTS encoding")
+                })
+                .transpose()?;
+            if private_export_bound && tenants.is_some() {
+                return Err("AXON_TENANTS is incompatible with private export".into());
+            }
             let (mut config, reach, private_export) = if private_export_bound {
                 let deadline: u64 = env("PRIVATE_EXPORT_DEADLINE_MS")
                     .ok_or("missing private export launch deadline")?
@@ -186,16 +195,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             axon_front_door::synthetic::freeze(&mut config).await?;
             let listen = env("LISTEN_ADDR").unwrap_or_else(|| "127.0.0.1:8090".into());
+            let (max_running, max_queued, stop_poll) =
+                (config.max_running, config.max_queued, config.stop_poll);
+            let recover = match std::env::var_os("AXON_TENANT_RECOVERY") {
+                None => false,
+                Some(v) if v == "1" && tenants.is_some() => true,
+                _ => return Err("AXON_TENANT_RECOVERY requires 1 and a tenant policy".into()),
+            };
+            let door = match tenants {
+                Some(policy) => FrontDoor::with_tenant_options(
+                    config,
+                    &policy,
+                    &env("LEAF_SHARED_SECRET").ok_or("missing leaf credential")?,
+                    recover,
+                )?,
+                None => FrontDoor::with_private_export(config, private_export),
+            };
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             eprintln!(
                 "axon-front-door listening on {} (max_running={} max_queued={} stop poll {} ms; \
                  secrets from the environment, never logged)",
                 listener.local_addr()?,
-                config.max_running,
-                config.max_queued,
-                config.stop_poll.as_millis()
+                max_running,
+                max_queued,
+                stop_poll.as_millis()
             );
-            let door = FrontDoor::with_private_export(config, private_export);
             tokio::spawn(door.clone().watch_stop());
             let shutdown = async {
                 #[cfg(unix)]

@@ -26,6 +26,7 @@
 // then the gate before any R2 read or Durable Object call; a container starts only past both,
 // and the Execution alarm's backstop cancel passes the gate too.
 
+import { principal, owns, alarmCredential, executionKey } from "./tenant.js";
 import { createReadinessGate } from "./readiness.js";
 import {
   COORDINATOR_HEADER,
@@ -307,6 +308,15 @@ export function makeFrontDoor(mode) {
         startEnv: (env) => ({
           ...storeEnv(env, { accessKeyId: env.CONTROL_ACCESS_KEY_ID, secretAccessKey: env.CONTROL_SECRET_ACCESS_KEY }),
           COORDINATOR_SECRET: env.COORDINATOR_SECRET,
+          ...Object.fromEntries([
+            "AXON_TENANTS", "MAX_OUTSTANDING_PER_TABLE", "MAX_PLANNING",
+            "MAX_CONCURRENT_EXECUTIONS", "MAX_TASKS_IN_FLIGHT", "MAX_NATIVE_TASKS_IN_FLIGHT",
+            "LEAF_MAX_BUFFERED_BYTES", "LEAF_CONCURRENCY", "NATIVE_CONCURRENCY",
+          ].filter(key => env[key] !== undefined).map(key => [key, env[key]])),
+          // The coordinator setting is a per-task floor. Native containers
+          // interpret MAX_BUFFERED_BYTES as a total over concurrent slots.
+          ...(env.NATIVE_TASK_BUFFER_FLOOR_BYTES === undefined ? {} :
+            { NATIVE_MAX_BUFFERED_BYTES: env.NATIVE_TASK_BUFFER_FLOOR_BYTES }),
           LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
           CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
           TABLES: env.TABLES_CATALOG,
@@ -319,7 +329,7 @@ export function makeFrontDoor(mode) {
     }
 
     async fetch(request) {
-      if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
+      if (!principal(request, this.env)) {
         return refuse(401, "unauthorized");
       }
       if (this.exportLaunch) {
@@ -374,17 +384,18 @@ export function makeFrontDoor(mode) {
     return env.COORDINATOR.get(env.COORDINATOR.idFromName(mode.boundedExport?.(env) ? "private-export" : "coordinator"));
   }
 
-  // One Durable Object per execution: the execution's durable record (its final answer, replayed
-  // for a re-sent id), its deadline alarm (a backstop cancel when the deadline passes) and the
-  // authenticated hop to the coordinator.
+  // One Durable Object per execution: the final answer, replayed only for an identical submission,
+  // the deadline alarm (a backstop cancel) and the authenticated hop to the coordinator.
   class Execution {
     constructor(ctx, env) {
       this.ctx = ctx;
       this.env = env;
+      this.inFlight = null;
     }
 
     async fetch(request) {
-      if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
+      const caller = principal(request, this.env);
+      if (!caller) {
         return refuse(401, "unauthorized");
       }
       const unauthorized = mode.gate(this.env);
@@ -392,68 +403,108 @@ export function makeFrontDoor(mode) {
       const url = new URL(request.url);
       const storage = this.ctx.storage;
       if (request.method === "POST" && url.pathname === "/v1/queries") {
-        const body = await request.text();
+        const body = await request.arrayBuffer();
         let parsed;
         try {
-          parsed = JSON.parse(body);
+          parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
         } catch {
           return refuse(400, "invalid_request");
         }
-        const fixtureRoot = parsed?.expected_fixture_root;
+        if (!validExecutionId(parsed?.execution_id)) return refuse(400, "invalid_execution_id");
+        if (!owns(caller, parsed.execution_id)) return refuse(403, "execution_scope");
+        // Hash exactly the bytes forwarded below. Re-serializing parsed JSON can silently
+        // collapse distinct u64 snapshot versions, predicates or budget values above 2^53.
+        const requestDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", body)),
+          byte => byte.toString(16).padStart(2, "0")).join("");
+        const binding = { requestDigest, fixtureRoot: parsed.expected_fixture_root ?? null,
+          ...(caller.id === null ? {} : { tenantId: caller.id }) };
         const finished = await storage.get("answer");
-        if (finished) {
-          if (fixtureRoot != null && finished.fixtureRoot !== fixtureRoot) {
-            return refuse(409, "fixture_binding_mismatch");
-          }
-          return json(finished.body, finished.status);
+        if (finished || this.inFlight) {
+          const conflict = this.#conflict(finished ?? this.inFlight, binding);
+          if (conflict) return conflict;
+          return finished ? json(finished.body, finished.status) : refuse(409, "execution_in_progress");
         }
-        await storage.put("execution_id", parsed.execution_id);
-        if (Number.isSafeInteger(parsed.deadline_ms) && parsed.deadline_ms > 0 && storage.setAlarm) {
-          // A backstop: the coordinator enforces the deadline itself; this cancels if it could not.
-          await storage.setAlarm(Date.now() + parsed.deadline_ms + 5000);
-        }
-        const response = await coordinator(this.env).fetch(
-          new Request("https://coordinator/v1/queries", {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET,
-            },
-            body,
-          }),
-        );
-        const text = await response.text();
-        let answer;
+        this.inFlight = binding;
         try {
-          answer = JSON.parse(text);
-        } catch {
-          answer = { error: "invalid_coordinator_answer" };
+          return await this.#submit(body, parsed, binding, caller.secret);
+        } finally {
+          this.inFlight = null;
         }
-        // Finished answers (published or a typed failure) are kept; refusals before admission
-        // (busy, stopped, budget) are not, so the id can be sent again.
-        if (response.status === 200 || ![401, 404, 409, 413, 422, 429, 503].includes(response.status)) {
-          await storage.put("answer", { status: response.status, body: answer, fixtureRoot: fixtureRoot ?? null });
-        }
-        return json(answer, response.status, response.headers.get("retry-after") ? { "retry-after": response.headers.get("retry-after") } : {});
       }
       return coordinator(this.env).fetch(
         new Request(`https://coordinator${url.pathname}`, {
           method: request.method,
-          headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
+          headers: { [COORDINATOR_HEADER]: caller.secret },
         }),
       );
     }
 
+    #conflict(record, binding) {
+      if (record.tenantId !== binding.tenantId) return refuse(403, "execution_scope");
+      if (binding.fixtureRoot != null && record.fixtureRoot !== binding.fixtureRoot) {
+        return refuse(409, "fixture_binding_mismatch");
+      }
+      // Old receipts without a digest cannot establish that the request is a retry.
+      if (record.requestDigest !== binding.requestDigest) return refuse(409, "execution_request_mismatch");
+      return null;
+    }
+
+    async #submit(body, parsed, binding, credential) {
+      const storage = this.ctx.storage;
+      const pending = await storage.get("pending");
+      if (pending) {
+        // After an interrupted forward, reconcile only the original input. The original
+        // alarm remains authoritative even if the coordinator is still running the query.
+        const conflict = this.#conflict(pending, binding);
+        if (conflict) return conflict;
+      } else {
+        const writes = [storage.put("pending", { ...binding, executionId: parsed.execution_id })];
+        if (Number.isSafeInteger(parsed.deadline_ms) && parsed.deadline_ms > 0 && storage.setAlarm) {
+          writes.push(storage.setAlarm(Date.now() + parsed.deadline_ms + 5000));
+        }
+        await Promise.all(writes);
+      }
+      const response = await coordinator(this.env).fetch(
+        new Request("https://coordinator/v1/queries", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [COORDINATOR_HEADER]: credential,
+          },
+          body,
+        }),
+      );
+      const text = await response.text();
+      let answer;
+      try {
+        answer = JSON.parse(text);
+      } catch {
+        answer = { error: "invalid_coordinator_answer" };
+      }
+      // Only a definite refusal of the first submission releases the binding. A busy
+      // response to a retry cannot tell us whether an earlier interrupted POST was admitted.
+      if (![401, 404, 409, 413, 422, 429, 503].includes(response.status)) {
+        await storage.put("answer", { status: response.status, body: answer, ...binding });
+      } else if (!pending && (response.status !== 409 || answer?.error !== "execution_in_progress")) {
+        await storage.put("pending", null);
+      }
+      return json(answer, response.status, response.headers.get("retry-after") ? { "retry-after": response.headers.get("retry-after") } : {});
+    }
+
     async alarm() {
-      const id = await this.ctx.storage.get("execution_id");
+      const pending = await this.ctx.storage.get("pending");
+      // Preserve alarms scheduled by the previous storage format.
+      const id = pending === undefined ? await this.ctx.storage.get("execution_id") : pending?.executionId;
       if (!id || (await this.ctx.storage.get("answer"))) return;
       // The backstop cancel reaches the coordinator only past the mode's gate (hosted: the full
       // hosted authorization), like every other path.
       if (mode.gate(this.env)) return;
+      const credential = alarmCredential(this.env, id, pending?.tenantId);
+      if (!credential) return;
       await coordinator(this.env).fetch(
         new Request(`https://coordinator/v1/queries/${id}/cancel`, {
           method: "POST",
-          headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
+          headers: { [COORDINATOR_HEADER]: credential },
         }),
       );
     }
@@ -488,7 +539,8 @@ export function makeFrontDoor(mode) {
       if (path === "/healthz" || path === "/native/healthz") return new Response("ok");
       if (path.startsWith("/native/")) return routeNative(request, env);
       if (!path.startsWith("/v1/")) return refuse(404, "not_found");
-      if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
+      const caller = principal(request, env);
+      if (!caller || (mode.internalNativeOnly && env.AXON_TENANTS !== undefined)) {
         return refuse(401, "unauthorized");
       }
       const unauthorized = mode.gate(env);
@@ -520,6 +572,7 @@ export function makeFrontDoor(mode) {
         } catch {
           return refuse(400, "invalid_request");
         }
+        if (!owns(caller, parsed?.execution_id)) return refuse(403, "execution_scope");
         const root = parsed?.expected_fixture_root;
         // Do not let an assertion select where any container reads.
         if (root != null && (mode.local || typeof root !== "string" || root.length === 0 || root !== env.TABLE_URI_PREFIX)) {
@@ -541,7 +594,7 @@ export function makeFrontDoor(mode) {
             method: "POST", headers: requestHeaders, body,
           }));
         }
-        const execution = env.EXECUTION.get(env.EXECUTION.idFromName(id));
+        const execution = env.EXECUTION.get(env.EXECUTION.idFromName(executionKey(caller, id)));
         return execution.fetch(
           new Request("https://execution/v1/queries", {
             method: "POST",
@@ -553,7 +606,7 @@ export function makeFrontDoor(mode) {
       const match = path.match(/^\/v1\/queries\/([A-Za-z0-9_-]{1,64})(\/cancel)?$/);
       if (match && validExecutionId(match[1])) {
         if (bounded) return coordinator(env).fetch(request);
-        const execution = env.EXECUTION.get(env.EXECUTION.idFromName(match[1]));
+        const execution = env.EXECUTION.get(env.EXECUTION.idFromName(executionKey(caller, match[1])));
         return execution.fetch(new Request(`https://execution${path}`, request));
       }
       return refuse(404, "not_found");

@@ -53,7 +53,7 @@ the local settings (`tests/hosted_config.rs`).
 
 | Hop | Credential | Refusal |
 |---|---|---|
-| client → front door Worker | `x-axon-coordinator-secret` = `COORDINATOR_SECRET`; then the hosted authorization (below) before any Durable Object, container or R2 call | 401 / 503 `hosted_not_authorized` |
+| client → front door Worker | `x-axon-coordinator-secret` carries the configured tenant credential or the shared default described below. Hosted authorization precedes Durable Object, container and R2 calls | 401 / 503 `hosted_not_authorized` |
 | Worker → Execution DO | the same header, checked again | 401 |
 | Execution DO → CoordinatorContainer | the same header, checked again | 401 |
 | container → `axon-front-door serve` | the same header, checked again (every route but `/healthz`) | 401 |
@@ -85,6 +85,162 @@ account ids and id-like tokens in URLs are redacted (`hosted::redact`). Tests: `
 (`AWS_*`) and separate output credentials (`OUTPUT_AWS_*`) on the native executor. The scan
 Worker has separate raw `TABLES` and `OUTPUT` R2 bindings, but it has no raw control binding.
 
+### Optional tenant admission
+
+By default query and management routes use `COORDINATOR_SECRET`. Enable separate
+admission shares for the ordinary front door by supplying `AXON_TENANTS` as a secret
+to the Worker and the Rust service. The hosted Worker passes it only to the
+coordinator container. The local stand-in needs the same setting on both processes.
+Store a JSON array of 1–256 entries within 64 KiB. Each entry has exactly these fields.
+
+| Field | Meaning |
+|---|---|
+| `id` | Unique permanent name of 1–32 ASCII letters, digits or hyphens |
+| `secret` | Unique high-entropy credential of 32–128 ASCII letters, digits, underscores or hyphens, distinct from the operator and executor secrets |
+| `max_outstanding` | Positive maximum simultaneous requests, shared by queries and estimates |
+| `max_cpu_slots` | Positive maximum concurrent driver task slots across the tenant's executions |
+| `max_memory_bytes` | Positive maximum total task reservations in bytes across those executions |
+
+Use JSON safe integers for sizes and counts. Supply tenant credentials over TLS
+in the existing `x-axon-coordinator-secret` header. The operator credential then
+works only on `/v1/metrics` and cannot submit queries. Each execution ID must start
+with the authenticated tenant's exact name followed by an underscore and a nonempty
+suffix, for example `analytics_run42`. The full ID retains the 64-byte limit.
+Authentication and this prefix bind retries, receipt lookup, status and cancellation.
+An unrecognized credential gets 401. Cross-tenant access is refused. The Worker
+separates tenant receipts from the legacy Durable Object namespace and looks up
+current credentials when an alarm fires. It never saves credentials in a receipt.
+Drain the old coordinator and pending alarms before switching modes or removing a tenant.
+Use a fresh output prefix on migration, keep tenant names stable, rotate secrets in
+both places together and give the coordinator container a fresh start.
+
+**Sizing.** The sum of outstanding limits must fit both `MAX_CONCURRENT_EXECUTIONS`
+and `MAX_PLANNING`. The sum of CPU slots must fit **each** outbound HTTP client
+pool. Each pool has its endpoint count times `LEAF_CONCURRENCY` (default 1) or
+`NATIVE_CONCURRENCY` (default 2) slots. The coordinator refuses overcommitted
+settings. For example, with one endpoint per pool, two tenants with two slots
+each need both concurrency settings at least four. Provision the corresponding
+workers and size the sum of tenant byte budgets for available capacity, leaving
+space for decoders, planning, runtime overhead and other processes. An empty
+or malformed policy fails closed. Omit the variable entirely to use shared mode.
+This setting is for the ordinary hosted and local front door. Private export,
+private COUNT and the dedicated synthetic qualification profile use separate
+authority and execution IDs.
+
+After planning, the coordinator reserves the smaller of the available dispatch
+width and the number of slots the remaining byte budget can fund. The charge per
+slot uses the heaviest possible stage, including native scan floors, reduction
+buffers, join and sort DataFusion pools, output buffers and a possible broadcast
+probe. The driver runs stages sequentially and both its scan and native widths
+are capped by the reservation. This can overreserve, particularly for small scans.
+A single slot over budget gets `422 tenant_memory_limit` before a spend reservation.
+Estimates report `tenant_memory_bytes` for this condition. Temporary contention gets
+`429 tenant_busy` and `Retry-After`. The actor retains its share until release or
+failure, including cancellation and draining after a disconnected client.
+Operator metrics expose `tenants` with current and peak slots and reservations,
+outstanding requests, limits and refusal counts.
+
+### Admission across coordinator replicas
+
+With `AXON_TENANTS` set, all ordinary coordinators for one deployment must use
+the same strongly consistent control store, output prefix and tenant policies.
+Admission requires atomic create and replace by ETag. Give coordinators access
+to `<authorized root>_ops/tenants/<id>.json`. Protect this prefix from writes
+by clients and executors, object expiration, deletion and restoration of older
+versions. An absent key is initialized on the first request. Shared mode
+without configured tenants does not access these records.
+
+The coordinator reserves one outstanding request before planning. Estimates
+release it when planning ends, even on a disconnect. They consume no task
+slots and leave the spend ledger alone. A query promotes its reservation to
+include slots and bytes before reserving spend. Each mutation reads the latest
+record and conditionally writes its successor. In an uncontended deployment
+this costs two reads and two writes per estimate and three reads and three
+writes per successful query. The operator must budget for those control
+operations, including refusals and retries. A tenant record can occupy at most
+256 KiB. An update gets up to 16 attempts and five seconds, shortened by the
+remaining admission deadline for arrival and dispatch.
+
+Each invocation has a fresh operation ID independent of the execution ID.
+The store contains policy limits and active grant metadata, never the tenant
+secret. An unreadable, inconsistent or over-cap record prevents new admission
+with `503 tenant_admission_unavailable`. Inspect the operator counters
+`tenant_admission_unavailable` and `tenant_release_unconfirmed`. The latter
+also counts grants retained after inconclusive settlement. Existing share
+gauges remain local, including provisional reservations. The authoritative
+record is per tenant. Status and cancellation still need routing to the
+coordinator that owns that execution.
+
+A crash, ambiguous storage timeout or unsettled execution can strand a grant.
+There is no time-based reclamation. Keep the grant while its owner might still
+dispatch. For manual recovery, halt admissions, fence and reconcile prior work, drain
+all old coordinators and workers and confirm that pending writes have settled.
+Keep the old prefix for cleanup and audit. Use a fresh isolated prefix for a
+coordinated rollout or policy change, carrying forward outstanding spend and
+STOP decisions. Never run a mixed fleet of old and new admission code. A fresh
+prefix alone cannot fence work with the old prefix.
+
+A slot represents a driver task, regardless of CPU time or internal parallelism.
+Retries, delayed cancellation at a remote executor and process restarts can leave
+physical work outside those reservations. Use process limits for physical memory.
+The hosted Worker's `NATIVE_TASK_BUFFER_FLOOR_BYTES` maps to the coordinator's
+per-task `NATIVE_MAX_BUFFERED_BYTES`.
+The catalog, spend ledger, STOP, table caps and physical executor queues remain
+shared. All admitted tenants have access to the same allowlisted tables. Deploy
+distinct catalogs and storage permissions for workloads requiring data separation.
+
+Use the tenant slot and reservation gauges to observe admission. The existing
+`coordinator_ops` response field samples shared counters over the execution
+interval. It can include concurrent queries and omit earlier planning reads.
+`queued_ms` measures elapsed time from arrival to admission, including work
+before waiting for a slot. Neither field is suitable for tenant billing.
+
+### Optional recovery after a coordinator exits
+
+Leave `AXON_TENANT_RECOVERY` unset by default. The native front door accepts
+`1` only with an authenticated tenant policy. The hosted Worker does not set
+it. Enable this only after deploying an independent supervisor and a strongly
+consistent control store with separate write authority on the fence prefix.
+Coordinators need read access to confirmations. Tenants, workers, ordinary
+coordinators and data writers must have no write access to that prefix.
+An ordinary read-write key for the whole control bucket is insufficient
+separation. This protocol trusts the supervisor. The server cannot establish
+process exit or worker drain from an execution record.
+
+1. Match an operation in the tenant record to its coordinator generation
+   and all dispatched attempts. Permanently prevent further dispatch by
+   that generation. Drain all workers, delayed attempts, retries and pending
+   control writes. A missing heartbeat, HTTP cancellation, lease timeout or
+   STOP alone is insufficient. Preserve the reservation on any uncertainty.
+2. Confirm the same operation still holds the same grant. For an estimate,
+   use an explicit JSON null for `execution`. For a query, use `never_started`
+   only if no execution or owner slot was created. For `settled`, require a
+   dispatched grant, a released owner slot for this exact operation and a
+   validated published or fully fenced execution. Both cases require the
+   legacy marker and this generation's marker to be absent. Inconclusive
+   work, an orphaned marker and older independent owner tokens require
+   separate reconciliation.
+3. The supervisor may write one irrevocable confirmation, at most 4096 bytes,
+   to `<authorized root>_ops/tenant-fences/<tenant>.json`. Copy the grant
+   values exactly. An example for a terminated estimate follows.
+
+```json
+{"version":1,"tenant":"alpha","op":"r0123456789abcdef0123456789abcdef","execution":null,"slots":0,"bytes":0,"owner_fenced":true,"workers_drained":true,"outcome":"never_started"}
+```
+
+A new arrival at the outstanding limit or dispatch with no usable capacity
+checks one confirmation. The normal uncontended path performs no extra reads.
+A query confirmation can add five serial reads, including the confirmation.
+The coordinator atomically replaces at most one grant in the existing
+conditional update. Conflicting writes force a fresh read and revalidation.
+A missing or mismatched confirmation leaves capacity charged. Malformed
+records and failed storage reads return an unavailable response. The caller
+must still fit both limits. No timer frees a grant. A stale confirmation
+cannot release the replacement. Wait until the old grant disappears before
+publishing another confirmation for this tenant. Retain evidence for audit.
+This mechanism never refunds spend, closes an execution, removes a running
+marker or deletes output. Reconcile those separately.
+
 ### Token and permission matrix (hosted phase)
 
 | Identity | Holds | Permissions | Never |
@@ -102,13 +258,32 @@ policies on the bucket ARNs and prefixes.
 
 ## Saturation, deadlines and typed errors
 
-- **Admission** (coordinator): outstanding requests (planning, queued and running) are bounded
-  by `MAX_CONCURRENT_EXECUTIONS + MAX_QUEUED_EXECUTIONS` **at arrival, before the request gets
-  an actor**: beyond it the answer is `503 busy` with `Retry-After: RETRY_AFTER_SECS` at once.
-  `MAX_CONCURRENT_EXECUTIONS` run; planning (metadata reads before admission) is bounded by
-  `MAX_PLANNING`; every wait (planning, admission) is bounded by what is left of `QUEUE_WAIT_MS`
-  **counted from arrival**, and by the deadline. A refused query never starts an execution and
-  may be re-sent with the same id.
+- **Coordinator admission** bounds outstanding queries (planning, queued and running) by
+  `MAX_CONCURRENT_EXECUTIONS + MAX_QUEUED_EXECUTIONS` at arrival. Excess requests receive
+  `503 busy` with `Retry-After` before an actor starts. The waits for planning and execution
+  slots share `QUEUE_WAIT_MS` measured from arrival. Planning and both waits also respect the
+  query's latest safe start time, which leaves room for the commit protocol's clock skew.
+- **Planning** uses a shared pool of `MAX_PLANNING` slots. When the pool has at least two
+  slots, estimates can hold at most all but one. When there is only one, both routes share it.
+  Estimates fail fast on contention and honor their request deadline.
+- **Table limits** are optional. Set `MAX_OUTSTANDING_PER_TABLE` to a positive integer
+  below the global capacity to keep a single busy table from taking all slots. Each request
+  holds one permit per distinct physical catalog root through planning, queuing and execution.
+  Estimates share these limits. Aliases and self-joins count once. If either input of a join
+  is busy, both permits are released and the request gets `503 busy` before planning.
+  Table permits are independent of the optional tenant settings. A workload touching
+  many tables can saturate the shared pool when tenant settings are absent.
+  Monitor `outstanding` (queries), `planning` (both routes)
+  and `refused_table_busy` at `/v1/metrics`.
+- **Cancellation** via `POST /v1/queries/<id>/cancel` or STOP interrupts planning and waits
+  for capacity. The coordinator also abandons pending work when it observes a disconnect.
+  It lets conditional writes settle, releases any owned marker and attempts to refund a
+  known unused reservation. A failed refund increments `refund_unconfirmed` and may leave
+  a charge for the current ledger window. A refused query can reuse its id. After the
+  durable start, explicit cancellation and STOP use the commit adapter and a disconnected
+  client can poll the result. Dropping a plan interrupts Delta Kernel's asynchronous GETs,
+  body streams and listings. CPU work and blocking file reads already in progress can finish
+  after the caller leaves or a planning slot is released.
 - **Admission** (executors): the native executor's `MAX_CONCURRENT_SCANS` + `MAX_QUEUED_TASKS`
   (bounded wait `QUEUE_WAIT_MS`), then `503 busy` + `Retry-After`; the scan Worker's lease gate
   (`503 busy`, `Retry-After: 1`). The drivers retry `busy` at a new fence.
@@ -273,7 +448,8 @@ executors: results go to `<root>x/<execution>/`, the STOP record to `<root>_ops/
 `OUTPUT_AWS_*`; the table store (`AWS_*` read-only, or `ENABLE_TEST_LOCAL_STORE=1` +
 `TABLE_LOCAL_STORE_ROOT` locally); `LEAF_ENDPOINTS`, `NATIVE_ENDPOINTS`, `LEAF_CONCURRENCY`,
 `NATIVE_CONCURRENCY`; `PRICING_CONFIG`, `SPEND_GUARD_CONFIG`; `MAX_CONCURRENT_EXECUTIONS` (4),
-`MAX_QUEUED_EXECUTIONS` (8), `QUEUE_WAIT_MS` (30000), `MAX_PLANNING` (4), `RETRY_AFTER_SECS` (2),
+`MAX_QUEUED_EXECUTIONS` (8), `QUEUE_WAIT_MS` (30000), `MAX_PLANNING` (4),
+`MAX_OUTSTANDING_PER_TABLE` (unset by default), `RETRY_AFTER_SECS` (2),
 `STOP_POLL_MS` (500, at most 2000), `MAX_TASKS_IN_FLIGHT` (8), `MAX_NATIVE_TASKS_IN_FLIGHT` (4),
 `LEAF_MAX_BUFFERED_BYTES` (16 MiB: the leaf floor), `TARGET_TASK_BYTES` (32 MiB, positive; a
 query's `target_task_bytes` may only lower it and is refused at zero),

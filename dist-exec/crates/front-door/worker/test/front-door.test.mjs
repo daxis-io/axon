@@ -493,6 +493,120 @@ test("the execution Durable Object checks the secret, forwards, records and repl
   assert.equal(e.COORDINATOR.calls.length, 2);
 });
 
+function submit(body) {
+  return new Request("https://execution/v1/queries", {
+    method: "POST",
+    headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET, "content-type": "application/json" },
+    body,
+  });
+}
+
+async function expectConflict(execution, body, error = "execution_request_mismatch") {
+  const response = await execution.fetch(submit(body));
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error });
+}
+
+test("a finished execution replays only the original request bytes, including exact u64 pins", async () => {
+  const body = '{"execution_id":"q-1","deadline_ms":1000,"query":{"table":"events","snapshot_version":9007199254740992}}';
+  const changedPin = body.replace("9007199254740992", "9007199254740993");
+  assert.deepEqual(JSON.parse(body), JSON.parse(changedPin), "a Number round trip loses this distinction");
+  for (const status of [200, 500]) {
+    const receipt = status === 200 ? { state: "published" } : { error: "query_failed" };
+    const e = env({ COORDINATOR: namespace(async (_, request) => {
+      assert.equal(await request.text(), body);
+      return Response.json(receipt, { status });
+    }) });
+    const ctx = { storage: storage() };
+    assert.equal((await new Execution(ctx, e).fetch(submit(body))).status, status);
+    const saved = await ctx.storage.get("answer");
+    assert.equal(saved.requestDigest, createHash("sha256").update(body).digest("hex"));
+    const restarted = new Execution(ctx, e);
+    for (const changed of [changedPin, body.replace("events", "sales"), body.replace("1000", "5000"), body + "\n"]) {
+      await expectConflict(restarted, changed);
+    }
+    const replay = await restarted.fetch(submit(body));
+    assert.equal(replay.status, status);
+    assert.deepEqual(await replay.json(), receipt);
+    assert.equal(e.COORDINATOR.calls.length, 1);
+  }
+});
+
+test("legacy unbound receipts cannot be claimed and fixture mismatch takes precedence", async () => {
+  const e = hosted();
+  const ctx = { storage: storage() };
+  const execution = new HostedExecution(ctx, e);
+  const body = JSON.stringify({ execution_id: "q-1", expected_fixture_root: e.TABLE_URI_PREFIX, query: {} });
+  const wrongRoot = body.replace("/1g/", "/10g/");
+  await ctx.storage.put("answer", { fixtureRoot: e.TABLE_URI_PREFIX, status: 200, body: { old: true } });
+  await expectConflict(execution, body);
+  await expectConflict(execution, wrongRoot, "fixture_binding_mismatch");
+  assert.equal(e.COORDINATOR.calls.length, 0);
+  const current = new HostedExecution({ storage: storage() }, e);
+  assert.equal((await current.fetch(submit(body))).status, 200);
+  await expectConflict(current, wrongRoot, "fixture_binding_mismatch");
+  await expectConflict(current, JSON.stringify({ execution_id: "q-1", query: {} }));
+  assert.equal(e.COORDINATOR.calls.length, 1);
+});
+
+test("overlapping duplicates cannot replace the first execution's alarm or reach the coordinator", async () => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const e = env({ COORDINATOR: namespace(async () => {
+    started.resolve();
+    return finish.promise;
+  }) });
+  const alarms = [];
+  const ctx = { storage: { ...storage(), setAlarm: async at => alarms.push(at) } };
+  const execution = new Execution(ctx, e);
+  const body = await query().text();
+  const first = execution.fetch(submit(body));
+  await started.promise;
+  await expectConflict(execution, body, "execution_in_progress");
+  await expectConflict(execution, body.replace("1000", "100000"));
+  assert.equal(alarms.length, 1);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  finish.resolve(Response.json({ state: "published" }));
+  assert.equal((await first).status, 200);
+});
+
+test("interrupted forwards remain bound across restart without extending the cancellation deadline", async () => {
+  const alarms = [];
+  const ctx = { storage: { ...storage(), setAlarm: async at => alarms.push(at) } };
+  const e = env({ COORDINATOR: namespace(async (_, request) => {
+    if (request.url.endsWith("/cancel")) return Response.json({});
+    if (e.COORDINATOR.calls.length === 1) throw new Error("lost response");
+    if (e.COORDINATOR.calls.length === 2) return Response.json({ error: "busy" }, { status: 503 });
+    return Response.json({ error: "execution_in_progress" }, { status: 409 });
+  }) });
+  const body = await query().text();
+  await assert.rejects(new Execution(ctx, e).fetch(submit(body)), /lost response/);
+  const restarted = new Execution(ctx, e);
+  await expectConflict(restarted, body.replace("1000", "3000"));
+  assert.equal((await restarted.fetch(submit(body))).status, 503);
+  await expectConflict(restarted, body.replace("1000", "4000"));
+  await expectConflict(restarted, body, "execution_in_progress");
+  await expectConflict(restarted, body.replace("1000", "5000"));
+  assert.equal(alarms.length, 1);
+  assert.equal(e.COORDINATOR.calls.length, 3);
+  await restarted.alarm();
+  assert.equal(new URL(e.COORDINATOR.calls[3].url).pathname, "/v1/queries/q-1/cancel");
+});
+
+test("a pre-admission refusal releases the request binding for a corrected submission", async () => {
+  const e = env({ COORDINATOR: namespace(() => e.COORDINATOR.calls.length === 1
+    ? Response.json({ error: "budget_exceeded" }, { status: 422 })
+    : Response.json({ state: "published" })) });
+  const execution = new Execution({ storage: storage() }, e);
+  const body = await query().text();
+  assert.equal((await execution.fetch(submit(body))).status, 422);
+  await execution.alarm();
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  assert.equal((await execution.fetch(submit(body.replace("1000", "500")))).status, 200);
+  await expectConflict(execution, body);
+  assert.equal(e.COORDINATOR.calls.length, 2);
+});
+
 test("an unanswered execution's alarm cancels it at the coordinator", async () => {
   const e = env();
   const ctx = { storage: storage() };
@@ -699,4 +813,95 @@ test("synthetic expiry is bound to the route and /native still uses #186 authent
   assert.equal(e.EXECUTION.calls.length, 0);
   assert.equal((await synthetic.fetch(syntheticQuery(String(expiry)), e)).status, 200);
   assert.equal(e.EXECUTION.calls.length, 1);
+});
+
+const tenantShares = ["alpha", "beta"].map((id, i) => ({
+  id, secret: ("fixture-" + i).repeat(4), max_outstanding: 1, max_cpu_slots: 2, max_memory_bytes: 1 << 29,
+}));
+
+test("tenant credentials scope Worker routing, replay, cancellation and alarm delivery", async () => {
+  const [alpha, beta] = tenantShares;
+  const e = env({ AXON_TENANTS: JSON.stringify(tenantShares) });
+  const control = (id, secret, suffix = "") => new Request("https://door/v1/queries/" + id + suffix, {
+    method: suffix ? "POST" : "GET", headers: { [COORDINATOR_HEADER]: secret, "x-axon-tenant": "alpha" },
+  });
+  const id = "alpha_a";
+  for (const secret of [COORDINATOR_SECRET, LEAF_SECRET, null]) {
+    assert.equal((await worker.fetch(query(id, secret), e)).status, 401);
+  }
+  assert.equal((await worker.fetch(query(id, beta.secret), e)).status, 403);
+  assert.equal((await worker.fetch(query("alpha2_b", alpha.secret), e)).status, 403);
+  assert.equal((await worker.fetch(control(id, beta.secret), e)).status, 401);
+  assert.equal((await worker.fetch(control(id, beta.secret, "/cancel"), e)).status, 401);
+  assert.equal((await worker.fetch(new Request("https://door/v1/metrics", {
+    headers: { [COORDINATOR_HEADER]: beta.secret },
+  }), e)).status, 401);
+  assert.equal(e.EXECUTION.calls.length, 0);
+  assert.equal(e.COORDINATOR.calls.length, 0);
+  assert.equal((await worker.fetch(query(id, alpha.secret), e)).status, 200);
+  assert.equal(e.EXECUTION.calls[0].headers.get(COORDINATOR_HEADER), alpha.secret);
+  assert.equal(e.EXECUTION.calls[0].id, "tenant:alpha_a");
+  assert.equal((await worker.fetch(control(id, alpha.secret), e)).status, 200);
+  assert.equal(e.EXECUTION.calls.at(-1).id, "tenant:alpha_a");
+
+  const ctx = { storage: storage() };
+  const execution = new Execution(ctx, e);
+  assert.equal((await execution.fetch(query(id, alpha.secret))).status, 200);
+  assert.equal((await execution.fetch(query(id, beta.secret))).status, 403);
+  assert.equal((await execution.fetch(query(id, alpha.secret))).status, 200);
+  assert.equal(e.COORDINATOR.calls.length, 1, "replayed for the owner");
+  assert.equal(e.COORDINATOR.calls[0].headers.get(COORDINATOR_HEADER), alpha.secret);
+  assert.ok(!JSON.stringify([...ctx.storage.map]).includes(alpha.secret));
+  assert.equal((await execution.fetch(control(id, alpha.secret))).status, 200);
+  assert.equal(e.COORDINATOR.calls.at(-1).headers.get(COORDINATOR_HEADER), alpha.secret);
+  ctx.storage.map.delete("answer");
+  const rotated = { ...alpha, secret: "rotated-test-credential".repeat(2) };
+  e.AXON_TENANTS = JSON.stringify([rotated, beta]);
+  await execution.alarm();
+  assert.equal(e.COORDINATOR.calls.at(-1).headers.get(COORDINATOR_HEADER), rotated.secret);
+  const calls = e.COORDINATOR.calls.length;
+  e.AXON_TENANTS = JSON.stringify([beta]);
+  await execution.alarm();
+  assert.equal(e.COORDINATOR.calls.length, calls, "no fallback on missing tenant");
+  delete e.AXON_TENANTS;
+  await execution.alarm();
+  assert.equal(e.COORDINATOR.calls.length, calls, "no fallback on policy removal");
+});
+
+test("malformed or conflicting tenant shares fail closed", async () => {
+  const [a,b] = tenantShares;
+  for (const policy of ["", "null", "[]", "not-json",
+    JSON.stringify([a, { ...b, secret: a.secret }]), JSON.stringify([a, { ...b, id: a.id }]),
+    JSON.stringify([{ ...a, max_cpu_slots: 0 }]), JSON.stringify([{ ...a, max_memory_bytes: -1 }]),
+    JSON.stringify([{ ...a, max_outstanding: 5 }])]) {
+    const e = env({ AXON_TENANTS: policy });
+    for (const secret of [COORDINATOR_SECRET, a.secret]) {
+      assert.equal((await worker.fetch(query("alpha_test", secret), e)).status, 401);
+    }
+    assert.equal(e.EXECUTION.calls.length, 0);
+  }
+});
+
+test("only the coordinator receives the tenant policy", async () => {
+  const { e, start } = hostedNativeStartEnv();
+  e.AXON_TENANTS = JSON.stringify(tenantShares);
+  e.NATIVE_CONCURRENCY = "4";
+  e.LEAF_CONCURRENCY = "4";
+  const { options } = await start();
+  assert.equal(options.env.AXON_TENANTS, undefined);
+
+  let started;
+  const coordinator = new HostedCoordinator({
+    container: { running: false, start: opts => { started = opts; }, getTcpPort: () => ({ fetch: async () => new Response("ok") }) },
+    storage: { setAlarm: async () => {} },
+  }, { ...e, MAX_PLANNING: "3", MAX_OUTSTANDING_PER_TABLE: "2", NATIVE_TASK_BUFFER_FLOOR_BYTES: "67108864" });
+  assert.equal((await coordinator.fetch(query("alpha_test", COORDINATOR_SECRET))).status, 401);
+  assert.equal(started, undefined);
+  assert.equal((await coordinator.fetch(query("alpha_test", tenantShares[0].secret))).status, 200);
+  assert.equal(started.env.AXON_TENANTS, e.AXON_TENANTS);
+  assert.equal(started.env.MAX_OUTSTANDING_PER_TABLE, "2");
+  assert.equal(started.env.MAX_PLANNING, "3");
+  assert.equal(started.env.NATIVE_CONCURRENCY, "4");
+  assert.equal(started.env.LEAF_CONCURRENCY, "4");
+  assert.equal(started.env.NATIVE_MAX_BUFFERED_BYTES, "67108864");
 });
