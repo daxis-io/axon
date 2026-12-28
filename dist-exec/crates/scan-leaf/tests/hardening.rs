@@ -2159,3 +2159,30 @@ fn inline_count_expands_repeated_dictionary_values_in_bounded_ranges() {
     assert!(result.metrics.peak_buffered_bytes > task.files[0].size);
     assert!(result.metrics.peak_buffered_bytes <= task.limits.max_buffered_bytes);
 }
+
+#[test]
+fn refuses_oversized_partition_strings_before_planning_or_io() {
+    let dir = table_dir("basic_partitioned");
+    let (task, _) = table_task(&dir, &["letter", "number"]);
+    let io = memory_reader(&dir);
+    for transform in [false, true] {
+        let mut scan = task.clone();
+        scan.limits.max_buffered_bytes = 1 << 20;
+        let value = "é".repeat((1 << 19) + 1);
+        let file = &mut scan.files[0];
+        if transform {
+            file.transform = Some(json!({"StructPatch": {
+                "input_path": null, "field_patches": {},
+                "prepended_fields": [{"Literal": {"String": value}}],
+                "appended_fields": []
+            }}));
+        } else {
+            file.transform = None;
+            file.partition_values.insert("letter".into(), Some(value));
+        }
+        let result = run(&scan, &io);
+        assert_eq!(err(&result).kind, LeafErrorKindV1::LimitExceeded);
+        assert!(err(&result).message.contains("partition literal"));
+        assert!(io.requests().is_empty());
+    }
+}

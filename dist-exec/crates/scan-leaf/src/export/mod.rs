@@ -374,6 +374,12 @@ async fn run(
             )));
         }
     }
+    crate::exec::check_partition_literals(
+        &scan.files,
+        scan.limits
+            .max_buffered_bytes
+            .min(options.max_task_bytes.unwrap_or(u64::MAX)),
+    )?;
     let root = check_sink_root(sink, authorized, &scan.table.root_uri)?;
     // Part keys are fixed-width under the invocation's prefix, and the manifest is charged by
     // their planned bound: the key with the longest invocation id (an object key holds the id's

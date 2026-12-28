@@ -759,6 +759,16 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
             continue;
         }
         let (result, metrics, peak) = run(case);
+        if case.name == "mem-literal-limit" {
+            // Refusal must precede cloning the 1.5 MiB partition value into
+            // a Delta expression or scan plan. Check heap as well as counters.
+            assert!(
+                peak < case.budget,
+                "oversized partition allocated {peak} bytes"
+            );
+            assert_eq!(metrics.parts, 0);
+            assert_eq!(metrics.scan.as_ref().map_or(0, |s| s.bytes_fetched), 0);
+        }
         let bound = 2 * case.budget + (8 << 20);
         let accounted = metrics.scan.as_ref().map_or(0, |s| s.peak_buffered_bytes);
         eprintln!(

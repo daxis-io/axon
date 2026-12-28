@@ -179,6 +179,40 @@ pub(crate) fn empty_metrics() -> LeafMetricsV1 {
     }
 }
 
+/// Check borrowed input before the V1 upcast or Delta transform decoding
+/// copies an oversized string. Schema-only planning may still inspect the
+/// output type without applying an execution budget.
+pub(crate) fn check_partition_literals(files: &[FileTaskV1], limit: u64) -> Result<()> {
+    fn too_large(value: &serde_json::Value, limit: u64) -> bool {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields
+                    .get("Literal")
+                    .and_then(|lit| lit.get("String"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.len() as u64 > limit)
+                    || fields.values().any(|v| too_large(v, limit))
+            }
+            serde_json::Value::Array(values) => values.iter().any(|v| too_large(v, limit)),
+            _ => false,
+        }
+    }
+    for file in files {
+        if file
+            .partition_values
+            .values()
+            .flatten()
+            .any(|s| s.len() as u64 > limit)
+            || file.transform.as_ref().is_some_and(|v| too_large(v, limit))
+        {
+            return Err(LeafError::limit(format!(
+                "reconstructing a partition literal exceeds max_buffered_bytes {limit}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A version 1 task in the version 2 shape the executor runs. Version 1 has no distinct
 /// aggregates or partitioning, so the distinct limit is never consulted.
 fn upcast(task: &ScanTaskV1) -> ScanTaskV2 {
@@ -195,6 +229,7 @@ async fn run_v1(
 ) -> Result<LeafPayloadV1> {
     task.validate()
         .map_err(|e| LeafError::invalid(e.to_string()))?;
+    check_partition_literals(&task.files, task.limits.max_buffered_bytes)?;
     let payload = run(&upcast(task), Semantics::V1, io, clock, deadline, metrics).await?;
     let payload = LeafPayloadV1::try_from(payload)
         .map_err(|e| LeafError::internal(format!("version 1 payload: {e}")))?;
@@ -213,6 +248,7 @@ async fn run_v2(
 ) -> Result<LeafPayloadV2> {
     task.validate()
         .map_err(|e| LeafError::invalid(e.to_string()))?;
+    check_partition_literals(&task.files, task.limits.max_buffered_bytes)?;
     let payload = run(task, Semantics::V2, io, clock, deadline, metrics).await?;
     if !matches!(payload, LeafPayloadV2::ArrowIpc { .. }) {
         // Serialization is one call: bound it by checks on both sides.
@@ -1877,6 +1913,7 @@ pub(crate) async fn run_stream(
     deadline: Deadline,
     metrics: &mut LeafMetricsV1,
 ) -> Result<(SchemaRef, u64, u64)> {
+    check_partition_literals(&task.files, task.limits.max_buffered_bytes)?;
     let plan = plan::compile(task, Semantics::V2)?;
     let (columns, schema) = match &plan.output {
         Output::Rows { columns, schema } => (columns.clone(), schema.clone()),
