@@ -9,6 +9,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+mod control;
+pub(crate) use control::Monitors;
+
 const MAX_BYTES: u64 = 256 << 10;
 const ROUNDS: usize = 16;
 const IO_LIMIT: Duration = Duration::from_secs(5);
@@ -16,6 +19,8 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Failure {
     Busy,
+    Cancelled,
+    NotRunning,
     Unavailable,
 }
 
@@ -24,6 +29,8 @@ pub(crate) enum Failure {
 struct Grant {
     op: String,
     execution: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cancel_requested: bool,
     slots: usize,
     bytes: u64,
 }
@@ -67,13 +74,17 @@ impl Record {
         }
         let (mut slots, mut bytes) = (p.max_cpu_slots, p.max_memory_bytes);
         let mut seen = BTreeSet::new();
+        let mut executions = BTreeSet::new();
         for g in &self.grants {
             if g.op.len() != 33
                 || !g.op.starts_with('r')
                 || !g.op[1..].bytes().all(|c| c.is_ascii_hexdigit())
                 || !seen.insert(&g.op)
                 || (g.slots == 0) != (g.bytes == 0)
-                || g.execution.is_none() && g.slots != 0
+                || g.execution.is_none() && (g.slots != 0 || g.cancel_requested)
+                || g.execution
+                    .as_ref()
+                    .is_some_and(|id| !executions.insert(id))
                 || g.execution
                     .as_ref()
                     .is_some_and(|id| !t.owns(id) || !crate::api::valid_execution_id(id))
@@ -92,6 +103,7 @@ enum Change {
     Arrive,
     Dispatch { width: usize, per_slot: u64 },
     Release,
+    Cancel,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -140,15 +152,12 @@ impl Fleet {
         let me = Self {
             recovery: recover.then(|| ctx.authorized.clone()),
             store: ctx.output.clone(),
-            key: format!(
-                "{}_ops/tenants/{}.json",
-                ctx.authorized.object_prefix(),
-                tenant.policy.id
-            ),
+            key: Self::tenant_key(ctx, &tenant),
             tenant,
             grant: Grant {
                 op: axon_leaf_client::fresh_invocation_id().map_err(|_| Failure::Unavailable)?,
                 execution: execution.map(str::to_owned),
+                cancel_requested: false,
                 slots: 0,
                 bytes: 0,
             },
@@ -332,13 +341,18 @@ impl Fleet {
             if pos.is_some_and(|i| state.grants[i].execution != self.grant.execution) {
                 return Err(Unavailable);
             }
+            if matches!(change, Change::Dispatch { .. })
+                && pos.is_some_and(|i| state.grants[i].cancel_requested)
+            {
+                return Err(Failure::Cancelled);
+            }
             let pressure = match change {
                 Change::Arrive => pos.is_none() && state.grants.len() >= state.max_outstanding,
                 Change::Dispatch { per_slot, .. } => {
                     pos.is_some_and(|i| state.grants[i].slots == 0)
                         && (slots == 0 || bytes < per_slot)
                 }
-                Change::Release => false,
+                Change::Release | Change::Cancel => false,
             };
             if pressure {
                 if !self.recover_one(&mut state).await? {
@@ -356,7 +370,14 @@ impl Fleet {
                             Err(Unavailable)
                         };
                     }
-                    if state.grants.len() >= state.max_outstanding {
+                    // A remote cancel must resolve to exactly one generation.
+                    if state.grants.len() >= state.max_outstanding
+                        || (self.grant.execution.is_some()
+                            && state
+                                .grants
+                                .iter()
+                                .any(|g| g.execution == self.grant.execution))
+                    {
                         return Err(Busy);
                     }
                     state.grants.push(self.grant.clone());
@@ -385,6 +406,19 @@ impl Fleet {
                     g.slots = granted;
                     g.bytes = per_slot * granted as u64;
                     granted
+                }
+                Change::Cancel => {
+                    // Pin retries to the operation resolved on the initial read.
+                    // A replacement with the same client id is a different query.
+                    let g = &mut state.grants[pos.ok_or(Failure::NotRunning)?];
+                    if g.execution.is_none() {
+                        return Err(Unavailable);
+                    }
+                    if g.cancel_requested {
+                        return Ok(0);
+                    }
+                    g.cancel_requested = true;
+                    0
                 }
                 Change::Release => {
                     let Some(i) = pos else { return Ok(0) };
@@ -448,6 +482,7 @@ mod tests {
             grant: Grant {
                 op: axon_leaf_client::fresh_invocation_id().unwrap(),
                 execution: Some("alpha_request".into()),
+                cancel_requested: false,
                 slots: 0,
                 bytes: 0,
             },
@@ -459,6 +494,108 @@ mod tests {
         let s = f.store.get(&f.key, MAX_BYTES).await.unwrap().unwrap();
         assert!(!String::from_utf8_lossy(&s.bytes).contains(&"x".repeat(32)));
         serde_json::from_slice(&s.bytes).unwrap()
+    }
+
+    #[test]
+    fn saturated_queries_leave_bounded_capacity_for_remote_controls() {
+        let tenant = actor(memory(), 1).tenant;
+        let _query = tenant.arrive().unwrap();
+        assert!(tenant.arrive().is_none());
+        let permit = tenant.try_control().unwrap();
+        assert!(tenant.try_control().is_none());
+        assert!(actor(memory(), 1).tenant.try_control().is_some());
+        drop(permit);
+        assert!(tenant.try_control().is_some());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_grant_blocks_publication_and_leaves_reservation_intact() {
+        let store = memory();
+        let mut owner = actor(store.clone(), 1);
+        owner.cas(Arrive).await.unwrap();
+        let unreliable = FaultyStore::new(store.clone()).with_rule(FaultRule::new(
+            Op::Get,
+            "",
+            Fault::FailBefore,
+        ));
+        owner.store = Arc::new(unreliable);
+        assert!(owner
+            .publication_check()
+            .unwrap()
+            .before_publish()
+            .await
+            .is_err());
+        assert_eq!(actor(store, 1).cas(Arrive).await, Err(Busy));
+    }
+
+    #[tokio::test]
+    async fn cancel_is_bound_to_the_generation_even_on_lost_ack_and_id_reuse() {
+        let store = Arc::new(FaultyStore::new(memory()).with_rule(FaultRule::new(
+            Op::PutIfMatch,
+            "",
+            Fault::FailAfter,
+        )));
+        let a = actor(store.clone(), 2);
+        let next = actor(store, 2);
+        a.cas(Arrive).await.unwrap();
+        assert_eq!(next.cas(Arrive).await, Err(Busy));
+        let gate = a.publication_check().unwrap();
+        assert!(gate.before_publish().await.is_ok());
+        a.request_cancel().await.unwrap();
+        a.request_cancel().await.unwrap();
+        assert_eq!(read(&a).await.revision, 2);
+        assert!(gate.before_publish().await.is_err());
+        assert_eq!(
+            a.cas(Dispatch {
+                width: 1,
+                per_slot: 10
+            })
+            .await,
+            Err(Failure::Cancelled)
+        );
+        a.cas(Release).await.unwrap();
+        next.cas(Arrive).await.unwrap();
+        assert_eq!(a.request_cancel().await, Err(Failure::NotRunning));
+        assert!(gate.before_publish().await.is_err());
+        assert!(next
+            .publication_check()
+            .unwrap()
+            .before_publish()
+            .await
+            .is_ok());
+        assert!(!read(&next).await.grants[0].cancel_requested);
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_refund_a_running_grant_or_cancel_a_peer() {
+        use axon_dist_harness::RunControl;
+        let a = actor(memory(), 2);
+        let mut b = actor(a.store.clone(), 2);
+        b.tenant = a.tenant.clone();
+        b.grant.execution = Some("alpha_other".into());
+        let c1 = RunControl::new();
+        let c2 = RunControl::new();
+        for f in [&a, &b] {
+            f.cas(Arrive).await.unwrap();
+            f.cas(Dispatch {
+                width: 1,
+                per_slot: 50,
+            })
+            .await
+            .unwrap();
+        }
+        let r1 = a.monitor(c1.clone(), Duration::from_millis(50)).unwrap();
+        let r2 = b.monitor(c2.clone(), Duration::from_millis(50)).unwrap();
+        a.request_cancel().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), c1.cancelled())
+            .await
+            .unwrap();
+        assert!(!c2.is_cancelled());
+        assert_eq!(read(&a).await.available(&a.tenant), Ok((1, 100)));
+        drop(r1);
+        assert!(a.tenant.monitors.lock().unwrap().task.is_some());
+        drop(r2);
+        assert!(a.tenant.monitors.lock().unwrap().task.is_none());
     }
 
     #[tokio::test]
@@ -511,8 +648,10 @@ mod tests {
     async fn independent_coordinators_narrow_their_grant_before_dispatch() {
         let s = memory();
         let a = actor(s.clone(), 3);
-        let b = actor(s.clone(), 3);
-        let c = actor(s, 3);
+        let mut b = actor(s.clone(), 3);
+        let mut c = actor(s, 3);
+        b.grant.execution = Some("alpha_second".into());
+        c.grant.execution = Some("alpha_third".into());
         for f in [&a, &b, &c] {
             f.cas(Arrive).await.unwrap();
         }

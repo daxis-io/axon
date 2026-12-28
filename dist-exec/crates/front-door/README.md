@@ -155,9 +155,10 @@ release it when planning ends, even on a disconnect. They consume no task
 slots and leave the spend ledger alone. A query promotes its reservation to
 include slots and bytes before reserving spend. Each mutation reads the latest
 record and conditionally writes its successor. In an uncontended deployment
-this costs two reads and two writes per estimate and three reads and three
-writes per successful query. The operator must budget for those control
-operations, including refusals and retries. A tenant record can occupy at most
+the grant mutations cost two reads and two writes per estimate and three
+reads and three writes per successful query. Add one grant read at the
+publication gate and polling while queries are active. Budget for control
+requests, including refusals and retries. A tenant record can occupy at most
 256 KiB. An update gets up to 16 attempts and five seconds, shortened by the
 remaining admission deadline for arrival and dispatch.
 
@@ -168,8 +169,41 @@ with `503 tenant_admission_unavailable`. Inspect the operator counters
 `tenant_admission_unavailable` and `tenant_release_unconfirmed`. The latter
 also counts grants retained after inconclusive settlement. Existing share
 gauges remain local, including provisional reservations. The authoritative
-record is per tenant. Status and cancellation still need routing to the
-coordinator that owns that execution.
+record is per tenant.
+
+**Status and cancellation across coordinators.** Authenticated tenants can
+send `GET /v1/queries/<id>` and `POST /v1/queries/<id>/cancel` to any
+coordinator that shares the deployment's control store. A local hit still
+uses the in-process control or receipt. On a miss, the coordinator looks
+for one live grant in the caller's tenant record. A second arrival with the
+same ID cannot take another grant while the original exists. The shared
+record has no result payload. A remote GET returns `planning`, `admitted`
+(slots reserved, possibly still queued) or `cancelling`. Before grant creation
+and after release it returns 404. Read finished answers from the original
+coordinator or its receipt. Shared-credential mode remains local.
+Remote controls have a separate per-tenant concurrency limit on each
+coordinator of `min(max_outstanding, 8)`. At capacity these requests
+return `429 tenant_busy` without starting another storage read.
+
+Remote cancellation first resolves the grant and then conditionally sets
+`cancel_requested` on that exact operation. A normal remote cancel costs
+two reads and one conditional write. Retries inside the coordinator cannot
+target a later use of the ID. A replacement during the write gets 409.
+Use a fresh ID for each new query, including after a client-side timeout.
+A 202 acknowledges a cancellation request. It does not establish settlement,
+worker drain or a refund. A cancellation racing the final publication decision
+can be too late. STOP and recovery retain their separate fencing rules.
+
+Each coordinator polls once per active tenant after each `STOP_POLL_MS`
+interval (500 ms by default, with a 50 ms minimum for tenant polling).
+Polls stop when the last local query for that tenant exits. A missing,
+inconsistent or unreadable grant cancels affected local work. A grant read
+can take up to five seconds. The query driver also checks the exact grant
+before publication, even for queries shorter than one polling interval.
+Requests already buffered at a proxy and native blocking work can outlive
+cancellation. Terminal status, physical memory isolation and the drain of
+worker attempts need separate monitoring. Drain older coordinators before
+rolling out the additional grant field.
 
 A crash, ambiguous storage timeout or unsettled execution can strand a grant.
 There is no time-based reclamation. Keep the grant while its owner might still

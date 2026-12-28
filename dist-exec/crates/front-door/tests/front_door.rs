@@ -1786,7 +1786,12 @@ mod tenant_admission {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tenant_cancellation_during_a_native_read() {
-        probe_native_cancellation(false).await;
+        probe_native_cancellation(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_on_another_coordinator_interrupts_the_owners_native_read() {
+        probe_native_cancellation(false, true).await;
     }
 
     // Fault injection. A buffered intermediary can keep executing the downstream
@@ -1794,10 +1799,10 @@ mod tenant_admission {
     // without requiring future workers to continue doing cancelled work.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tenant_cancellation_with_buffered_worker_request() {
-        probe_native_cancellation(true).await;
+        probe_native_cancellation(true, false).await;
     }
 
-    async fn probe_native_cancellation(buffered: bool) {
+    async fn probe_native_cancellation(buffered: bool, remote: bool) {
         use std::sync::atomic::Ordering::SeqCst;
         use std::time::Instant;
 
@@ -1821,6 +1826,11 @@ mod tenant_admission {
         stack.tenant_policy = Some(policy(64 << 20, 1));
         let pool = stack.executor_url.clone();
         let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let control_url = if remote {
+            stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await.0
+        } else {
+            url.clone()
+        };
         let native = &stack.executor_config;
         let submit = |query| {
             let url = url.clone();
@@ -1848,9 +1858,16 @@ mod tenant_admission {
         assert_eq!(status, 429, "{body}");
         assert_eq!(body["error"], "tenant_busy");
         let client = reqwest::Client::new();
+        if remote {
+            let path = "/v1/queries/alpha_held";
+            assert_eq!(get_json(&control_url, path, Some(BETA)).await.0, 403);
+            let (status, body) = get_json(&control_url, path, Some(ALPHA)).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["state"], "admitted");
+        }
         let cancel = |token: &str| {
             client
-                .post(format!("{url}/v1/queries/alpha_held/cancel"))
+                .post(format!("{control_url}/v1/queries/alpha_held/cancel"))
                 .header(HEADER, token)
                 .send()
         };
@@ -1915,6 +1932,9 @@ mod tenant_admission {
         if !buffered {
             assert_eq!(overlap, 1);
         }
+        if remote {
+            assert_eq!(cancel(ALPHA).await.unwrap().status(), 404);
+        }
         let retry_us = cancelling.elapsed().as_micros();
         drop(read);
         drop(retry_read);
@@ -1932,6 +1952,7 @@ mod tenant_admission {
             "TENANT_PROBE {}",
             json!({
                 "buffered": buffered,
+                "remote": remote,
                 "first_read_us": dispatch_us,
                 "beta_aggregate_us": beta_us,
                 "cancel_accepted_us": accepted_us,

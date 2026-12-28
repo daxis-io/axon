@@ -311,6 +311,12 @@ impl FrontDoor {
     fn fleet_failure(&self, cause: FleetFailure) -> Response {
         match cause {
             FleetFailure::Busy => self.tenant_busy(),
+            FleetFailure::Cancelled => {
+                let (status, value) =
+                    self.failure(RunError::Cancelled("cancelled by the client".into()));
+                reply(status, value, None)
+            }
+            FleetFailure::NotRunning => error(StatusCode::CONFLICT, "not_running", None),
             FleetFailure::Unavailable => {
                 self.counters
                     .tenant_admission_unavailable
@@ -946,6 +952,10 @@ impl FrontDoor {
         if past_cutoff() {
             return refuse(deadline_response());
         }
+        let _registration = pending
+            .fleet
+            .as_ref()
+            .and_then(|grant| grant.monitor(pending.control.clone(), self.config.stop_poll));
         let root = format!("{}x/{id}/", self.config.run.authorized.url());
         let planning = plan(
             &query.query,
@@ -1263,9 +1273,14 @@ impl FrontDoor {
         }
         // The publication gate: STOP re-read durably immediately before the publication CAS.
         let gate_door = self.clone();
+        let grant_check = pending.fleet.as_ref().and_then(Fleet::publication_check);
         let control = pending.control.clone().with_publish_gate(Arc::new(move || {
             let door = gate_door.clone();
+            let grant_check = grant_check.clone();
             Box::pin(async move {
+                if let Some(check) = grant_check {
+                    check.before_publish().await?;
+                }
                 match door.stop_state().await {
                     Ok(None) => Ok(()),
                     Ok(Some(record)) => Err(format!("stopped: {}", record.describe())),
@@ -1634,6 +1649,41 @@ impl FrontDoor {
         }
     }
 
+    // Local controls also cover the short interval before the shared grant
+    // exists. Remote lookup is limited to the caller's authenticated tenant.
+    async fn query_control(&self, principal: Principal, id: &str, cancel: bool) -> Response {
+        let local = if cancel {
+            self.cancel(id)
+        } else {
+            self.status(id)
+        };
+        let Principal::Tenant(tenant) = principal else {
+            return local;
+        };
+        if local.status() != StatusCode::NOT_FOUND {
+            return local;
+        }
+        let Some(_permit) = tenant.try_control() else {
+            return self.tenant_busy();
+        };
+        let grant = match Fleet::lookup(&self.config.run, tenant, id).await {
+            Ok(Some(grant)) => grant,
+            Ok(None) => return local,
+            Err(e) => return self.fleet_failure(e),
+        };
+        if !cancel {
+            return Json(serde_json::json!({"state": grant.state()})).into_response();
+        }
+        match grant.request_cancel().await {
+            Ok(()) => (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({"state": "cancelling"})),
+            )
+                .into_response(),
+            Err(e) => self.fleet_failure(e),
+        }
+    }
+
     fn status(&self, id: &str) -> Response {
         let executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
         let state = match executions.get(id) {
@@ -1792,7 +1842,7 @@ pub fn app(door: Arc<FrontDoor>) -> Router {
                     if !principal.owns(&id) {
                         return error(StatusCode::FORBIDDEN, "execution_scope", None);
                     }
-                    door.status(&id)
+                    door.query_control(principal, &id, false).await
                 },
             ),
         )
@@ -1812,7 +1862,7 @@ pub fn app(door: Arc<FrontDoor>) -> Router {
                     if !principal.owns(&id) {
                         return error(StatusCode::FORBIDDEN, "execution_scope", None);
                     }
-                    door.cancel(&id)
+                    door.query_control(principal, &id, true).await
                 },
             ),
         )
