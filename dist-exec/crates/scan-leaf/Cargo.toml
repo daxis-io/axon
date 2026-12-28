@@ -50,3 +50,7 @@ arrow-ipc = { workspace = true, features = ["lz4"] }
 [[example]]
 name = "wasm_probe"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "supplied_scan"
+required-features = ["native"]

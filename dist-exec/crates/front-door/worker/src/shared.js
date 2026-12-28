@@ -374,13 +374,139 @@ export function makeFrontDoor(mode) {
     return env.COORDINATOR.get(env.COORDINATOR.idFromName(mode.boundedExport?.(env) ? "private-export" : "coordinator"));
   }
 
-  // One Durable Object per execution: the execution's durable record (its final answer, replayed
-  // for a re-sent id), its deadline alarm (a backstop cancel when the deadline passes) and the
-  // authenticated hop to the coordinator.
+  // A request binding is per execution, not per coordinator process. Hash the exact wire
+  // body instead of reserializing JSON: u64 snapshot pins can exceed JS integer precision.
+  async function digest(text) {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function binding(body, parsed, env) {
+    const scope = JSON.stringify([
+      mode.local, env.TABLES_CATALOG, env.TABLE_URI_PREFIX, env.OUTPUT_URI_PREFIX, env.CONTROL_BUCKET,
+      env.SYNTHETIC_PROFILE_SHA256,
+    ]);
+    const [request, profile] = await Promise.all([digest(body), digest(scope)]);
+    // Turntable's local orders adapter re-runs preflight and sends its remaining time.
+    // Only an already published *local* answer may ignore this one relative timer.
+    // Require a lossless JSON round trip before deriving that secondary comparison.
+    let completed = request;
+    const input = parsed.query?.spec?.input;
+    if (mode.local && parsed.query?.kind === "aggregate" && /^[0-9a-f]{64}$/.test(parsed.execution_id) &&
+        typeof input?.table === "string" && /^[0-9a-f]{64}$/.test(input.table) &&
+        Number.isSafeInteger(input.snapshot_version) && input.snapshot_version >= 0 &&
+        parsed.deadline_at_ms === undefined && JSON.stringify(parsed) === body) {
+      completed = await digest(JSON.stringify({ ...parsed, deadline_ms: null }));
+    }
+    return { request, profile, completed };
+  }
+
+  // Only explicit pre-dispatch refusals allow a fresh send. For instance, 503 stopped
+  // can also be a settled cancellation, and a transport failure proves nothing.
+  function beforeStart(status, answer, retryAfter) {
+    if (status === 429 && answer?.error === "global_budget_exhausted") return true;
+    return status === 503 && (answer?.error === "busy" || answer?.error === "stop_unknown" ||
+      (answer?.error === "stopped" && retryAfter && answer?.detail?.stopped_by));
+  }
+
+  // One Durable Object per execution. The claim and alarm must commit before the first
+  // coordinator POST. Unknown delivery is resolved by authenticated GET, never another POST.
   class Execution {
     constructor(ctx, env) {
       this.ctx = ctx;
       this.env = env;
+    }
+
+    async claim(parsed, intent) {
+      const id = parsed.execution_id;
+      return this.ctx.storage.transaction(async tx => {
+        const saved = await tx.get(["execution_id", "request_v1", "answer"]);
+        const previous = saved.get("request_v1");
+        const finished = saved.get("answer");
+        if (saved.size) {
+          // Legacy ids and replies lack a request binding. Do not adopt them on first replay.
+          if (!previous || saved.get("execution_id") !== id ||
+              (finished && finished.request !== previous.request)) return { error: "execution_unbound" };
+          if (finished && parsed.expected_fixture_root != null && finished.fixtureRoot !== parsed.expected_fixture_root) {
+            return { error: "fixture_binding_mismatch" };
+          }
+          if (previous.profile !== intent.profile || (previous.request !== intent.request &&
+              !(finished?.status === 200 && previous.completed === intent.completed))) {
+            return { error: "execution_conflict" };
+          }
+          if (finished) return { finished };
+          if (!previous.retryable) return { pending: previous };
+        }
+        const deadline = Math.min(Date.now() + parsed.deadline_ms, parsed.deadline_at_ms ?? Infinity);
+        const claim = { ...intent, attempt: (previous?.attempt ?? 0) + 1, cancelAt: deadline + 5000 };
+        await tx.put({ execution_id: id, request_v1: claim });
+        await tx.setAlarm(claim.cancelAt);
+        return { claim };
+      });
+    }
+
+    async settle(claim, parsed, status, answer, retryAfter) {
+      if (status === 200 ? answer?.state !== "published" || answer.execution_id !== parsed.execution_id
+        : !Number.isInteger(status) || status < 400 || status > 599 || typeof answer?.error !== "string") {
+        return refuse(500, "outcome_unknown");
+      }
+      // An uncertain outcome must not turn off the cancellation backstop.
+      if (!["execution_in_progress", "execution_conflict", "outcome_unknown"].includes(answer.error)) {
+        await this.ctx.storage.transaction(async tx => {
+          const current = await tx.get("request_v1");
+          if (current?.attempt !== claim.attempt || current.retryable || await tx.get("answer")) return;
+          if (beforeStart(status, answer, retryAfter)) {
+            await tx.put("request_v1", { ...claim, retryable: true });
+            await tx.deleteAlarm();
+          } else {
+            await tx.put("answer", {
+              status, body: answer, fixtureRoot: parsed.expected_fixture_root ?? null, request: claim.request,
+            });
+          }
+        });
+      }
+      return json(answer, status, retryAfter ? { "retry-after": retryAfter } : {});
+    }
+
+    async submit(body, parsed) {
+      if (!validExecutionId(parsed?.execution_id)) return refuse(400, "invalid_execution_id");
+      if (!Number.isSafeInteger(parsed.deadline_ms) || parsed.deadline_ms <= 0 ||
+          !Number.isSafeInteger(Date.now() + parsed.deadline_ms + 5000) ||
+          (parsed.deadline_at_ms != null && (!Number.isSafeInteger(parsed.deadline_at_ms) || parsed.deadline_at_ms < 0))) {
+        return refuse(400, "invalid_deadline");
+      }
+      const intent = await binding(body, parsed, this.env);
+      const { error, finished, pending, claim } = await this.claim(parsed, intent);
+      if (error) return refuse(409, error);
+      if (finished) return json(finished.body, finished.status);
+      const headers = { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET };
+      if (pending) {
+        if (this.sending) return refuse(409, "execution_in_progress");
+        const response = await coordinator(this.env).fetch(
+          new Request(`https://coordinator/v1/queries/${parsed.execution_id}`, { headers }),
+        ).catch(() => null);
+        if (response?.status !== 200 || response.headers.get("x-axon-query-sha256") !== intent.request) {
+          response?.body?.cancel().catch(() => {});
+          return refuse(500, "outcome_unknown");
+        }
+        const result = await response.json().catch(() => null);
+        if (["planning", "running", "cancelling"].includes(result?.state)) return refuse(409, "execution_in_progress");
+        if (result?.state !== "finished") return refuse(500, "outcome_unknown");
+        return this.settle(pending, parsed, result.status, result.answer);
+      }
+      this.sending = true;
+      try {
+        const response = await coordinator(this.env).fetch(
+          new Request("https://coordinator/v1/queries", {
+            method: "POST", headers: { ...headers, "content-type": "application/json" }, body,
+          }),
+        ).catch(() => null);
+        if (!response) return refuse(500, "outcome_unknown");
+        const answer = await response.json().catch(() => null);
+        return await this.settle(claim, parsed, response.status, answer, response.headers.get("retry-after"));
+      } finally {
+        this.sending = false;
+      }
     }
 
     async fetch(request) {
@@ -390,7 +516,6 @@ export function makeFrontDoor(mode) {
       const unauthorized = mode.gate(this.env);
       if (unauthorized) return unauthorized;
       const url = new URL(request.url);
-      const storage = this.ctx.storage;
       if (request.method === "POST" && url.pathname === "/v1/queries") {
         const body = await request.text();
         let parsed;
@@ -399,42 +524,7 @@ export function makeFrontDoor(mode) {
         } catch {
           return refuse(400, "invalid_request");
         }
-        const fixtureRoot = parsed?.expected_fixture_root;
-        const finished = await storage.get("answer");
-        if (finished) {
-          if (fixtureRoot != null && finished.fixtureRoot !== fixtureRoot) {
-            return refuse(409, "fixture_binding_mismatch");
-          }
-          return json(finished.body, finished.status);
-        }
-        await storage.put("execution_id", parsed.execution_id);
-        if (Number.isSafeInteger(parsed.deadline_ms) && parsed.deadline_ms > 0 && storage.setAlarm) {
-          // A backstop: the coordinator enforces the deadline itself; this cancels if it could not.
-          await storage.setAlarm(Date.now() + parsed.deadline_ms + 5000);
-        }
-        const response = await coordinator(this.env).fetch(
-          new Request("https://coordinator/v1/queries", {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET,
-            },
-            body,
-          }),
-        );
-        const text = await response.text();
-        let answer;
-        try {
-          answer = JSON.parse(text);
-        } catch {
-          answer = { error: "invalid_coordinator_answer" };
-        }
-        // Finished answers (published or a typed failure) are kept; refusals before admission
-        // (busy, stopped, budget) are not, so the id can be sent again.
-        if (response.status === 200 || ![401, 404, 409, 413, 422, 429, 503].includes(response.status)) {
-          await storage.put("answer", { status: response.status, body: answer, fixtureRoot: fixtureRoot ?? null });
-        }
-        return json(answer, response.status, response.headers.get("retry-after") ? { "retry-after": response.headers.get("retry-after") } : {});
+        return this.submit(body, parsed);
       }
       return coordinator(this.env).fetch(
         new Request(`https://coordinator${url.pathname}`, {
@@ -447,6 +537,9 @@ export function makeFrontDoor(mode) {
     async alarm() {
       const id = await this.ctx.storage.get("execution_id");
       if (!id || (await this.ctx.storage.get("answer"))) return;
+      // A duplicate alarm from a refused attempt must not cancel a later admission.
+      const intent = await this.ctx.storage.get("request_v1");
+      if (intent?.retryable || intent?.cancelAt > Date.now()) return;
       // The backstop cancel reaches the coordinator only past the mode's gate (hosted: the full
       // hosted authorization), like every other path.
       if (mode.gate(this.env)) return;

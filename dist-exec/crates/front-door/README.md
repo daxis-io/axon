@@ -14,7 +14,7 @@ client ──x-axon-coordinator-secret──▶ front door Worker (worker/src/in
    │  401 without the secret · STOP check through the CONTROL R2 binding (503 stopped)
    ▼
 Execution Durable Object — one per execution (idFromName(execution_id))
-   │  checks the secret again · keeps the final answer (a re-sent id replays it)
+   │  checks the secret again · binds each id to its request · keeps the final answer
    │  · a deadline alarm (backstop cancel)
    ▼
 CoordinatorContainer (Containers class; image crates/front-door/Dockerfile)
@@ -99,6 +99,41 @@ Worker has separate raw `TABLES` and `OUTPUT` R2 bindings, but it has no raw con
 
 R2 bucket-scoped API tokens give per-bucket Object Read / Object Read & Write; S3 uses IAM
 policies on the bucket ARNs and prefixes.
+
+## Execution identity and replay
+
+Save the exact UTF-8 body of `POST /v1/queries`, including pins, budget and deadlines. Give every
+different intent a fresh execution ID. Whitespace or field order changes can also cause a
+`409 execution_conflict`. Hashing the forwarded bytes preserves large integer versions across the
+JS and Rust boundary. Service credentials are checked anew and excluded from the hash.
+
+The ordinary Worker commits the binding, execution ID and cancellation alarm in one transaction
+before sending. The binding includes the configured catalog, table and output prefixes, control
+bucket and synthetic profile digest. Keep a separate DO namespace per deployment trust boundary.
+The host must bind the customer, invocation and frozen input to the ID and reauthorize disclosure.
+Only a completed local aggregate with a pinned snapshot version, digest-shaped table and
+execution IDs and no absolute deadline can replay after its *relative* timer changes. This
+accommodates Turntable's local orders preflight. It requires the original and new compact
+JSON to round trip without loss and every other field to match exactly. It never dispatches
+work or extends an active deadline. The local adapter derives the ID from the contract,
+host-selected invocation, snapshot, dates and status after checking the two input digests.
+
+After `busy`, an explicit pre-admission STOP refusal or global quota refusal, the caller can
+resend the same request. During submission a concurrent copy gets `409 execution_in_progress`.
+After a transport error or restart an identical POST with an unresolved claim probes the
+authenticated coordinator status route. The coordinator returns the SHA-256 of its received
+request in `x-axon-query-sha256`. Only a matching finished entry can repair the DO's cached
+answer. No second query POST is sent for an ambiguous claim. A missing entry, missing digest,
+incompatible reply or unconfirmed publication yields `500 outcome_unknown`. Preserve the ID for
+operator reconciliation. Issuing another ID can incur new work and charges.
+
+Deploy the native coordinator first. Its binding lasts for the lifetime of the process entry
+(up to 1,024 finished entries). The DO's claim outlives that cache. A crash before dispatch
+can leave a claim with no native execution. A native restart or eviction can make an unrecorded
+answer unrecoverable. Legacy DO records without a binding reject POST replay with
+`409 execution_unbound`. Preserve their original evidence and drain pending requests before
+rolling back to a release that lacks these checks. The separate bounded private export path
+has its own launch claim and bypasses this DO.
 
 ## Saturation, deadlines and typed errors
 
