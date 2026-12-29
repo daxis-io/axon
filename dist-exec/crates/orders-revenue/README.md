@@ -14,6 +14,33 @@ For Turntable's opt-in local qualification, `--fixture-coordinator CATALOG SHA25
 
 The typed producer accepts the original stdin contract with `--local-worker CATALOG SHA256 SNAPSHOT INVOCATION`. It independently verifies the admitted directory, checks the private catalog version and both hashes, and uses the hash of the contract, invocation, snapshot and typed parameters as the execution ID. Each process verifies the exact private configuration bytes against the pinned SHA-256 before using its loopback port and credentials. Before finalization the producer checks the returned execution and publication root, the immutable manifest entries (up to 128 parts, 64 MiB and one million intermediate rows) before loading Parquet, and the V3 execution record, seal, receipts, pages and Parquet parts. An identical resubmission reads and verifies the sealed result again. The Turntable trial owns local fixture provisioning, process lifetime, the shared deadline, and final delivery authorization.
 
+### Recover an interrupted local reducer
+
+After stopping ingress, confirming coordinator death and draining workers, the trusted
+qualification supervisor can run the following command in a clean environment. Pin the
+binary and private fixture catalog. Derive the execution ID again from the authorized
+invocation, snapshot and query. Keep the local exchange available and do not reset or
+reuse its namespace during recovery.
+
+```sh
+axon-orders-revenue --fixture-expire CATALOG CATALOG_SHA256 EXECUTION_ID
+```
+
+No environment variables or stdin are required. The command uses the catalog's loopback
+exchange only. It requires an existing expired execution with a nonempty sealed scan,
+matching winners, a granted reducer and no accepted reducer result. It expires a running
+execution by conditional write or finishes an existing cancellation or expiry. It verifies
+the terminal record, task fences and final stage tombstone before returning one JSON object.
+
+The object contains `version` (1), `catalog_sha256`, `execution_id`, `plan_digest` (all
+three are 64 lowercase hexadecimal digits), `deadline_at_ms` (the Axon deadline in Unix
+milliseconds), `outcome` (`deadline_exceeded` or `cancelled`) and `fenced` (true).
+A nonzero exit leaves the outcome unconfirmed. Retry the identical command after the
+deadline or transient errors. Never redispatch the query to determine its status.
+The proof establishes failed publication for this execution. Keep independent evidence of
+physical scan, owner death and worker drain for any accounting decision. There is no public
+route, result delivery or accounting change.
+
 ## Private synthetic Worker trial
 
 The opt-in adapter also requires the trusted supervisor’s absolute Unix millisecond `deadline_at_ms` and `caller_scope_sha256` (the digest of the verified caller and Workspace). Its private profile supplies all origins, credentials, physical roots and fixture names. The hosted deployment requires the revenue changes and the hosted safeguards from Axon #186 at `9a55ba5e8723fff2979837a4a79af7c3a3404362`. The dedicated entry imports the guarded Worker implementation from that revision. Turntable's synthetic qualification pins and checks the combined source tree.
