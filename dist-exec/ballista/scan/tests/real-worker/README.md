@@ -29,6 +29,27 @@ Use individual microsecond samples to inspect small-query overhead. Two pairs in
 build cannot estimate percentiles or decide production routing. Durable result publication,
 hosted startup, provider cost and the native Axon front door are outside this measurement.
 
+### File and scan-slot scaling
+
+The same functional command also runs `real_worker::paired::scaled` against a fresh
+three-slot local Worker. The generated v0 Delta tables have one row group per file and
+consecutive 64-bit IDs. The small tier has 8 files of 4,096 rows. The larger tier has
+32 files of 32,768 rows. Each query groups by ID modulo 256 or joins that key to a
+256-row dimension table and groups by region. The closed-form group counts and sums
+are checked independently in addition to exact schema and row parity.
+
+Each tier and query emits one `scaled_sql_pairs` JSON line. The four trials use host
+scan limits of 1, 3, 3, 1 in that order, alternating which path goes first. Native
+DataFusion uses three target partitions. The Ballista host has three virtual cores,
+one slice per task and adaptive planning disabled. The local proxy records one entry
+per request and checks the planned file URLs and row counts against the generated set.
+`proxy_peak` is the largest number of overlapping HTTP requests observed at the proxy.
+It does not establish simultaneous CPU use. `worker_bytes` sums the final receipts'
+fetched bytes. The Worker counter independently checks their total table GET count.
+The comparison excludes fixture creation, control calls and verification. The native
+path reads local files and the Worker uses local emulated R2. The two observations
+per slot count describe this fixture and test build only.
+
 ## Bounds
 
 - A normal test query has 75 seconds. Local control and frame barriers have

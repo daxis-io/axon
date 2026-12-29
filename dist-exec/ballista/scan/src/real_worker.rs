@@ -111,6 +111,8 @@ pub(crate) fn received_failure(id: &Identity, code: FailureCode) {
 #[derive(Debug, Deserialize)]
 struct Request {
     identity: Identity,
+    #[serde(default)]
+    inputs: Vec<(String, u64)>,
     groups: usize,
     frames: usize,
     at_ms: u64,

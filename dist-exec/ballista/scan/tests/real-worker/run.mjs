@@ -95,6 +95,7 @@ async function startWorker(slots, memorySizes = []) {
     const tables = await mf.getR2Bucket("TABLES", "leaf");
     for (const table of await readdir(fixtures)) {
         if (table.startsWith("memory") && !memorySizes.includes(table)) continue;
+        if (table.startsWith("paired-") && !memorySizes.includes(table)) continue;
         for (const file of await readdir(join(fixtures, table), {recursive: true})) {
             if (/\.(parquet|bin)$/.test(file)) {
                 await tables.put(`fixtures/${table}/${file}`, await readFile(join(fixtures, table, file)));
@@ -131,6 +132,10 @@ function choose(request) {
         groups: request.task.files.reduce((count, file) => count + file.row_groups.length, 0),
         at_ms: Date.now(),
     };
+    if (state.mode === "paired") {
+        trace.inputs = request.task.files.map(file => [file.path,
+            file.row_groups.reduce((n, group) => n + group.num_rows, 0)]);
+    }
     state.requests.push(trace);
     return [next, trace];
 }
@@ -188,6 +193,14 @@ const proxy = createServer(async (req, res) => {
         const body = Buffer.concat(chunks);
         assert.ok(body.length <= (1 << 20));
         const [mode, trace] = choose(JSON.parse(body));
+        if (state.mode === "paired") {
+            // Observe overlap without a timing barrier. Requests are in flight from
+            // proxy receipt through response finish or disconnect.
+            const trial = state;
+            trial.active = (trial.active ?? 0) + 1;
+            trial.peakConcurrent = Math.max(trial.peakConcurrent, trial.active);
+            res.once("close", () => trial.active--);
+        }
         if (starting) await starting;
         if (res.destroyed) return;
         const localGate = mode === "proxy-body" || mode === "ignore-disconnect";
@@ -328,6 +341,8 @@ try {
             await attempt(() => runChild({name: "shutdown_stress", env: {AXON_STAGE_C_SHUTDOWN_RUNS: "10"}}));
         }));
         await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
+        await attempt(() => withWorker(3, ["paired-8", "paired-32", "paired-dim"], () =>
+            runChild({name: "paired::scaled"})));
     } else {
         const full = mode === "full";
         if (full) await attempt(() => withWorker(1, [], () =>

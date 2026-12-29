@@ -3,8 +3,10 @@ use super::{
     DEADLINE, Identity, RecordBatch, Rig, SchemaRef, SessionContext, TrustedQuery, canonical,
     collect, oracle,
 };
-use serde_json::json;
+use datafusion::prelude::SessionConfig;
+use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,12 +19,83 @@ struct Sample {
     elapsed: Duration,
 }
 
-async fn native(rig: &Rig, sql: &str) -> Sample {
+#[derive(Clone, Copy)]
+struct Scale {
+    table: &'static str,
+    files: usize,
+    rows_per_file: u64,
+    join: bool,
+}
+
+impl Scale {
+    fn check_files(self, requests: &[super::Request]) {
+        let mut expected: Vec<_> = (0..self.files)
+            .map(|index| {
+                (
+                    format!(
+                        "s3://tables/fixtures/{}/part-{index:03}.parquet",
+                        self.table
+                    ),
+                    self.rows_per_file,
+                )
+            })
+            .collect();
+        if self.join {
+            expected.push((
+                "s3://tables/fixtures/paired-dim/dim.parquet".to_owned(),
+                256,
+            ));
+        }
+        let mut actual: Vec<_> = requests
+            .iter()
+            .flat_map(|r| r.inputs.iter().cloned())
+            .collect();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected, "scheduled file and row-group coverage");
+    }
+
+    fn check_groups(self, batches: &[RecordBatch]) {
+        let groups: i64 = if self.join { 16 } else { 256 };
+        let rows = (self.files as i64 * self.rows_per_file as i64) / groups;
+        let mut seen = HashSet::new();
+        for batch in batches {
+            let column = |i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<super::Int64Array>()
+                    .unwrap()
+            };
+            for i in 0..batch.num_rows() {
+                let key = column(0).value(i);
+                assert!((0..groups).contains(&key) && seen.insert(key));
+                assert_eq!(column(1).value(i), rows);
+                assert_eq!(
+                    column(2).value(i),
+                    rows * key + groups * rows * (rows - 1) / 2
+                );
+            }
+        }
+        assert_eq!(seen.len(), groups as usize);
+    }
+}
+
+async fn native(rig: &Rig, sql: &str, scale: Option<Scale>) -> Sample {
     // The parity suite caches this table. Open and decode it inside every measured sample.
     let start = Instant::now();
-    let (_, table) = oracle(&rig.fixtures.join(TABLE), PIN);
-    let ctx = SessionContext::new();
+    let (name, pin) = scale.map_or((TABLE, PIN), |s| (s.table, 0));
+    let (_, table) = oracle(&rig.fixtures.join(name), pin);
+    let ctx = if scale.is_some() {
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(super::SLOTS))
+    } else {
+        SessionContext::new()
+    };
     ctx.register_table("fact", table).unwrap();
+    if scale.is_some_and(|s| s.join) {
+        let (_, dimension) = oracle(&rig.fixtures.join("paired-dim"), 0);
+        ctx.register_table("dim", dimension).unwrap();
+    }
     let frame = ctx.sql(sql).await.unwrap();
     let schema = frame.schema().inner().clone();
     let batches = frame.collect().await.unwrap();
@@ -33,7 +106,7 @@ async fn native(rig: &Rig, sql: &str) -> Sample {
     }
 }
 
-// A successful stream alone cannot distinguish retries from a clean single-scan trial.
+// A successful stream alone cannot distinguish retries from a clean trial.
 // Match every physical request to exactly one final receipt, in any arrival order.
 fn clean_scan(requests: &[Identity], receipts: &[(Identity, u64)], gets: u64) -> bool {
     let Some(first) = requests.first() else {
@@ -44,11 +117,9 @@ fn clean_scan(requests: &[Identity], receipts: &[(Identity, u64)], gets: u64) ->
         && requests.len() == receipts.len()
         && requests.iter().all(|id| {
             id.job == first.job
-                && id.scan == first.scan
-                && id.stage == first.stage
                 && id.stage_attempt == 0
                 && id.task_attempt == 0
-                && slices.insert(id.slice)
+                && slices.insert((id.stage, id.scan, id.slice))
                 && receipts.iter().any(|(received, _)| received == id)
         })
         && receipts
@@ -57,16 +128,36 @@ fn clean_scan(requests: &[Identity], receipts: &[(Identity, u64)], gets: u64) ->
             == Some(gets)
 }
 
-async fn worker(rig: &Rig, sql: &str, jobs: &mut HashSet<String>) -> (Sample, usize, u64) {
-    rig.reset("normal").await;
+async fn worker(
+    rig: &Rig,
+    sql: &str,
+    jobs: &mut HashSet<String>,
+    scale: Option<Scale>,
+    slots: usize,
+) -> (Sample, Value) {
+    rig.reset(if scale.is_some() { "paired" } else { "normal" })
+        .await;
     let before = rig.gets().await;
     let receipts = Arc::new(Mutex::new(Vec::new()));
     let observed = receipts.clone();
 
     let start = Instant::now();
-    let mut options = rig.options(rig.spec(TABLE, PIN), sql);
+    let fact = scale.map_or_else(
+        || rig.spec(TABLE, PIN),
+        |s| rig.spec_with_columns(s.table, 0, vec!["id".into(), "grp".into()]),
+    );
+    let mut options = rig.options(fact, sql);
+    if scale.is_some_and(|s| s.join) {
+        let mut dim = rig.spec_with_columns("paired-dim", 0, vec!["grp".into(), "region".into()]);
+        dim.name = "dim".into();
+        options.tables.push(dim);
+    }
+    options.max_concurrent_scans = NonZeroUsize::new(slots).unwrap();
     options.one_slice_per_task = true;
+    let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let read = bytes.clone();
     let query = TrustedQuery::start(options, move |id, metrics| {
+        read.fetch_add(metrics.bytes_fetched, std::sync::atomic::Ordering::Relaxed);
         observed
             .lock()
             .unwrap()
@@ -79,6 +170,10 @@ async fn worker(rig: &Rig, sql: &str, jobs: &mut HashSet<String>) -> (Sample, us
     let gets = rig.gets().await.checked_sub(before).unwrap();
     let state = rig.state().await;
     assert_eq!(state.busy, 0);
+    if let Some(s) = scale {
+        s.check_files(&state.requests);
+        assert!(state.peak_concurrent > 0);
+    }
     let requests: Vec<_> = state.requests.into_iter().map(|r| r.identity).collect();
     assert!(clean_scan(&requests, &receipts.lock().unwrap(), gets));
     assert!(jobs.insert(requests[0].job.clone()));
@@ -88,43 +183,71 @@ async fn worker(rig: &Rig, sql: &str, jobs: &mut HashSet<String>) -> (Sample, us
             batches,
             elapsed,
         },
-        requests.len(),
-        gets,
+        json!({
+            "worker_scans": requests.len(), "worker_table_gets": gets,
+            "worker_bytes": bytes.load(std::sync::atomic::Ordering::Relaxed),
+            "proxy_peak": state.peak_concurrent,
+        }),
     )
+}
+
+async fn pairs(
+    rig: &Rig,
+    jobs: &mut HashSet<String>,
+    sql: &str,
+    scale: Option<Scale>,
+) -> Vec<Value> {
+    let mut samples = Vec::new();
+    let mut reference = None;
+    let schedule: &[(usize, bool)] = if scale.is_some() {
+        &[(1, true), (3, false), (3, true), (1, false)]
+    } else {
+        &[(1, true), (1, false)]
+    };
+    for &(slots, native_first) in schedule {
+        let (local, (remote, metrics)) = if native_first {
+            (
+                native(rig, sql, scale).await,
+                worker(rig, sql, jobs, scale, slots).await,
+            )
+        } else {
+            let result = worker(rig, sql, jobs, scale, slots).await;
+            (native(rig, sql, scale).await, result)
+        };
+        for elapsed in [local.elapsed, remote.elapsed] {
+            assert!(!elapsed.is_zero() && elapsed <= DEADLINE);
+        }
+        assert_eq!(local.schema, remote.schema, "{sql}");
+        let rows = canonical(&local.batches, &local.schema);
+        assert!(!rows.is_empty());
+        assert_eq!(rows, canonical(&remote.batches, &remote.schema), "{sql}");
+        let count = rows.len();
+        let current = (local.schema, rows);
+        assert_eq!(reference.get_or_insert_with(|| current.clone()), &current);
+        let mut sample = json!({
+            "sql": sql, "native_first": native_first, "rows": count,
+            "native_us": local.elapsed.as_micros(), "ballista_us": remote.elapsed.as_micros(),
+            "worker_scans": metrics["worker_scans"], "worker_table_gets": metrics["worker_table_gets"]
+        });
+        if let Some(s) = scale {
+            s.check_groups(&remote.batches);
+            sample["scan_slots"] = json!(slots);
+            sample["worker_bytes"] = metrics["worker_bytes"].clone();
+            sample["proxy_peak"] = metrics["proxy_peak"].clone();
+        }
+        samples.push(sample);
+    }
+    samples
 }
 
 pub(super) async fn measure(rig: &Rig) {
     let mut jobs = HashSet::new();
     let mut samples = Vec::new();
-    // Both queries reference the two columns decoded by the native oracle.
     for sql in [
         "SELECT id, value IS NULL AS missing FROM fact",
         "SELECT id % 7 AS grp, SUM(id), COUNT(value) FROM fact GROUP BY id % 7",
     ] {
-        let mut reference = None;
-        for native_first in [true, false] {
-            let (local, (remote, scans, gets)) = if native_first {
-                (native(rig, sql).await, worker(rig, sql, &mut jobs).await)
-            } else {
-                let result = worker(rig, sql, &mut jobs).await;
-                (native(rig, sql).await, result)
-            };
-            for elapsed in [local.elapsed, remote.elapsed] {
-                assert!(!elapsed.is_zero() && elapsed <= DEADLINE);
-            }
-            assert_eq!(local.schema, remote.schema, "{sql}");
-            let rows = canonical(&local.batches, &local.schema);
-            assert!(!rows.is_empty());
-            assert_eq!(rows, canonical(&remote.batches, &remote.schema), "{sql}");
-            let count = rows.len();
-            let current = (local.schema, rows);
-            assert_eq!(reference.get_or_insert_with(|| current.clone()), &current);
-            samples.push(json!({
-                "sql": sql, "native_first": native_first, "rows": count,
-                "native_us": local.elapsed.as_micros(), "ballista_us": remote.elapsed.as_micros(),
-                "worker_scans": scans, "worker_table_gets": gets
-            }));
-        }
+        samples.extend(pairs(rig, &mut jobs, sql, None).await);
     }
     let report = json!({
         "schema": "axon-local-sql-pairs-v1", "table": TABLE, "snapshot": PIN,
@@ -132,6 +255,41 @@ pub(super) async fn measure(rig: &Rig) {
         "adaptive": false, "one_slice_per_task": true, "scan_slots": 1, "samples": samples
     });
     println!("local_sql_pairs {report}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the three-slot local Worker rig"]
+async fn scaled() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    let mut jobs = HashSet::new();
+    for (table, files, rows_per_file) in [("paired-8", 8, 4096), ("paired-32", 32, 32768)] {
+        for (join, sql) in [
+            (
+                false,
+                "SELECT grp, COUNT(*) AS n, SUM(id) AS total FROM fact GROUP BY grp",
+            ),
+            (
+                true,
+                "SELECT d.region, COUNT(*) AS n, SUM(f.id) AS total FROM fact f JOIN dim d ON f.grp = d.grp GROUP BY d.region",
+            ),
+        ] {
+            let scale = Scale {
+                table,
+                files,
+                rows_per_file,
+                join,
+            };
+            let samples = pairs(&rig, &mut jobs, sql, Some(scale)).await;
+            let report = json!({
+                "schema": "axon-local-scaled-sql-v1", "table": table, "snapshot": 0,
+                "fact_files": files, "fact_rows": files as u64 * rows_per_file, "join": join,
+                "scope":"fresh_query_to_collected_rows", "cache_state":"unverified",
+                "adaptive":false, "one_slice_per_task":true, "samples": samples
+            });
+            println!("scaled_sql_pairs {report}");
+        }
+    }
 }
 
 #[test]
@@ -151,6 +309,15 @@ fn match_physical_scans_once_and_reject_retry_or_unaccounted_reads() {
         ..a.clone()
     };
     let receipts = [(b.clone(), 2), (a.clone(), 1)];
+    let other = Identity {
+        scan: 4,
+        ..a.clone()
+    };
+    assert!(clean_scan(
+        &[a.clone(), other.clone()],
+        &[(a.clone(), 1), (other, 3)],
+        4
+    ));
     let mut requests = [a.clone(), b.clone()];
     assert!(clean_scan(&requests, &receipts, 3));
     assert!(!clean_scan(&[], &[], 0));
