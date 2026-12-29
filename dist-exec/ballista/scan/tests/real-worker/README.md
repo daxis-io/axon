@@ -12,6 +12,23 @@ Faults are at the proxy, workerd process or R2 binding. A 423 reply is produced
 by the real STOP service, not synthesized by the proxy. Its binding gets the
 test STOP marker only after a data frame is observed.
 
+## Paired local SQL measurements
+
+The functional suite prints one `local_sql_pairs` JSON line after adaptive parity passes.
+For each SQL query it runs native first, then repeats with Ballista first. Both use
+`multi-rg-dv` version 1, read both columns and collect all rows. Each native sample opens
+the Delta snapshot again, decodes it to a fresh in-memory table and runs DataFusion.
+Each Ballista sample starts a trusted query, uses one scan slot on the already running
+local Worker, and finishes the host. Timing excludes fixture provisioning, control calls
+and result comparison. The fixture and process caches have already seen other queries.
+
+The report requires identical typed schemas and row multisets across both paths and both
+orders. Every Worker request must have a matching receipt and the recorded GETs must match
+the Worker counter delta. A busy response, retry or reused job ID fails the trial.
+Use individual microsecond samples to inspect small-query overhead. Two pairs in a test
+build cannot estimate percentiles or decide production routing. Durable result publication,
+hosted startup, provider cost and the native Axon front door are outside this measurement.
+
 ## Bounds
 
 - A normal test query has 75 seconds. Local control and frame barriers have
