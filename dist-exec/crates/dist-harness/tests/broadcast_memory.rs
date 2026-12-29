@@ -486,8 +486,7 @@ fn a_pruned_probe_verifies_the_build_within_the_join_buffer() {
     };
     let _serial = serial();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    // A build of 32,768 rows of 1 KiB incompressible pads in one row group: one ~32 MiB part
-    // (and a small remainder) at a 32 MiB part target.
+    // One row group of 32,768 incompressible 1 KiB pads yields a ~32 MiB build part.
     let (_d, dim) = table(1, 32_768, 32_768, 1_024, |i| i as i64);
     let probe = {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -525,6 +524,11 @@ fn a_pruned_probe_verifies_the_build_within_the_join_buffer() {
         spec.output_names = Some(vec!["lv".into(), "rk".into(), "rpad".into()]);
         spec.route = JoinRoute::Broadcast;
         spec.build_side = Some(JoinSideV3::Right);
+        // Keep the build producer independent of the verification budget.
+        // With a whole 32 MiB row group, the projected decoder reservation,
+        // open part and its closing copy can coexist. The default 128 MiB
+        // producer cap can refuse before the consumer ever sees a seal.
+        spec.native_max_buffered_bytes = 160 << 20;
         spec.part_target_bytes = Some(32 << 20);
         spec.broadcast.limits = Some(limits(buffer));
         spec
@@ -581,6 +585,12 @@ fn a_pruned_probe_verifies_the_build_within_the_join_buffer() {
     );
     assert_eq!(summary.joins.len(), 0);
     assert!(summary.broadcast_stage.bytes > 32 << 20);
+    assert_eq!(summary.broadcast_stage.tasks, 1);
+    assert!(
+        summary.broadcast_stage.max_part_bytes >= 31 << 20,
+        "verification needs one large part, got a maximum of {} bytes",
+        summary.broadcast_stage.max_part_bytes
+    );
     // Measured: the verification alone, from the sealed build, through a copying store.
     let reference = SealedInputRefV3 {
         port: HashJoinSpecV3::port(JoinSideV3::Right),
