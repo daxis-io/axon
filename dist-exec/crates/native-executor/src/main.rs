@@ -100,6 +100,59 @@ fn output_config_for_mode(table_prefix: &str) -> Result<Option<OutputConfig>, Bo
     output_config(table_prefix)
 }
 
+/// Keep worker accounting out of both the exchange and coordinator
+/// namespaces. Never fall back to those roles or ambient S3 credentials.
+fn configure_attempts(config: &mut Config) -> Result<(), &'static str> {
+    const INVALID: &str = "AXON_WORKER_TENANTS requires a dedicated attempt bucket and credentials";
+    if env::var_os("AXON_WORKER_TENANTS").is_none()
+        && !env::vars_os().any(|(key, _)| key.to_string_lossy().starts_with("AXON_ATTEMPT_"))
+    {
+        return Ok(());
+    }
+    if env::var_os("AXON_COUNT_REDUCER_STORE_ENDPOINT").is_some() {
+        return Err("AXON_WORKER_TENANTS is incompatible with COUNT qualification");
+    }
+    let required = |key| {
+        env::var(key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(INVALID)
+    };
+    let policy = required("AXON_WORKER_TENANTS")?;
+    let bucket = required("AXON_ATTEMPT_BUCKET")?;
+    let same_bucket = |uri: &str| {
+        uri.split_once("://")
+            .and_then(|(_, path)| path.split('/').next())
+            .is_some_and(|b| b.eq_ignore_ascii_case(&bucket))
+    };
+    if !(3..=63).contains(&bucket.len())
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+        || same_bucket(&config.prefix)
+        || config
+            .output
+            .as_ref()
+            .is_none_or(|out| same_bucket(&out.root.url()))
+        || env::var("CONTROL_BUCKET").is_ok_and(|b| b.eq_ignore_ascii_case(&bucket))
+    {
+        return Err(INVALID);
+    }
+    let mut builder = AmazonS3Builder::new()
+        .with_bucket_name(bucket)
+        .with_region(required("AXON_ATTEMPT_AWS_REGION")?)
+        .with_access_key_id(required("AXON_ATTEMPT_AWS_ACCESS_KEY_ID")?)
+        .with_secret_access_key(required("AXON_ATTEMPT_AWS_SECRET_ACCESS_KEY")?);
+    if env::var_os("AXON_ATTEMPT_AWS_SESSION_TOKEN").is_some() {
+        builder = builder.with_token(required("AXON_ATTEMPT_AWS_SESSION_TOKEN")?);
+    }
+    let store = builder.build().map_err(|_| INVALID)?;
+    config.set_worker_tenants(
+        &policy,
+        Arc::new(ObjectStoreCommitStore::new(Arc::new(store))),
+    )
+}
+
 fn output_config(table_prefix: &str) -> Result<Option<OutputConfig>, Box<dyn Error>> {
     let uri = env::var("OUTPUT_URI_PREFIX").ok();
     let allow_root = env::var("ALLOW_OUTPUT_ROOT_PREFIX").is_ok_and(|s| s == "1");
@@ -376,6 +429,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    configure_attempts(&mut config)?;
     if env::var_os("MAX_SCRATCH_BYTES").is_some() {
         config.max_scratch_bytes = Some(setting("MAX_SCRATCH_BYTES", 0u64)?);
     }

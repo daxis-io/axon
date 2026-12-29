@@ -14,6 +14,130 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 
+/// Delta Kernel resolves snapshots on a blocking thread. Dropping the
+/// coordinator future detaches that thread, so also signal the object store
+/// it uses. The last sender lives on the coordinator's stack. A closed
+/// channel interrupts reads, including a pending LIST page or GET body.
+/// The commit store and execution data path never use this wrapper.
+pub(crate) fn kernel_reads(
+    inner: Arc<dyn ObjectStore>,
+) -> (tokio::sync::watch::Sender<()>, Arc<dyn ObjectStore>) {
+    let (scope, closed) = tokio::sync::watch::channel(());
+    (scope, Arc::new(KernelReads { inner, closed }))
+}
+
+#[derive(Debug)]
+struct KernelReads {
+    inner: Arc<dyn ObjectStore>,
+    closed: tokio::sync::watch::Receiver<()>,
+}
+
+impl fmt::Display for KernelReads {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.inner, f)
+    }
+}
+
+impl KernelReads {
+    fn cancelled() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "Delta snapshot",
+            source: "planning ended".into(),
+        }
+    }
+
+    async fn read<T>(&self, operation: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err(Self::cancelled()),
+            result = operation => result,
+        }
+    }
+
+    fn stream<T: Send + 'static>(
+        &self,
+        items: BoxStream<'static, Result<T>>,
+    ) -> BoxStream<'static, Result<T>> {
+        // A truncated Delta listing must fail, never look like a complete listing.
+        Box::pin(futures::stream::try_unfold(
+            (self.closed.clone(), items),
+            |(mut closed, mut items)| async move {
+                let item = tokio::select! {
+                    biased;
+                    _ = closed.changed() => return Err(Self::cancelled()),
+                    item = items.try_next() => item?,
+                };
+                Ok(item.map(|item| (item, (closed, items))))
+            },
+        ))
+    }
+}
+
+#[async_trait]
+impl ObjectStore for KernelReads {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let mut response = self.read(self.inner.get_opts(location, options)).await?;
+        if let GetResultPayload::Stream(bytes) = response.payload {
+            response.payload = GetResultPayload::Stream(self.stream(bytes));
+        }
+        Ok(response)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
+        self.read(self.inner.get_ranges(location, ranges)).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.stream(self.inner.list(prefix))
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.stream(self.inner.list_with_offset(prefix, offset))
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.read(self.inner.list_with_delimiter(prefix)).await
+    }
+
+    // Writes remain uninterruptible.
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 /// Operation counts of a [`CountingObjectStore`].
 #[derive(Debug, Default)]
 pub struct TableOps {
@@ -243,6 +367,25 @@ mod tests {
     use super::*;
     use object_store::memory::InMemory;
     use object_store::ObjectStoreExt as _;
+
+    #[tokio::test]
+    async fn dropping_the_plan_fails_pending_reads_and_truncated_listings() {
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("metadata");
+        inner
+            .put(&path, PutPayload::from_static(b"log"))
+            .await
+            .unwrap();
+        let (scope, store) = kernel_reads(inner);
+        let body = store.get(&path).await.unwrap();
+        let mut listing = store.list(None);
+        drop(scope);
+        assert!(body.bytes().await.is_err());
+        assert!(listing.try_next().await.is_err());
+        assert!(listing.try_next().await.unwrap().is_none());
+        assert!(store.get(&path).await.is_err());
+        assert!(store.list_with_delimiter(None).await.is_err());
+    }
 
     #[tokio::test]
     async fn bounded_memory_shares_one_meter_and_withholds_over_budget_ranges() {

@@ -3,11 +3,77 @@
 //! anything beyond is `503 busy` with `Retry-After`. The bound on outstanding requests
 //! (`max_running + max_queued`, planning included) is taken at arrival, before the request gets
 //! an actor of its own ([`Admission::arrive`]).
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axon_scan_task::location::TableRoot;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::api::QuerySpecV1;
+use crate::plan::Catalog;
+
+/// The coordinator authenticates one deployment credential. Limit work on
+/// catalog roots rather than trusting a caller-provided identity or alias.
+#[derive(Default)]
+pub(crate) struct TableAdmission {
+    by_uri: BTreeMap<String, Arc<Semaphore>>,
+    pub refused: AtomicU64,
+}
+
+impl TableAdmission {
+    pub fn new(catalog: &Catalog) -> Self {
+        let mut admission = Self::default();
+        let Some(limit) = catalog.max_outstanding_per_table else {
+            return admission;
+        };
+        let mut roots = Vec::<(TableRoot, Arc<Semaphore>)>::new();
+        for uri in catalog.uris() {
+            let root = TableRoot::parse(uri).expect("catalog validated the table root");
+            let permits = match roots.iter().find(|(other, _)| {
+                root.physically_overlaps(other) && root.object_prefix() == other.object_prefix()
+            }) {
+                Some((_, permits)) => permits.clone(),
+                None => {
+                    let permits = Arc::new(Semaphore::new(limit));
+                    roots.push((root, permits.clone()));
+                    permits
+                }
+            };
+            admission.by_uri.insert(uri.to_owned(), permits);
+        }
+        admission
+    }
+
+    /// Acquire every known input once, without waiting. On contention the
+    /// partially acquired permits are dropped. Unknown names are left to the
+    /// planner, which returns its normal unknown_table error.
+    pub fn acquire(
+        &self,
+        catalog: &Catalog,
+        query: &QuerySpecV1,
+    ) -> Option<Vec<OwnedSemaphorePermit>> {
+        let mut permits = Vec::<OwnedSemaphorePermit>::new();
+        if !self.by_uri.is_empty() {
+            for input in query.inputs() {
+                let Some(uri) = catalog.uri(&input.table) else {
+                    continue;
+                };
+                let pool = &self.by_uri[uri];
+                if permits.iter().any(|p| Arc::ptr_eq(pool, p.semaphore())) {
+                    continue;
+                }
+                let Ok(permit) = pool.clone().try_acquire_owned() else {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                };
+                permits.push(permit);
+            }
+        }
+        Some(permits)
+    }
+}
 
 pub struct Admission {
     outstanding: Arc<Semaphore>,
@@ -24,6 +90,8 @@ pub struct Admission {
 /// An outstanding request's place (released when dropped) and its arrival.
 pub struct Ticket {
     _permit: OwnedSemaphorePermit,
+    pub(crate) tenant: Option<crate::tenant::RequestShare>,
+    pub(crate) tables: Vec<OwnedSemaphorePermit>,
     arrived: Instant,
     queue_wait: Duration,
 }
@@ -106,6 +174,8 @@ impl Admission {
         match self.outstanding.clone().try_acquire_owned() {
             Ok(permit) => Some(Ticket {
                 _permit: permit,
+                tenant: None,
+                tables: Vec::new(),
                 arrived,
                 queue_wait: self.queue_wait,
             }),
