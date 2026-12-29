@@ -2,21 +2,22 @@ import { parseReadAccessPlan } from '../axon-browser-sdk.ts';
 import { assertFacadeMode } from './connector-features.ts';
 import type { FacadeOpen } from './facade-client.ts';
 
-export async function readGrant(
-  { fullName, version, requestId, mode }: FacadeOpen,
-  send: typeof fetch,
-) {
+export function validFacadeSelection({ fullName, version, requestId }: FacadeOpen) {
+  return (
+    typeof fullName === 'string' &&
+    /^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName) &&
+    Number.isSafeInteger(version) &&
+    version >= 0 &&
+    typeof requestId === 'string' &&
+    /^[\w-]+$/.test(requestId)
+  );
+}
+
+export async function readGrant(input: FacadeOpen, send: typeof fetch) {
+  const { fullName, version, requestId, mode } = input;
   assertFacadeMode(mode);
   const turntable = mode === 'turntable_preview';
-  if (
-    turntable &&
-    (typeof fullName !== 'string' ||
-      !/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName) ||
-      !Number.isSafeInteger(version) ||
-      version < 0 ||
-      typeof requestId !== 'string' ||
-      !/^[\w-]+$/.test(requestId))
-  ) {
+  if (turntable && !validFacadeSelection(input)) {
     throw new Error('Select one Turntable table and exact snapshot version.');
   }
   const response = await send('/v1/catalog/read-access-plan', {
