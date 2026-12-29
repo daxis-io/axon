@@ -16,9 +16,10 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/**'
 
+# Retrying an old commit must not cancel the current PR checks.
 concurrency:
-  group: axon-dist-exec-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: axon-dist-exec-${{ github.event_name }}-${{ github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   checks:
