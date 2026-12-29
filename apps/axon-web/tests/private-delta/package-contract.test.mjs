@@ -405,7 +405,14 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
       /AXON_TURNTABLE_BENCHMARK_SYSTEM_FONTS: \$\{\{ inputs\.turntable_benchmark_system_fonts && '1' \|\| '0' \}\}/,
     );
   }
-  assert.match(step(install), /playwright install --with-deps chromium/);
+  assert.match(step(install), /python3 scripts\/install-playwright-browsers\.py/);
+  const installer = readFileSync(
+    new URL('../../scripts/install-playwright-browsers.py', import.meta.url),
+    'utf8',
+  );
+  assert.match(installer, /^BROWSERS = \[.*"chromium".*\]/m);
+  assert.match(installer, /"install-deps", \*BROWSERS/);
+  assert.match(installer, /"install", \*BROWSERS/);
   const editor = step(testEditor);
   assert.match(editor, /github\.event_name == 'pull_request' \|\|/);
   assert.match(

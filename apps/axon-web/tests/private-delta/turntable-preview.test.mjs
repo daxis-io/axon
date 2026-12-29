@@ -7,6 +7,7 @@ import { chromium } from '@playwright/test';
 import { tableFromIPC } from '@uwdata/flechette';
 import { createServer } from 'vite';
 import { facadeAssets } from '../../scripts/facade-assets.ts';
+import { FACADE_GLUE, FACADE_MODULE } from '../../src/services/facade-assets.ts';
 
 const port = 4179;
 const origin = 'https://127.0.0.1:' + port;
@@ -34,6 +35,10 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   const grants = new Map();
   const seen = [];
   let planRequests = 0;
+  // Hold the JS response until both independent requests arrive. A serialized
+  // startup cannot satisfy this barrier within the existing query deadline.
+  const moduleRequested = Promise.withResolvers();
+  const listingRequested = Promise.withResolvers();
   function reply(res, status, value, headers = {}) {
     res.writeHead(status, {
       'content-type': 'application/json',
@@ -44,6 +49,11 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   }
   async function handle(req, res, next) {
     const url = new URL(req.url, origin);
+    if (url.pathname === FACADE_MODULE) moduleRequested.resolve();
+    if (url.pathname === FACADE_GLUE) {
+      await Promise.all([moduleRequested.promise, listingRequested.promise]);
+      return next();
+    }
     if (url.pathname === '/preview') {
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<!doctype html><title>Turntable preview fixture</title>');
@@ -105,6 +115,7 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
       assert.equal(req.method, 'POST');
       assert.deepEqual(body, { prefix: '_delta_log/' });
       seen.push({ action, requestId });
+      if (requestId === 'approved') listingRequested.resolve();
       return reply(res, 200, {
         objects: [...files].filter(([key]) => key.startsWith(body.prefix)).map(metadata),
       });
@@ -135,13 +146,13 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
     configFile: false,
     plugins: [
       basicSsl(),
-      facadeAssets(),
       {
         name: 'turntable-preview-fixture',
         configureServer: (server) => {
           server.middlewares.use((req, res, next) => void handle(req, res, next).catch(next));
         },
       },
+      facadeAssets(),
     ],
     server: { host: '127.0.0.1', port, strictPort: true },
   });

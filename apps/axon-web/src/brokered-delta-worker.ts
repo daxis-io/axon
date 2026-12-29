@@ -4,6 +4,7 @@ import {
   type DaxisObjectGrantObject,
 } from '../examples/daxis-object-grant-adapter.ts';
 import { readGrant, requireSameTable } from './services/brokered-grant.ts';
+import { prepareDeltaRead } from './services/delta-startup.ts';
 import { FACADE_GLUE, FACADE_MODULE } from './services/facade-assets.ts';
 import type { FacadeOpen, FacadeQuery, FacadeResult } from './services/facade-client.ts';
 import type { BrokeredDeltaReadAccessPlan } from './axon-browser-sdk.ts';
@@ -19,8 +20,6 @@ async function execute(
   query: FacadeQuery,
   initial: BrokeredDeltaReadAccessPlan,
 ): Promise<FacadeResult> {
-  const api = await import(/* @vite-ignore */ FACADE_GLUE);
-  await api.default({ module_or_path: FACADE_MODULE });
   const objects = new Map<string, DaxisObjectGrantObject>();
   const dataFiles = new Set<string>();
   let bytesFetched = 0;
@@ -78,7 +77,13 @@ async function execute(
     objects.set(obj.path, obj);
     return obj;
   }
-  const listing = await authorized((p) => client.list(p, '_delta_log/'));
+  const [api, listing] = await prepareDeltaRead(
+    () => import(/* @vite-ignore */ FACADE_GLUE),
+    () => network(FACADE_MODULE),
+    // Pass the original Response to bindgen for streaming instantiation.
+    (glue, response) => glue.default({ module_or_path: response }),
+    () => authorized((p) => client.list(p, '_delta_log/')),
+  );
   const manifest = listing.objects.flatMap((obj) => {
     if (!obj.path.startsWith('_delta_log/') || objects.has(obj.path))
       throw new Error('Invalid Delta log listing.');
