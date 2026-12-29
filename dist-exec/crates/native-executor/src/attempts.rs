@@ -1,7 +1,7 @@
 //! Charge every authenticated V3 delivery, including a replay of the exact
 //! same envelope. The worker ledger is independent of coordinator grants.
 //! Dropping a client or timing out a request must not cancel a pending CAS.
-use axon_object_commit::{CommitStore, CountingStore, OpCounts, PutIfAbsent, PutIfMatch};
+use axon_object_commit::{CommitStore, CountingStore, ETag, OpCounts, PutIfAbsent, PutIfMatch};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,7 +9,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -33,7 +33,36 @@ struct Policy {
     max_memory_bytes: u64,
 }
 
+// Only a successful update supplies both a version and its exact ledger.
+// Never share a hint across tenant policies or backing stores.
+struct Hint {
+    ledger: Ledger,
+    etag: ETag,
+    from_release: bool,
+}
+
+#[derive(Default)]
+struct Hints {
+    latest: Option<Hint>,
+    read_before_claim: bool,
+}
+
+impl Hints {
+    // Avoid a failed conditional write on every migration. A worker that
+    // lost a claim race must read before claiming again. Its last release
+    // version can help detect renewed locality, never decide admission.
+    fn take(&mut self, claim: bool) -> (Option<Hint>, Option<ETag>) {
+        let hint = self.latest.take();
+        if claim && self.read_before_claim {
+            (None, hint.filter(|h| h.from_release).map(|h| h.etag))
+        } else {
+            (hint, None)
+        }
+    }
+}
+
 struct Tenant {
+    hints: Mutex<Hints>,
     policy: Policy,
     slots: Arc<Semaphore>,
     refused: AtomicU64,
@@ -116,6 +145,37 @@ impl Ledger {
         }
         Ok(())
     }
+
+    // None means the requested state is already present. Only a fresh read
+    // can establish this, a refusal, or a policy mismatch.
+    fn prepare(&mut self, charge: &Charge, claim: bool) -> Result<Option<Bytes>, Refusal> {
+        use Refusal::Unavailable;
+        let found = self.active.iter().position(|c| c.token == charge.token);
+        if found.is_some_and(|i| self.active[i].execution != charge.execution) {
+            return Err(Unavailable);
+        }
+        match (claim, found) {
+            (true, Some(_)) | (false, None) => return Ok(None),
+            (true, None) => {
+                if self.active.len() >= self.policy.max_cpu_slots {
+                    return Err(Refusal::Busy);
+                }
+                self.active.push(Charge {
+                    token: charge.token.clone(),
+                    execution: charge.execution.clone(),
+                });
+            }
+            (false, Some(i)) => {
+                self.active.swap_remove(i);
+            }
+        }
+        self.revision = self.revision.checked_add(1).ok_or(Unavailable)?;
+        let body = Bytes::from(serde_json::to_vec(self).map_err(|_| Unavailable)?);
+        if body.len() as u64 > MAX_BYTES {
+            return Err(Unavailable);
+        }
+        Ok(Some(body))
+    }
 }
 
 impl Policy {
@@ -159,6 +219,7 @@ impl Tenants {
             slots = slots.checked_sub(p.max_cpu_slots).ok_or(INVALID)?;
             bytes = bytes.checked_sub(p.max_memory_bytes).ok_or(INVALID)?;
             tenants.push(Arc::new(Tenant {
+                hints: Mutex::default(),
                 slots: Arc::new(Semaphore::new(p.max_cpu_slots)),
                 policy: p,
                 refused: AtomicU64::default(),
@@ -279,64 +340,89 @@ impl Tenant {
     ) -> Result<(), Refusal> {
         use Refusal::Unavailable;
         let key = format!("worker-attempts/v1/{}.json", self.policy.id);
-        for _ in 0..ROUNDS {
-            let prior = store.get(&key, MAX_BYTES).await.map_err(|_| Unavailable)?;
-            let mut ledger = match &prior {
-                Some(old) => {
-                    let state: Ledger =
-                        serde_json::from_slice(&old.bytes).map_err(|_| Unavailable)?;
-                    state.validate(&self.policy)?;
-                    state
-                }
-                None if claim => Ledger {
-                    version: 1,
-                    revision: 0,
-                    policy: self.policy.clone(),
-                    active: Vec::new(),
-                },
-                None => return Err(Unavailable),
-            };
-            let found = ledger.active.iter().position(|c| c.token == charge.token);
-            if found.is_some_and(|i| ledger.active[i].execution != charge.execution) {
-                return Err(Unavailable);
-            }
-            match (claim, found) {
-                (true, Some(_)) | (false, None) => return Ok(()),
-                (true, None) => {
-                    if ledger.active.len() >= self.policy.max_cpu_slots {
-                        return Err(Refusal::Busy);
+        // Move, don't clone, the one bounded hint. No lock over network I/O.
+        // It can propose one If-Match, never a create, admission or refusal.
+        // Taking it also discards it on timeout or a lost acknowledgement.
+        let (mut hint, mut last_release) = self.hints.lock().unwrap().take(claim);
+        // One optional speculative round, then all ROUNDS fresh reads. Both
+        // paths still share the same IO_LIMIT deadline in update().
+        let rounds = ROUNDS + u32::from(hint.is_some());
+        for _ in 0..rounds {
+            let speculative = hint.is_some();
+            let (mut ledger, prior) = if let Some(h) = hint.take() {
+                (h.ledger, Some(h.etag))
+            } else {
+                match store.get(&key, MAX_BYTES).await.map_err(|_| Unavailable)? {
+                    Some(old) => {
+                        let state: Ledger =
+                            serde_json::from_slice(&old.bytes).map_err(|_| Unavailable)?;
+                        state.validate(&self.policy)?;
+                        (state, Some(old.etag))
                     }
-                    ledger.active.push(Charge {
-                        token: charge.token.clone(),
-                        execution: charge.execution.clone(),
-                    });
+                    None if claim => (
+                        Ledger {
+                            version: 1,
+                            revision: 0,
+                            policy: self.policy.clone(),
+                            active: Vec::new(),
+                        },
+                        None,
+                    ),
+                    None => return Err(Unavailable),
                 }
-                (false, Some(i)) => {
-                    ledger.active.swap_remove(i);
-                }
-            }
-            ledger.revision = ledger.revision.checked_add(1).ok_or(Unavailable)?;
-            let body = Bytes::from(serde_json::to_vec(&ledger).map_err(|_| Unavailable)?);
-            if body.len() as u64 > MAX_BYTES {
-                return Err(Unavailable);
-            }
+            };
+            let body = match ledger.prepare(charge, claim) {
+                Ok(Some(body)) => body,
+                _ if speculative => continue, // recheck even a busy or idempotent result
+                Ok(None) => return Ok(()),
+                Err(reason) => return Err(reason),
+            };
             // A timeout in either write may leave a durable token behind.
             // Preserve earlier ambiguous outcomes across subsequent retries.
             let earlier = *uncertain;
             *uncertain = true;
+            // Only a validated fresh read followed by a successful claim
+            // against that exact local release can resume speculative claims.
+            let local = last_release
+                .take()
+                .is_some_and(|etag| prior.as_ref() == Some(&etag));
             let saved = match prior {
-                None => store
-                    .put_if_absent(&key, body)
-                    .await
-                    .map(|v| matches!(v, PutIfAbsent::Created)),
-                Some(old) => store
-                    .put_if_match(&key, body, &old.etag)
-                    .await
-                    .map(|v| matches!(v, PutIfMatch::Updated(_))),
+                None => match store.put_if_absent(&key, body).await {
+                    Ok(PutIfAbsent::Created) => return Ok(()), // no ETag on create
+                    Ok(PutIfAbsent::AlreadyExists(_)) => Ok(PutIfMatch::PreconditionFailed),
+                    Err(e) => Err(e),
+                },
+                Some(etag) => store.put_if_match(&key, body, &etag).await,
             };
             match saved {
-                Ok(true) => return Ok(()),
-                Ok(false) => *uncertain = earlier,
+                Ok(PutIfMatch::Updated(etag)) => {
+                    // Out-of-order completions must not replace a newer hint.
+                    // Skip unusually large versions and invalid local input.
+                    if etag.as_str().len() <= 1024 && ledger.validate(&self.policy).is_ok() {
+                        let mut hints = self.hints.lock().unwrap();
+                        if hints
+                            .latest
+                            .as_ref()
+                            .is_none_or(|h| h.ledger.revision < ledger.revision)
+                        {
+                            if local {
+                                hints.read_before_claim = false;
+                            }
+                            hints.latest = Some(Hint {
+                                ledger,
+                                etag,
+                                from_release: !claim,
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+                Ok(PutIfMatch::PreconditionFailed) => {
+                    *uncertain = earlier;
+                    if claim && speculative {
+                        self.hints.lock().unwrap().read_before_claim = true;
+                    }
+                }
                 Err(e) if e.is_ambiguous() => continue,
                 Err(_) => {
                     *uncertain = earlier;
@@ -362,10 +448,327 @@ mod tests {
     fn pool(store: Arc<dyn CommitStore>) -> Tenants {
         Tenants::parse(POLICY, 2, 256, store).unwrap()
     }
-    async fn active(store: &dyn CommitStore) -> usize {
+    async fn ledger(store: &dyn CommitStore) -> Ledger {
         let raw = store.get(KEY, MAX_BYTES).await.unwrap().unwrap();
-        let ledger: Ledger = serde_json::from_slice(&raw.bytes).unwrap();
-        ledger.active.len()
+        serde_json::from_slice(&raw.bytes).unwrap()
+    }
+    async fn active(store: &dyn CommitStore) -> usize {
+        ledger(store).await.active.len()
+    }
+
+    async fn warm(worker: &Tenants) {
+        worker
+            .acquire("alpha_warm", 2, 256)
+            .await
+            .unwrap()
+            .release(IO_LIMIT)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_updates_seed_the_next_claim_and_release() {
+        let store = memory();
+        let worker = pool(store.clone());
+        warm(&worker).await;
+        let cold = worker.ops.snapshot();
+        assert_eq!((cold.get, cold.put), (2, 2)); // create returns no version
+        let permit = worker.acquire("alpha_q", 2, 256).await.unwrap();
+        assert_eq!(active(store.as_ref()).await, 1);
+        permit.release(IO_LIMIT).await;
+        let ops = worker.ops.snapshot().since(&cold);
+        assert_eq!((ops.get, ops.put, ops.put_rejected), (0, 2, 0));
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 4);
+        assert!(state.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn migrating_workers_pause_speculative_claims_until_local_release_is_confirmed() {
+        let store = memory();
+        let a = pool(store.clone());
+        let b = pool(store.clone());
+        warm(&a).await;
+        warm(&b).await;
+
+        for round in 0..4 {
+            for worker in [&a, &b] {
+                let before = worker.ops.snapshot();
+                warm(worker).await;
+                let ops = worker.ops.snapshot().since(&before);
+                let expected = if round == 0 { (1, 3, 1) } else { (1, 2, 0) };
+                assert_eq!((ops.get, ops.put, ops.put_rejected), expected);
+                assert_eq!(active(store.as_ref()).await, 0);
+            }
+        }
+        // b stayed local. Its verification GET and successful conditional
+        // claim restore the fast path for the following task.
+        for reads in [1, 0, 0] {
+            let before = b.ops.snapshot();
+            warm(&b).await;
+            let ops = b.ops.snapshot().since(&before);
+            assert_eq!((ops.get, ops.put, ops.put_rejected), (reads, 2, 0));
+        }
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 26);
+        assert!(state.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_locality_check_cannot_admit_from_a_release_hint() {
+        let store = memory();
+        let faulty = Arc::new(FaultyStore::new(store.clone()));
+        let a = pool(faulty.clone());
+        let b = pool(store.clone());
+        warm(&a).await;
+        warm(&b).await;
+        warm(&a).await; // stale claim, then a successful local release
+        let before = a.ops.snapshot();
+        faulty.add_rule(FaultRule::new(Op::Get, KEY, Fault::FailBefore));
+        assert_eq!(
+            a.acquire("alpha_q", 2, 256).await.err(),
+            Some(Refusal::Unavailable)
+        );
+        let ops = a.ops.snapshot().since(&before);
+        assert_eq!((ops.get, ops.put), (1, 0));
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 6);
+        assert!(state.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_claim_cannot_overwrite_another_workers_slot_or_policy() {
+        let store = memory();
+        let a = pool(store.clone());
+        let b = pool(store.clone());
+        warm(&a).await;
+        let p = b.acquire("alpha_b", 2, 256).await.unwrap();
+        let before = a.ops.snapshot();
+        assert_eq!(
+            a.acquire("alpha_a", 2, 256).await.err(),
+            Some(Refusal::Busy)
+        );
+        let ops = a.ops.snapshot().since(&before);
+        assert_eq!((ops.get, ops.put, ops.put_rejected), (1, 1, 1));
+        assert_eq!(ledger(store.as_ref()).await.active[0].execution, "alpha_b");
+        p.release(IO_LIMIT).await;
+
+        // b's hint now contains an empty record. Another writer changes policy.
+        let mut state = ledger(store.as_ref()).await;
+        let old = store.get(KEY, MAX_BYTES).await.unwrap().unwrap();
+        state.revision += 1;
+        state.policy.max_memory_bytes += 1;
+        let bytes = Bytes::from(serde_json::to_vec(&state).unwrap());
+        assert!(matches!(
+            store.put_if_match(KEY, bytes, &old.etag).await.unwrap(),
+            PutIfMatch::Updated(_)
+        ));
+        assert_eq!(
+            b.acquire("alpha_b", 2, 256).await.err(),
+            Some(Refusal::Unavailable)
+        );
+        assert_eq!(ledger(store.as_ref()).await.revision, 5);
+    }
+
+    #[tokio::test]
+    async fn stale_full_or_idempotent_hint_requires_a_fresh_read() {
+        let store = memory();
+        let a = pool(store.clone());
+        let b = pool(store.clone());
+        warm(&a).await;
+        // Exercise the exact token used in reconciliation on two actors.
+        let charge = Charge {
+            token: "a".repeat(32),
+            execution: "alpha_q".into(),
+        };
+        let other = Charge {
+            token: "b".repeat(32),
+            execution: "alpha_r".into(),
+        };
+        let left = &a.tenants[0];
+        let right = &b.tenants[0];
+        left.update(a.store.as_ref(), &charge, true).await.unwrap();
+        right
+            .update(b.store.as_ref(), &charge, false)
+            .await
+            .unwrap();
+        let before_a = a.ops.snapshot();
+        let before_b = b.ops.snapshot();
+
+        // Left thinks this token already exists. Right thinks it is absent.
+        left.update(a.store.as_ref(), &charge, true).await.unwrap();
+        assert_eq!(active(store.as_ref()).await, 1);
+        right
+            .update(b.store.as_ref(), &charge, false)
+            .await
+            .unwrap();
+        assert_eq!(active(store.as_ref()).await, 0);
+        // Left also thinks there is no capacity for a different token.
+        left.update(a.store.as_ref(), &other, true).await.unwrap();
+        let x = a.ops.snapshot().since(&before_a);
+        let y = b.ops.snapshot().since(&before_b);
+        assert_eq!((x.get, x.put, y.get, y.put), (2, 2, 1, 1));
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 7);
+        assert_eq!(state.active[0].execution, other.execution);
+        left.update(a.store.as_ref(), &other, false).await.unwrap();
+    }
+
+    fn two_slots(store: Arc<dyn CommitStore>) -> Tenants {
+        Tenants::parse(
+            r#"[{"id":"alpha","max_cpu_slots":2,"max_memory_bytes":128}]"#,
+            2,
+            256,
+            store,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stale_release_preserves_the_other_workers_live_charge() {
+        let store = memory();
+        let a = two_slots(store.clone());
+        let b = two_slots(store.clone());
+        warm(&a).await;
+        let x = a.acquire("alpha_a", 2, 256).await.unwrap();
+        let y = b.acquire("alpha_b", 2, 256).await.unwrap();
+        let before = a.ops.snapshot();
+        x.release(IO_LIMIT).await;
+        let ops = a.ops.snapshot().since(&before);
+        assert_eq!((ops.get, ops.put, ops.put_rejected), (1, 2, 1));
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 5);
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].execution, "alpha_b");
+        y.release(IO_LIMIT).await;
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 6);
+        assert!(state.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_release_retains_all_sixteen_fresh_attempts() {
+        let store = Arc::new(MemoryCommitStore::new(Arc::new(ManualClock::new(1))));
+        let writer = store.clone();
+        let mut attempts = 0;
+        let contested = FaultyStore::new(store.clone()).with_injector(Box::new(move |op, key| {
+            if op == Op::PutIfMatch && key == KEY {
+                let mut state: Ledger = serde_json::from_slice(&writer.peek(KEY).unwrap()).unwrap();
+                if state.active.len() == 2 {
+                    attempts += 1;
+                    // b already invalidated the hint. Advance the version
+                    // between GET and PUT on the next 15 fresh attempts.
+                    if (2..=ROUNDS).contains(&attempts) {
+                        state.revision += 1;
+                        writer.overwrite(KEY, Bytes::from(serde_json::to_vec(&state).unwrap()));
+                    }
+                }
+            }
+            None
+        }));
+        let a = two_slots(Arc::new(contested));
+        let b = two_slots(store.clone());
+        warm(&a).await;
+        let x = a.acquire("alpha_a", 2, 256).await.unwrap();
+        let y = b.acquire("alpha_b", 2, 256).await.unwrap();
+        let before = a.ops.snapshot();
+        x.release(IO_LIMIT).await;
+        let ops = a.ops.snapshot().since(&before);
+        assert_eq!((ops.get, ops.put, ops.put_rejected), (16, 17, 16));
+        assert_eq!(a.metrics()[0]["release_unconfirmed"], 0);
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 20);
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].execution, "alpha_b");
+        y.release(IO_LIMIT).await;
+        assert_eq!(active(store.as_ref()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn warm_workers_never_leak_or_overbook_slots_under_contention() {
+        let store = Arc::new(FaultyStore::new(memory()).with_yields(1));
+        let workers = [
+            two_slots(store.clone()),
+            two_slots(store.clone()),
+            two_slots(store.clone()),
+        ];
+        for worker in &workers {
+            warm(worker).await;
+        }
+        for round in 1..=16 {
+            let (x, y, z) = tokio::join!(
+                workers[0].acquire("alpha_a", 2, 256),
+                workers[1].acquire("alpha_b", 2, 256),
+                workers[2].acquire("alpha_c", 2, 256)
+            );
+            let mut permits = Vec::new();
+            for result in [x, y, z] {
+                match result {
+                    Ok(p) => permits.push(p),
+                    Err(reason) => assert_eq!(reason, Refusal::Busy),
+                }
+            }
+            assert_eq!(permits.len(), 2);
+            assert_eq!(active(store.as_ref()).await, 2);
+            let [a, b]: [Permit; 2] = permits.try_into().ok().unwrap();
+            tokio::join!(a.release(IO_LIMIT), b.release(IO_LIMIT));
+            let state = ledger(store.as_ref()).await;
+            assert_eq!(state.revision, 6 + 4 * round);
+            assert!(state.active.is_empty());
+            for worker in &workers {
+                let metrics = worker.metrics();
+                assert_eq!(metrics[0]["cpu_slots"], 0);
+                assert_eq!(metrics[0]["reserved_bytes"], 0);
+                assert_eq!(metrics[0]["release_unconfirmed"], 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_speculative_ack_requires_a_read_before_reuse() {
+        let store = memory();
+        let faulty = Arc::new(FaultyStore::new(store.clone()));
+        let worker = pool(faulty.clone());
+        warm(&worker).await;
+        let before = worker.ops.snapshot();
+        faulty.add_rule(FaultRule::new(Op::PutIfMatch, KEY, Fault::FailAfter));
+        let p = worker.acquire("alpha_q", 2, 256).await.unwrap();
+        let ops = worker.ops.snapshot().since(&before);
+        assert_eq!((ops.get, ops.put, ops.put_ambiguous), (1, 1, 1));
+        assert_eq!(active(store.as_ref()).await, 1);
+        p.release(IO_LIMIT).await;
+        let p = worker.acquire("alpha_r", 2, 256).await.unwrap();
+        let before = worker.ops.snapshot();
+        faulty.add_rule(FaultRule::new(Op::PutIfMatch, KEY, Fault::FailAfter));
+        p.release(IO_LIMIT).await;
+        let ops = worker.ops.snapshot().since(&before);
+        assert_eq!((ops.get, ops.put, ops.put_ambiguous), (1, 1, 1));
+        assert_eq!(worker.metrics()[0]["release_unconfirmed"], 0);
+        let state = ledger(store.as_ref()).await;
+        assert_eq!(state.revision, 6);
+        assert!(state.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_reconciliation_never_recycles_a_speculative_claim() {
+        let store = memory();
+        let faulty = Arc::new(FaultyStore::new(store.clone()));
+        let worker = pool(faulty.clone());
+        warm(&worker).await;
+        faulty.add_rule(FaultRule::new(Op::PutIfMatch, KEY, Fault::FailAfter));
+        faulty.add_rule(FaultRule::new(Op::Get, KEY, Fault::FailBefore));
+        assert_eq!(
+            worker.acquire("alpha_q", 2, 256).await.err(),
+            Some(Refusal::Unavailable)
+        );
+        assert_eq!(worker.metrics()[0]["claim_unconfirmed"], 1);
+        let before = worker.ops.snapshot();
+        assert_eq!(
+            worker.acquire("alpha_again", 2, 256).await.err(),
+            Some(Refusal::Busy)
+        );
+        let ops = worker.ops.snapshot().since(&before);
+        assert_eq!((ops.get, ops.put), (1, 0));
+        assert_eq!(ledger(store.as_ref()).await.active[0].execution, "alpha_q");
     }
 
     #[test]
