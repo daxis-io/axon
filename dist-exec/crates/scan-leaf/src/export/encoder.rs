@@ -906,16 +906,8 @@ impl Encoder {
             .saturating_add(transient)
             > self.limits.task_limit;
         if over_writers || over_task {
-            let largest = self
-                .open
-                .iter()
-                .enumerate()
-                .filter(|(_, o)| o.rows > 0)
-                .max_by_key(|(_, o)| o.held)
-                .map(|(i, _)| i);
-            if let Some(i) = largest {
-                self.stats.budget_flushes += 1;
-                return self.close(i, outside).map(Some);
+            if let Some(part) = self.close_for_budget(outside)? {
+                return Ok(Some(part));
             }
             if self.held().saturating_add(incoming) > self.writer_budget() {
                 return Err(LeafError::limit(format!(
@@ -933,6 +925,26 @@ impl Encoder {
             outside,
             incoming.saturating_add(transient),
         )?;
+        Ok(None)
+    }
+
+    /// Release a split child first, otherwise close the largest nonempty
+    /// partition. Used for pressure from both the writer and the decoder.
+    pub(crate) fn close_for_budget(&mut self, outside: u64) -> Result<Option<ReadyPart>> {
+        if let Some(part) = self.next_split_child(outside)? {
+            return Ok(Some(part));
+        }
+        let largest = self
+            .open
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.rows > 0)
+            .max_by_key(|(_, o)| o.held)
+            .map(|(i, _)| i);
+        if let Some(i) = largest {
+            self.stats.budget_flushes += 1;
+            return self.close(i, outside).map(Some);
+        }
         Ok(None)
     }
 

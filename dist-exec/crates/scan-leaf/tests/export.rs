@@ -709,6 +709,11 @@ fn the_task_budget_is_reserved_before_every_allocation() {
         let store = new_store();
         let outcome = export(&envelope(scan, s.clone(), "inv-1"), &io, &store);
         let m = &outcome.metrics;
+        // At 8 MiB the next row group's input and decode reservation
+        // cannot coexist with all the preceding group's open writers.
+        assert_eq!(m.decode_flushes > 0, budget == 8 << 20, "{m:?}");
+        let header: serde_json::Value = serde_json::from_str(&m.header_json(&[])).unwrap();
+        assert_eq!(header["decode_flushes"], m.decode_flushes);
         let peak = m.scan.as_ref().unwrap().peak_buffered_bytes;
         assert!(peak <= budget, "budget {budget}: peak {peak} {m:?}");
         assert!(m.encoder.peak_task_bytes <= budget, "{m:?}");
@@ -719,11 +724,43 @@ fn the_task_budget_is_reserved_before_every_allocation() {
                 assert_same_rows(&batches, &kernel.rows);
             }
             Err(e) => {
+                assert_eq!(m.parts, 0, "oversized first group wrote output");
                 assert!(!fits, "budget {budget}: {e:?}");
                 assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{e:?}");
             }
         }
     }
+}
+
+#[test]
+fn an_oversized_next_group_does_not_flush_the_previous_group() {
+    // The small first group leaves an open writer. The next group cannot
+    // fit even with an empty sink, so uploading the first part cannot help.
+    let rows: Vec<_> = (0..2048i64)
+        .map(|i| {
+            let payload = if i < 1024 {
+                "small".to_owned()
+            } else {
+                "w".repeat(i as usize)
+            };
+            (i, payload)
+        })
+        .collect();
+    let dir = rows_table("export-budget-mixed", &rows);
+    let io = memory_reader(&dir);
+    let (task, _) = table_task(&dir, &["id", "payload"]);
+    let mut scan = v2(&task);
+    scan.limits.max_buffered_bytes = 1 << 20;
+    let outcome = export(
+        &envelope(scan, sink(PartitioningSpecV3::single()), "inv-1"),
+        &io,
+        &new_store(),
+    );
+    assert_eq!(error(&outcome).kind, LeafErrorKindV1::LimitExceeded);
+    let m = &outcome.metrics;
+    assert_eq!(m.scan.as_ref().unwrap().rows_read, 1024, "{m:?}");
+    assert_eq!(m.decode_flushes, 0, "{m:?}");
+    assert_eq!(m.parts, 0, "{m:?}");
 }
 
 #[test]

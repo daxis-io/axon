@@ -947,6 +947,24 @@ async fn scan_file(
             .checked_add(spill_fixed)
             .and_then(|n| n.checked_add(spill_row.checked_mul(rg.num_rows.min(batch_rows as u64))?))
             .ok_or_else(|| LeafError::limit("Parquet decode reservation overflow"))?;
+        // A new row group may need its projected input and the decoder's
+        // working set at the same time. Close buffered output before fetching
+        // the input when those three would not fit together. The actual
+        // fetch, decode, close and upload charges are still enforced below.
+        if let Sink::Export(export) = &mut *sink {
+            if reserve != 0 && ctx.state != 0 {
+                let input = group
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .filter(|(leaf, _)| mask.leaf_included(*leaf))
+                    .map(|(_, col)| u64::try_from(col.compressed_size()).unwrap_or(u64::MAX))
+                    .fold(0, u64::saturating_add);
+                export
+                    .make_decode_room(ctx, input.saturating_add(reserve))
+                    .await?;
+            }
+        }
         let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(
             hinted.unwrap_or_else(|| reader_md.clone()),
         )
@@ -1602,6 +1620,7 @@ struct ExportSink<'w> {
     /// The decoder's buffers while a batch is encoded.
     decoder: u64,
     parts: u64,
+    decode_flushes: u64,
     rows: u64,
     bytes: u64,
     /// The manifest page the writer is building: the entries since the last page.
@@ -1693,6 +1712,26 @@ impl ExportSink<'_> {
         self.decoder = 0;
         self.charge(ctx)?;
         ctx.deadline.check(ctx.clock)
+    }
+
+    /// Keep writer state out of the next decoder reservation. If pressure
+    /// requires a flush, leave half the remaining space for reconstruction,
+    /// routing and part closure, just as the encoder does for open writers.
+    async fn make_decode_room(&mut self, ctx: &mut Ctx<'_>, decode: u64) -> Result<()> {
+        let Some(free) = ctx.limits.max_buffered_bytes.checked_sub(decode) else {
+            // Closing writers cannot help. Let the decoder checks report it.
+            return Ok(());
+        };
+        if ctx.held() > free {
+            while ctx.held() > free / 2 {
+                let Some(part) = self.encoder.close_for_budget(self.outside(ctx))? else {
+                    break;
+                };
+                self.emit(ctx, part).await?;
+                self.decode_flushes += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Writes every still-open partition, lowest partition first, one part at a time.
@@ -2041,6 +2080,7 @@ pub(crate) async fn run_export(
         transient: 0,
         decoder: 0,
         parts: 0,
+        decode_flushes: 0,
         rows: 0,
         bytes: 0,
         manifest: 0,
@@ -2060,6 +2100,7 @@ pub(crate) async fn run_export(
     .await;
     if let Sink::Export(e) = &out {
         export.parts = e.parts;
+        export.decode_flushes = e.decode_flushes;
         export.rows = e.rows;
         export.bytes = e.bytes;
         export.encoder = e.encoder.stats();
