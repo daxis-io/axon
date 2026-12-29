@@ -391,6 +391,8 @@ try {
         console.log(`scaled_sql_suite ${mode}`);
         await attempt(() => withWorker(3, ["paired-8", "paired-32", "paired-dim"], () =>
             runChild({name: "paired::scaled"})));
+        await attempt(() => withWorker(3, ["paired-8", "paired-32", "paired-dim"], () =>
+            runChild({name: "paired::matched"})));
     }
     if (failures.length) throw new AggregateError(failures, "local Worker proof failed");
 } finally {

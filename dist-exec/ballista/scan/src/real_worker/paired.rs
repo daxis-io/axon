@@ -3,6 +3,13 @@ use super::{
     DEADLINE, Identity, RecordBatch, Rig, SchemaRef, SessionContext, TrustedQuery, canonical,
     collect, oracle,
 };
+use crate::admission::PlanningBudget;
+use crate::scan::{Runner, Scan};
+use crate::{AdmissionRegistry, HostQuery, HttpScanRunner, read_only_sql_options};
+use axon_scan_task::stream::Metrics;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::{ExecutionPlan, collect as collect_plan};
 use datafusion::prelude::SessionConfig;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -128,12 +135,75 @@ fn clean_scan(requests: &[Identity], receipts: &[(Identity, u64)], gets: u64) ->
             == Some(gets)
 }
 
+#[derive(Clone, Copy)]
+enum Engine {
+    Direct,
+    Ballista,
+}
+
+// Test-only control. Use the same admitted physical scans and private Worker
+// transport, attaching the runner directly in place of scheduler deserialization.
+// Every job is new, and each (scan, slice) is a distinct physical attempt.
+async fn direct(
+    query: HostQuery,
+    record: impl Fn(&Identity, Metrics) + Send + Sync + 'static,
+) -> (SchemaRef, Vec<RecordBatch>) {
+    let budget = PlanningBudget::new(query.deadline);
+    let registry = Arc::new(AdmissionRegistry::for_host(budget.clone()));
+    let runner = Arc::new(Runner {
+        inner: Arc::new(
+            HttpScanRunner::new(query.worker, &query.leaf_secret, query.deadline, record).unwrap(),
+        ),
+        slots: Arc::new(tokio::sync::Semaphore::new(
+            query.max_concurrent_scans.get(),
+        )),
+    });
+    let result = tokio::time::timeout_at(query.deadline, async {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(super::SLOTS),
+        );
+        for spec in query.tables {
+            let name = spec.name.clone();
+            let table = registry.admit(spec).await.unwrap();
+            ctx.register_table(name.as_str(), table).unwrap();
+        }
+        let logical = ctx
+            .sql_with_options(&query.sql, read_only_sql_options())
+            .await
+            .unwrap()
+            .into_optimized_plan()
+            .unwrap();
+        let plan = ctx.state().create_physical_plan(&logical).await.unwrap();
+        let plan = plan
+            .transform_up(|node| {
+                let Some(scan) = node.downcast_ref::<Scan>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let bound =
+                    Scan::new(scan.node.clone(), scan.slices.clone(), Some(runner.clone()))?;
+                Ok(Transformed::yes(Arc::new(bound) as Arc<dyn ExecutionPlan>))
+            })
+            .unwrap()
+            .data;
+        let job = uuid::Uuid::new_v4().simple();
+        let task = TaskContext::from(&ctx.state()).with_task_id(format!("TID {job}/0.0/0.0"));
+        let schema = plan.schema();
+        let rows = collect_plan(plan, Arc::new(task)).await.unwrap();
+        (schema, rows)
+    })
+    .await;
+    budget.stop();
+    budget.drain().await;
+    result.expect("direct Worker SQL deadline")
+}
+
 async fn worker(
     rig: &Rig,
     sql: &str,
     jobs: &mut HashSet<String>,
     scale: Option<Scale>,
     slots: usize,
+    engine: Engine,
 ) -> (Sample, Value) {
     rig.reset(if scale.is_some() { "paired" } else { "normal" })
         .await;
@@ -156,15 +226,20 @@ async fn worker(
     options.one_slice_per_task = true;
     let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let read = bytes.clone();
-    let query = TrustedQuery::start(options, move |id, metrics| {
+    let record = move |id: &Identity, metrics: Metrics| {
         read.fetch_add(metrics.bytes_fetched, std::sync::atomic::Ordering::Relaxed);
         observed
             .lock()
             .unwrap()
             .push((id.clone(), metrics.table_gets));
-    })
-    .unwrap();
-    let (schema, batches) = collect(query).await.unwrap();
+    };
+    let (schema, batches) = match engine {
+        Engine::Direct => direct(options, record).await,
+        Engine::Ballista => {
+            let query = TrustedQuery::start(options, record).unwrap();
+            collect(query).await.unwrap()
+        }
+    };
     let elapsed = start.elapsed();
 
     let gets = rig.gets().await.checked_sub(before).unwrap();
@@ -208,10 +283,10 @@ async fn pairs(
         let (local, (remote, metrics)) = if native_first {
             (
                 native(rig, sql, scale).await,
-                worker(rig, sql, jobs, scale, slots).await,
+                worker(rig, sql, jobs, scale, slots, Engine::Ballista).await,
             )
         } else {
-            let result = worker(rig, sql, jobs, scale, slots).await;
+            let result = worker(rig, sql, jobs, scale, slots, Engine::Ballista).await;
             (native(rig, sql, scale).await, result)
         };
         for elapsed in [local.elapsed, remote.elapsed] {
@@ -257,6 +332,17 @@ pub(super) async fn measure(rig: &Rig) {
     println!("local_sql_pairs {report}");
 }
 
+const QUERIES: [(bool, &str); 2] = [
+    (
+        false,
+        "SELECT grp, COUNT(*) AS n, SUM(id) AS total FROM fact GROUP BY grp",
+    ),
+    (
+        true,
+        "SELECT d.region, COUNT(*) AS n, SUM(f.id) AS total FROM fact f JOIN dim d ON f.grp = d.grp GROUP BY d.region",
+    ),
+];
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the three-slot local Worker rig"]
 async fn scaled() {
@@ -264,16 +350,7 @@ async fn scaled() {
     rig.command("resume").await;
     let mut jobs = HashSet::new();
     for (table, files, rows_per_file) in [("paired-8", 8, 4096), ("paired-32", 32, 32768)] {
-        for (join, sql) in [
-            (
-                false,
-                "SELECT grp, COUNT(*) AS n, SUM(id) AS total FROM fact GROUP BY grp",
-            ),
-            (
-                true,
-                "SELECT d.region, COUNT(*) AS n, SUM(f.id) AS total FROM fact f JOIN dim d ON f.grp = d.grp GROUP BY d.region",
-            ),
-        ] {
+        for (join, sql) in QUERIES {
             let scale = Scale {
                 table,
                 files,
@@ -289,6 +366,110 @@ async fn scaled() {
             });
             println!("scaled_sql_pairs {report}");
         }
+    }
+}
+
+fn same_reads(a: &Value, b: &Value) -> bool {
+    ["worker_scans", "worker_bytes", "worker_table_gets"]
+        .iter()
+        .all(|&key| {
+            a[key]
+                .as_u64()
+                .is_some_and(|count| count > 0 && b[key].as_u64() == Some(count))
+        })
+}
+
+async fn matched_pairs(
+    rig: &Rig,
+    jobs: &mut HashSet<String>,
+    sql: &str,
+    scale: Scale,
+) -> Vec<Value> {
+    // Balance both execution order and slot count. These are individual
+    // end-to-end observations, never a percentile or pass/fail speed gate.
+    let mut samples = Vec::new();
+    let oracle = native(rig, sql, Some(scale)).await;
+    let expected = canonical(&oracle.batches, &oracle.schema);
+    scale.check_groups(&oracle.batches);
+    for (i, slots) in [1, 3, 3, 1, 3, 1, 1, 3].into_iter().enumerate() {
+        let direct_first = i % 2 == 0;
+        let order = if direct_first {
+            [Engine::Direct, Engine::Ballista]
+        } else {
+            [Engine::Ballista, Engine::Direct]
+        };
+        let mut first = worker(rig, sql, jobs, Some(scale), slots, order[0]).await;
+        let mut second = worker(rig, sql, jobs, Some(scale), slots, order[1]).await;
+        if !direct_first {
+            std::mem::swap(&mut first, &mut second);
+        }
+        let (local, local_io) = first;
+        let (distributed, distributed_io) = second;
+        assert!(
+            same_reads(&local_io, &distributed_io),
+            "storage work changed: {local_io} {distributed_io}"
+        );
+        for sample in [&local, &distributed] {
+            assert!(!sample.elapsed.is_zero() && sample.elapsed <= DEADLINE);
+            assert_eq!(sample.schema, oracle.schema, "{sql}");
+            assert_eq!(
+                canonical(&sample.batches, &sample.schema),
+                expected,
+                "{sql}"
+            );
+            scale.check_groups(&sample.batches);
+        }
+        samples.push(json!({
+            "scan_slots": slots, "direct_first": direct_first,
+            "direct_us": local.elapsed.as_micros(),
+            "ballista_us": distributed.elapsed.as_micros(),
+            "direct": local_io, "ballista": distributed_io,
+        }));
+    }
+    samples
+}
+
+#[tokio::test]
+#[ignore = "requires the three-slot local Worker rig"]
+async fn matched() {
+    let rig = Rig::open();
+    rig.command("resume").await;
+    let mut jobs = HashSet::new();
+    for (table, files, rows_per_file) in [("paired-8", 8, 4096), ("paired-32", 32, 32768)] {
+        for (join, sql) in QUERIES {
+            let scale = Scale {
+                table,
+                files,
+                rows_per_file,
+                join,
+            };
+            let samples = matched_pairs(&rig, &mut jobs, sql, scale).await;
+            let report = json!({
+                "schema":"axon-shared-worker-sql-v1", "table":table, "snapshot":0,
+                "sql":sql, "join":join, "fact_rows":files as u64 * rows_per_file,
+                "scope":"fresh_query_to_collected_rows", "cache_state":"unverified",
+                "storage":"stage_c_miniflare_tables", "samples":samples,
+            });
+            println!("shared_worker_pairs {report}");
+        }
+    }
+    assert_eq!(jobs.len(), 64);
+}
+
+#[test]
+fn matched_storage_needs_positive_counts_and_ignores_overlap() {
+    let a = json!({"worker_scans":8, "worker_bytes":123, "worker_table_gets":16, "proxy_peak":1});
+    let mut b = a.clone();
+    b["proxy_peak"] = json!(3);
+    assert!(same_reads(&a, &b));
+    for key in ["worker_scans", "worker_bytes", "worker_table_gets"] {
+        let mut changed = b.clone();
+        changed[key] = json!(9);
+        assert!(!same_reads(&a, &changed));
+        changed[key] = json!(0);
+        assert!(!same_reads(&changed, &changed));
+        changed.as_object_mut().unwrap().remove(key);
+        assert!(!same_reads(&changed, &changed));
     }
 }
 

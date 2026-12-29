@@ -57,6 +57,32 @@ The comparison excludes fixture creation, control calls and verification. The na
 path reads local files and the Worker uses local emulated R2. The two observations
 per slot count describe this fixture and test build only.
 
+### Direct DataFusion and Ballista on the same Worker
+
+Both PR jobs also run `real_worker::paired::matched` in a new child with its
+own three-slot Worker. Each trial compares two fresh query plans. Direct
+DataFusion binds the private HTTP runner to the admitted physical Delta
+scans inside the test process. A synthetic task identity distinguishes each
+query and scan slice. Ballista uses the existing trusted host, one slice per
+task, and its scheduler and executor. Both paths use three target partitions,
+the same snapshot planner over local metadata, identical SQL and one shared
+Worker and emulated R2 TABLES binding for Parquet. The local-file oracle runs
+separately for correctness and is outside these timings.
+
+Each `shared_worker_pairs` JSON line holds eight ordered pairs for one query
+and scale. Limits are 1, 3, 3, 1, 3, 1, 1, 3. Direct goes first on even
+zero-based pair indices. The report requires exact schemas and row multisets,
+closed-form group totals, the expected input files and row counts, complete
+attempt receipts, and equal positive scan counts, table GETs and fetched bytes
+within each pair. A query with a busy response or retry fails the run.
+
+Timing starts at query setup and ends after result collection and cleanup.
+Direct uses the test runtime. Ballista includes host startup, staging, result
+transfer and teardown. Time differences include all of these choices. Warm
+state is uncontrolled. Four observations per slot give a local crossover
+check only. Concurrent queries, hosted storage and durable publication costs
+require separate experiments. The benchmark adds no production routing.
+
 ## Bounds
 
 - A normal test query has 75 seconds. Local control and frame barriers have
