@@ -79,6 +79,18 @@ impl ObjectStoreCommitStore {
             message: format!("no ETag returned for {key}"),
         })
     }
+
+    // The conditional write succeeded. Without its returned version, callers
+    // must reconcile by reading back, as with a lost acknowledgement. Never
+    // borrow a later GET's ETag for the bytes of this earlier write.
+    fn updated(key: &str, etag: Option<String>) -> Result<PutIfMatch, StoreError> {
+        etag.map(|tag| PutIfMatch::Updated(ETag(tag)))
+            .ok_or_else(|| StoreError::Ambiguous {
+                op: "put_if_match",
+                key: key.into(),
+                message: "update succeeded without an ETag; read the object back".into(),
+            })
+    }
 }
 
 impl CommitStore for ObjectStoreCommitStore {
@@ -154,7 +166,7 @@ impl CommitStore for ObjectStoreCommitStore {
                 .put_opts(&path, PutPayload::from(bytes), options)
                 .await
             {
-                Ok(result) => Ok(PutIfMatch::Updated(self.etag(op, key, result.e_tag)?)),
+                Ok(result) => Self::updated(key, result.e_tag),
                 Err(OsError::Precondition { .. } | OsError::NotFound { .. }) => {
                     Ok(PutIfMatch::PreconditionFailed)
                 }
@@ -230,4 +242,29 @@ pub fn random_instance_id() -> String {
         }
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_update_etag_requires_reconciliation_but_missing_read_etag_fails_closed() {
+        let store = ObjectStoreCommitStore::new(Arc::new(object_store::memory::InMemory::new()));
+        assert!(matches!(
+            ObjectStoreCommitStore::updated("k", None),
+            Err(StoreError::Ambiguous {
+                op: "put_if_match",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.etag("get", "k", None),
+            Err(StoreError::Unsupported { .. })
+        ));
+        assert_eq!(
+            ObjectStoreCommitStore::updated("k", Some("v2".into())).unwrap(),
+            PutIfMatch::Updated(ETag::new("v2"))
+        );
+    }
 }
