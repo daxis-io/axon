@@ -2,7 +2,7 @@
 //!
 //! `POST /v1/queries` checks, in order: the coordinator credential (`401`, before the method's
 //! `405`), the STOP record (`503 stopped` / `stop_unknown`), the body and request (`413`,
-//! `400`), the execution id (`409` while it runs; a finished one replays its recorded answer),
+//! `400`), the execution id and exact wire request (`409` on conflict or while it runs),
 //! the bound on outstanding requests (`503 busy` with `Retry-After` at once, before any actor is
 //! spawned), planning capacity (`503 busy`), the plan (`404 unknown_table`, `400`,
 //! `422 plan_refused`), the per-execution budget (`422 budget_exceeded`), the global ledger
@@ -135,11 +135,14 @@ impl PendingExecution {
 enum Entry {
     Planning(RunControl),
     Running(RunControl),
-    Finished {
-        request_digest: String,
-        status: StatusCode,
-        answer: serde_json::Value,
-    },
+    Finished(StatusCode, serde_json::Value),
+}
+
+// Keep the request binding through every state change and evict it with the entry.
+// Hash the original bytes: a JSON round trip through the Worker can round a u64.
+struct QueryEntry {
+    request_sha256: String,
+    state: Entry,
 }
 
 #[derive(Default)]
@@ -169,7 +172,7 @@ pub struct FrontDoor {
     planning: Arc<Semaphore>,
     estimates: Arc<Semaphore>,
     ledger: Ledger,
-    executions: Mutex<BTreeMap<String, Entry>>,
+    executions: Mutex<BTreeMap<String, QueryEntry>>,
     finished: Mutex<VecDeque<String>>,
     counters: Counters,
 }
@@ -442,7 +445,7 @@ impl FrontDoor {
         let executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         for entry in executions.values() {
-            if let Entry::Planning(control) | Entry::Running(control) = entry {
+            if let Entry::Planning(control) | Entry::Running(control) = &entry.state {
                 control.cancel(reason);
                 n += 1;
             }
@@ -450,27 +453,17 @@ impl FrontDoor {
         n
     }
 
-    fn finish(
-        &self,
-        id: &str,
-        request_digest: String,
-        status: StatusCode,
-        answer: serde_json::Value,
-    ) {
+    fn finish(&self, id: &str, status: StatusCode, value: serde_json::Value) {
         let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
-        executions.insert(
-            id.to_string(),
-            Entry::Finished {
-                request_digest,
-                status,
-                answer,
-            },
-        );
+        executions.get_mut(id).expect("running query").state = Entry::Finished(status, value);
         let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
         finished.push_back(id.to_string());
         while finished.len() > FINISHED_KEEP {
             if let Some(old) = finished.pop_front() {
-                if matches!(executions.get(&old), Some(Entry::Finished { .. })) {
+                if matches!(
+                    executions.get(&old).map(|e| &e.state),
+                    Some(Entry::Finished(..))
+                ) {
                     executions.remove(&old);
                 }
             }
@@ -479,7 +472,10 @@ impl FrontDoor {
 
     fn forget(&self, id: &str) {
         let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(executions.get(id), Some(Entry::Planning(_))) {
+        if matches!(
+            executions.get(id).map(|e| &e.state),
+            Some(Entry::Planning(_))
+        ) {
             executions.remove(id);
         }
     }
@@ -737,38 +733,31 @@ impl FrontDoor {
                 None,
             );
         }
-        // Bind the receipt to the typed request, including pins, fixture,
-        // deadline and budget. Whitespace and JSON member order are immaterial.
-        let request_digest = match serde_json::to_vec(&query) {
-            Ok(bytes) => axon_object_commit::checksum::sha256_hex(&bytes),
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request", None),
-        };
-        let id = query.execution_id.clone();
         let control = RunControl::new();
+        let id = query.execution_id.clone();
+        let request_sha256 = axon_object_commit::checksum::sha256_hex(&bytes);
         {
             let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
-            match executions.get(&id) {
-                Some(Entry::Finished {
-                    request_digest: saved,
-                    status,
-                    answer,
-                }) => {
-                    if saved != &request_digest {
-                        return error(StatusCode::CONFLICT, "execution_request_mismatch", None);
-                    }
-                    return reply(*status, answer.clone(), None);
+            if let Some(entry) = executions.get(&id) {
+                if entry.request_sha256 != request_sha256 {
+                    return error(StatusCode::CONFLICT, "execution_conflict", None);
                 }
-                Some(_) => {
-                    return error(
+                return match &entry.state {
+                    Entry::Finished(status, value) => reply(*status, value.clone(), None),
+                    _ => error(
                         StatusCode::CONFLICT,
                         "execution_in_progress",
                         Some(format!("execution {id} is already running")),
-                    )
-                }
-                None => {
-                    executions.insert(id.clone(), Entry::Planning(control.clone()));
-                }
+                    ),
+                };
             }
+            executions.insert(
+                id.clone(),
+                QueryEntry {
+                    request_sha256,
+                    state: Entry::Planning(control.clone()),
+                },
+            );
         }
         // Outstanding requests are bounded before any actor is spawned: beyond the running and
         // queued capacity the answer is `503 busy` at once.
@@ -815,14 +804,7 @@ impl FrontDoor {
             handle.block_on(async move {
                 let response = door
                     .clone()
-                    .admit_and_run(
-                        query,
-                        request_digest,
-                        limits,
-                        ticket,
-                        &mut pending,
-                        deadline_at_ms,
-                    )
+                    .admit_and_run(query, limits, ticket, &mut pending, deadline_at_ms)
                     .await;
                 // Owned by the actor even if the HTTP handler has disconnected.
                 door.release_tenant(pending.fleet).await;
@@ -850,7 +832,6 @@ impl FrontDoor {
     async fn admit_and_run(
         self: Arc<Self>,
         query: QueryRequestV1,
-        request_digest: String,
         limits: crate::budget::BudgetLimitsV1,
         mut ticket: crate::admission::Ticket,
         pending: &mut PendingExecution,
@@ -1276,7 +1257,9 @@ impl FrontDoor {
         self.executions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), Entry::Running(control.clone()));
+            .get_mut(&id)
+            .expect("planning query")
+            .state = Entry::Running(control.clone());
         self.counters.started.fetch_add(1, Ordering::Relaxed);
         let door = self.clone();
         let outcome = async move {
@@ -1366,7 +1349,7 @@ impl FrontDoor {
                 // A dispatched but unresolved execution needs operator reconciliation.
                 fleet.retain = true;
             }
-            door.finish(&id, request_digest, status, value.clone());
+            door.finish(&id, status, value.clone());
             (status, value)
         }
         .await;
@@ -1636,24 +1619,31 @@ impl FrontDoor {
 
     fn status(&self, id: &str) -> Response {
         let executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
-        let state = match executions.get(id) {
-            None => return error(StatusCode::NOT_FOUND, "unknown_execution", None),
-            Some(Entry::Planning(control)) => serde_json::json!({
+        let Some(entry) = executions.get(id) else {
+            return error(StatusCode::NOT_FOUND, "unknown_execution", None);
+        };
+        let state = match &entry.state {
+            Entry::Planning(control) => serde_json::json!({
                 "state": if control.is_cancelled() { "cancelling" } else { "planning" }
             }),
-            Some(Entry::Running(control)) => serde_json::json!({
+            Entry::Running(control) => serde_json::json!({
                 "state": if control.is_cancelled() { "cancelling" } else { "running" }
             }),
-            Some(Entry::Finished { status, answer, .. }) => {
-                serde_json::json!({"state": "finished", "status": status.as_u16(), "answer": answer})
+            Entry::Finished(status, value) => {
+                serde_json::json!({"state": "finished", "status": status.as_u16(), "answer": value})
             }
         };
-        Json(state).into_response()
+        // An authenticated status read can repair a lost submission reply only for the same request.
+        (
+            [("x-axon-query-sha256", entry.request_sha256.as_str())],
+            Json(state),
+        )
+            .into_response()
     }
 
     fn cancel(&self, id: &str) -> Response {
         let executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
-        match executions.get(id) {
+        match executions.get(id).map(|e| &e.state) {
             Some(Entry::Planning(control) | Entry::Running(control)) => {
                 control.cancel("cancelled by the client");
                 (

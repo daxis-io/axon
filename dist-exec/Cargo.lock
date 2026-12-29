@@ -741,6 +741,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-publication-scan"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "axon-object-commit",
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "base64",
+ "futures",
+ "parquet",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "axon-reduce-task"
 version = "0.1.0"
 dependencies = [
