@@ -178,12 +178,16 @@ mod worker_impl {
                         .map_err(IoError::new);
                 }
                 if self.staging.enabled() {
-                    return self
+                    if let Some(data) = self
                         .staging
-                        .read(&key, range, |size| self.bounded_object(key.clone(), size))
+                        .read(&key, range.clone(), |size| {
+                            self.bounded_object(key.clone(), size)
+                        })
                         .await
-                        .map(Bytes::from)
-                        .map_err(IoError::new);
+                        .map_err(IoError::new)?
+                    {
+                        return Ok(Bytes::from(data));
+                    }
                 }
                 let length = range
                     .end
@@ -700,14 +704,21 @@ mod worker_impl {
                         .var("AXON_SMALL_PARQUET_READS")
                         .is_ok_and(|v| v.to_string() == "1")
                 {
-                    if let Some(plan) = super::small_parquet::Staging::plan(
-                        &config.prefix,
-                        &scan.table.root_uri,
-                        &scan.files,
-                        share.saturating_sub(scan.limits.max_buffered_bytes),
-                    ) {
-                        staging = plan;
-                    }
+                    let setting = env
+                        .var("AXON_SMALL_PARQUET_PROFILE")
+                        .ok()
+                        .map(|v| v.to_string());
+                    staging = super::small_parquet::Profile::parse(setting.as_deref())
+                        .and_then(|profile| {
+                            super::small_parquet::Staging::plan(
+                                &config.prefix,
+                                &scan.table.root_uri,
+                                &scan.files,
+                                share.saturating_sub(scan.limits.max_buffered_bytes),
+                                profile,
+                            )
+                        })
+                        .unwrap_or_default();
                 }
             }
         }
