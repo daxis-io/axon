@@ -27,12 +27,13 @@ Executors write only under their own invocation prefix in the data namespace. Ev
 
 ### Transitions
 
-`start_execution`, `register_stage`, `begin_attempt`, `accept`, `seal_stage`, `publish` and the **terminal decision** each commit in exactly one store operation: their linearization point. Closing (`cancel`, `expire_deadline`) is not a single linearization point. It is **two-phase**, an atomic decision followed by fencing; see [Closing](#closing-two-phase).
+`start_execution`, `register_stage`, `register_stage_pair`, `begin_attempt`, `accept`, `seal_stage`, `publish` and the **terminal decision** each commit in exactly one store operation: their linearization point. Closing (`cancel`, `expire_deadline`) is not a single linearization point. It is **two-phase**, an atomic decision followed by fencing; see [Closing](#closing-two-phase).
 
 | Transition | Precondition (re-checked at the commit) | Commit |
 |---|---|---|
 | `start_execution` | none | create `E` = `Running`, `stages = []` |
 | `register_stage` | `E` is `Running`; plan matches `E`'s plan digest and the coordinator root | CAS `E` adding the stage. `P(s)` is created before; `F(s,t)` (fence 0, `E`'s deadline copied in) after |
+| `register_stage_pair` | Same identity and digest, distinct stages, both plans valid, enough stage capacity | Persist both immutable plans in order. One CAS on `E` appends missing stages in argument order. Initialize up to two task fences at a time and recheck `E` before dispatch. |
 | `begin_attempt` | `E` is `Running` (checked before); `F` has no winner and is not closed; `now + skew < deadline`; `fence + 1` does not overflow | CAS `F`: `fence + 1`, new unique `grant_id`, lease |
 | `accept` | `E` is `Running` (checked before); the receipt and **every page and part** verify; `F` is at the receipt's fence, has no winner and is not closed; `now + skew < deadline` | CAS `F`: `winner` set (then frozen) |
 | `seal_stage` | every planned task's `F` has a winner; `now + skew < deadline`; `E` is `Running` (checked before the create; a closure tombstone at `O(s)` is what excludes a late seal) | create `O(s)` = seal of exactly those winners |
@@ -326,3 +327,28 @@ The script starts `wrangler dev --local` (Miniflare, no account, no deployment) 
 By default the run **fails** (non-zero exit) if any spelling lacks full support or any scenario is skipped. With Wrangler 4.169.1, both spellings honour create-only, `If-Match`, both races and bounded reads, and the suite passes 11/11 over each.
 
 Hosted R2 is a later gate: the S3 API and binding conditional writes, and behaviour under ambiguous (timed-out) writes.
+
+
+### Paired stage registration and reads
+
+A reduction registers its partial and final stages together. The execution
+record is authoritative for stage membership. A plan left behind before the
+CAS does not authorize dispatch. Closing can see both newly registered
+stages before all their fences exist. It can create a missing fence closed,
+as with single-stage registration. Replaying registration after an interruption
+verifies existing plans and task identities without resetting grants or winners.
+The two-fence limit applies independently of seal verification.
+
+`Coordinator::with_paired_io(true)` allows a grant to read the current execution
+and task fence concurrently. A prefetched fence can only seed a conditional
+update. On acceptance of a running task, plan and fence reads may overlap.
+Plan errors retain precedence. Receipt verification may fetch two adjacent
+parts together when their combined declared size fits the original part budget.
+Each fetch keeps its individual declared length limit. Inspection and error
+reporting follow manifest order. A failed operation may have started one extra
+read. All requests are polled inline. An interrupted write may still have
+reached storage and is reconciled by the ordinary conditional-write protocol.
+
+Publication still checks the stored seal against a fresh reconstruction.
+None of these settings changes the serialized records, deadlines, task limits,
+or the final state and version checks at the commit points.

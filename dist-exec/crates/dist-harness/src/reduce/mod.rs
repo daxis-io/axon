@@ -702,6 +702,32 @@ impl Run<'_> {
     }
 }
 
+// Single-slot reductions have no task-level overlap. Allow two independent
+// storage requests inside that one task, without increasing either task limit.
+// Explicit settings retain their previous concurrency cap and serial fallback.
+fn reduction_io(scan: usize, reducers: usize, configured: Option<&str>) -> (usize, bool) {
+    if scan == 1 && reducers == 1 && configured.is_none() {
+        return (2, true);
+    }
+    let width = configured
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(reducers);
+    (width, false)
+}
+
+#[test]
+fn reduction_io_keeps_existing_explicit_limits() {
+    assert_eq!(reduction_io(1, 1, None), (2, true));
+    assert_eq!(reduction_io(1, 2, None), (1, false));
+    assert_eq!(reduction_io(2, 1, None), (1, false));
+    assert_eq!(reduction_io(1, 1, Some("1")), (1, false));
+    assert_eq!(reduction_io(1, 1, Some("bad")), (1, false));
+    assert_eq!(reduction_io(2, 2, Some("4")), (2, false));
+    assert_eq!(reduction_io(4, 8, Some("8")), (4, false));
+}
+
 /// Plans and runs `request`'s aggregate as two stages over object storage (see the module
 /// docs), reading the table through `table_store` and committing through `output`, whose keys
 /// address `authorized` (which must contain `spec.output_root`).
@@ -799,16 +825,13 @@ pub async fn run_reduce(
     let reader = ObjectStoreRangeReader::new(table_store, url.as_str());
     let clock = axon_object_commit::clock::SystemClock;
     let inspector = axon_scan_leaf::export::ExchangePartInspector;
-    // Per execution. A width of one restores serial verification and totals.
-    // Respect the configured reducer bound even when the override is higher.
-    let seal_reads = std::env::var("AXON_REDUCE_SEAL_READS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 4)
-        .min(options.reducer_concurrency);
+    let (seal_reads, paired) = reduction_io(
+        options.max_concurrency,
+        options.reducer_concurrency,
+        std::env::var("AXON_REDUCE_SEAL_READS").ok().as_deref(),
+    );
     let stages = Stages::new(output.as_ref(), root, &clock, &inspector, options.lease_ms)
-        .with_seal_reads(seal_reads);
+        .with_reduction_io(seal_reads, paired);
     // The run commits under its own digest (the plan's, bound to this run's owner token), as an
     // export does: the execution record it creates is provably this run's, so only this run
     // grants fences, cancels or publishes; every stage plan, envelope and seal carries it.
@@ -862,12 +885,10 @@ pub async fn run_reduce(
         seal,
     };
     let outcome = crate::control::guard(&options.control, deadline_at_ms, async {
-        for stage in [plan.partial_stage_plan(), plan.final_stage_plan()] {
-            stages
-                .register(&stage)
-                .await
-                .map_err(ReduceRunError::Commit)?;
-        }
+        stages
+            .register_pair(&plan.partial_stage_plan(), &plan.final_stage_plan())
+            .await
+            .map_err(ReduceRunError::Commit)?;
         // Stage 1: partial aggregate states.
         let stage_started = Instant::now();
         if let Some(empty) = &plan.empty {
