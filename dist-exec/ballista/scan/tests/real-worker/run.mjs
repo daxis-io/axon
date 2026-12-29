@@ -341,8 +341,6 @@ try {
             await attempt(() => runChild({name: "shutdown_stress", env: {AXON_STAGE_C_SHUTDOWN_RUNS: "10"}}));
         }));
         await attempt(() => withWorker(1, [], () => runChild({name: "cancellation_mutation"})));
-        await attempt(() => withWorker(3, ["paired-8", "paired-32", "paired-dim"], () =>
-            runChild({name: "paired::scaled"})));
     } else {
         const full = mode === "full";
         if (full) await attempt(() => withWorker(1, [], () =>
@@ -386,6 +384,13 @@ try {
             assert.ok(maxima[1] - maxima[0] <= allowance, "RSS grew by over 16 MiB from 360 to 720 MiB");
             assert.ok(maxima[2] - maxima[1] <= allowance, "RSS grew by over 16 MiB from 720 to 1440 MiB");
         });
+    }
+    // Run once per PR build profile. The memory job reuses its release executable
+    // in a fresh child after the RSS cases, without barriers or a scratch sampler.
+    if (mode === "functional" || mode === "memory") {
+        console.log(`scaled_sql_suite ${mode}`);
+        await attempt(() => withWorker(3, ["paired-8", "paired-32", "paired-dim"], () =>
+            runChild({name: "paired::scaled"})));
     }
     if (failures.length) throw new AggregateError(failures, "local Worker proof failed");
 } finally {

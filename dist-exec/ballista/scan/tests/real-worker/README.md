@@ -31,8 +31,15 @@ hosted startup, provider cost and the native Axon front door are outside this me
 
 ### File and scan-slot scaling
 
-The same functional command also runs `real_worker::paired::scaled` against a fresh
-three-slot local Worker. The generated v0 Delta tables have one row group per file and
+The `functional` and `memory` commands each run `real_worker::paired::scaled` once
+against a fresh three-slot local Worker. The PR memory job reuses its optimized
+test executable in a separate process after checking the RSS caps. The new child
+does not inherit the RSS sampler or the per-case allocator override. Compare
+paths within each job. Separate runners and unverified cache state prevent
+attributing cross-job differences solely to compiler optimization. The manual
+`full` memory matrix keeps its existing scope.
+
+The generated v0 Delta tables have one row group per file and
 consecutive 64-bit IDs. The small tier has 8 files of 4,096 rows. The larger tier has
 32 files of 32,768 rows. Each query groups by ID modulo 256 or joins that key to a
 256-row dimension table and groups by region. The closed-form group counts and sums
