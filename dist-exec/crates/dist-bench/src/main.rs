@@ -11,6 +11,7 @@ mod metrics;
 mod native;
 mod oracle;
 mod scorecard;
+mod window;
 mod worker_range_cap;
 mod workloads;
 
@@ -107,6 +108,12 @@ struct RunArgs {
         default_value_if("pinned_w2_execution_id", ArgPredicate::IsPresent, "1")
     )]
     concurrency: Vec<u32>,
+    /// Local experiment only. One workload and one width, with --reps 0.
+    #[arg(long, value_parser = ["waves", "refill"], requires = "attempts")]
+    dispatch: Option<String>,
+    /// Fixed backlog for the experiment, including refusals and transport losses.
+    #[arg(long, requires = "dispatch")]
+    attempts: Option<u32>,
     #[arg(long, default_value_t = 600_000)]
     deadline_ms: u64,
     #[arg(long)]
@@ -424,6 +431,27 @@ fn validate_run(args: &RunArgs) -> Result<(), Error> {
     if !(1..=deadline_max).contains(&args.deadline_ms) {
         return Err(format!("--deadline-ms must be in 1..={deadline_max}").into());
     }
+    let experiment = args.dispatch.is_some() || args.attempts.is_some();
+    if experiment {
+        let [width] = args.concurrency.as_slice() else {
+            return Err("select one concurrency for --dispatch".into());
+        };
+        if args.target != Target::Local
+            || args.single_submission_mode().is_some()
+            || args.allow_hosted
+            || !matches!(args.dispatch.as_deref(), Some("refill" | "waves"))
+            || !(1..=128).contains(width)
+            || !(*width..=1024).contains(&args.attempts.unwrap_or(0))
+            || args.workloads.len() != 1
+            || args.reps != 0
+            || args.json == args.markdown
+            || args
+                .spend_cap_usd
+                .is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return Err("--dispatch requires local only, one workload, --reps 0, concurrency 1..128, attempts from concurrency to 1024, distinct outputs and a valid optional spend cap".into());
+        }
+    }
     if args.tiny_w1_smoke {
         if args.target != Target::Cloudflare || args.workloads != ["W1"] {
             return Err("--tiny-w1-smoke requires --target cloudflare and only W1".into());
@@ -473,7 +501,7 @@ fn validate_run(args: &RunArgs) -> Result<(), Error> {
     }
     // Pinned W2 already enforces exactly [1] and zero warm reps. The matrix
     // schedule requires at least one warm rep.
-    if args.pinned_w2_execution_id.is_none() {
+    if !experiment && args.pinned_w2_execution_id.is_none() {
         native::validate_schedule(&args.concurrency, args.reps)?;
     }
     Ok(())
@@ -661,7 +689,13 @@ async fn run_batch(
     rep: u32,
     nonce: &str,
 ) -> Result<(Vec<RunRecord>, serde_json::Value), Error> {
-    let ids: Vec<String> = (0..concurrency)
+    let attempts = ctx.args.attempts.unwrap_or(concurrency);
+    let phase = if ctx.args.dispatch.is_some() {
+        "window"
+    } else {
+        native::phase(rep)
+    };
+    let ids: Vec<String> = (0..attempts)
         .map(|i| {
             ctx.args
                 .pinned_w2_execution_id
@@ -705,22 +739,39 @@ async fn run_batch(
     )
     .await;
     let estimate_started = Instant::now();
-    let (estimate_usd, worst) = ctx.preflight(&requests[0], concurrency, &versions).await?;
+    let (estimate_usd, worst) = ctx.preflight(&requests[0], attempts, &versions).await?;
     let estimate_ms = estimate_started.elapsed().as_millis() as u64;
     if let Some(mode) = ctx.args.single_submission_mode() {
         // A crash as POST starts leaves its identity available for reconciliation.
         ctx.retain_submission(&ids[0], mode)?;
     }
-    let answers = futures::future::join_all(requests.iter().map(|request| async move {
-        let started = Instant::now();
-        let answer = ctx.post("/v1/queries", request).await;
-        (
-            answer,
-            started.elapsed().as_millis() as u64,
-            estimate_started.elapsed().as_millis() as u64,
+    let submit = |i: usize| {
+        let request = &requests[i];
+        async move {
+            let started = Instant::now();
+            let answer = ctx.post("/v1/queries", request).await;
+            (
+                answer,
+                started.elapsed().as_millis() as u64,
+                estimate_started.elapsed().as_millis() as u64,
+            )
+        }
+    };
+    let (answers, window) = if let Some(policy) = ctx.args.dispatch.as_deref() {
+        let (answers, times) = window::run(
+            policy == "refill",
+            requests.len(),
+            concurrency as usize,
+            submit,
         )
-    }))
-    .await;
+        .await;
+        (answers, Some(times))
+    } else {
+        (
+            futures::future::join_all((0..requests.len()).map(submit)).await,
+            None,
+        )
+    };
     // A failed sample after the batch never loses its answers: they are recorded with their
     // usage marked unavailable (and charged at their worst-case estimate).
     let query_batch_ms = estimate_started.elapsed().as_millis() as u64;
@@ -735,8 +786,8 @@ async fn run_batch(
         (Ok(before), Ok(after)) => metrics::usage_delta(&ctx.sources, before, after),
         (Err(e), _) | (_, Err(e)) => Err(e.to_string().into()),
     };
-    let batch = serde_json::json!({
-        "workload": workload.id, "phase": native::phase(rep), "rep": rep,
+    let mut batch = serde_json::json!({
+        "workload": workload.id, "phase": phase, "rep": rep,
         "cache_state": "unverified", "concurrency": concurrency,
         "verified_front_door_fixture_root": ctx.fixture_root,
         "query_sha256": query_sha256, "sql_sha256": sql_sha256, "estimate_ms": estimate_ms,
@@ -756,7 +807,7 @@ async fn run_batch(
         let share = delta
             .as_ref()
             .ok()
-            .map(|d| d.share(u64::from(concurrency), index as u64));
+            .map(|d| d.share(u64::from(attempts), index as u64));
         let (usage_status, charge) = match (&delta, share, status) {
             (Ok(_), Some(s), 200)
                 if m["leaf_invocations"].is_u64() && body["execution_id"] == id.as_str() =>
@@ -777,7 +828,7 @@ async fn run_batch(
             workload: workload.id.into(),
             concurrency,
             rep,
-            phase: native::phase(rep),
+            phase,
             cache_state: "unverified",
             sql_sha256: sql_sha256.clone(),
             query_sha256: query_sha256.clone(),
@@ -898,6 +949,19 @@ async fn run_batch(
         );
         records.push(record);
     }
+    if let Some(window) = window {
+        let outcomes: Vec<_> = records
+            .iter()
+            .map(|r| window::Outcome {
+                execution_id: &r.execution_id,
+                status: r.status,
+                identical: r.oracle == "identical",
+                arrival_to_slot_ms: r.arrival_to_slot_ms,
+            })
+            .collect();
+        batch["window"] = window.report(&outcomes);
+        batch["usage_delta"] = serde_json::json!(delta.as_ref().ok());
+    }
     Ok((records, batch))
 }
 
@@ -978,7 +1042,7 @@ async fn run_with_tables(
     )
     .await?;
     let ctx = Ctx {
-        client: client(args.single_submission_mode().is_some())?,
+        client: client(args.single_submission_mode().is_some() || args.dispatch.is_some())?,
         sources,
         coordinator_secret: env("COORDINATOR_SECRET")?,
         fixture_root: if args.target == Target::Cloudflare {
@@ -1022,7 +1086,13 @@ async fn run_scorecard(
 ) -> Result<bool, Error> {
     // Check and stage both new evidence files before any front-door request.
     let mode = ctx.args.single_submission_mode();
-    let evidence = if mode.is_some() {
+    let dispatch = ctx.args.dispatch.as_deref();
+    let evidence = if dispatch.is_some() {
+        Some((
+            native::stage_receipt(&ctx.args.json)?,
+            native::stage_receipt(&ctx.args.markdown)?,
+        ))
+    } else if mode.is_some() {
         if ctx.args.json == ctx.args.markdown {
             return Err("smoke scorecard requires distinct --json and --markdown files".into());
         }
@@ -1083,7 +1153,7 @@ async fn run_scorecard(
                     Err(e) => {
                         eprintln!("stopping the benchmark: {e}");
                         stopped = Some(serde_json::json!({"workload": workload.id,
-                            "phase": native::phase(rep), "concurrency": c, "rep": rep,
+                            "phase": if dispatch.is_some() { "window" } else { native::phase(rep) }, "concurrency": c, "rep": rep,
                             "sql_sha256": fixtures::sha256(workload.sql.as_bytes()),
                             "query_sha256": fixtures::sha256(&serde_json::to_vec(&query)?),
                             "error": e.to_string()}));
@@ -1119,6 +1189,10 @@ async fn run_scorecard(
     }
     let all_identical = stopped.is_none()
         && (mode.is_none() || all_runs.len() == 1)
+        && ctx
+            .args
+            .attempts
+            .is_none_or(|n| all_runs.len() == n as usize)
         && summaries.iter().all(|s| s.all_identical);
     let mut document = serde_json::json!({
         "schema": "axon-dist-scorecard-v2",
@@ -1156,6 +1230,33 @@ async fn run_scorecard(
             .collect::<Vec<_>>(),
         "verdict": {"all_identical": all_identical, "failures": summaries.iter().map(|s| s.failures).sum::<usize>(), "wall_s": started.elapsed().as_secs()},
     });
+    if let Some(policy) = dispatch {
+        // The legacy summaries hardcode c1/c8 cold and warm phases. Do not
+        // publish them or advertise a matched scorecard for a different schedule.
+        document["schema"] = serde_json::json!("axon-dist-window-v1");
+        document["settings"]["dispatch"] = serde_json::json!(policy);
+        document["settings"]["attempts"] = serde_json::json!(ctx.args.attempts);
+        document.as_object_mut().unwrap().remove("summaries");
+        let report = &document["batches"][0]["window"];
+        let verdict = if all_identical { "PASS" } else { "FAIL" };
+        let markdown = format!(
+            "## Local dispatch experiment ({policy}) — {verdict}\n\n\
+             Attempts {}. Verified {}. HTTP 503 {}. Transport unknown {}.\n\n\
+             Verified publications/s {}. Client wait p95 (µs) {}. Response p95 (µs) {}.\n\n\
+             The response window excludes the estimate and subsequent oracle verification.\n",
+            report["attempts"],
+            report["verified"],
+            report["http_503"],
+            report["transport_unknown"],
+            report["verified_publications_per_second"],
+            report["client_wait_us"]["p95"],
+            report["active_us"]["p95"],
+        );
+        let (json, md) = evidence.ok_or("missing experiment evidence files")?;
+        native::publish_receipt(json, &ctx.args.json, &serde_json::to_vec_pretty(&document)?)?;
+        native::publish_receipt(md, &ctx.args.markdown, markdown.as_bytes())?;
+        return Ok(all_identical);
+    }
     let markdown = scorecard::markdown(&ctx.args.label, &summaries);
     if let (Some(mode), Some((json, md))) = (mode, evidence) {
         document["mode"] = serde_json::json!(mode);
@@ -1290,6 +1391,8 @@ mod tests {
             workloads: vec![],
             reps: 1,
             concurrency: vec![1],
+            dispatch: None,
+            attempts: None,
             deadline_ms: 1,
             pricing: PathBuf::new(),
             dataset: PathBuf::new(),
@@ -1517,6 +1620,43 @@ mod tests {
             !reached.load(std::sync::atomic::Ordering::SeqCst),
             "never followed"
         );
+    }
+
+    #[test]
+    fn dispatch_experiment_never_relaxes_the_native_or_hosted_matrix() {
+        let mut a = args(Target::Local, "http://127.0.0.1:1");
+        a.workloads = vec!["W1".into()];
+        a.concurrency = vec![128];
+        a.reps = 0;
+        a.markdown = "other.md".into();
+        a.dispatch = Some("refill".into());
+        a.attempts = Some(1024);
+        assert!(validate_run(&a).is_ok());
+        assert!(native::validate_schedule(&[128], 1).is_err());
+        for attempts in [None, Some(0), Some(127), Some(1025)] {
+            a.attempts = attempts;
+            assert!(validate_run(&a).is_err());
+        }
+        a.attempts = Some(1024);
+        for c in [vec![], vec![0], vec![129], vec![1, 8]] {
+            a.concurrency = c;
+            assert!(validate_run(&a).is_err());
+        }
+        a.dispatch = Some("waves".into());
+        a.concurrency = vec![8];
+        assert!(validate_run(&a).is_ok());
+        for target in [Target::Cloudflare, Target::AwsVm] {
+            a.target = target;
+            assert!(validate_run(&a).is_err());
+        }
+        a.target = Target::Local;
+        a.reps = 1;
+        assert!(validate_run(&a).is_err());
+        a.dispatch = None;
+        a.attempts = None;
+        assert!(validate_run(&a).is_ok());
+        a.concurrency = vec![128];
+        assert!(validate_run(&a).is_err());
     }
 
     #[test]

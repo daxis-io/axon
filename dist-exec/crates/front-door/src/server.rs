@@ -656,6 +656,7 @@ impl FrontDoor {
         // Planning capacity: wait for a planner at most what is left of the queue wait counted
         // from arrival (and never past the deadline), else `503 busy`.
         let wait = ticket.wait_left(deadline_at_ms.saturating_sub(now_ms()));
+        let planner_start = std::time::Instant::now();
         let Ok(Ok(_planning)) = tokio::time::timeout(wait, self.planning.acquire()).await else {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
             return refuse(reply(
@@ -664,6 +665,7 @@ impl FrontDoor {
                 Some(self.config.retry_after_secs),
             ));
         };
+        let planner_us = planner_start.elapsed().as_micros();
         let root = format!("{}x/{id}/", self.config.run.authorized.url());
         let planned = plan(
             &query.query,
@@ -760,6 +762,7 @@ impl FrontDoor {
         // Admission, waiting at most what is left of the queue wait (from arrival) and never
         // past the deadline.
         let wait = ticket.wait_left(deadline_at_ms.saturating_sub(now_ms()));
+        let admission_start = std::time::Instant::now();
         let permit = match self.admission.admit(wait).await {
             Ok(permit) => permit,
             Err(_) => {
@@ -781,6 +784,12 @@ impl FrontDoor {
             }
         };
         let queued_ms = received.elapsed().as_millis() as u64;
+        if std::env::var_os("AXON_LOCAL_SPANS").is_some() {
+            eprintln!(
+                "SLOT {id} {planner_us} {} {queued_ms}",
+                admission_start.elapsed().as_micros()
+            );
+        }
         // A STOP set while it waited still refuses it.
         if let Some(stopped) = self.stopped_response(self.stop_state().await) {
             drop(permit);
