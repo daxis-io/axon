@@ -119,17 +119,20 @@ Invalid records, policy mismatch or an unavailable ledger return
 `503 worker_admission_unavailable`. Do not retry these as ordinary busy
 responses. The normal path adds two reads and two conditional writes per
 task. Budget for this cost, including retries. Each mutation is bounded
-to 16 rounds and five seconds. Normal responses wait for release after
-the execution timeout. A dropped HTTP future signals a separate actor
-to finish release even if a conditional create is already in flight.
+to 16 rounds and five seconds. Responses wait for release only within
+the remaining worker and task deadlines. If the budget expires, the original
+outcome is preserved and the release continues in a separate actor.
+A dropped HTTP future signals the same actor to finish release even if
+a conditional create is already in flight.
 
 Monitor `worker_tenants` (local gauges and refusal counts) and
 `worker_attempt_ops` (store calls and byte counts) on `/v1/metrics`.
 Inspect the store's `active` tokens for fleet occupancy. A crash or lost
 write acknowledgement can strand capacity. No timer, coordinator
-cancellation or STOP releases a worker token. On `release_unconfirmed`
-or unresolved admission failures, stop dispatch, fence the entire prior
-pool and drain all handlers, retries, proxies and pending store writes.
+cancellation or STOP releases a worker token. On `claim_unconfirmed`,
+`release_unconfirmed` or unresolved admission failures, stop dispatch,
+fence the entire prior pool and drain all handlers, retries, proxies and
+pending store writes.
 Retain the records for audit. Start a coordinated replacement with an
 empty dedicated bucket only after proving the prior pool cannot resume.
 Never clear tokens solely because a deadline elapsed.

@@ -784,7 +784,13 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                 }
             };
             let share = permit.bytes;
-            attempt = Some(permit);
+            let response_budget = match &task.task {
+                TaskKindV3::ScanToObjects { scan, .. } => config
+                    .timeout
+                    .min(Duration::from_millis(scan.limits.deadline_ms)),
+                TaskKindV3::RunPartition { .. } => config.timeout,
+            };
+            attempt = Some((permit, response_budget, task.deadline_at_ms));
             if let Some(stopped) = stop_gate(&config).await {
                 return stopped;
             }
@@ -979,10 +985,15 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         }
     })
     .await;
-    if let Some(permit) = attempt {
+    if let Some((permit, budget, deadline)) = attempt {
         // A failed release strands capacity. It must never turn a completed
         // task into a retryable response and cause a duplicate execution.
-        permit.release().await;
+        let until_deadline = Duration::from_millis(
+            deadline.saturating_sub(axon_scan_leaf::Clock::now_ms(&EpochClock)),
+        );
+        permit
+            .release(budget.saturating_sub(start.elapsed()).min(until_deadline))
+            .await;
     }
     result.unwrap_or_else(|_| error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired"))
 }

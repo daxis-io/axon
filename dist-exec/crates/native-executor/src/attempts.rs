@@ -20,7 +20,8 @@ use tokio::{
 };
 
 const INVALID: &str = "invalid AXON_WORKER_TENANTS policy";
-const MAX_BYTES: u64 = 128 << 10;
+// Allow 512 tokens with JSON-escaped 128-byte execution IDs plus metadata.
+const MAX_BYTES: u64 = 192 << 10;
 const ROUNDS: u32 = 16;
 const IO_LIMIT: Duration = Duration::from_secs(5);
 
@@ -37,6 +38,7 @@ struct Tenant {
     slots: Arc<Semaphore>,
     refused: AtomicU64,
     unavailable: AtomicU64,
+    claim_unknown: AtomicU64,
     release_unknown: AtomicU64,
 }
 
@@ -64,11 +66,15 @@ pub(super) struct Permit {
 }
 
 impl Permit {
-    pub(super) async fn release(self) {
+    pub(super) async fn release(self, wait: Duration) {
         drop(self.finish);
         // On a normal response, let the next stage see our released slots.
         // On dropped HTTP futures the same actor finishes independently.
-        let _ = self.actor.await;
+        // Dropping the JoinHandle detaches the actor without aborting its
+        // release. Never extend the caller's execution deadline for cleanup.
+        if !wait.is_zero() {
+            let _ = timeout(wait, self.actor).await;
+        }
     }
 }
 
@@ -157,6 +163,7 @@ impl Tenants {
                 policy: p,
                 refused: AtomicU64::default(),
                 unavailable: AtomicU64::default(),
+                claim_unknown: AtomicU64::default(),
                 release_unknown: AtomicU64::default(),
             }));
         }
@@ -181,6 +188,7 @@ impl Tenants {
                 "reserved_bytes": bytes * slots as u64, "max_cpu_slots": p.max_cpu_slots,
                 "max_memory_bytes": p.max_memory_bytes, "refused_busy": t.refused.load(Relaxed),
                 "unavailable": t.unavailable.load(Relaxed),
+                "claim_unconfirmed": t.claim_unknown.load(Relaxed),
                 "release_unconfirmed": t.release_unknown.load(Relaxed)})
             })
             .collect()
@@ -250,9 +258,14 @@ impl Tenant {
         charge: &Charge,
         claim: bool,
     ) -> Result<(), Refusal> {
-        timeout(IO_LIMIT, self.cas(store, charge, claim))
+        let mut uncertain = false;
+        let result = timeout(IO_LIMIT, self.cas(store, charge, claim, &mut uncertain))
             .await
-            .map_err(|_| Refusal::Unavailable)?
+            .unwrap_or(Err(Refusal::Unavailable));
+        if claim && uncertain && result.is_err() {
+            self.claim_unknown.fetch_add(1, Relaxed);
+        }
+        result
     }
 
     // One fresh token per HTTP delivery. Retries of an uncertain write reuse
@@ -262,6 +275,7 @@ impl Tenant {
         store: &dyn CommitStore,
         charge: &Charge,
         claim: bool,
+        uncertain: &mut bool,
     ) -> Result<(), Refusal> {
         use Refusal::Unavailable;
         let key = format!("worker-attempts/v1/{}.json", self.policy.id);
@@ -306,6 +320,10 @@ impl Tenant {
             if body.len() as u64 > MAX_BYTES {
                 return Err(Unavailable);
             }
+            // A timeout in either write may leave a durable token behind.
+            // Preserve earlier ambiguous outcomes across subsequent retries.
+            let earlier = *uncertain;
+            *uncertain = true;
             let saved = match prior {
                 None => store
                     .put_if_absent(&key, body)
@@ -318,9 +336,12 @@ impl Tenant {
             };
             match saved {
                 Ok(true) => return Ok(()),
-                Ok(false) => continue,
+                Ok(false) => *uncertain = earlier,
                 Err(e) if e.is_ambiguous() => continue,
-                Err(_) => return Err(Unavailable),
+                Err(_) => {
+                    *uncertain = earlier;
+                    return Err(Unavailable);
+                }
             }
         }
         Err(Unavailable)
@@ -386,7 +407,7 @@ mod tests {
             b.acquire("alpha_new", 2, 256).await.err(),
             Some(Refusal::Busy)
         );
-        beta.release().await;
+        beta.release(IO_LIMIT).await;
         drop(winner); // HTTP cancellation after admission
         timeout(Duration::from_secs(2), async {
             while active(store.as_ref()).await != 0 {
@@ -400,7 +421,7 @@ mod tests {
             .acquire("alpha_new", 2, 256)
             .await
             .unwrap()
-            .release()
+            .release(IO_LIMIT)
             .await;
         assert_eq!(active(store.as_ref()).await, 0);
     }
@@ -441,6 +462,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhausted_response_budget_detaches_release_without_recycling_the_slot() {
+        let store = memory();
+        let worker = pool(store.clone());
+        let permit = worker.acquire("alpha_q", 2, 256).await.unwrap();
+        permit.release(Duration::ZERO).await;
+        // On this single-thread runtime the detached actor cannot have run yet.
+        assert_eq!(worker.metrics()[0]["cpu_slots"], 1);
+        timeout(Duration::from_secs(2), async {
+            while worker.metrics()[0]["cpu_slots"] != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(active(store.as_ref()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn lost_claim_ack_and_failed_reread_alert_without_recycling_capacity() {
+        let store = memory();
+        let faulty = Arc::new(
+            FaultyStore::new(store.clone())
+                .with_rule(FaultRule::new(Op::PutIfAbsent, KEY, Fault::FailAfter))
+                .with_rule(FaultRule::new(Op::Get, KEY, Fault::FailBefore).skip(1)),
+        );
+        let a = pool(faulty);
+        assert_eq!(
+            a.acquire("alpha_q", 2, 256).await.err(),
+            Some(Refusal::Unavailable)
+        );
+        assert_eq!(a.metrics()[0]["claim_unconfirmed"], 1);
+        assert_eq!(a.metrics()[0]["release_unconfirmed"], 0);
+        assert_eq!(active(store.as_ref()).await, 1);
+        let b = pool(store);
+        assert_eq!(
+            b.acquire("alpha_retry", 2, 256).await.err(),
+            Some(Refusal::Busy)
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_release_and_policy_drift_deny_admission_even_after_restart() {
         let store = memory();
         let faulty = Arc::new(
@@ -448,7 +510,11 @@ mod tests {
                 .with_rule(FaultRule::new(Op::PutIfMatch, KEY, Fault::FailBefore).times(ROUNDS)),
         );
         let a = pool(faulty);
-        a.acquire("alpha_q", 2, 256).await.unwrap().release().await;
+        a.acquire("alpha_q", 2, 256)
+            .await
+            .unwrap()
+            .release(IO_LIMIT)
+            .await;
         assert_eq!(a.metrics()[0]["release_unconfirmed"], 1);
         assert_eq!(active(store.as_ref()).await, 1);
         let b = pool(store.clone());
@@ -479,7 +545,7 @@ mod tests {
         let a = pool(faulty);
         let permit = a.acquire("alpha_q", 2, 256).await.unwrap();
         assert_eq!(active(store.as_ref()).await, 1);
-        permit.release().await;
+        permit.release(IO_LIMIT).await;
         assert_eq!(active(store.as_ref()).await, 0);
         assert_eq!(a.metrics()[0]["release_unconfirmed"], 0);
     }
@@ -507,5 +573,6 @@ mod tests {
             Some(Refusal::Unavailable)
         );
         assert_eq!(a.metrics()[0]["unavailable"], 2);
+        assert_eq!(a.metrics()[0]["claim_unconfirmed"], 0);
     }
 }
