@@ -346,15 +346,35 @@ pub(crate) async fn read_part<S: CommitStore + ?Sized>(
     inspector: &dyn PartInspector,
     schema_fingerprint: &str,
 ) -> Result<Bytes, VerifyError> {
+    let bytes = fetch_part(store, retries, entry, budget).await?;
+    inspect_part(entry, &bytes, inspector, schema_fingerprint)?;
+    Ok(bytes)
+}
+
+/// Fetch and verify the content reference. Inspection remains in manifest order.
+pub(crate) async fn fetch_part<S: CommitStore + ?Sized>(
+    store: &S,
+    retries: u32,
+    entry: &PartEntryV3,
+    budget: u64,
+) -> Result<Bytes, VerifyError> {
     let object = ObjectRefV3 {
         key: entry.key.clone(),
         bytes: entry.bytes,
         checksum: entry.checksum.clone(),
     };
-    let bytes = fetch(store, retries, "part", &object, budget).await?;
+    fetch(store, retries, "part", &object, budget).await
+}
+
+pub(crate) fn inspect_part(
+    entry: &PartEntryV3,
+    bytes: &[u8],
+    inspector: &dyn PartInspector,
+    schema_fingerprint: &str,
+) -> Result<(), VerifyError> {
     let actual =
         inspector
-            .inspect_entry(entry, &bytes)
+            .inspect_entry(entry, bytes)
             .map_err(|message| VerifyError::Uninspectable {
                 key: entry.key.clone(),
                 message,
@@ -367,5 +387,5 @@ pub(crate) async fn read_part<S: CommitStore + ?Sized>(
             actual,
         });
     }
-    Ok(bytes)
+    Ok(())
 }

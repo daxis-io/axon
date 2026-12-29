@@ -68,8 +68,8 @@ impl<'a> Commit<'a> {
         }
     }
 
-    pub(crate) fn with_seal_reads(mut self, width: usize) -> Self {
-        self.inner = self.inner.with_seal_reads(width);
+    pub(crate) fn with_reduction_io(mut self, width: usize, paired: bool) -> Self {
+        self.inner = self.inner.with_seal_reads(width).with_paired_io(paired);
         self
     }
 
@@ -135,6 +135,17 @@ impl<'a> Commit<'a> {
     /// Registers the stage of an execution this caller owns.
     pub(crate) async fn register(&self, plan: &StagePlanV3) -> Result<(), String> {
         self.inner.register_stage(plan).await.map_err(message)
+    }
+
+    pub(crate) async fn register_pair(
+        &self,
+        first: &StagePlanV3,
+        second: &StagePlanV3,
+    ) -> Result<(), String> {
+        self.inner
+            .register_stage_pair(first, second)
+            .await
+            .map_err(message)
     }
 
     /// Grants the task's next attempt fence, or `None` once the task already has a winner.

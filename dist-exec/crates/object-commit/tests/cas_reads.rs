@@ -167,3 +167,58 @@ fn late_replay_refreshes_an_already_decided_publication() {
         assert_eq!(publishing.await.unwrap(), published);
     });
 }
+
+#[test]
+fn paired_grant_cannot_overwrite_a_newer_fence() {
+    block_on(async {
+        let (clock, store) = mem();
+        let root = root();
+        setup(&store, &root, &clock, "e", &[("t", None)]).await;
+        let counted = FaultyStore::new(&store);
+        let paused = Pause::new(&counted, "get", "_execution.json", 0);
+        let a = coord(&paused, &root, &clock, "a").with_paired_io(true);
+        let b = coord(&store, &root, &clock, "b");
+        let mut grant = Box::pin(a.begin_attempt("e", "s", "t"));
+        assert!(futures::poll!(grant.as_mut()).is_pending());
+        assert!(paused.gate.is_reached());
+        let reads = || {
+            counted
+                .log()
+                .iter()
+                .filter(|r| r.op == Op::Get && r.key.ends_with("_fence.json"))
+                .count()
+        };
+        assert_eq!(reads(), 1);
+        assert_eq!(b.begin_attempt("e", "s", "t").await.unwrap().fence, 1);
+        paused.gate.release();
+        assert_eq!(grant.await.unwrap().fence, 2);
+        assert_eq!(reads(), 2);
+        assert_eq!(b.task_record("e", "s", "t").await.unwrap().fence, 2);
+    });
+}
+
+#[test]
+fn closing_during_paired_acceptance_still_fences_the_task() {
+    block_on(async {
+        let (clock, store) = mem();
+        let root = root();
+        setup(&store, &root, &clock, "e", &[("t", None)]).await;
+        let b = coord(&store, &root, &clock, "b");
+        let id = b.begin_attempt("e", "s", "t").await.unwrap().identity("i");
+        let receipt = write(&store, &root, &id, &[(0, "a", "x")]).await;
+        let counted = FaultyStore::new(&store);
+        let paused = Pause::new(&counted, "get", "_stage.json", 0);
+        let a = coord(&paused, &root, &clock, "a").with_paired_io(true);
+        let mut accept = Box::pin(a.accept(&id, &receipt));
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+        assert!(paused.gate.is_reached());
+        assert!(counted
+            .log()
+            .iter()
+            .any(|r| r.op == Op::Get && r.key.ends_with("_fence.json")));
+        b.cancel("e", "stop").await.unwrap();
+        paused.gate.release();
+        assert!(matches!(accept.await, Err(CoordError::TaskClosed(_))));
+        assert!(b.task_record("e", "s", "t").await.unwrap().winner.is_none());
+    });
+}

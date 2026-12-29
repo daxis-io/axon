@@ -622,15 +622,25 @@ twice. The charge remains even if the Worker later falls back to ranges due to
 key or memory checks. This is a planned scan charge per task. Track metadata
 reads, retries and actual transferred bytes separately.
 
-On the coordinator, `AXON_REDUCE_SEAL_READS` bounds concurrent task fence
-reads per reduction. The default of 1 preserves serial fence
-reads and serial totals verification. Explicit unsigned integers are clamped
-to 1–4 and capped by reducer concurrency. Invalid values select 1.
-Above 1, the two sealed totals can be read together when their combined
-size fits the single stage outcome limit. Verification preserves plan order.
-A failed seal can issue up to three extra fence reads, and reads across
-active reductions add up. Include that fan-out in the object store budget.
-This setting does not increase native task permits or executor slots.
+When both scan and reducer concurrency are one, the coordinator can overlap
+two storage requests inside that single-slot reduction. This applies to
+independent grant and acceptance reads, adjacent part verification within
+one part budget, and seal verification. The two stage totals may be read
+together only when their combined size fits one stage outcome limit.
+Inspection and errors retain plan order. A failed read may start one extra GET.
+Other concurrency settings retain serial verification by default.
+
+Set `AXON_REDUCE_SEAL_READS=1` for serial grant, acceptance, seal and totals
+reads. Explicit settings disable the single-slot fast path. They select only
+the seal verification width, clamped to 1–4 and capped by reducer concurrency.
+Invalid values select 1. Above 1 the same combined byte limit applies to
+totals. A failed seal can issue up to three additional fence reads.
+
+Independently of this read setting, reductions register both stages in one
+execution-record update, then initialize at most two task fences concurrently.
+On replay this can include reading both existing fences. Include overlapping
+requests across active reductions and background monitors in storage budgets.
+These changes do not increase worker permits or executor slots.
 
 ## Hosted shape (configuration only)
 
