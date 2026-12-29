@@ -1,6 +1,7 @@
 //! The conditional-write object store the commit protocol runs on.
 use std::sync::Arc;
 
+use axon_scan_task::v3::ObjectRefV3;
 pub use bytes::Bytes;
 
 /// `Send + Sync` on native targets; no bound on wasm32, where Worker/R2 handles are `!Send`.
@@ -126,6 +127,18 @@ pub trait CommitStore: MaybeSendSync {
     /// `max_bytes` is [`StoreError::TooLarge`], decided before its body is buffered (from the
     /// object's metadata, or by reading at most `max_bytes + 1` bytes).
     fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>>;
+
+    /// Optional hint for an immutable, content-addressed input document. Only a
+    /// request-scoped consumer with a bounded, authorized cache should opt in.
+    /// Never substitutes for a versioned GET or a read of a mutable control record.
+    /// Generic wrappers deliberately do not propagate this capability.
+    fn cached_document(&self, _object: &ObjectRefV3) -> Option<Bytes> {
+        None
+    }
+
+    /// Offer a size-checked, digest-verified, decoded input document for reuse.
+    /// The caller still checks execution identity and schema on every use.
+    fn remember_document(&self, _object: &ObjectRefV3, _bytes: &Bytes) {}
 
     /// Replaces `key` with `bytes` only if its current version is `etag`. A missing object is
     /// [`PutIfMatch::PreconditionFailed`]; this never creates an object.

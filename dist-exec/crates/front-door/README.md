@@ -630,6 +630,14 @@ together only when their combined size fits one stage outcome limit.
 Inspection and errors retain plan order. A failed read may start one extra GET.
 Other concurrency settings retain serial verification by default.
 
+The single-slot path also retains at most two small immutable stage plans
+(16 KiB each, plus keys and digests) during the execution. Acceptance and
+new seal construction may reuse them after a current execution check.
+Publication independently reads the final plan and winners from storage.
+An explicit seal-read setting disables plan reuse. The native worker has
+a separate [tenant-scoped reducer cache](../native-executor/README.md)
+controlled by `AXON_REUSE_REDUCER_METADATA`.
+
 Set `AXON_REDUCE_SEAL_READS=1` for serial grant, acceptance, seal and totals
 reads. Explicit settings disable the single-slot fast path. They select only
 the seal verification width, clamped to 1–4 and capped by reducer concurrency.

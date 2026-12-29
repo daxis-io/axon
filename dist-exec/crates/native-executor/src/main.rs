@@ -393,6 +393,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.set_concurrency(concurrency);
     config.max_buffered_bytes = setting("MAX_BUFFERED_BYTES", config.max_buffered_bytes)?;
     config.max_body_bytes = setting("MAX_BODY_BYTES", config.max_body_bytes)?;
+    config.reuse_reducer_metadata = match setting("AXON_REUSE_REDUCER_METADATA", 1_u8)? {
+        0 => false,
+        1 => true,
+        _ => return Err("AXON_REUSE_REDUCER_METADATA must be 0 or 1".into()),
+    };
     config.timeout = Duration::from_millis(setting("REQUEST_TIMEOUT_MS", 120_000)?);
     // The scratch root is dedicated to Axon: `SCRATCH_DIR`, or
     // `<OS temporary directory>/axon-scratch-<uid>` (created 0700; refused at startup when it is

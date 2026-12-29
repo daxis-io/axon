@@ -156,8 +156,20 @@ pub(crate) async fn fetch_doc<S: CommitStore + ?Sized, T: Document>(
     what: &'static str,
     object: &ObjectRefV3,
 ) -> Result<T, VerifyError> {
+    // Only immutable input metadata reaches this path. Keep part bodies on
+    // the bounded store path. A bad hint cannot authorize a different object,
+    // mask a missing object with different bytes, or bypass typed validation.
+    if object.bytes <= T::MAX_BYTES {
+        if let Some(bytes) = store.cached_document(object) {
+            if crate::checksum::verifies(&bytes, object) {
+                return Ok(doc::decode(&object.key, &bytes)?);
+            }
+        }
+    }
     let bytes = fetch(store, retries, what, object, T::MAX_BYTES).await?;
-    Ok(doc::decode(&object.key, &bytes)?)
+    let document = doc::decode(&object.key, &bytes)?;
+    store.remember_document(object, &bytes);
+    Ok(document)
 }
 
 /// What a receipt must say.

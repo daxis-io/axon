@@ -1,4 +1,5 @@
 mod attempts;
+mod metadata;
 use axon_object_commit::{
     CommitStore, CountingStore, ETag, ListedObject, OpCounts, OpSnapshot, PutIfAbsent, PutIfMatch,
     StopRecordV1, StoreError, StoreFuture, StoredObject,
@@ -72,6 +73,9 @@ pub struct Config {
     /// request holds its slot, and before every write a running task makes: once STOP is seen a
     /// task makes no new (non-cleanup) writes.
     pub stop_check: Duration,
+    /// Reuse small verified input documents across partitions on tenant-aware
+    /// workers with unassigned memory. Set false to require fresh store reads.
+    pub reuse_reducer_metadata: bool,
     gate: Arc<Semaphore>,
     worker_tenants: Option<attempts::Tenants>,
     queued: AtomicUsize,
@@ -132,6 +136,7 @@ impl Config {
             queue_wait: Duration::from_secs(1),
             retry_after_secs: 1,
             stop_check: Duration::from_secs(1),
+            reuse_reducer_metadata: true,
             gate: Arc::new(Semaphore::new(concurrency)),
             worker_tenants: None,
             queued: AtomicUsize::new(0),
@@ -291,6 +296,7 @@ async fn stop_gate(config: &Config) -> Option<Response> {
 struct StopFenced<'a, S: ?Sized> {
     inner: &'a S,
     config: &'a Config,
+    documents: Option<metadata::Input<'a>>,
 }
 
 impl<S: CommitStore + ?Sized> StopFenced<'_, S> {
@@ -312,6 +318,16 @@ impl<S: CommitStore + ?Sized> StopFenced<'_, S> {
 }
 
 impl<S: CommitStore + ?Sized> CommitStore for StopFenced<'_, S> {
+    fn cached_document(&self, object: &axon_scan_task::v3::ObjectRefV3) -> Option<Bytes> {
+        self.documents.as_ref()?.get(object)
+    }
+
+    fn remember_document(&self, object: &axon_scan_task::v3::ObjectRefV3, bytes: &Bytes) {
+        if let Some(input) = &self.documents {
+            input.remember(object, bytes);
+        }
+    }
+
     fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
         Box::pin(async move {
             self.check("put_if_absent", key).await?;
@@ -801,6 +817,7 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         let counted = CountingStore::new(output.store.as_ref(), config.counters.output.clone());
         // Once STOP is seen, the task makes no new writes (cleanup deletes still pass).
         let counted = StopFenced {
+            documents: None,
             inner: &counted,
             config: &config,
         };
@@ -910,6 +927,20 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                     }
                 };
             }
+            // The permit identifies the admitted tenant. No other operator,
+            // control read or unauthenticated pool can use the cache.
+            let documents = if config.reuse_reducer_metadata {
+                attempt
+                    .as_ref()
+                    .and_then(|(permit, _, _)| permit.documents.as_ref())
+                    .and_then(|cache| cache.bind(output, &task))
+            } else {
+                None
+            };
+            let counted = StopFenced {
+                documents,
+                ..counted
+            };
             return match axon_reduce_task::execute_run_partition(
                 &task,
                 &counted,
@@ -1060,6 +1091,7 @@ mod tests {
     async fn once_stop_is_seen_a_task_makes_no_new_writes_but_cleans_up() {
         let (config, store, root) = config_with_output();
         let fenced = StopFenced {
+            documents: None,
             inner: store.as_ref(),
             config: &config,
         };
@@ -1087,6 +1119,7 @@ mod tests {
         let mut broken = config_with_output().0;
         broken.output_error = Some("invalid OUTPUT_URI_PREFIX".into());
         let fenced = StopFenced {
+            documents: None,
             inner: store.as_ref(),
             config: &broken,
         };
