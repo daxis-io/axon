@@ -117,8 +117,9 @@ permit and conditionally records a charge before operator I/O. A busy
 worker or fleet returns retryable `503 busy`. An unknown tenant gets 403.
 Invalid records, policy mismatch or an unavailable ledger return
 `503 worker_admission_unavailable`. Do not retry these as ordinary busy
-responses. The normal path adds two reads and two conditional writes per
-task. Budget for this cost, including retries. Each mutation is bounded
+responses. Each admitted task commits an acquire and a release. A warm
+worker can use the last confirmed ledger versions to avoid preliminary
+reads. Budget for reads and retries after migration or contention. Each mutation is bounded
 to 16 rounds and five seconds. Responses wait for release only within
 the remaining worker and task deadlines. If the budget expires, the original
 outcome is preserved and the release continues in a separate actor.
@@ -141,3 +142,31 @@ The limit covers native V3 handler concurrency and operator buffer shares.
 It does not bound CPU time, resident memory, pre-admission HTTP buffers,
 asynchronous cleanup, provider work after handler exit or other execution
 environments. Monitor process and cgroup limits independently.
+
+### Reusing sealed reducer input metadata
+
+With `AXON_WORKER_TENANTS` configured, the worker can reuse a verified
+seal, completion receipts and manifest pages across hash partitions of the
+same single-input `FinalAggregate`. This is enabled by default. Set
+`AXON_REUSE_REDUCER_METADATA=0` before startup or set
+`Config.reuse_reducer_metadata = false` in an embedding to require fresh
+reads. Disable reuse if storage access depends on individual task credentials
+or the operator needs to detect later deletion or replacement on every read.
+The commit protocol treats these documents as immutable. A verified copy
+can continue to satisfy the original reference until it expires.
+
+The worker divides the bytes left over after all tenant memory reservations
+equally among tenants. Each cache is limited to the smaller of that allowance
+and 32 KiB, including a fixed 16-entry table, keys, payloads and an allowance
+for allocation overhead. Reuse is skipped when space is insufficient, the
+operator has one partition or the pool has no tenant policy. There is no
+change to per-task buffer shares. A hit still reserves the declared bytes
+and checks the size, digest, document, identity and schema.
+
+Each tenant retains at most one input scope on a worker. It binds the backing
+store, authorized and input roots, execution, plan, stage, schema and exact
+seal reference. A new scope replaces the old one when it stores a document.
+Entries expire together ten seconds after the scope starts, without renewal
+on a hit. Expired bytes are reclaimed on the next access or worker teardown.
+Every invocation still passes admission. Part bodies, STOP records, leases,
+task fences and publication checks always follow their existing store paths.

@@ -1,6 +1,7 @@
 //! Charge every authenticated V3 delivery, including a replay of the exact
 //! same envelope. The worker ledger is independent of coordinator grants.
 //! Dropping a client or timing out a request must not cancel a pending CAS.
+use crate::metadata::Cache;
 use axon_object_commit::{CommitStore, CountingStore, ETag, OpCounts, PutIfAbsent, PutIfMatch};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,7 @@ impl Hints {
 }
 
 struct Tenant {
+    documents: Option<Arc<Cache>>,
     hints: Mutex<Hints>,
     policy: Policy,
     slots: Arc<Semaphore>,
@@ -89,6 +91,7 @@ pub(super) enum Refusal {
 /// A caller owns only the signal to release. The actor owns the actual
 /// reservation until task execution ends, even on timeout or disconnect.
 pub(super) struct Permit {
+    pub(super) documents: Option<Arc<Cache>>,
     finish: oneshot::Sender<()>,
     actor: JoinHandle<()>,
     pub(super) bytes: u64,
@@ -206,7 +209,11 @@ impl Tenants {
             return Err(INVALID);
         }
         let mut tenants = Vec::<Arc<Tenant>>::new();
-        let (mut slots, mut bytes) = (capacity, buffered);
+        let spare = policies.iter().try_fold(buffered, |left, p| {
+            left.checked_sub(p.max_memory_bytes).ok_or(INVALID)
+        })?;
+        let allowance = spare / policies.len() as u64;
+        let mut slots = capacity;
         for p in policies {
             if !(1..=32).contains(&p.id.len())
                 || !p.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -217,8 +224,8 @@ impl Tenants {
                 return Err(INVALID);
             }
             slots = slots.checked_sub(p.max_cpu_slots).ok_or(INVALID)?;
-            bytes = bytes.checked_sub(p.max_memory_bytes).ok_or(INVALID)?;
             tenants.push(Arc::new(Tenant {
+                documents: Cache::new(allowance),
                 hints: Mutex::default(),
                 slots: Arc::new(Semaphore::new(p.max_cpu_slots)),
                 policy: p,
@@ -276,6 +283,7 @@ impl Tenants {
             Refusal::Busy
         })?;
         let bytes = tenant.policy.share(buffered / capacity as u64);
+        let documents = tenant.documents.clone();
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|_| Refusal::Unavailable)?;
         let charge = Charge {
@@ -305,6 +313,7 @@ impl Tenants {
         });
         received.await.map_err(|_| Refusal::Unavailable)??;
         Ok(Permit {
+            documents,
             finish,
             actor,
             bytes,
@@ -448,6 +457,24 @@ mod tests {
     fn pool(store: Arc<dyn CommitStore>) -> Tenants {
         Tenants::parse(POLICY, 2, 256, store).unwrap()
     }
+    #[tokio::test]
+    async fn only_unassigned_bytes_supply_isolated_tenant_document_caches() {
+        let full = Tenants::parse(POLICY, 2, 192, memory()).unwrap();
+        assert!(full.tenants.iter().all(|t| t.documents.is_none()));
+        let buffered = 192 + (64 << 10);
+        let pool = Tenants::parse(POLICY, 2, buffered, memory()).unwrap();
+        let alpha = pool.acquire("alpha_q", 2, buffered).await.unwrap();
+        let beta = pool.acquire("beta_q", 2, buffered).await.unwrap();
+        assert_eq!((alpha.bytes, beta.bytes), (64, 128));
+        let owner = alpha.documents.clone().unwrap();
+        assert!(!Arc::ptr_eq(&owner, beta.documents.as_ref().unwrap()));
+        alpha.release(IO_LIMIT).await;
+        beta.release(IO_LIMIT).await;
+        let next = pool.acquire("alpha_q", 2, buffered).await.unwrap();
+        assert!(Arc::ptr_eq(&owner, next.documents.as_ref().unwrap()));
+        next.release(IO_LIMIT).await;
+    }
+
     async fn ledger(store: &dyn CommitStore) -> Ledger {
         let raw = store.get(KEY, MAX_BYTES).await.unwrap().unwrap();
         serde_json::from_slice(&raw.bytes).unwrap()

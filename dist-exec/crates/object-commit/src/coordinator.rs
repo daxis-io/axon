@@ -19,11 +19,12 @@
 //!   decided outcome (closing it if needed); once `cancel`/`expire_deadline` returns, nothing more
 //!   commits.
 //!
-//! The coordinator holds no state beyond its configuration, so a restarted coordinator (or a new
-//! instance) continues from the store alone. A per-task record (rather than one record for the
+//! A restarted coordinator continues from the store alone. A live run may keep a bounded copy
+//! of its immutable plans. A per-task record (rather than one record for the
 //! whole execution) keeps acceptance off a single hot key: R2 and S3 rate-limit writes to one
 //! object, and one record holding every winner would grow with the task count.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use axon_scan_task::v3::{
     ClosureV3, CompletionReceiptRefV3, CompletionReceiptV3, ExecutionRecordV3, ExecutionStateV3,
@@ -198,6 +199,15 @@ fn cancellation_reason(reason: &str) -> &str {
     &reason[..reason.floor_char_boundary(MAX_REASON_BYTES_V3)]
 }
 
+// Keep small plans only. A full-sized stage plan can be 8 MiB. The key includes the
+// coordinator root, execution and stage. The digest binds it to the registered run.
+const REUSED_PLAN_BYTES: usize = 16 << 10;
+struct RegisteredPlan {
+    key: Box<str>,
+    digest: Box<str>,
+    bytes: Box<[u8]>,
+}
+
 /// The coordinator for executions under one output root.
 pub struct Coordinator<'a, S: CommitStore + ?Sized> {
     store: &'a S,
@@ -207,6 +217,7 @@ pub struct Coordinator<'a, S: CommitStore + ?Sized> {
     options: CoordinatorOptions,
     seal_reads: usize,
     paired_io: bool,
+    registered_plans: Option<OnceLock<Vec<RegisteredPlan>>>,
 }
 
 impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
@@ -226,6 +237,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             options,
             seal_reads: 1,
             paired_io: false,
+            registered_plans: None,
         }
     }
 
@@ -242,6 +254,16 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
     /// Each operation has at most two requests in flight. No background work.
     pub fn with_paired_io(mut self, enabled: bool) -> Self {
         self.paired_io = enabled;
+        self
+    }
+
+    /// For a coordinator dedicated to one reduction, retain canonical bytes of at most
+    /// two create-only plans (16 KiB each) after successful paired registration.
+    /// Requires the protocol's immutable stage plan keys. Only acceptance and building
+    /// a new seal may reuse them. Recovery, publication and closure read from storage.
+    /// Off by default. No execution, fence or stage outcome is retained.
+    pub fn with_paired_plan_reuse(mut self, enabled: bool) -> Self {
+        self.registered_plans = enabled.then(OnceLock::new);
         self
     }
 
@@ -400,6 +422,31 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         Ok(self.read("stage plan", &key).await?.0)
     }
 
+    // Called only after a fresh execution read established stage membership.
+    async fn running_plan(
+        &self,
+        execution: &ExecutionRecordV3,
+        execution_id: &str,
+        stage_id: &str,
+    ) -> Result<StagePlanV3, CoordError> {
+        let key = self.root.stage_plan(execution_id, stage_id)?.object_key;
+        if execution.state == ExecutionStateV3::Running && execution.execution_id == execution_id {
+            if let Some(plan) = self
+                .registered_plans
+                .as_ref()
+                .and_then(OnceLock::get)
+                .and_then(|plans| {
+                    plans.iter().find(|p| {
+                        p.key.as_ref() == key && p.digest.as_ref() == execution.plan_digest
+                    })
+                })
+            {
+                return Ok(doc::decode(&key, &plan.bytes)?);
+            }
+        }
+        Ok(self.read("stage plan", &key).await?.0)
+    }
+
     pub async fn task_record(
         &self,
         execution_id: &str,
@@ -494,15 +541,30 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
 
         // Encode and persist one immutable plan at a time. Only the subsequent
         // execution CAS makes the plans visible to grant and closure operations.
+        let reuse = self
+            .registered_plans
+            .as_ref()
+            .filter(|slot| plans.len() == 2 && slot.get().is_none());
+        let mut pending_plans = Vec::new();
         for &plan in plans {
             let key = self
                 .root
                 .stage_plan(&plan.execution_id, &plan.stage_id)?
                 .object_key;
-            if self.create("stage plan", &key, plan).await?.is_err() {
+            let Ok(bytes) = self.create("stage plan", &key, plan).await? else {
                 return Err(CoordError::Conflict {
                     what: "stage plan",
                     key,
+                });
+            };
+            if reuse.is_some() && bytes.len() <= REUSED_PLAN_BYTES {
+                // Copy the exact acknowledged bytes without pinning the encoder's spare
+                // capacity. Each registration holds at most two bounded copies, moved
+                // into the slot on success or dropped on any interruption.
+                pending_plans.push(RegisteredPlan {
+                    key: key.into_boxed_str(),
+                    digest: plan.plan_digest.as_str().into(),
+                    bytes: bytes.as_ref().into(),
                 });
             }
         }
@@ -551,6 +613,10 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         let execution = self.execution(&first.execution_id).await?;
         if execution.state.is_terminal() {
             return Err(CoordError::ExecutionTerminal(execution.state));
+        }
+        if let Some(slot) = reuse {
+            // A racing successful registration may already have filled this slot.
+            let _ = slot.set(pending_plans);
         }
         Ok(())
     }
@@ -822,7 +888,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 &identity.task_id,
             )?
             .object_key;
-        let plan = self.stage_plan(&identity.execution_id, &identity.stage_id);
+        let plan = self.running_plan(&execution, &identity.execution_id, &identity.stage_id);
         let fence = || self.read::<TaskFenceRecordV3>("task fence record", &fence_key);
         let (plan, prefetched) = if self.paired_io && execution.state.closure().is_none() {
             // A plan error has precedence. Do not issue a speculative fence
@@ -1030,6 +1096,15 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         stage_id: &str,
     ) -> Result<StageSealV3, CoordError> {
         let plan = self.stage_plan(&execution.execution_id, stage_id).await?;
+        self.seal_from_plan(execution, stage_id, plan).await
+    }
+
+    async fn seal_from_plan(
+        &self,
+        execution: &ExecutionRecordV3,
+        stage_id: &str,
+        plan: StagePlanV3,
+    ) -> Result<StageSealV3, CoordError> {
         let plan_key = self
             .root
             .stage_plan(&execution.execution_id, stage_id)?
@@ -1173,7 +1248,10 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 .settled_stage(&execution, stage_id, &key, closure)
                 .await;
         }
-        let seal = self.expected_seal(&execution, stage_id).await?;
+        let plan = self
+            .running_plan(&execution, execution_id, stage_id)
+            .await?;
+        let seal = self.seal_from_plan(&execution, stage_id, plan).await?;
         // The complete seal is rebuilt: re-read the execution state and handle any closure
         // first. If closing has begun, this call became eligible only after the decision, so it
         // takes the settled outcome (whatever the clock says now); if it is still running, it

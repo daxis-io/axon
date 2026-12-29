@@ -69,7 +69,11 @@ impl<'a> Commit<'a> {
     }
 
     pub(crate) fn with_reduction_io(mut self, width: usize, paired: bool) -> Self {
-        self.inner = self.inner.with_seal_reads(width).with_paired_io(paired);
+        self.inner = self
+            .inner
+            .with_seal_reads(width)
+            .with_paired_io(paired)
+            .with_paired_plan_reuse(paired);
         self
     }
 

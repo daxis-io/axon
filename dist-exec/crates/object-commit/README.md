@@ -349,6 +349,16 @@ reporting follow manifest order. A failed operation may have started one extra
 read. All requests are polled inline. An interrupted write may still have
 reached storage and is reconciled by the ordinary conditional-write protocol.
 
+A coordinator dedicated to one reduction can opt into
+`Coordinator::with_paired_plan_reuse(true)`. After a successful paired
+registration it keeps at most two immutable plans (16 KiB of encoded data per
+plan, plus bounded keys and digests). The running execution must still have the
+same identity, digest and stage. Acceptance and new seal construction may
+decode those bytes again instead of fetching each plan. Failed registration
+cannot populate this state. A new coordinator recovers from storage alone.
+
+This assumes create-only stage plans stay immutable for the execution.
+Recovery, closure and the public stage-plan reader always consult storage.
 Publication still checks the stored seal against a fresh reconstruction.
 None of these settings changes the serialized records, deadlines, task limits,
 or the final state and version checks at the commit points.
