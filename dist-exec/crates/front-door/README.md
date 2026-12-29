@@ -622,6 +622,11 @@ twice. The charge remains even if the Worker later falls back to ranges due to
 key or memory checks. This is a planned scan charge per task. Track metadata
 reads, retries and actual transferred bytes separately.
 
+The [bounded scan Worker profile](../scan-leaf-worker/README.md) is an optional
+further restriction on staging. Leave `AXON_SMALL_PARQUET_READS=1` on the
+coordinator. Its full-task charge still applies when an individual file uses
+ordinary ranges or a task has too little headroom for staging.
+
 On the coordinator, `AXON_REDUCE_SEAL_READS` bounds concurrent task fence
 reads per reduction. The default of 1 preserves serial fence
 reads and serial totals verification. Explicit unsigned integers are clamped
