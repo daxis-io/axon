@@ -32,6 +32,7 @@ use axon_scan_task::v3::{
     MAX_ID_BYTES_V3, MAX_REASON_BYTES_V3, MAX_STAGES_V3,
 };
 use bytes::Bytes;
+use futures::{stream, StreamExt};
 
 use crate::checksum::object_ref;
 use crate::clock::Clock;
@@ -204,6 +205,7 @@ pub struct Coordinator<'a, S: CommitStore + ?Sized> {
     clock: &'a dyn Clock,
     inspector: &'a dyn PartInspector,
     options: CoordinatorOptions,
+    seal_reads: usize,
 }
 
 impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
@@ -221,7 +223,16 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             clock,
             inspector,
             options,
+            seal_reads: 1,
         }
+    }
+
+    /// Opt in to reading independent task fences concurrently during seal and
+    /// publication. Default one. Bound the window to four 16 KiB documents.
+    /// Reads use the same store, retries and checks as a single task read.
+    pub fn with_seal_reads(mut self, width: usize) -> Self {
+        self.seal_reads = width.clamp(1, 4);
+        self
     }
 
     pub fn root(&self) -> &OutputRootV3 {
@@ -280,25 +291,38 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
     }
 
     /// Reads, decides and compare-and-swaps `key` until `step` is done or its write lands.
+    /// A snapshot read from this key earlier in this operation can seed the first CAS.
+    /// Its ETag guards the write. Never return a decision from the snapshot alone.
     async fn update<T, R>(
         &self,
         what: &'static str,
         key: &str,
+        mut snapshot: Option<(T, ETag)>,
         mut step: impl FnMut(T, Pending<'_, T>) -> Result<Step<T, R>, CoordError>,
     ) -> Result<R, CoordError>
     where
         T: Document,
     {
         let mut pending: Option<(T, ETag)> = None;
-        for _ in 0..self.options.cas_rounds {
-            let (current, etag) = self.read::<T>(what, key).await?;
+        let mut remaining = self.options.cas_rounds;
+        while remaining > 0 {
+            let optimistic = snapshot.is_some();
+            let (current, etag) = match snapshot.take() {
+                Some(record) => record,
+                None => self.read::<T>(what, key).await?,
+            };
             let context = Pending {
                 write: pending.as_ref().map(|(write, _)| write),
                 unchanged: pending.as_ref().is_some_and(|(_, e)| *e == etag),
             };
-            match step(current, context)? {
-                Step::Done(result) => return Ok(result),
-                Step::Write(next, result) => {
+            match step(current, context) {
+                // A concurrent winner may have landed during verification, even if the
+                // deadline has since passed. Refresh before any non-write verdict.
+                Ok(Step::Done(_)) | Err(_) if optimistic => continue,
+                Err(e) => return Err(e),
+                Ok(Step::Done(result)) => return Ok(result),
+                Ok(Step::Write(next, result)) => {
+                    remaining -= 1;
                     let bytes = doc::encode(key, &next)?;
                     match self.store.put_if_match(key, bytes, &etag).await {
                         Ok(PutIfMatch::Updated(_)) => return Ok(result),
@@ -384,12 +408,15 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         &self,
         execution_id: &str,
         stage_id: &str,
-    ) -> Result<ExecutionRecordV3, CoordError> {
-        let record = self.execution(execution_id).await?;
+    ) -> Result<(ExecutionRecordV3, ETag), CoordError> {
+        let key = self.root.execution_record(execution_id)?.object_key;
+        let (record, etag) = self
+            .read::<ExecutionRecordV3>("execution record", &key)
+            .await?;
         if !record.stages.iter().any(|s| s == stage_id) {
             return Err(CoordError::UnregisteredStage(stage_id.into()));
         }
-        Ok(record)
+        Ok((record, etag))
     }
 
     /// The execution record, if `stage_id` is registered and the execution is running.
@@ -426,7 +453,9 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         // is always closable and writable.
         self.validate_stage_keys(plan)?;
         let execution_key = self.root.execution_record(&plan.execution_id)?.object_key;
-        let execution = self.execution(&plan.execution_id).await?;
+        let (execution, etag) = self
+            .read::<ExecutionRecordV3>("execution record", &execution_key)
+            .await?;
         if execution.state.is_terminal() {
             return Err(CoordError::ExecutionTerminal(execution.state));
         }
@@ -451,6 +480,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             .update(
                 "execution record",
                 &execution_key,
+                Some((execution, etag)),
                 |current: ExecutionRecordV3, pending| {
                     if pending.write == Some(&current) || current.stages.contains(&stage) {
                         return Ok(Step::Done(current));
@@ -583,6 +613,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         self.update(
             "task fence record",
             &key,
+            None,
             |current: TaskFenceRecordV3, pending| {
                 // On every reread: a grant id belongs to this call alone, so finding it means one
                 // of this call's writes landed (possibly late, after a retry failed).
@@ -699,7 +730,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             }
             .into());
         }
-        let execution = self
+        let (execution, _) = self
             .registered(&identity.execution_id, &identity.stage_id)
             .await?;
         let plan = self
@@ -745,7 +776,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 .await;
         }
         // Running: a preliminary verdict before the costly verification.
-        let (record, _) = self
+        let (record, etag) = self
             .read::<TaskFenceRecordV3>("task fence record", &fence_key)
             .await?;
         if let Some(done) = Self::admission(&record, identity, &candidate, &fence_key)? {
@@ -757,7 +788,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         // CAS. If closing has begun, this call became eligible only after the decision, so it
         // takes the settled outcome; if it is still running, it races the task's fence as
         // intended. The deadline is checked only after this, inside the CAS step.
-        let execution = self
+        let (execution, _) = self
             .registered(&identity.execution_id, &identity.stage_id)
             .await?;
         if let Some(closure) = execution.state.closure() {
@@ -768,6 +799,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         self.update(
             "task fence record",
             &fence_key,
+            Some((record, etag)),
             |current: TaskFenceRecordV3, _| {
                 if let Some(done) = Self::admission(&current, identity, &candidate, &fence_key)? {
                     return Ok(Step::Done(done));
@@ -902,20 +934,24 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             bytes: 0,
         };
         let overflow = || ValidationErrorV3::InvalidSeal("totals overflow");
+        // Each winner is immutable. Buffer reads, but fold records and errors
+        // in plan order, just as for a serial rebuild. No detached work survives
+        // cancellation or an early error. Commit checks still run after the fold.
+        let mut records = stream::iter(&plan.tasks)
+            .map(|task| self.task_record(&execution.execution_id, stage_id, &task.task_id))
+            .buffered(self.seal_reads);
         for task in &plan.tasks {
-            let key = self
-                .root
-                .task_fence(&execution.execution_id, stage_id, &task.task_id)?
-                .object_key;
-            let (record, _) = self
-                .read::<TaskFenceRecordV3>("task fence record", &key)
-                .await?;
+            let record = records.next().await.expect("one read per planned task")?;
             if !record.is_for(
                 &execution.execution_id,
                 &execution.plan_digest,
                 stage_id,
                 &task.task_id,
             ) {
+                let key = self
+                    .root
+                    .task_fence(&execution.execution_id, stage_id, &task.task_id)?
+                    .object_key;
                 return Err(CoordError::Conflict {
                     what: "task fence record",
                     key,
@@ -994,7 +1030,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         stage_id: &str,
     ) -> Result<ObjectRefV3, CoordError> {
         let key = self.root.stage_seal(execution_id, stage_id)?.object_key;
-        let execution = self.registered(execution_id, stage_id).await?;
+        let (execution, _) = self.registered(execution_id, stage_id).await?;
         match get_retrying(
             self.store,
             &key,
@@ -1024,7 +1060,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         // first. If closing has begun, this call became eligible only after the decision, so it
         // takes the settled outcome (whatever the clock says now); if it is still running, it
         // races the closure tombstone.
-        let execution = self.registered(execution_id, stage_id).await?;
+        let (execution, _) = self.registered(execution_id, stage_id).await?;
         if let Some(closure) = execution.state.closure() {
             return self
                 .settled_stage(&execution, stage_id, &key, closure)
@@ -1079,7 +1115,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         }
         // Classify one snapshot: a second read could see a concurrent identical publication and
         // misreport it as terminal.
-        let execution = self.registered(execution_id, stage_id).await?;
+        let (execution, etag) = self.registered(execution_id, stage_id).await?;
         match &execution.state {
             ExecutionStateV3::Published {
                 stage_id: published_stage,
@@ -1114,6 +1150,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             .update(
                 "execution record",
                 &record_key,
+                Some((execution, etag)),
                 |current: ExecutionRecordV3, pending| {
                     if pending.write == Some(&current) {
                         return Ok(Step::Done(current));
@@ -1237,6 +1274,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             .update(
                 "execution record",
                 &key,
+                None,
                 |current: ExecutionRecordV3, pending| {
                     if pending.write == Some(&current) {
                         return Ok(Step::Done(current));
@@ -1268,6 +1306,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         self.update(
             "execution record",
             &key,
+            None,
             |current: ExecutionRecordV3, pending| {
                 if pending.write == Some(&current) || current.state.is_closed() {
                     return Ok(Step::Done(current));
@@ -1353,6 +1392,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 .update(
                     "task fence record",
                     &key,
+                    None,
                     |current: TaskFenceRecordV3, pending| {
                         if pending.write == Some(&current)
                             || current.winner.is_some()

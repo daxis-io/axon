@@ -68,6 +68,11 @@ impl<'a> Commit<'a> {
         }
     }
 
+    pub(crate) fn with_seal_reads(mut self, width: usize) -> Self {
+        self.inner = self.inner.with_seal_reads(width);
+        self
+    }
+
     /// The plan digest this run commits under: the plan's digest bound to this run's owner
     /// token, `SHA-256("axon-export-run-v1\n" || plan digest || "\n" || owner)`. The execution
     /// record persists it, so a record carrying it can only have been created by this run: no
@@ -397,6 +402,27 @@ impl<'a> Commit<'a> {
             .map_err(|e| e.message)
     }
 
+    /// Overlap two independent seal reads only when their combined declared
+    /// size fits a single seal's existing byte ceiling. Each GET remains bounded
+    /// by its reference. Keep the first stage's error precedence.
+    pub(crate) async fn reduction_totals(
+        &self,
+        store: &(dyn CommitStore + '_),
+        partial: &ObjectRefV3,
+        final_stage: &ObjectRefV3,
+        parallel: bool,
+    ) -> Result<[(SealTotalsV3, u64); 2], String> {
+        let first = self.sealed_totals(store, partial);
+        let second = self.sealed_totals(store, final_stage);
+        if parallel && partial.bytes.saturating_add(final_stage.bytes) <= MAX_STAGE_OUTCOME_BYTES_V3
+        {
+            let (a, b) = futures::future::join(first, second).await;
+            Ok([a?, b?])
+        } else {
+            Ok([first.await?, second.await?])
+        }
+    }
+
     /// [`Self::sealed_totals`] with the failure's kind kept: a seal over its ceiling is a cap
     /// (`LimitExceeded`); a missing seal, a size or SHA-256 mismatch (a stored seal longer than
     /// its reference included, which the store refuses before delivering its body, as the
@@ -475,6 +501,37 @@ mod tests {
                 task_id: "t".into(),
                 output_partition: None,
             }],
+        }
+    }
+
+    #[tokio::test]
+    async fn reduction_totals_share_one_seal_byte_budget_and_keep_error_order() {
+        use axon_object_commit::{checksum::object_ref, Fault, FaultRule, FaultyStore, Op};
+        let clock = axon_object_commit::ManualClock::new(1);
+        let inspector = axon_scan_leaf::export::ParquetPartInspector;
+        let root = OutputRootV3::parse("s3://exports/twins/").unwrap();
+        for (parallel, second_bytes, gets) in [
+            (false, 1, 1),
+            (true, 1, 2),
+            (true, MAX_STAGE_OUTCOME_BYTES_V3 - 1, 2),
+            (true, MAX_STAGE_OUTCOME_BYTES_V3, 1),
+            (true, u64::MAX, 1),
+        ] {
+            let store = FaultyStore::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
+                axon_object_commit::ManualClock::new(1),
+            )))
+            .with_rule(FaultRule::new(Op::Get, "partial", Fault::Delay(1)));
+            let stages = Commit::new(&store, root.clone(), &clock, &inspector, 60_000);
+            let first = object_ref("partial", b"a");
+            let mut second = object_ref("final", b"b");
+            second.bytes = second_bytes;
+            let mut call = Box::pin(stages.reduction_totals(&store, &first, &second, parallel));
+            // Both seals are missing. The final GET can finish before the
+            // paused partial GET only when both fit, but its error cannot win.
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            assert_eq!(store.log().len(), gets);
+            assert!(call.await.unwrap_err().contains("partial is missing"));
+            assert_eq!(store.log().len(), gets);
         }
     }
 
