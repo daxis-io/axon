@@ -486,7 +486,15 @@ fn build(
     if coordinator_secret == leaf_secret {
         return Err("COORDINATOR_SECRET must differ from LEAF_SHARED_SECRET".into());
     }
-    let catalog = Catalog::parse(&var(env, "TABLES").ok_or("TABLES is required (name=uri,...)")?)?;
+    let mut catalog =
+        Catalog::parse(&var(env, "TABLES").ok_or("TABLES is required (name=uri,...)")?)?;
+    if let Some(limit) = var(env, "MAX_OUTSTANDING_PER_TABLE") {
+        catalog = catalog.with_max_outstanding_per_table(
+            limit
+                .parse()
+                .map_err(|_| "invalid MAX_OUTSTANDING_PER_TABLE")?,
+        )?;
+    }
     let mut reach = Reach::default();
     let authorized = output_reach(env, &mut reach)?;
     // The table store: a local directory standing in for the tables bucket (test only), or S3
@@ -845,6 +853,33 @@ mod tests {
         assert!(
             reach.hosted.iter().any(|h| h.contains("table store")),
             "{reach:?}"
+        );
+    }
+
+    #[test]
+    fn table_admission_is_opt_in_and_rejects_invalid_limits() {
+        let mut pairs = local();
+        assert_eq!(
+            from_env(&env(&pairs))
+                .unwrap()
+                .0
+                .catalog
+                .max_outstanding_per_table,
+            None
+        );
+        for value in ["0", "-1", "invalid"] {
+            pairs.push(("MAX_OUTSTANDING_PER_TABLE", value));
+            assert!(from_env(&env(&pairs)).is_err());
+            pairs.pop();
+        }
+        pairs.push(("MAX_OUTSTANDING_PER_TABLE", "2"));
+        assert_eq!(
+            from_env(&env(&pairs))
+                .unwrap()
+                .0
+                .catalog
+                .max_outstanding_per_table,
+            Some(2)
         );
     }
 

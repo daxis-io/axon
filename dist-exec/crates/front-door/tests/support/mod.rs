@@ -99,6 +99,7 @@ pub struct Stack {
     pub authorized: OutputRootV3,
     /// The executors' and the coordinator's view of the output.
     pub output: Arc<dyn CommitStore>,
+    pub tenant_policy: Option<String>,
     pub executor_url: String,
     pub executor_config: Arc<axon_native_executor::Config>,
     servers: Vec<tokio::task::JoinHandle<()>>,
@@ -124,6 +125,20 @@ pub(super) async fn serve(router: axum::Router) -> (String, tokio::task::JoinHan
 impl Stack {
     /// The table, the output directory and one native executor (`concurrency` slots).
     pub async fn new(concurrency: usize) -> Stack {
+        Self::with_native(
+            concurrency,
+            axon_scan_leaf::ObjectStoreRangeReader::local(),
+            |router| router,
+        )
+        .await
+    }
+
+    /// Override native execution for fault injection. The coordinator still plans from the local files.
+    pub async fn with_native(
+        concurrency: usize,
+        reader: axon_scan_leaf::ObjectStoreRangeReader,
+        wrap: impl FnOnce(axum::Router) -> axum::Router,
+    ) -> Stack {
         let dir = tempfile::tempdir().unwrap();
         let tables = dir.path().join("tables");
         write_table(&tables.join("fact"));
@@ -136,11 +151,8 @@ impl Stack {
         let output: Arc<dyn CommitStore> = Arc::new(MemoryCommitStore::new(Arc::new(
             axon_object_commit::clock::SystemClock,
         )));
-        let mut config = axon_native_executor::Config::new(
-            LEAF_SECRET.into(),
-            axon_scan_leaf::ObjectStoreRangeReader::local(),
-            file_url(&tables),
-        );
+        let mut config =
+            axon_native_executor::Config::new(LEAF_SECRET.into(), reader, file_url(&tables));
         config.set_concurrency(concurrency);
         config.max_queued = 64;
         config.queue_wait = Duration::from_secs(30);
@@ -151,7 +163,7 @@ impl Stack {
             store: output.clone(),
         });
         let config = Arc::new(config);
-        let (executor_url, server) = serve(axon_native_executor::app(config.clone())).await;
+        let (executor_url, server) = serve(wrap(axon_native_executor::app(config.clone()))).await;
         Stack {
             _dir: dir,
             tables,
@@ -159,6 +171,7 @@ impl Stack {
             out,
             authorized,
             output,
+            tenant_policy: None,
             executor_url,
             executor_config: config,
             servers: vec![server],
@@ -167,9 +180,14 @@ impl Stack {
 
     /// A proxy that delays every `/v3/tasks` call by `delay` before forwarding it.
     pub async fn slow_proxy(&mut self, delay: Duration) -> String {
+        self.task_proxy(delay, None).await
+    }
+
+    pub async fn task_proxy(&mut self, delay: Duration, gate: Option<Arc<TaskGate>>) -> String {
         let target = self.executor_url.clone();
         let client = reqwest::Client::new();
         let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let gate = gate.clone();
             let target = target.clone();
             let client = client.clone();
             async move {
@@ -178,6 +196,13 @@ impl Stack {
                     .await
                     .unwrap_or_default();
                 if parts.uri.path().ends_with("/v3/tasks") {
+                    if let Some(gate) = gate {
+                        let task: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        if task["identity"]["execution_id"] == gate.id {
+                            gate.sent.add_permits(1);
+                            gate.release.acquire().await.unwrap().forget();
+                        }
+                    }
                     tokio::time::sleep(delay).await;
                 }
                 let mut forward = client.request(
@@ -248,6 +273,7 @@ impl Stack {
             |n| Arc::new(LeafClient::new(vec![pool.to_string()], leaf_secret.into(), n).unwrap());
         let table_ops = Arc::new(TableOps::default());
         let output_ops = Arc::new(OpCounts::default());
+        let pool_capacity = if self.tenant_policy.is_some() { 4 } else { 2 };
         let config = FrontDoorConfig {
             coordinator_secret: COORDINATOR_SECRET.into(),
             catalog: Catalog::parse(&format!("fact={}", self.table_uri)).unwrap(),
@@ -266,8 +292,8 @@ impl Stack {
                 output: Arc::new(CountingStore::new(self.output.clone(), output_ops.clone())),
                 authorized: self.authorized.clone(),
                 executor: Executor::Http {
-                    leaf_pool: client(2),
-                    native_pool: Some(client(2)),
+                    leaf_pool: client(pool_capacity),
+                    native_pool: Some(client(pool_capacity)),
                 },
                 leaf_endpoints: vec![],
                 max_concurrency: 4,
@@ -287,7 +313,10 @@ impl Stack {
         };
         let mut config = config;
         tweak(&mut config);
-        let door = FrontDoor::new(config);
+        let door = match &self.tenant_policy {
+            Some(policy) => FrontDoor::with_tenants(config, policy, leaf_secret).unwrap(),
+            None => FrontDoor::new(config),
+        };
         let watcher = tokio::spawn(door.clone().watch_stop());
         let (url, server) = serve(app(door.clone())).await;
         self.servers.push(server);
@@ -396,6 +425,10 @@ pub fn guard_with_global(max_executions: u64) -> SpendGuardV1 {
 #[derive(Debug)]
 pub struct SlowStore {
     pub inner: Arc<dyn object_store::ObjectStore>,
+    /// Publish a new Delta commit after the first snapshot was resolved, before its first footer.
+    pub commit_on_footer: std::sync::Mutex<Option<(PathBuf, String)>>,
+    hold_next: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    pub held: std::sync::atomic::AtomicBool,
     pub calls: std::sync::atomic::AtomicU64,
     pub after: std::sync::atomic::AtomicU64,
     pub first_ms: std::sync::atomic::AtomicU64,
@@ -406,6 +439,9 @@ impl SlowStore {
     pub fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
         Self {
             inner,
+            commit_on_footer: Default::default(),
+            hold_next: Default::default(),
+            held: Default::default(),
             calls: Default::default(),
             after: std::sync::atomic::AtomicU64::new(u64::MAX),
             first_ms: Default::default(),
@@ -413,9 +449,22 @@ impl SlowStore {
         }
     }
 
+    /// Block exactly one read until the sender is dropped. This lets tests
+    /// establish that a cancellation, rather than completion, released a slot.
+    pub fn hold_next_read(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        *self.hold_next.lock().unwrap() = Some(receiver);
+        sender
+    }
+
     async fn delay(&self) {
         use std::sync::atomic::Ordering::SeqCst;
+        let held = self.hold_next.lock().unwrap().take();
         let n = self.calls.fetch_add(1, SeqCst);
+        if let Some(read) = held {
+            self.held.store(true, SeqCst);
+            let _ = read.await;
+        }
         let mut ms = self.each_ms.load(SeqCst);
         if n >= self.after.load(SeqCst) {
             ms += self.first_ms.swap(0, SeqCst);
@@ -456,6 +505,11 @@ impl object_store::ObjectStore for SlowStore {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if location.as_ref().ends_with(".parquet") {
+            if let Some((log, actions)) = self.commit_on_footer.lock().unwrap().take() {
+                std::fs::write(log, actions).unwrap();
+            }
+        }
         self.delay().await;
         self.inner.get_opts(location, options).await
     }
@@ -600,6 +654,7 @@ impl CommitStore for HookStore {
         bytes: bytes::Bytes,
     ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
         Box::pin(async move {
+            self.before(axon_object_commit::Op::PutIfAbsent, key).await;
             if !self.hook("put_if_absent", key, &bytes).await? {
                 return Err(lost("put_if_absent", key));
             }
@@ -670,4 +725,11 @@ pub fn publishing(op: &str, key: &str, bytes: &[u8]) -> bool {
     op == "put_if_match"
         && key.ends_with("_execution.json")
         && std::str::from_utf8(bytes).is_ok_and(|b| b.contains("\"Published\""))
+}
+
+/// Count task dispatches for one query while holding their HTTP responses.
+pub struct TaskGate {
+    pub id: &'static str,
+    pub sent: tokio::sync::Semaphore,
+    pub release: tokio::sync::Semaphore,
 }

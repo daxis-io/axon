@@ -214,7 +214,12 @@ async fn a_query_publishes_and_answers_with_the_manifest_reference_only() {
     pinned["query"]["spec"]["input"]["snapshot_version"] = 1.into();
     let mut budget = original.clone();
     budget["budget"] = serde_json::json!({"max_tasks": 1});
-    for changed in [export_query("agg-1", 60_000), pinned, budget] {
+    for changed in [
+        export_query("agg-1", 60_000),
+        aggregate_query("agg-1", 50_000),
+        pinned,
+        budget,
+    ] {
         let (status, _, conflict) = post_query(&url, Some(COORDINATOR_SECRET), &changed).await;
         assert_eq!(status, 409);
         assert_eq!(conflict["error"], "execution_conflict");
@@ -847,44 +852,54 @@ async fn a_slow_replan_never_extends_the_deadline() {
 /// answer is `503 busy` with `Retry-After` at once (not after a queue wait).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outstanding_requests_are_bounded_before_any_actor_is_spawned() {
-    use std::sync::atomic::Ordering::SeqCst;
     let mut stack = Stack::new(4).await;
-    let slow = std::sync::Arc::new(SlowStore::new(std::sync::Arc::new(
+    let slow = Arc::new(SlowStore::new(Arc::new(
         object_store::local::LocalFileSystem::new(),
     )));
-    slow.each_ms.store(300, SeqCst);
-    let table_store = slow.clone() as std::sync::Arc<dyn object_store::ObjectStore>;
+    let hold = slow.hold_next_read();
     let pool = stack.executor_url.clone();
     let (url, _door) = stack
         .front_door_with(&pool, LEAF_SECRET, 1, 1, None, |config| {
-            config.run.table_store = table_store;
+            config.run.table_store = slow.clone();
             config.max_planning = 1;
         })
         .await;
-    let requests: Vec<_> = (0..4)
-        .map(|i| {
-            let url = url.clone();
-            tokio::spawn(async move {
-                let started = std::time::Instant::now();
-                let answer = post_query(
-                    &url,
-                    Some(COORDINATOR_SECRET),
-                    &aggregate_query(&format!("bounded-{i}"), 60_000),
-                )
-                .await;
-                (answer, started.elapsed())
-            })
-        })
-        .collect();
-    let mut busy_at_once = 0;
-    for request in requests {
-        let ((status, retry, body), elapsed) = request.await.unwrap();
-        if status == 503 && body["error"] == "busy" && elapsed < Duration::from_millis(250) {
-            assert!(retry.is_some(), "{body}");
-            busy_at_once += 1;
-        }
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..4 {
+        let url = url.clone();
+        requests.spawn(async move {
+            post_query(
+                &url,
+                Some(COORDINATOR_SECRET),
+                &aggregate_query(&format!("bounded-{i}"), 60_000),
+            )
+            .await
+        });
     }
-    assert_eq!(busy_at_once, 2, "two of four refused at arrival");
+    // Prove both refusals happen before a planner can finish. Wall time for
+    // starting four HTTP clients varies with host load.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..2 {
+            let (status, retry, body) = requests.join_next().await.unwrap().unwrap();
+            assert_eq!((status, retry.as_deref()), (503, Some("3")), "{body}");
+            assert_eq!(body["error"], "busy");
+        }
+        while !slow.held.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+        assert_eq!(m["outstanding"], 2);
+        assert_eq!(m["planning"], 1);
+        assert_eq!(m["refused_busy"], 2);
+        assert_eq!(m["started"], 0);
+    })
+    .await
+    .expect("excess requests waited for capacity");
+    drop(hold);
+    for _ in 0..2 {
+        let (status, _, body) = requests.join_next().await.unwrap().unwrap();
+        assert_eq!(status, 200, "{body}");
+    }
 }
 
 /// Nothing (not even the method's 405) is answered without the coordinator credential.
@@ -1287,4 +1302,788 @@ fn date32_comparisons_preserve_the_kernel_literal_type() {
         Expression::Literal(Scalar::Date(20454)),
     );
     assert_eq!(predicate(&[comparison]).unwrap(), Some(expected));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planning_respects_the_commit_cutoff() {
+    use std::sync::{atomic::Ordering::SeqCst, Arc};
+    let mut stack = Stack::new(4).await;
+    let slow = Arc::new(SlowStore::new(Arc::new(
+        object_store::local::LocalFileSystem::new(),
+    )));
+    let pool = stack.executor_url.clone();
+    let (url, _door) = stack
+        .front_door_with(&pool, LEAF_SECRET, 2, 2, None, |config| {
+            config.run.table_store = slow.clone();
+        })
+        .await;
+    let cutoff = axon_dist_harness::control::commit_skew_ms() + 250;
+    for deadline in [1_000, cutoff] {
+        let (status, _, body) = post_query(
+            &url,
+            Some(COORDINATOR_SECRET),
+            &export_query("no-time", deadline),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (504, Some("deadline_exceeded")),
+            "{body}"
+        );
+        assert_eq!(slow.calls.load(SeqCst), 0);
+    }
+
+    // A stalled read must not hold the planning slot or client response.
+    // Delay just the initial read as blocking Kernel work can outlive the wait.
+    slow.after.store(0, SeqCst);
+    slow.first_ms.store(5_000, SeqCst);
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(4),
+        post_query(
+            &url,
+            Some(COORDINATOR_SECRET),
+            &export_query("no-time", cutoff + 1_000),
+        ),
+    )
+    .await
+    .expect("stalled planning exceeded the start deadline");
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (504, Some("deadline_exceeded")),
+        "{body}"
+    );
+    assert!(slow.calls.load(SeqCst) > 0);
+    assert_eq!(stack.execution_state("no-time").await, None);
+    let (_, metrics) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+    assert_eq!(metrics["started"], 0);
+    assert_eq!(metrics["ledger"]["executions"], 0);
+}
+
+mod admission {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::time::{sleep, timeout};
+
+    const WAIT: Duration = Duration::from_secs(6);
+
+    type Query = tokio::task::JoinHandle<(u16, Option<String>, Value)>;
+
+    fn submit(url: &str, id: &'static str) -> Query {
+        let url = url.to_owned();
+        tokio::spawn(async move {
+            post_query(&url, Some(COORDINATOR_SECRET), &export_query(id, 60_000)).await
+        })
+    }
+
+    async fn send_cancel(url: &str, id: &str) {
+        let response = reqwest::Client::new()
+            .post(format!("{url}/v1/queries/{id}/cancel"))
+            .header("x-axon-coordinator-secret", COORDINATOR_SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 202);
+    }
+
+    async fn cancel(url: &str, id: &str, query: Query) {
+        send_cancel(url, id).await;
+        let (status, _, body) = timeout(WAIT, query)
+            .await
+            .expect("cancellation stalled")
+            .unwrap();
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (409, Some("cancelled")),
+            "{body}"
+        );
+    }
+
+    async fn wait_metric(url: &str, name: &str, expected: u64) -> Value {
+        timeout(WAIT, async {
+            loop {
+                let (_, m) = get_json(url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+                if m[name] == expected {
+                    return m;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {name} to reach {expected}"))
+    }
+
+    fn store() -> Arc<SlowStore> {
+        Arc::new(SlowStore::new(Arc::new(
+            object_store::local::LocalFileSystem::new(),
+        )))
+    }
+
+    async fn stalled(store: &SlowStore) {
+        timeout(WAIT, async {
+            while !store.held.load(SeqCst) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first metadata read did not start");
+    }
+
+    async fn estimate(url: &str, query: &Value) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(format!("{url}/v1/estimates"))
+            .header("x-axon-coordinator-secret", COORDINATOR_SECRET)
+            .json(query)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancellation_releases_planners_and_waiters_before_reservation() {
+        let mut stack = Stack::new(4).await;
+        let store = store();
+        let mut held = store.hold_next_read();
+        let pool = stack.executor_url.clone();
+        let (url, _door) = stack
+            .front_door_with(&pool, LEAF_SECRET, 1, 1, None, |config| {
+                config.run.table_store = store.clone();
+                config.max_planning = 1;
+            })
+            .await;
+        let first = submit(&url, "blocked");
+        stalled(&store).await;
+        let before = store.calls.load(SeqCst);
+        let second = submit(&url, "waiting");
+        wait_metric(&url, "outstanding", 2).await;
+        cancel(&url, "waiting", second).await;
+        assert_eq!(store.calls.load(SeqCst), before);
+        cancel(&url, "blocked", first).await;
+        let m = wait_metric(&url, "outstanding", 0).await;
+        assert_eq!(m["planning"], 0);
+        assert_eq!(m["started"], 0);
+        assert_eq!(m["ledger"]["executions"], 0);
+        assert_eq!(m["cancelled"], 2);
+        timeout(WAIT, held.closed())
+            .await
+            .expect("orphaned metadata read");
+        let (status, _, body) = submit(&url, "blocked").await.unwrap();
+        assert_eq!(status, 200, "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_a_waiter_refunds_only_its_open_reservation() {
+        let mut stack = Stack::new(4).await;
+        let pool = stack.slow_proxy(Duration::from_secs(15)).await;
+        let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 1, 1, None).await;
+        let first = submit(&url, "running");
+        timeout(WAIT, async {
+            while stack.execution_state("running").await.as_deref() != Some("Running") {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second = submit(&url, "queued");
+        let m = wait_metric(&url, "queued", 1).await;
+        assert_eq!(m["ledger"]["executions"], 2);
+        assert_eq!(m["ledger"]["open"].as_object().unwrap().len(), 1);
+        cancel(&url, "queued", second).await;
+        let m = wait_metric(&url, "queued", 0).await;
+        assert_eq!(m["ledger"]["executions"], 1);
+        assert_eq!(m["ledger"]["open"], json!({}));
+        assert_eq!(m["started"], 1);
+        assert_eq!(m["running"], 1);
+        assert!(stack.execution_state("queued").await.is_none());
+        assert!(marker(&stack, "queued").await.is_none());
+
+        let disconnected = submit(&url, "disconnected");
+        wait_metric(&url, "queued", 1).await;
+        disconnected.abort();
+        let _ = disconnected.await;
+        // Wait for the actor to record the cancellation, after its refund.
+        let m = wait_metric(&url, "cancelled", 2).await;
+        assert_eq!(m["queued"], 0);
+        assert_eq!(m["ledger"]["executions"], 1);
+        assert_eq!(m["ledger"]["open"], json!({}));
+        assert!(stack.execution_state("disconnected").await.is_none());
+        cancel(&url, "running", first).await;
+        assert_eq!(
+            stack.execution_state("running").await.as_deref(),
+            Some("Cancelled")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancellation_during_marker_creation_waits_for_the_write_then_unmarks_and_refunds() {
+        use tokio::sync::{watch, Notify};
+
+        let mut stack = Stack::new(2).await;
+        let entered = Arc::new(Notify::new());
+        let (hold, closed) = watch::channel(());
+        let store = Arc::new(HookStore {
+            inner: stack.output.clone(),
+            authorized: stack.authorized.clone(),
+            trigger: Box::new(|_, _, _| Act::Pass),
+            before_io: Some(Box::new({
+                let entered = entered.clone();
+                move |op, key| {
+                    let writing = op == Op::PutIfAbsent && key.contains("/_ops/running/writing~");
+                    let entered = entered.clone();
+                    let mut closed = closed.clone();
+                    Box::pin(async move {
+                        if writing {
+                            entered.notify_one();
+                            let _ = closed.changed().await;
+                        }
+                    })
+                }
+            })),
+            fired: Default::default(),
+            unreadable_records: Default::default(),
+        });
+        let pool = stack.executor_url.clone();
+        let (url, _door) = stack
+            .front_door_with(&pool, LEAF_SECRET, 1, 0, None, |config| {
+                config.run.output = store;
+            })
+            .await;
+        let query = submit(&url, "writing");
+        timeout(WAIT, entered.notified()).await.unwrap();
+        send_cancel(&url, "writing").await;
+        let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+        assert_eq!(m["ledger"]["executions"], 1);
+        assert_eq!(m["outstanding"], 1);
+        assert!(!query.is_finished());
+        drop(hold);
+        let (status, _, body) = timeout(WAIT, query).await.unwrap().unwrap();
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (409, Some("cancelled")),
+            "{body}"
+        );
+        assert!(marker(&stack, "writing").await.is_none());
+        assert!(stack.execution_state("writing").await.is_none());
+        let m = wait_metric(&url, "outstanding", 0).await;
+        assert_eq!(m["started"], 0);
+        assert_eq!(m["ledger"]["executions"], 0);
+        assert_eq!(m["ledger"]["open"], json!({}));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn table_limits_cover_aliases_joins_and_estimates_without_blocking_other_tables() {
+        let mut stack = Stack::new(4).await;
+        let store = store();
+        let mut held = store.hold_next_read();
+        let pool = stack.executor_url.clone();
+        let other = stack.tables.join("other");
+        write_table(&other);
+        let uri = &stack.table_uri;
+        let alias = uri.replacen("file:///", "file://localhost/", 1);
+        let catalog = axon_front_door::Catalog::parse(&format!(
+            "fact={uri},alias={alias},other={}",
+            file_url(&other)
+        ))
+        .unwrap()
+        .with_max_outstanding_per_table(1)
+        .unwrap();
+        let (url, _door) = stack
+            .front_door_with(&pool, LEAF_SECRET, 2, 2, None, |config| {
+                config.run.table_store = store.clone();
+                config.max_planning = 2;
+                config.catalog = catalog;
+            })
+            .await;
+        let first = submit(&url, "blocked");
+        stalled(&store).await;
+        let before = store.calls.load(SeqCst);
+        let mut request = export_query("retry", 60_000);
+        request["query"]["spec"]["input"]["table"] = "alias".into();
+        let mut join = request.clone();
+        join["query"] = json!({"kind": "join", "spec": {
+            "left": {"table": "other", "projection": ["id"]},
+            "right": {"table": "alias", "projection": ["id"]},
+            "left_keys": ["id"], "right_keys": ["id"], "partitions": 1,
+            "output_names": ["a_id", "b_id"]
+        }});
+        for q in [&request, &join] {
+            let (status, retry, body) = post_query(&url, Some(COORDINATOR_SECRET), q).await;
+            assert_eq!((status, retry.as_deref()), (503, Some("3")), "{body}");
+            assert_eq!(body["error"], "busy");
+        }
+        assert_eq!(estimate(&url, &request).await.status(), 503);
+        assert_eq!(store.calls.load(SeqCst), before);
+        // Refusing the second join input must also release the first.
+        request["query"]["spec"]["input"]["table"] = "other".into();
+        let (status, _, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        assert_eq!(status, 200, "{body}");
+        let m = wait_metric(&url, "outstanding", 1).await;
+        assert_eq!(m["refused_table_busy"], 3);
+        assert_eq!(m["max_outstanding_per_table"], 1);
+        first.abort();
+        let _ = first.await;
+        wait_metric(&url, "outstanding", 0).await;
+        timeout(WAIT, held.closed())
+            .await
+            .expect("orphaned metadata read");
+        // An alias in the same statement costs no additional permit.
+        assert_eq!(estimate(&url, &join).await.status(), 200);
+        join["query"]["spec"]["left"]["table"] = "fact".into();
+        assert_eq!(estimate(&url, &join).await.status(), 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn estimates_leave_query_capacity_and_release_their_slot_on_deadline() {
+        let mut stack = Stack::new(4).await;
+        let store = store();
+        let mut held = store.hold_next_read();
+        let pool = stack.executor_url.clone();
+        let (url, _door) = stack
+            .front_door_with(&pool, LEAF_SECRET, 2, 2, None, |config| {
+                config.run.table_store = store.clone();
+                config.max_planning = 2;
+            })
+            .await;
+        let first = {
+            let url = url.clone();
+            tokio::spawn(async move { estimate(&url, &export_query("held", 3_000)).await })
+        };
+        stalled(&store).await;
+        let retry = export_query("estimate", 60_000);
+        assert_eq!(estimate(&url, &retry).await.status(), 503);
+        let (status, _, body) = submit(&url, "query").await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(timeout(WAIT, first).await.unwrap().unwrap().status(), 504);
+        let m = wait_metric(&url, "planning", 0).await;
+        assert_eq!(m["ledger"]["executions"], 1);
+        timeout(WAIT, held.closed())
+            .await
+            .expect("orphaned metadata read");
+        assert_eq!(estimate(&url, &retry).await.status(), 200);
+    }
+}
+
+mod tenant_admission {
+    use super::*;
+    use serde_json::{json, Value};
+    use tokio::sync::Semaphore;
+    use tokio::time::timeout;
+
+    const ALPHA: &str = "test-only-a-123456789012345678901234";
+    const BETA: &str = "test-only-b-123456789012345678901234";
+    const HEADER: &str = "x-axon-coordinator-secret";
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn policy(alpha_memory: u64, alpha_slots: usize) -> String {
+        json!([
+            {"id":"alpha", "secret":ALPHA, "max_outstanding":2, "max_cpu_slots":alpha_slots, "max_memory_bytes":alpha_memory},
+            {"id":"beta", "secret":BETA, "max_outstanding":1, "max_cpu_slots":1, "max_memory_bytes":1u64<<30}
+        ]).to_string()
+    }
+
+    async fn metrics(url: &str) -> Value {
+        let (_, m) = get_json(url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+        assert!(!m.to_string().contains(ALPHA));
+        m
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn authenticated_shares_protect_held_tasks_other_tenants_and_execution_receipts() {
+        let mut stack = Stack::new(4).await;
+        // 64 MiB native floor in this fixture. Memory, rather than CPU, bounds
+        // alpha to two simultaneous scan dispatches even with a three-slot cap.
+        stack.tenant_policy = Some(policy(128 << 20, 3));
+        let gate = Arc::new(TaskGate {
+            id: "alpha_held",
+            sent: Semaphore::new(0),
+            release: Semaphore::new(0),
+        });
+        let pool = stack.task_proxy(Duration::ZERO, Some(gate.clone())).await;
+        let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let first = export_query("alpha_held", 60_000);
+        for secret in [None, Some(COORDINATOR_SECRET), Some(LEAF_SECRET)] {
+            assert_eq!(post_query(&url, secret, &first).await.0, 401);
+        }
+        let held = {
+            let url = url.clone();
+            let query = first.clone();
+            tokio::spawn(async move { post_query(&url, Some(ALPHA), &query).await })
+        };
+        timeout(WAIT, gate.sent.acquire_many(2))
+            .await
+            .expect("expected two admitted tasks")
+            .unwrap()
+            .forget();
+        let m = metrics(&url).await;
+        assert_eq!(m["tenants"][0]["cpu_slots"], 2);
+        assert_eq!(m["tenants"][0]["reserved_bytes"], 128 << 20);
+        let (status, retry, body) =
+            post_query(&url, Some(ALPHA), &export_query("alpha_busy", 60_000)).await;
+        assert_eq!((status, retry.as_deref()), (429, Some("3")), "{body}");
+        assert_eq!(body["error"], "tenant_busy");
+        assert_eq!(metrics(&url).await["ledger"]["executions"], 1);
+        assert_eq!(get_json(&url, "/v1/metrics", Some(BETA)).await.0, 401);
+        assert_eq!(
+            get_json(&url, "/v1/queries/alpha_held", Some(BETA)).await.0,
+            403
+        );
+        let client = reqwest::Client::new();
+        // Only the owner can reconcile an interrupted send. Use the exact
+        // bytes even when a changed body parses to the same JSON document.
+        let raw = serde_json::to_vec(&first).unwrap();
+        let digest = axon_object_commit::checksum::sha256_hex(&raw);
+        for (secret, status) in [(ALPHA, 200), (BETA, 403)] {
+            let lookup = client
+                .get(format!("{url}/v1/queries/alpha_held"))
+                .header(HEADER, secret)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(lookup.status(), status);
+            assert_eq!(
+                lookup
+                    .headers()
+                    .get("x-axon-query-sha256")
+                    .map(|v| v.to_str().unwrap()),
+                (secret == ALPHA).then_some(digest.as_str())
+            );
+        }
+        let changed = client
+            .post(format!("{url}/v1/queries"))
+            .header(HEADER, ALPHA)
+            .body(serde_json::to_vec_pretty(&first).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(changed.status(), 409);
+        assert_eq!(
+            changed.json::<Value>().await.unwrap()["error"],
+            "execution_conflict"
+        );
+        for path in [
+            "/v1/queries/alpha_held/cancel",
+            "/v1/estimates",
+            "/v1/queries",
+        ] {
+            let refused = client
+                .post(format!("{url}{path}"))
+                .header(HEADER, BETA)
+                .header("x-axon-tenant", "alpha")
+                .json(&first)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 403, "{path}");
+        }
+        // Beta can run a real two-stage aggregate while alpha is still held.
+        let (status, _, body) =
+            post_query(&url, Some(BETA), &aggregate_query("beta_agg", 60_000)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            gate.sent.available_permits(),
+            0,
+            "more than two scans forwarded"
+        );
+        assert_eq!(metrics(&url).await["tenants"][1]["peak_cpu_slots"], 1);
+        gate.release.add_permits(64);
+        let (status, _, body) = timeout(WAIT, held).await.unwrap().unwrap();
+        assert_eq!(status, 200, "{body}");
+        let after = metrics(&url).await;
+        for t in after["tenants"].as_array().unwrap() {
+            for k in ["outstanding", "cpu_slots", "reserved_bytes"] {
+                assert_eq!(t[k], 0, "{after}");
+            }
+        }
+        assert_eq!(post_query(&url, Some(BETA), &first).await.0, 403);
+        assert_eq!(post_query(&url, Some(ALPHA), &first).await.0, 200);
+        let (status, _, body) =
+            post_query(&url, Some(ALPHA), &export_query("alpha_busy", 60_000)).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_coordinators_share_dispatch_capacity_and_reuse_it_after_release() {
+        let mut stack = Stack::new(4).await;
+        stack.tenant_policy = Some(policy(64 << 20, 1));
+        let gate = Arc::new(TaskGate {
+            id: "alpha_fleet",
+            sent: Semaphore::new(0),
+            release: Semaphore::new(0),
+        });
+        let pool = stack.task_proxy(Duration::ZERO, Some(gate.clone())).await;
+        let (first, _a) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let (second, _b) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let running = tokio::spawn(async move {
+            post_query(&first, Some(ALPHA), &export_query("alpha_fleet", 60_000)).await
+        });
+        timeout(WAIT, gate.sent.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let retry = export_query("alpha_second", 60_000);
+        let (status, _, body) = post_query(&second, Some(ALPHA), &retry).await;
+        assert_eq!(status, 429, "{body}");
+        assert_eq!(body["error"], "tenant_busy");
+        assert_eq!(metrics(&second).await["tenants"][0]["reserved_bytes"], 0);
+        let (status, _, body) = post_query(
+            &second,
+            Some(BETA),
+            &aggregate_query("beta_independent", 60_000),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        gate.release.add_permits(64);
+        assert_eq!(timeout(WAIT, running).await.unwrap().unwrap().0, 200);
+        let (status, _, body) = post_query(&second, Some(ALPHA), &retry).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tenant_cancellation_during_a_native_read() {
+        probe_native_cancellation(false).await;
+    }
+
+    // Fault injection. A buffered intermediary can keep executing the downstream
+    // request after the coordinator disconnects. Report overlap for diagnosis,
+    // without requiring future workers to continue doing cancelled work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tenant_cancellation_with_buffered_worker_request() {
+        probe_native_cancellation(true).await;
+    }
+
+    async fn probe_native_cancellation(buffered: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::Instant;
+
+        let store = Arc::new(SlowStore::new(Arc::new(
+            object_store::local::LocalFileSystem::new(),
+        )));
+        let mut read = store.hold_next_read();
+        let reader = axon_scan_leaf::ObjectStoreRangeReader::new(store.clone(), "file:///");
+        let mut stack = Stack::with_native(4, reader, |app| {
+            if buffered {
+                app.layer(axum::middleware::from_fn(
+                    |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                        tokio::spawn(next.run(req)).await.unwrap()
+                    },
+                ))
+            } else {
+                app
+            }
+        })
+        .await;
+        stack.tenant_policy = Some(policy(64 << 20, 1));
+        let pool = stack.executor_url.clone();
+        let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let native = &stack.executor_config;
+        let submit = |query| {
+            let url = url.clone();
+            tokio::spawn(async move { post_query(&url, Some(ALPHA), &query).await })
+        };
+        let wait_for_read = || async {
+            timeout(WAIT, async {
+                while !store.held.load(SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("expected a native worker read");
+        };
+        let start = Instant::now();
+        let held = submit(export_query("alpha_held", 60_000));
+        wait_for_read().await;
+        let dispatch_us = start.elapsed().as_micros();
+        let m = metrics(&url).await;
+        assert_eq!(m["tenants"][0]["cpu_slots"], 1);
+        assert_eq!(m["tenants"][0]["reserved_bytes"], 64 << 20);
+        assert_eq!(native.in_flight(), 1);
+        let retry = export_query("alpha_retry", 60_000);
+        let (status, _, body) = post_query(&url, Some(ALPHA), &retry).await;
+        assert_eq!(status, 429, "{body}");
+        assert_eq!(body["error"], "tenant_busy");
+        let client = reqwest::Client::new();
+        let cancel = |token: &str| {
+            client
+                .post(format!("{url}/v1/queries/alpha_held/cancel"))
+                .header(HEADER, token)
+                .send()
+        };
+        assert_eq!(cancel(BETA).await.unwrap().status(), 403);
+        let beta = Instant::now();
+        let (status, _, body) = timeout(
+            WAIT,
+            post_query(&url, Some(BETA), &aggregate_query("beta_agg", 60_000)),
+        )
+        .await
+        .unwrap();
+        let beta_us = beta.elapsed().as_micros();
+        assert_eq!(status, 200, "{body}");
+        assert!(!read.is_closed());
+        assert_eq!(native.in_flight(), 1);
+        let cancelling = Instant::now();
+        assert_eq!(cancel(ALPHA).await.unwrap().status(), 202);
+        let accepted_us = cancelling.elapsed().as_micros();
+        let (status, _, body) = timeout(WAIT, held).await.expect("cancel stalled").unwrap();
+        let cancelled_us = cancelling.elapsed().as_micros();
+        let in_flight = native.in_flight();
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "cancelled");
+        let m = metrics(&url).await;
+        for t in m["tenants"].as_array().unwrap() {
+            for k in ["outstanding", "cpu_slots", "reserved_bytes"] {
+                assert_eq!(t[k], 0, "{m}");
+            }
+        }
+        let released_us = cancelling.elapsed().as_micros();
+        let remaining = native.in_flight();
+        assert_eq!(
+            stack.execution_state("alpha_held").await.as_deref(),
+            Some("Cancelled")
+        );
+        let wait_for_idle = || async {
+            timeout(WAIT, async {
+                while native.in_flight() > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("worker still busy");
+        };
+        if !buffered {
+            // Neither the read nor the native admission permit should need a
+            // manual release in the direct loopback case.
+            timeout(WAIT, read.closed())
+                .await
+                .expect("worker left reading");
+            wait_for_idle().await;
+        }
+        store.held.store(false, SeqCst);
+        let retry_read = store.hold_next_read();
+        let next = submit(retry);
+        wait_for_read().await;
+        let overlap = native.in_flight();
+        let first_read_live = !read.is_closed();
+        let m = metrics(&url).await;
+        assert_eq!(m["tenants"][0]["cpu_slots"], 1);
+        assert_eq!(m["tenants"][0]["reserved_bytes"], 64 << 20);
+        if !buffered {
+            assert_eq!(overlap, 1);
+        }
+        let retry_us = cancelling.elapsed().as_micros();
+        drop(read);
+        drop(retry_read);
+        let (status, _, body) = timeout(WAIT, next).await.unwrap().unwrap();
+        assert_eq!(status, 200, "{body}");
+        wait_for_idle().await;
+        assert_eq!(
+            stack.execution_state("alpha_held").await.as_deref(),
+            Some("Cancelled")
+        );
+        let m = metrics(&url).await;
+        assert_eq!(m["tenants"][0]["reserved_bytes"], 0);
+        assert_eq!(m["tenants"][0]["cpu_slots"], 0);
+        eprintln!(
+            "TENANT_PROBE {}",
+            json!({
+                "buffered": buffered,
+                "first_read_us": dispatch_us,
+                "beta_aggregate_us": beta_us,
+                "cancel_accepted_us": accepted_us,
+                "cancel_terminal_us": cancelled_us,
+                "worker_slots_at_terminal": in_flight,
+                "reservation_clear_observed_us": released_us,
+                "worker_slots_at_clear": remaining,
+                "retry_observed_us": retry_us,
+                "worker_slots_on_retry": overlap,
+                "first_read_live_on_retry": first_read_live,
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn oversized_single_task_fails_before_spend_or_dispatch() {
+        let mut stack = Stack::new(4).await;
+        stack.tenant_policy = Some(policy(64 << 20, 1));
+        let pool = stack.executor_url.clone();
+        let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 3, 1, None).await;
+        let (status, _, body) =
+            post_query(&url, Some(ALPHA), &aggregate_query("alpha_group", 60_000)).await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["error"], "tenant_memory_limit");
+        let estimate: Value = reqwest::Client::new()
+            .post(format!("{url}/v1/estimates"))
+            .header(HEADER, ALPHA)
+            .json(&aggregate_query("alpha_group", 60_000))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(estimate["within_limits"], false, "{estimate}");
+        assert_eq!(estimate["refusal"]["dimension"], "tenant_memory_bytes");
+        let m = metrics(&url).await;
+        assert_eq!(m["started"], 0);
+        assert_eq!(m["ledger"]["executions"], 0);
+        assert_eq!(m["tenants"][0]["outstanding"], 0);
+        assert_eq!(m["tenants"][0]["reserved_bytes"], 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn join_estimates_and_dispatch_reserve_only_the_heaviest_possible_stage() {
+        let mut stack = Stack::new(4).await;
+        // Alpha can pay for exactly one hash join but not its fused probe.
+        // Beta has enough for either route. Both tenants get one dispatch slot.
+        stack.tenant_policy = Some(policy(768 << 20, 1));
+        let pool = stack.executor_url.clone();
+        let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 3, 1, None).await;
+        let join = |tenant: &str, route: &str| {
+            json!({
+                "execution_id": format!("{tenant}_{route}"),
+                "deadline_ms": 120_000,
+                "query": {"kind": "join", "spec": {
+                    "left": {"table": "fact", "projection": ["id"]},
+                    "right": {"table": "fact", "projection": ["id"]},
+                    "left_keys": ["id"], "right_keys": ["id"],
+                    "output_names": ["left_id", "right_id"],
+                    "partitions": 1, "route": route
+                }}
+            })
+        };
+        let client = reqwest::Client::new();
+        for route in ["hash", "broadcast", "auto"] {
+            let query = join("alpha", route);
+            let estimate: Value = client
+                .post(format!("{url}/v1/estimates"))
+                .header(HEADER, ALPHA)
+                .json(&query)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(estimate["within_limits"], route == "hash", "{estimate}");
+            let (status, _, body) = post_query(&url, Some(ALPHA), &query).await;
+            if route == "hash" {
+                assert_eq!(status, 200, "{body}");
+            } else {
+                assert_eq!(estimate["refusal"]["dimension"], "tenant_memory_bytes");
+                assert_eq!(estimate["refusal"]["estimated"], (784 << 20) as f64);
+                assert_eq!(status, 422, "{body}");
+                assert_eq!(body["error"], "tenant_memory_limit");
+            }
+        }
+        let (status, _, body) = post_query(&url, Some(BETA), &join("beta", "broadcast")).await;
+        assert_eq!(status, 200, "{body}");
+        let m = metrics(&url).await;
+        assert_eq!(m["ledger"]["executions"], 2);
+        assert_eq!(m["tenants"][0]["peak_reserved_bytes"], 768 << 20);
+        assert_eq!(m["tenants"][1]["peak_reserved_bytes"], 784 << 20);
+        assert_eq!(m["tenants"][0]["reserved_bytes"], 0);
+        assert_eq!(m["tenants"][1]["reserved_bytes"], 0);
+    }
 }

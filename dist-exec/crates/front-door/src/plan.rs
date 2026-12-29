@@ -27,6 +27,7 @@ use crate::budget::{PlanShape, ScanShape};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Catalog {
     tables: BTreeMap<String, String>,
+    pub(crate) max_outstanding_per_table: Option<usize>,
 }
 
 impl Catalog {
@@ -52,7 +53,20 @@ impl Catalog {
         if tables.is_empty() {
             return Err("the catalog names no table".into());
         }
-        Ok(Self { tables })
+        Ok(Self {
+            tables,
+            ..Self::default()
+        })
+    }
+
+    /// Per physical table, across planning, queued work, execution and estimates.
+    /// Aliases share a limit. The server's catalog is the authority for membership.
+    pub fn with_max_outstanding_per_table(mut self, limit: usize) -> Result<Self, String> {
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit) {
+            return Err("MAX_OUTSTANDING_PER_TABLE must be positive and fit a semaphore".into());
+        }
+        self.max_outstanding_per_table = Some(limit);
+        Ok(self)
     }
 
     pub fn uri(&self, name: &str) -> Option<&str> {
@@ -226,7 +240,8 @@ async fn scan_shape(
     request: &mut ScanRequest,
     aggregate: bool,
 ) -> Result<(ScanShape, u64), PlanFailure> {
-    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let (_read_scope, kernel_store) = crate::ops::kernel_reads(store.clone());
+    let engine = Arc::new(DefaultEngineBuilder::new(kernel_store).build());
     let plan = ScanCoordinator::new(uri, engine, store.clone())
         .plan_scan(request.clone())
         .await
