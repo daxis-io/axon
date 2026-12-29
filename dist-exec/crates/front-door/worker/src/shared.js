@@ -35,7 +35,7 @@ import {
   MAX_QUERY_BYTES,
   authorized,
   json,
-  readLimited,
+  readLimitedBytes,
   refuse,
   stopRefusal,
   validExecutionId,
@@ -384,13 +384,154 @@ export function makeFrontDoor(mode) {
     return env.COORDINATOR.get(env.COORDINATOR.idFromName(mode.boundedExport?.(env) ? "private-export" : "coordinator"));
   }
 
-  // One Durable Object per execution: the final answer, replayed only for an identical submission,
-  // the deadline alarm (a backstop cancel) and the authenticated hop to the coordinator.
+  // A request binding is per execution, not per coordinator process. Hash the exact wire
+  // body instead of reserializing JSON: u64 snapshot pins can exceed JS integer precision.
+  async function digest(text) {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  // Reject malformed UTF-8 rather than collapsing different byte sequences
+  // to a replacement character before binding or forwarding the request.
+  async function parseSubmission(request) {
+    const bytes = await readLimitedBytes(request, MAX_QUERY_BYTES);
+    if (bytes === null) return { error: refuse(413, "body_too_large") };
+    try {
+      const body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      return { body, parsed: JSON.parse(body) };
+    } catch {
+      return { error: refuse(400, "invalid_request") };
+    }
+  }
+
+  async function binding(body, parsed, env, tenantId) {
+    const scope = JSON.stringify([
+      mode.local, env.TABLES_CATALOG, env.TABLE_URI_PREFIX, env.OUTPUT_URI_PREFIX, env.CONTROL_BUCKET,
+      env.SYNTHETIC_PROFILE_SHA256,
+    ]);
+    const [request, profile] = await Promise.all([digest(body), digest(scope)]);
+    // Turntable's local orders adapter re-runs preflight and sends its remaining time.
+    // Only an already published *local* answer may ignore this one relative timer.
+    // Require a lossless JSON round trip before deriving that secondary comparison.
+    let completed = request;
+    const input = parsed.query?.spec?.input;
+    if (mode.local && parsed.query?.kind === "aggregate" && /^[0-9a-f]{64}$/.test(parsed.execution_id) &&
+        typeof input?.table === "string" && /^[0-9a-f]{64}$/.test(input.table) &&
+        Number.isSafeInteger(input.snapshot_version) && input.snapshot_version >= 0 &&
+        parsed.deadline_at_ms === undefined && JSON.stringify(parsed) === body) {
+      completed = await digest(JSON.stringify({ ...parsed, deadline_ms: null }));
+    }
+    return { request, profile, completed, ...(tenantId === null ? {} : { tenantId }) };
+  }
+
+  // Only explicit pre-dispatch refusals allow a fresh send. For instance, 503 stopped
+  // can also be a settled cancellation, and a transport failure proves nothing.
+  function beforeStart(status, answer, retryAfter) {
+    if (status === 429 && ["global_budget_exhausted", "tenant_busy"].includes(answer?.error)) return true;
+    return status === 503 && (answer?.error === "busy" || answer?.error === "stop_unknown" ||
+      (answer?.error === "stopped" && retryAfter && answer?.detail?.stopped_by));
+  }
+
+  // One Durable Object per execution. The claim and alarm must commit before the first
+  // coordinator POST. Unknown delivery is resolved by authenticated GET, never another POST.
   class Execution {
     constructor(ctx, env) {
       this.ctx = ctx;
       this.env = env;
-      this.inFlight = null;
+    }
+
+    async claim(parsed, intent) {
+      const id = parsed.execution_id;
+      return this.ctx.storage.transaction(async tx => {
+        const saved = await tx.get(["execution_id", "request_v1", "answer"]);
+        const previous = saved.get("request_v1");
+        const finished = saved.get("answer");
+        if (saved.size) {
+          // Legacy ids and replies lack a request binding. Do not adopt them on first replay.
+          if (!previous || saved.get("execution_id") !== id ||
+              (finished && finished.request !== previous.request)) return { error: "execution_unbound" };
+          if (previous.tenantId !== intent.tenantId) return { error: "execution_conflict" };
+          if (finished && parsed.expected_fixture_root != null && finished.fixtureRoot !== parsed.expected_fixture_root) {
+            return { error: "fixture_binding_mismatch" };
+          }
+          if (previous.profile !== intent.profile || (previous.request !== intent.request &&
+              !(finished?.status === 200 && previous.completed === intent.completed))) {
+            return { error: "execution_conflict" };
+          }
+          if (finished) return { finished };
+          if (!previous.retryable) return { pending: previous };
+        }
+        const deadline = Math.min(Date.now() + parsed.deadline_ms, parsed.deadline_at_ms ?? Infinity);
+        const claim = { ...intent, attempt: (previous?.attempt ?? 0) + 1, cancelAt: deadline + 5000 };
+        await tx.put({ execution_id: id, request_v1: claim });
+        await tx.setAlarm(claim.cancelAt);
+        return { claim };
+      });
+    }
+
+    async settle(claim, parsed, status, answer, retryAfter) {
+      if (status === 200 ? answer?.state !== "published" || answer.execution_id !== parsed.execution_id
+        : !Number.isInteger(status) || status < 400 || status > 599 || typeof answer?.error !== "string") {
+        return refuse(500, "outcome_unknown");
+      }
+      // An uncertain outcome must not turn off the cancellation backstop.
+      if (!["execution_in_progress", "execution_conflict", "outcome_unknown"].includes(answer.error)) {
+        await this.ctx.storage.transaction(async tx => {
+          const current = await tx.get("request_v1");
+          if (current?.attempt !== claim.attempt || current.retryable || await tx.get("answer")) return;
+          if (beforeStart(status, answer, retryAfter)) {
+            await tx.put("request_v1", { ...claim, retryable: true });
+            await tx.deleteAlarm();
+          } else {
+            await tx.put("answer", {
+              status, body: answer, fixtureRoot: parsed.expected_fixture_root ?? null, request: claim.request,
+            });
+          }
+        });
+      }
+      return json(answer, status, retryAfter ? { "retry-after": retryAfter } : {});
+    }
+
+    async submit(body, parsed, caller) {
+      if (!validExecutionId(parsed?.execution_id)) return refuse(400, "invalid_execution_id");
+      if (!owns(caller, parsed.execution_id)) return refuse(403, "execution_scope");
+      if (!Number.isSafeInteger(parsed.deadline_ms) || parsed.deadline_ms <= 0 ||
+          !Number.isSafeInteger(Date.now() + parsed.deadline_ms + 5000) ||
+          (parsed.deadline_at_ms != null && (!Number.isSafeInteger(parsed.deadline_at_ms) || parsed.deadline_at_ms < 0))) {
+        return refuse(400, "invalid_deadline");
+      }
+      const intent = await binding(body, parsed, this.env, caller.id);
+      const { error, finished, pending, claim } = await this.claim(parsed, intent);
+      if (error) return refuse(409, error);
+      if (finished) return json(finished.body, finished.status);
+      const headers = { [COORDINATOR_HEADER]: caller.secret };
+      if (pending) {
+        if (this.sending) return refuse(409, "execution_in_progress");
+        const response = await coordinator(this.env).fetch(
+          new Request(`https://coordinator/v1/queries/${parsed.execution_id}`, { headers }),
+        ).catch(() => null);
+        if (response?.status !== 200 || response.headers.get("x-axon-query-sha256") !== intent.request) {
+          response?.body?.cancel().catch(() => {});
+          return refuse(500, "outcome_unknown");
+        }
+        const result = await response.json().catch(() => null);
+        if (["planning", "running", "cancelling"].includes(result?.state)) return refuse(409, "execution_in_progress");
+        if (result?.state !== "finished") return refuse(500, "outcome_unknown");
+        return this.settle(pending, parsed, result.status, result.answer);
+      }
+      this.sending = true;
+      try {
+        const response = await coordinator(this.env).fetch(
+          new Request("https://coordinator/v1/queries", {
+            method: "POST", headers: { ...headers, "content-type": "application/json" }, body,
+          }),
+        ).catch(() => null);
+        if (!response) return refuse(500, "outcome_unknown");
+        const answer = await response.json().catch(() => null);
+        return await this.settle(claim, parsed, response.status, answer, response.headers.get("retry-after"));
+      } finally {
+        this.sending = false;
+      }
     }
 
     async fetch(request) {
@@ -401,35 +542,10 @@ export function makeFrontDoor(mode) {
       const unauthorized = mode.gate(this.env);
       if (unauthorized) return unauthorized;
       const url = new URL(request.url);
-      const storage = this.ctx.storage;
       if (request.method === "POST" && url.pathname === "/v1/queries") {
-        const body = await request.arrayBuffer();
-        let parsed;
-        try {
-          parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
-        } catch {
-          return refuse(400, "invalid_request");
-        }
-        if (!validExecutionId(parsed?.execution_id)) return refuse(400, "invalid_execution_id");
-        if (!owns(caller, parsed.execution_id)) return refuse(403, "execution_scope");
-        // Hash exactly the bytes forwarded below. Re-serializing parsed JSON can silently
-        // collapse distinct u64 snapshot versions, predicates or budget values above 2^53.
-        const requestDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", body)),
-          byte => byte.toString(16).padStart(2, "0")).join("");
-        const binding = { requestDigest, fixtureRoot: parsed.expected_fixture_root ?? null,
-          ...(caller.id === null ? {} : { tenantId: caller.id }) };
-        const finished = await storage.get("answer");
-        if (finished || this.inFlight) {
-          const conflict = this.#conflict(finished ?? this.inFlight, binding);
-          if (conflict) return conflict;
-          return finished ? json(finished.body, finished.status) : refuse(409, "execution_in_progress");
-        }
-        this.inFlight = binding;
-        try {
-          return await this.#submit(body, parsed, binding, caller.secret);
-        } finally {
-          this.inFlight = null;
-        }
+        const { body, parsed, error } = await parseSubmission(request);
+        if (error) return error;
+        return this.submit(body, parsed, caller);
       }
       return coordinator(this.env).fetch(
         new Request(`https://coordinator${url.pathname}`, {
@@ -439,67 +555,16 @@ export function makeFrontDoor(mode) {
       );
     }
 
-    #conflict(record, binding) {
-      if (record.tenantId !== binding.tenantId) return refuse(403, "execution_scope");
-      if (binding.fixtureRoot != null && record.fixtureRoot !== binding.fixtureRoot) {
-        return refuse(409, "fixture_binding_mismatch");
-      }
-      // Old receipts without a digest cannot establish that the request is a retry.
-      if (record.requestDigest !== binding.requestDigest) return refuse(409, "execution_request_mismatch");
-      return null;
-    }
-
-    async #submit(body, parsed, binding, credential) {
-      const storage = this.ctx.storage;
-      const pending = await storage.get("pending");
-      if (pending) {
-        // After an interrupted forward, reconcile only the original input. The original
-        // alarm remains authoritative even if the coordinator is still running the query.
-        const conflict = this.#conflict(pending, binding);
-        if (conflict) return conflict;
-      } else {
-        const writes = [storage.put("pending", { ...binding, executionId: parsed.execution_id })];
-        if (Number.isSafeInteger(parsed.deadline_ms) && parsed.deadline_ms > 0 && storage.setAlarm) {
-          writes.push(storage.setAlarm(Date.now() + parsed.deadline_ms + 5000));
-        }
-        await Promise.all(writes);
-      }
-      const response = await coordinator(this.env).fetch(
-        new Request("https://coordinator/v1/queries", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            [COORDINATOR_HEADER]: credential,
-          },
-          body,
-        }),
-      );
-      const text = await response.text();
-      let answer;
-      try {
-        answer = JSON.parse(text);
-      } catch {
-        answer = { error: "invalid_coordinator_answer" };
-      }
-      // Only a definite refusal of the first submission releases the binding. A busy
-      // response to a retry cannot tell us whether an earlier interrupted POST was admitted.
-      if (![401, 404, 409, 413, 422, 429, 503].includes(response.status)) {
-        await storage.put("answer", { status: response.status, body: answer, ...binding });
-      } else if (!pending && (response.status !== 409 || answer?.error !== "execution_in_progress")) {
-        await storage.put("pending", null);
-      }
-      return json(answer, response.status, response.headers.get("retry-after") ? { "retry-after": response.headers.get("retry-after") } : {});
-    }
-
     async alarm() {
-      const pending = await this.ctx.storage.get("pending");
-      // Preserve alarms scheduled by the previous storage format.
-      const id = pending === undefined ? await this.ctx.storage.get("execution_id") : pending?.executionId;
+      const id = await this.ctx.storage.get("execution_id");
       if (!id || (await this.ctx.storage.get("answer"))) return;
+      // A duplicate alarm from a refused attempt must not cancel a later admission.
+      const intent = await this.ctx.storage.get("request_v1");
+      if (intent?.retryable || intent?.cancelAt > Date.now()) return;
       // The backstop cancel reaches the coordinator only past the mode's gate (hosted: the full
       // hosted authorization), like every other path.
       if (mode.gate(this.env)) return;
-      const credential = alarmCredential(this.env, id, pending?.tenantId);
+      const credential = alarmCredential(this.env, id, intent?.tenantId);
       if (!credential) return;
       await coordinator(this.env).fetch(
         new Request(`https://coordinator/v1/queries/${id}/cancel`, {
@@ -563,15 +628,8 @@ export function makeFrontDoor(mode) {
           requestHeaders = new Headers(requestHeaders);
           requestHeaders.set(PRIVATE_EXPORT_ARRIVED_HEADER, String(Date.now()));
         }
-        // The limit is in UTF-8 bytes and enforced while the body streams.
-        const body = await readLimited(request, MAX_QUERY_BYTES);
-        if (body === null) return refuse(413, "body_too_large");
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          return refuse(400, "invalid_request");
-        }
+        const { body, parsed, error } = await parseSubmission(request);
+        if (error) return error;
         if (!owns(caller, parsed?.execution_id)) return refuse(403, "execution_scope");
         const root = parsed?.expected_fixture_root;
         // Do not let an assertion select where any container reads.

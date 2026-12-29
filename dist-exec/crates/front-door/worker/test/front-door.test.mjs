@@ -459,16 +459,44 @@ test("the native executor service route needs the leaf secret", async () => {
 
 function storage() {
   const map = new Map();
+  let head = Promise.resolve();
   return {
     map,
     get: async (k) => map.get(k),
     put: async (k, v) => map.set(k, v),
     setAlarm: async (at) => map.set("alarm", at),
+    transaction(run) {
+      const result = head.then(async () => {
+        const copy = new Map(map);
+        const out = await run({
+          get: async key => Array.isArray(key)
+            ? new Map(key.filter(k => copy.has(k)).map(k => [k, copy.get(k)])) : copy.get(key),
+          put: async (key, value) => {
+            if (typeof key === "string") copy.set(key, value);
+            else for (const [k, v] of Object.entries(key)) copy.set(k, v);
+          },
+          setAlarm: async at => copy.set("alarm", at),
+          deleteAlarm: async () => copy.delete("alarm"),
+        });
+        map.clear();
+        for (const [k, v] of copy) map.set(k, v);
+        return out;
+      });
+      head = result.catch(() => {});
+      return result;
+    },
   };
 }
 
+const published = { execution_id: "q-1", state: "published", manifest: {} };
+function submission(overrides = {}) {
+  return new Request(query(), {
+    body: JSON.stringify({ execution_id: "q-1", deadline_ms: 1000, query: {}, ...overrides }),
+  });
+}
+
 test("the execution Durable Object checks the secret, forwards, records and replays", async () => {
-  let answers = [Response.json({ error: "busy" }, { status: 503, headers: { "retry-after": "2" } }), Response.json({ state: "published", manifest: {} })];
+  const answers = [Response.json({ error: "busy" }, { status: 503, headers: { "retry-after": "2" } }), Response.json(published)];
   const e = env({ COORDINATOR: namespace(() => answers.shift()) });
   const ctx = { storage: storage() };
   const execution = new Execution(ctx, e);
@@ -479,14 +507,18 @@ test("the execution Durable Object checks the secret, forwards, records and repl
   assert.equal(busy.status, 503);
   assert.equal(busy.headers.get("retry-after"), "2");
   assert.equal(await ctx.storage.get("answer"), undefined);
-  const published = await execution.fetch(query());
-  assert.equal(published.status, 200);
+  assert.equal(await ctx.storage.get("alarm"), undefined);
+  await execution.alarm();
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  assert.equal((await execution.fetch(submission({ query: { kind: "export" } }))).status, 409);
+  const success = await execution.fetch(query());
+  assert.equal(success.status, 200);
   assert.equal(e.COORDINATOR.calls.length, 2);
   assert.equal(e.COORDINATOR.calls[1].headers.get(COORDINATOR_HEADER), COORDINATOR_SECRET);
   assert.ok(ctx.storage.map.get("alarm") > Date.now());
   // Replayed from the Durable Object's record, without the coordinator.
   const replay = await execution.fetch(query());
-  assert.deepEqual(await replay.json(), { state: "published", manifest: {} });
+  assert.deepEqual(await replay.json(), published);
   assert.equal(e.COORDINATOR.calls.length, 2);
   // The deadline alarm does nothing once an answer is recorded.
   await execution.alarm();
@@ -501,7 +533,7 @@ function submit(body) {
   });
 }
 
-async function expectConflict(execution, body, error = "execution_request_mismatch") {
+async function expectConflict(execution, body, error = "execution_conflict") {
   const response = await execution.fetch(submit(body));
   assert.equal(response.status, 409);
   assert.deepEqual(await response.json(), { error });
@@ -512,7 +544,7 @@ test("a finished execution replays only the original request bytes, including ex
   const changedPin = body.replace("9007199254740992", "9007199254740993");
   assert.deepEqual(JSON.parse(body), JSON.parse(changedPin), "a Number round trip loses this distinction");
   for (const status of [200, 500]) {
-    const receipt = status === 200 ? { state: "published" } : { error: "query_failed" };
+    const receipt = status === 200 ? published : { error: "query_failed" };
     const e = env({ COORDINATOR: namespace(async (_, request) => {
       assert.equal(await request.text(), body);
       return Response.json(receipt, { status });
@@ -520,7 +552,7 @@ test("a finished execution replays only the original request bytes, including ex
     const ctx = { storage: storage() };
     assert.equal((await new Execution(ctx, e).fetch(submit(body))).status, status);
     const saved = await ctx.storage.get("answer");
-    assert.equal(saved.requestDigest, createHash("sha256").update(body).digest("hex"));
+    assert.equal(saved.request, createHash("sha256").update(body).digest("hex"));
     const restarted = new Execution(ctx, e);
     for (const changed of [changedPin, body.replace("events", "sales"), body.replace("1000", "5000"), body + "\n"]) {
       await expectConflict(restarted, changed);
@@ -532,79 +564,133 @@ test("a finished execution replays only the original request bytes, including ex
   }
 });
 
-test("legacy unbound receipts cannot be claimed and fixture mismatch takes precedence", async () => {
-  const e = hosted();
+test("the request and scope stay pinned across overlap, completion and DO restart", async () => {
   const ctx = { storage: storage() };
+  const arrived = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  const e = hosted({ COORDINATOR: namespace(() => { arrived.resolve(); return done.promise; }) });
   const execution = new HostedExecution(ctx, e);
-  const body = JSON.stringify({ execution_id: "q-1", expected_fixture_root: e.TABLE_URI_PREFIX, query: {} });
-  const wrongRoot = body.replace("/1g/", "/10g/");
-  await ctx.storage.put("answer", { fixtureRoot: e.TABLE_URI_PREFIX, status: 200, body: { old: true } });
-  await expectConflict(execution, body);
-  await expectConflict(execution, wrongRoot, "fixture_binding_mismatch");
+  const first = execution.fetch(query());
+  await arrived.promise;
+  const alarm = await ctx.storage.get("alarm");
+  await execution.alarm(); // stale alarm, current deadline still in the future
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  assert.equal((await (await execution.fetch(query())).json()).error, "execution_in_progress");
+  const conflict = async (door, request) => {
+    const reply = await door.fetch(request);
+    assert.equal(reply.status, 409);
+    assert.deepEqual(await reply.json(), { error: "execution_conflict" });
+  };
+  await conflict(execution, submission({ budget: { max_tasks: 1 } }));
+  await conflict(execution, submission({ deadline_ms: 9000 }));
+  assert.equal(await ctx.storage.get("alarm"), alarm);
+  done.resolve(Response.json(published));
+  assert.deepEqual(await (await first).json(), published);
+  const restored = new HostedExecution(ctx, e);
+  await conflict(restored, submission({ query: { input: { snapshot_version: 1 } } }));
+  await conflict(restored, submission({ deadline_ms: 9000 }));
+  await conflict(restored, submission({ deadline_at_ms: Date.now() + 500 }));
+  for (const change of [
+    { TABLES_CATALOG: e.TABLES_CATALOG.replace("fact/", "other/") },
+    { CONTROL_BUCKET: "other", BUCKET_ALLOWLIST: e.BUCKET_ALLOWLIST + ",other" },
+    { OUTPUT_URI_PREFIX: e.OUTPUT_URI_PREFIX + "other/" },
+    { SYNTHETIC_PROFILE_SHA256: "d".repeat(64) },
+  ]) {
+    await conflict(new HostedExecution(ctx, { ...e, ...change }), query());
+  }
+  assert.deepEqual(await (await restored.fetch(query())).json(), published);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+});
+
+test("a local Turntable adapter can replay publication after preflight consumes a different duration", async () => {
+  const ctx = { storage: storage() };
+  const snapshot = "b".repeat(64);
+  // orders-revenue/src/local_worker.rs::bound_execution_id, with the invocation
+  // selected by the host. Its relative preflight time is absent from this tuple.
+  const invocation = id => createHash("sha256").update(JSON.stringify([
+    "orders_revenue_v1", id, snapshot, "2026-01-01", "2026-02-01", "paid",
+  ])).digest("hex");
+  const execution_id = invocation("first-caller");
+  const answer = { ...published, execution_id };
+  const e = env({ COORDINATOR: namespace(() => Response.json(answer)) });
+  const door = new Execution(ctx, e);
+  const input = { execution_id, query: { kind: "aggregate", spec: {
+    input: { table: snapshot, snapshot_version: 0, predicate: [{ column: "status", op: "eq", value: "paid" }] },
+  } }, budget: { max_tasks: 128 } };
+  assert.equal((await door.fetch(submission(input))).status, 200);
+  const replay = await new Execution(ctx, e).fetch(submission({ ...input, deadline_ms: 930 }));
+  assert.deepEqual(await replay.json(), answer);
+  assert.equal((await door.fetch(submission({ ...input, deadline_at_ms: 500 }))).status, 409);
+  for (const change of [
+    r => r.query.spec.input.snapshot_version++,
+    r => { r.query.spec.input.table = "a".repeat(64); },
+    r => { r.query.spec.input.predicate[0].value = "refunded"; },
+    r => { r.budget.max_tasks = 1; },
+    r => { r.execution_id = invocation("second-caller"); },
+  ]) {
+    const attempt = { ...structuredClone(input), deadline_ms: 930 };
+    change(attempt);
+    const refused = await door.fetch(submission(attempt));
+    assert.equal(refused.status, 409);
+    assert.equal((await refused.json()).manifest, undefined);
+  }
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  const unpinned = structuredClone(input);
+  unpinned.query.spec.input.snapshot_version = null;
+  const other = new Execution({ storage: storage() }, e);
+  assert.equal((await other.fetch(submission(unpinned))).status, 200);
+  assert.equal((await other.fetch(submission({ ...unpinned, deadline_ms: 930 }))).status, 409);
+});
+
+test("adjacent u64 pins, indistinguishable after a JS JSON round trip, cannot share an answer", async () => {
+  const e = env({ COORDINATOR: namespace(() => Response.json(published)) });
+  const door = new Execution({ storage: storage() }, e);
+  const request = version => new Request(query(), { body:
+    `{"execution_id":"q-1","deadline_ms":1000,"query":{"snapshot_version":${version}}}` });
+  assert.equal((await door.fetch(request("9007199254740992"))).status, 200);
+  assert.equal((await door.fetch(request("9007199254740993"))).status, 409);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+});
+
+test("a lost POST reply is repaired by a bound status read only", async () => {
+  const ctx = { storage: storage() };
+  const digest = createHash("sha256").update(await query().text()).digest("hex");
+  const status = { state: "finished", status: 200, answer: published };
+  const answers = [
+    Response.json({ error: "unknown_execution" }, { status: 404 }),
+    Response.json(status),
+    Response.json(status, { headers: { "x-axon-query-sha256": "f".repeat(64) } }),
+    Response.json({ state: "running" }, { headers: { "x-axon-query-sha256": digest } }),
+    Response.json(status, { headers: { "x-axon-query-sha256": digest } }),
+  ];
+  const e = env({ COORDINATOR: namespace((_, req) => {
+    if (req.method === "POST") throw new Error("lost acknowledgement");
+    assert.equal(new URL(req.url).pathname, "/v1/queries/q-1");
+    return answers.shift();
+  }) });
+  const lost = await new Execution(ctx, e).fetch(query());
+  assert.equal(lost.status, 500);
+  assert.deepEqual(await lost.json(), { error: "outcome_unknown" });
+  assert.equal((await ctx.storage.get("request_v1")).request, digest);
+  for (const code of ["outcome_unknown", "outcome_unknown", "outcome_unknown", "execution_in_progress"]) {
+    assert.deepEqual(await (await new Execution(ctx, e).fetch(query())).json(), { error: code });
+    assert.equal(await ctx.storage.get("answer"), undefined);
+  }
+  for (let i = 0; i < 2; i++) assert.deepEqual(await (await new Execution(ctx, e).fetch(query())).json(), published);
+  assert.deepEqual(e.COORDINATOR.calls.map(call => call.method), ["POST", "GET", "GET", "GET", "GET", "GET"]);
+});
+
+test("an unbound legacy execution or answer cannot be adopted by resubmission", async () => {
+  const e = env();
+  const ctx = { storage: storage() };
+  await ctx.storage.put("execution_id", "q-1");
+  for (const finished of [false, true]) {
+    if (finished) await ctx.storage.put("answer", { status: 200, body: published });
+    const reply = await new Execution(ctx, e).fetch(query());
+    assert.equal(reply.status, 409);
+    assert.deepEqual(await reply.json(), { error: "execution_unbound" });
+  }
   assert.equal(e.COORDINATOR.calls.length, 0);
-  const current = new HostedExecution({ storage: storage() }, e);
-  assert.equal((await current.fetch(submit(body))).status, 200);
-  await expectConflict(current, wrongRoot, "fixture_binding_mismatch");
-  await expectConflict(current, JSON.stringify({ execution_id: "q-1", query: {} }));
-  assert.equal(e.COORDINATOR.calls.length, 1);
-});
-
-test("overlapping duplicates cannot replace the first execution's alarm or reach the coordinator", async () => {
-  const started = Promise.withResolvers();
-  const finish = Promise.withResolvers();
-  const e = env({ COORDINATOR: namespace(async () => {
-    started.resolve();
-    return finish.promise;
-  }) });
-  const alarms = [];
-  const ctx = { storage: { ...storage(), setAlarm: async at => alarms.push(at) } };
-  const execution = new Execution(ctx, e);
-  const body = await query().text();
-  const first = execution.fetch(submit(body));
-  await started.promise;
-  await expectConflict(execution, body, "execution_in_progress");
-  await expectConflict(execution, body.replace("1000", "100000"));
-  assert.equal(alarms.length, 1);
-  assert.equal(e.COORDINATOR.calls.length, 1);
-  finish.resolve(Response.json({ state: "published" }));
-  assert.equal((await first).status, 200);
-});
-
-test("interrupted forwards remain bound across restart without extending the cancellation deadline", async () => {
-  const alarms = [];
-  const ctx = { storage: { ...storage(), setAlarm: async at => alarms.push(at) } };
-  const e = env({ COORDINATOR: namespace(async (_, request) => {
-    if (request.url.endsWith("/cancel")) return Response.json({});
-    if (e.COORDINATOR.calls.length === 1) throw new Error("lost response");
-    if (e.COORDINATOR.calls.length === 2) return Response.json({ error: "busy" }, { status: 503 });
-    return Response.json({ error: "execution_in_progress" }, { status: 409 });
-  }) });
-  const body = await query().text();
-  await assert.rejects(new Execution(ctx, e).fetch(submit(body)), /lost response/);
-  const restarted = new Execution(ctx, e);
-  await expectConflict(restarted, body.replace("1000", "3000"));
-  assert.equal((await restarted.fetch(submit(body))).status, 503);
-  await expectConflict(restarted, body.replace("1000", "4000"));
-  await expectConflict(restarted, body, "execution_in_progress");
-  await expectConflict(restarted, body.replace("1000", "5000"));
-  assert.equal(alarms.length, 1);
-  assert.equal(e.COORDINATOR.calls.length, 3);
-  await restarted.alarm();
-  assert.equal(new URL(e.COORDINATOR.calls[3].url).pathname, "/v1/queries/q-1/cancel");
-});
-
-test("a pre-admission refusal releases the request binding for a corrected submission", async () => {
-  const e = env({ COORDINATOR: namespace(() => e.COORDINATOR.calls.length === 1
-    ? Response.json({ error: "budget_exceeded" }, { status: 422 })
-    : Response.json({ state: "published" })) });
-  const execution = new Execution({ storage: storage() }, e);
-  const body = await query().text();
-  assert.equal((await execution.fetch(submit(body))).status, 422);
-  await execution.alarm();
-  assert.equal(e.COORDINATOR.calls.length, 1);
-  assert.equal((await execution.fetch(submit(body.replace("1000", "500")))).status, 200);
-  await expectConflict(execution, body);
-  assert.equal(e.COORDINATOR.calls.length, 2);
 });
 
 test("an unanswered execution's alarm cancels it at the coordinator", async () => {
@@ -821,7 +907,10 @@ const tenantShares = ["alpha", "beta"].map((id, i) => ({
 
 test("tenant credentials scope Worker routing, replay, cancellation and alarm delivery", async () => {
   const [alpha, beta] = tenantShares;
-  const e = env({ AXON_TENANTS: JSON.stringify(tenantShares) });
+  const e = env({
+    AXON_TENANTS: JSON.stringify(tenantShares),
+    COORDINATOR: namespace(() => Response.json({ ...published, execution_id: "alpha_a" })),
+  });
   const control = (id, secret, suffix = "") => new Request("https://door/v1/queries/" + id + suffix, {
     method: suffix ? "POST" : "GET", headers: { [COORDINATOR_HEADER]: secret, "x-axon-tenant": "alpha" },
   });
@@ -855,10 +944,16 @@ test("tenant credentials scope Worker routing, replay, cancellation and alarm de
   assert.equal((await execution.fetch(control(id, alpha.secret))).status, 200);
   assert.equal(e.COORDINATOR.calls.at(-1).headers.get(COORDINATOR_HEADER), alpha.secret);
   ctx.storage.map.delete("answer");
+  const claim = await ctx.storage.get("request_v1");
+  assert.equal(claim.tenantId, alpha.id);
+  await execution.alarm();
+  assert.equal(e.COORDINATOR.calls.length, 2, "a stale alarm must respect the active deadline");
+  await ctx.storage.put("request_v1", { ...claim, cancelAt: 1 });
   const rotated = { ...alpha, secret: "rotated-test-credential".repeat(2) };
   e.AXON_TENANTS = JSON.stringify([rotated, beta]);
   await execution.alarm();
   assert.equal(e.COORDINATOR.calls.at(-1).headers.get(COORDINATOR_HEADER), rotated.secret);
+  assert.equal(new URL(e.COORDINATOR.calls.at(-1).url).pathname, "/v1/queries/alpha_a/cancel");
   const calls = e.COORDINATOR.calls.length;
   e.AXON_TENANTS = JSON.stringify([beta]);
   await execution.alarm();
@@ -866,6 +961,75 @@ test("tenant credentials scope Worker routing, replay, cancellation and alarm de
   delete e.AXON_TENANTS;
   await execution.alarm();
   assert.equal(e.COORDINATOR.calls.length, calls, "no fallback on policy removal");
+});
+
+test("an unresolved tenant claim can only be repaired by its owner's bound status read", async () => {
+  const [alpha, beta] = tenantShares;
+  const id = "alpha_lost";
+  const ctx = { storage: storage() };
+  const digest = createHash("sha256").update(await query(id).text()).digest("hex");
+  const answer = { ...published, execution_id: id };
+  const e = env({
+    AXON_TENANTS: JSON.stringify(tenantShares),
+    COORDINATOR: namespace((_, request) => {
+      if (request.method === "POST") throw new Error("lost reply");
+      return Response.json({ state: "finished", status: 200, answer }, {
+        headers: { "x-axon-query-sha256": digest },
+      });
+    }),
+  });
+  const send = secret => new Execution(ctx, e).fetch(query(id, secret));
+  const lost = await send(alpha.secret);
+  assert.deepEqual(await lost.json(), { error: "outcome_unknown" });
+  const alarm = await ctx.storage.get("alarm");
+  assert.equal((await send(beta.secret)).status, 403);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+
+  const rotated = { ...alpha, secret: "new-fixture-credential".repeat(2) };
+  e.AXON_TENANTS = JSON.stringify([rotated, beta]);
+  assert.equal((await send(alpha.secret)).status, 401);
+  assert.deepEqual(await (await send(rotated.secret)).json(), answer);
+  assert.deepEqual(e.COORDINATOR.calls.map(c => c.method), ["POST", "GET"]);
+  assert.equal(e.COORDINATOR.calls[1].headers.get(COORDINATOR_HEADER), rotated.secret);
+  assert.equal((await ctx.storage.get("request_v1")).request, digest);
+  assert.equal(await ctx.storage.get("alarm"), alarm);
+  assert.ok(!JSON.stringify([...ctx.storage.map]).includes(rotated.secret));
+
+  // Even with the wrong DO namespace a shared credential cannot inherit a tenant receipt.
+  delete e.AXON_TENANTS;
+  assert.deepEqual(await (await send(COORDINATOR_SECRET)).json(), { error: "execution_conflict" });
+  assert.equal(e.COORDINATOR.calls.length, 2);
+});
+
+test("tenant contention permits retry of the same wire request only", async () => {
+  const [alpha] = tenantShares;
+  const id = "alpha_busy";
+  const ctx = { storage: storage() };
+  const responses = [
+    Response.json({ error: "tenant_busy" }, { status: 429, headers: { "retry-after": "3" } }),
+    Response.json({ ...published, execution_id: id }),
+  ];
+  const e = env({ AXON_TENANTS: JSON.stringify(tenantShares), COORDINATOR: namespace(() => responses.shift()) });
+  const first = await new Execution(ctx, e).fetch(query(id, alpha.secret));
+  assert.equal(first.status, 429);
+  assert.equal(first.headers.get("retry-after"), "3");
+  assert.equal(await ctx.storage.get("alarm"), undefined);
+  const changed = new Request(query(id, alpha.secret), { body: (await query(id).text()) + " " });
+  assert.equal((await new Execution(ctx, e).fetch(changed)).status, 409);
+  assert.equal((await new Execution(ctx, e).fetch(query(id, alpha.secret))).status, 200);
+  assert.deepEqual(e.COORDINATOR.calls.map(c => c.method), ["POST", "POST"]);
+});
+
+test("malformed UTF-8 cannot collapse into a replacement character in a receipt", async () => {
+  const e = env();
+  const ctx = { storage: storage() };
+  const bytes = new TextEncoder().encode('{"execution_id":"q-1","deadline_ms":1000,"query":"X"}');
+  bytes[bytes.indexOf(88)] = 255;
+  assert.equal((await worker.fetch(submit(bytes), e)).status, 400);
+  assert.equal((await new Execution(ctx, e).fetch(submit(bytes))).status, 400);
+  assert.equal(ctx.storage.map.size, 0);
+  assert.equal(e.EXECUTION.calls.length, 0);
+  assert.equal(e.COORDINATOR.calls.length, 0);
 });
 
 test("malformed or conflicting tenant shares fail closed", async () => {
