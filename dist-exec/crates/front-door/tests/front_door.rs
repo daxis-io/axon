@@ -208,8 +208,30 @@ async fn a_query_publishes_and_answers_with_the_manifest_reference_only() {
     )
     .await;
     assert_eq!((status, &replay), (200, &answer));
-    let (_, status_doc) = get_json(&url, "/v1/queries/agg-1", Some(COORDINATOR_SECRET)).await;
+    // Changing the operation, budget or snapshot cannot recover the earlier manifest.
+    let original = aggregate_query("agg-1", 60_000);
+    let mut pinned = original.clone();
+    pinned["query"]["spec"]["input"]["snapshot_version"] = 1.into();
+    let mut budget = original.clone();
+    budget["budget"] = serde_json::json!({"max_tasks": 1});
+    for changed in [export_query("agg-1", 60_000), pinned, budget] {
+        let (status, _, conflict) = post_query(&url, Some(COORDINATOR_SECRET), &changed).await;
+        assert_eq!(status, 409);
+        assert_eq!(conflict["error"], "execution_conflict");
+        assert!(conflict.get("manifest").is_none());
+    }
+    let lookup = reqwest::Client::new()
+        .get(format!("{url}/v1/queries/agg-1"))
+        .header("x-axon-coordinator-secret", COORDINATOR_SECRET)
+        .send()
+        .await
+        .unwrap();
+    let expected =
+        axon_object_commit::checksum::sha256_hex(&serde_json::to_vec(&original).unwrap());
+    assert_eq!(lookup.headers()["x-axon-query-sha256"], expected.as_str());
+    let status_doc = lookup.json::<serde_json::Value>().await.unwrap();
     assert_eq!(status_doc["state"], "finished");
+    assert_eq!(status_doc["answer"], answer);
     // An export through the same door: hash partitioned, every row read back.
     let (status, _, answer) = post_query(
         &url,
@@ -263,6 +285,14 @@ async fn saturation_queues_a_bounded_number_then_answers_busy_with_retry_after()
         }
     };
     wait_for("running", 1).await;
+    for (request, expected) in [
+        (aggregate_query("sat-1", 60_000), "execution_in_progress"),
+        (export_query("sat-1", 60_000), "execution_conflict"),
+    ] {
+        let (status, _, reply) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        assert_eq!(status, 409);
+        assert_eq!(reply["error"], expected);
+    }
     let second = {
         let url = url.clone();
         tokio::spawn(async move {

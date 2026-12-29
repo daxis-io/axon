@@ -472,3 +472,21 @@ A `ScanToObjects` task with a `RowExchange` sink (a row scan, hash-partitioned o
 - Golden part and fail-closed rejections: `tests/row_exchange.rs`.
 
 **Broadcast exchange and fused probe scan (PR 5).** A `BroadcastExchange` sink (single routing: hash-partitioned by the keys into one partition) runs exactly as a `RowExchange` sink and, like it, is never shrunk by an executor. `export::scan_rows(task, io, clock, deadline_at_ms, consumer, metrics)` runs a row scan through the export pipeline (the same admissions, so the leaf memory contract) and hands every filtered batch to a `RowConsumer` (a broadcast join's probe side) instead of an encoder: what the consumer reports as `held` is charged as task state before every fetch and decode, each batch is charged (at its retained Arrow memory) before it is handed over, a zero-copy view of a larger decoded batch is compacted under reservation first, and a consumer that reports `stopped` (its join failed) stops the scan at its next decoded range, rows or not. Measured in `tests/probe_memory.rs` (counting allocator).
+
+## Local supplied-scan qualification
+
+Build the one-shot example from the `dist-exec` directory.
+
+```sh
+cargo +1.95.0 build --locked -p axon-scan-leaf --features native --example supplied_scan
+target/debug/examples/supplied_scan --capabilities
+```
+
+Turntable's `qualification/flow-axon-supplied` drives this example. The host
+owns authorization, descriptor and footer checks and the outer timeout.
+It supplies the SHA-256 of the exact compact, sorted UTF-8 JSON as the only
+argument and writes the `task`, `snapshot` and `objects` envelope on stdin.
+The receiver verifies bounds and the supplied file digest and executes the
+v1 task with `MemoryRangeReader`. It has no storage fallback or server.
+A successful run writes a validated `LeafResultV1` to stdout. On refusal
+discard the entire attempt. An envelope checksum alone grants no authority.

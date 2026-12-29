@@ -35,6 +35,73 @@ test("the resolved private graph excludes every local stand-in", async () => {
   await checkGraph(worker, "src/index.private.js");
 });
 
+test("workerd preserves an execution's binding and answer across a SQLite restart", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "axon-query-replay-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { outputFiles } = await build({
+    absWorkingDir: worker, entryPoints: ["src/index.js"], bundle: true,
+    format: "esm", write: false, external: ["cloudflare:workers"],
+  });
+  // Exercise the actual hosted Worker and Execution class. Only the container is a test double.
+  const script = outputFiles[0].text + `
+    export class CoordinatorProbe {
+      constructor(ctx) { this.storage = ctx.storage; }
+      async fetch(req) {
+        const count = await this.storage.get("posts") ?? 0;
+        if (req.method === "GET") return Response.json({ count });
+        await this.storage.put("posts", count + 1);
+        const { execution_id } = await req.json();
+        return Response.json({ state: "published", execution_id, manifest: { seal: "test" } });
+      }
+    }
+  `;
+  const start = () => new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1", cf: false, telemetry: { enabled: false },
+    resourcePersistencePath: dir,
+    workers: [{
+      name: "replay", compatibilityDate: "2026-11-01", modules: true,
+      script, r2Buckets: ["CONTROL"],
+      durableObjects: {
+        EXECUTION: { className: "Execution", useSQLite: true },
+        COORDINATOR: { className: "CoordinatorProbe", useSQLite: true },
+      },
+      bindings: {
+        COORDINATOR_SECRET: "coordinator", ALLOW_HOSTED: "1", SPEND_CAP_USD: "1",
+        STOP_OWNER: "test", CLOUDFLARE_ACCOUNT_ID: "0".repeat(32), OUTPUT_URI_PREFIX: "r2://exchange/test/",
+        CONTROL_BUCKET: "control", BUCKET_ALLOWLIST: "exchange,control",
+      },
+    }],
+  }));
+  const headers = { "x-axon-coordinator-secret": "coordinator", "content-type": "application/json" };
+  const send = (mf, version) => mf.dispatchFetch("https://door/v1/queries", {
+    method: "POST", headers, body: JSON.stringify({
+      execution_id: "orders", deadline_ms: 60000,
+      query: { kind: "aggregate", spec: { input: { table: "orders", snapshot_version: version } } },
+    }),
+  });
+  const first = start();
+  let answer;
+  try {
+    const result = await send(first, 0);
+    assert.equal(result.status, 200);
+    answer = await result.json();
+    assert.equal(answer.manifest.seal, "test");
+  } finally {
+    await first.dispose();
+  }
+  const second = start();
+  try {
+    const changed = await send(second, 1);
+    assert.equal(changed.status, 409);
+    assert.deepEqual(await changed.json(), { error: "execution_conflict" });
+    assert.deepEqual(await (await send(second, 0)).json(), answer);
+    const calls = await second.dispatchFetch("https://door/v1/metrics", { headers });
+    assert.deepEqual(await calls.json(), { count: 1 });
+  } finally {
+    await second.dispose();
+  }
+});
+
 test("a transitive re-export is inspected even when tree-shaken", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "axon-hosted-graph-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

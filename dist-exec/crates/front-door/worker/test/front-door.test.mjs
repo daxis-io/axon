@@ -459,16 +459,44 @@ test("the native executor service route needs the leaf secret", async () => {
 
 function storage() {
   const map = new Map();
+  let head = Promise.resolve();
   return {
     map,
     get: async (k) => map.get(k),
     put: async (k, v) => map.set(k, v),
     setAlarm: async (at) => map.set("alarm", at),
+    transaction(run) {
+      const result = head.then(async () => {
+        const copy = new Map(map);
+        const out = await run({
+          get: async key => Array.isArray(key)
+            ? new Map(key.filter(k => copy.has(k)).map(k => [k, copy.get(k)])) : copy.get(key),
+          put: async (key, value) => {
+            if (typeof key === "string") copy.set(key, value);
+            else for (const [k, v] of Object.entries(key)) copy.set(k, v);
+          },
+          setAlarm: async at => copy.set("alarm", at),
+          deleteAlarm: async () => copy.delete("alarm"),
+        });
+        map.clear();
+        for (const [k, v] of copy) map.set(k, v);
+        return out;
+      });
+      head = result.catch(() => {});
+      return result;
+    },
   };
 }
 
+const published = { execution_id: "q-1", state: "published", manifest: {} };
+function submission(overrides = {}) {
+  return new Request(query(), {
+    body: JSON.stringify({ execution_id: "q-1", deadline_ms: 1000, query: {}, ...overrides }),
+  });
+}
+
 test("the execution Durable Object checks the secret, forwards, records and replays", async () => {
-  let answers = [Response.json({ error: "busy" }, { status: 503, headers: { "retry-after": "2" } }), Response.json({ state: "published", manifest: {} })];
+  const answers = [Response.json({ error: "busy" }, { status: 503, headers: { "retry-after": "2" } }), Response.json(published)];
   const e = env({ COORDINATOR: namespace(() => answers.shift()) });
   const ctx = { storage: storage() };
   const execution = new Execution(ctx, e);
@@ -479,18 +507,151 @@ test("the execution Durable Object checks the secret, forwards, records and repl
   assert.equal(busy.status, 503);
   assert.equal(busy.headers.get("retry-after"), "2");
   assert.equal(await ctx.storage.get("answer"), undefined);
-  const published = await execution.fetch(query());
-  assert.equal(published.status, 200);
+  assert.equal(await ctx.storage.get("alarm"), undefined);
+  await execution.alarm();
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  assert.equal((await execution.fetch(submission({ query: { kind: "export" } }))).status, 409);
+  const success = await execution.fetch(query());
+  assert.equal(success.status, 200);
   assert.equal(e.COORDINATOR.calls.length, 2);
   assert.equal(e.COORDINATOR.calls[1].headers.get(COORDINATOR_HEADER), COORDINATOR_SECRET);
   assert.ok(ctx.storage.map.get("alarm") > Date.now());
   // Replayed from the Durable Object's record, without the coordinator.
   const replay = await execution.fetch(query());
-  assert.deepEqual(await replay.json(), { state: "published", manifest: {} });
+  assert.deepEqual(await replay.json(), published);
   assert.equal(e.COORDINATOR.calls.length, 2);
   // The deadline alarm does nothing once an answer is recorded.
   await execution.alarm();
   assert.equal(e.COORDINATOR.calls.length, 2);
+});
+
+test("the request and scope stay pinned across overlap, completion and DO restart", async () => {
+  const ctx = { storage: storage() };
+  const arrived = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  const e = hosted({ COORDINATOR: namespace(() => { arrived.resolve(); return done.promise; }) });
+  const execution = new HostedExecution(ctx, e);
+  const first = execution.fetch(query());
+  await arrived.promise;
+  const alarm = await ctx.storage.get("alarm");
+  await execution.alarm(); // stale alarm, current deadline still in the future
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  assert.equal((await (await execution.fetch(query())).json()).error, "execution_in_progress");
+  const conflict = async (door, request) => {
+    const reply = await door.fetch(request);
+    assert.equal(reply.status, 409);
+    assert.deepEqual(await reply.json(), { error: "execution_conflict" });
+  };
+  await conflict(execution, submission({ budget: { max_tasks: 1 } }));
+  await conflict(execution, submission({ deadline_ms: 9000 }));
+  assert.equal(await ctx.storage.get("alarm"), alarm);
+  done.resolve(Response.json(published));
+  assert.deepEqual(await (await first).json(), published);
+  const restored = new HostedExecution(ctx, e);
+  await conflict(restored, submission({ query: { input: { snapshot_version: 1 } } }));
+  await conflict(restored, submission({ deadline_ms: 9000 }));
+  await conflict(restored, submission({ deadline_at_ms: Date.now() + 500 }));
+  for (const change of [
+    { TABLES_CATALOG: e.TABLES_CATALOG.replace("fact/", "other/") },
+    { CONTROL_BUCKET: "other", BUCKET_ALLOWLIST: e.BUCKET_ALLOWLIST + ",other" },
+    { OUTPUT_URI_PREFIX: e.OUTPUT_URI_PREFIX + "other/" },
+    { SYNTHETIC_PROFILE_SHA256: "d".repeat(64) },
+  ]) {
+    await conflict(new HostedExecution(ctx, { ...e, ...change }), query());
+  }
+  assert.deepEqual(await (await restored.fetch(query())).json(), published);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+});
+
+test("a local Turntable adapter can replay publication after preflight consumes a different duration", async () => {
+  const ctx = { storage: storage() };
+  const snapshot = "b".repeat(64);
+  // orders-revenue/src/local_worker.rs::bound_execution_id, with the invocation
+  // selected by the host. Its relative preflight time is absent from this tuple.
+  const invocation = id => createHash("sha256").update(JSON.stringify([
+    "orders_revenue_v1", id, snapshot, "2026-01-01", "2026-02-01", "paid",
+  ])).digest("hex");
+  const execution_id = invocation("first-caller");
+  const answer = { ...published, execution_id };
+  const e = env({ COORDINATOR: namespace(() => Response.json(answer)) });
+  const door = new Execution(ctx, e);
+  const input = { execution_id, query: { kind: "aggregate", spec: {
+    input: { table: snapshot, snapshot_version: 0, predicate: [{ column: "status", op: "eq", value: "paid" }] },
+  } }, budget: { max_tasks: 128 } };
+  assert.equal((await door.fetch(submission(input))).status, 200);
+  const replay = await new Execution(ctx, e).fetch(submission({ ...input, deadline_ms: 930 }));
+  assert.deepEqual(await replay.json(), answer);
+  assert.equal((await door.fetch(submission({ ...input, deadline_at_ms: 500 }))).status, 409);
+  for (const change of [
+    r => r.query.spec.input.snapshot_version++,
+    r => { r.query.spec.input.table = "a".repeat(64); },
+    r => { r.query.spec.input.predicate[0].value = "refunded"; },
+    r => { r.budget.max_tasks = 1; },
+    r => { r.execution_id = invocation("second-caller"); },
+  ]) {
+    const attempt = { ...structuredClone(input), deadline_ms: 930 };
+    change(attempt);
+    const refused = await door.fetch(submission(attempt));
+    assert.equal(refused.status, 409);
+    assert.equal((await refused.json()).manifest, undefined);
+  }
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  const unpinned = structuredClone(input);
+  unpinned.query.spec.input.snapshot_version = null;
+  const other = new Execution({ storage: storage() }, e);
+  assert.equal((await other.fetch(submission(unpinned))).status, 200);
+  assert.equal((await other.fetch(submission({ ...unpinned, deadline_ms: 930 }))).status, 409);
+});
+
+test("adjacent u64 pins, indistinguishable after a JS JSON round trip, cannot share an answer", async () => {
+  const e = env({ COORDINATOR: namespace(() => Response.json(published)) });
+  const door = new Execution({ storage: storage() }, e);
+  const request = version => new Request(query(), { body:
+    `{"execution_id":"q-1","deadline_ms":1000,"query":{"snapshot_version":${version}}}` });
+  assert.equal((await door.fetch(request("9007199254740992"))).status, 200);
+  assert.equal((await door.fetch(request("9007199254740993"))).status, 409);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+});
+
+test("a lost POST reply is repaired by a bound status read only", async () => {
+  const ctx = { storage: storage() };
+  const digest = createHash("sha256").update(await query().text()).digest("hex");
+  const status = { state: "finished", status: 200, answer: published };
+  const answers = [
+    Response.json({ error: "unknown_execution" }, { status: 404 }),
+    Response.json(status),
+    Response.json(status, { headers: { "x-axon-query-sha256": "f".repeat(64) } }),
+    Response.json({ state: "running" }, { headers: { "x-axon-query-sha256": digest } }),
+    Response.json(status, { headers: { "x-axon-query-sha256": digest } }),
+  ];
+  const e = env({ COORDINATOR: namespace((_, req) => {
+    if (req.method === "POST") throw new Error("lost acknowledgement");
+    assert.equal(new URL(req.url).pathname, "/v1/queries/q-1");
+    return answers.shift();
+  }) });
+  const lost = await new Execution(ctx, e).fetch(query());
+  assert.equal(lost.status, 500);
+  assert.deepEqual(await lost.json(), { error: "outcome_unknown" });
+  assert.equal((await ctx.storage.get("request_v1")).request, digest);
+  for (const code of ["outcome_unknown", "outcome_unknown", "outcome_unknown", "execution_in_progress"]) {
+    assert.deepEqual(await (await new Execution(ctx, e).fetch(query())).json(), { error: code });
+    assert.equal(await ctx.storage.get("answer"), undefined);
+  }
+  for (let i = 0; i < 2; i++) assert.deepEqual(await (await new Execution(ctx, e).fetch(query())).json(), published);
+  assert.deepEqual(e.COORDINATOR.calls.map(call => call.method), ["POST", "GET", "GET", "GET", "GET", "GET"]);
+});
+
+test("an unbound legacy execution or answer cannot be adopted by resubmission", async () => {
+  const e = env();
+  const ctx = { storage: storage() };
+  await ctx.storage.put("execution_id", "q-1");
+  for (const finished of [false, true]) {
+    if (finished) await ctx.storage.put("answer", { status: 200, body: published });
+    const reply = await new Execution(ctx, e).fetch(query());
+    assert.equal(reply.status, 409);
+    assert.deepEqual(await reply.json(), { error: "execution_unbound" });
+  }
+  assert.equal(e.COORDINATOR.calls.length, 0);
 });
 
 test("an unanswered execution's alarm cancels it at the coordinator", async () => {
