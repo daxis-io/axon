@@ -502,7 +502,7 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
                 column: None,
                 alias: "n".into(),
             }],
-            partitions: 1,
+            partitions: 1.into(),
         }),
     };
     let path = if let Some(route) = &hosted {

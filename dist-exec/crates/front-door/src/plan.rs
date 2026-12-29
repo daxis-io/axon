@@ -6,20 +6,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axon_scan_coordinator::{
-    ExportSpec, JoinRoute, JoinSpec, OrderBySpec, Placement, ReduceSpec, RowNumberSpec,
-    ScanCoordinator, ScanRequest,
+    ExportSpec, JoinRoute, JoinSpec, OrderBySpec, Placement, PlanStats, ReduceSpec, RowNumberSpec,
+    ScanCoordinator, ScanRequest, DEFAULT_REDUCER_BUFFERED_BYTES,
 };
 use axon_scan_task::v3::{
     PartitionSchemeV3, PartitioningSpecV3, SortKeyV3, PARTITIONING_VERSION_V3,
 };
-use axon_scan_task::{AggFuncV2, AggSpecV2, PartialAggSpecV2, TaskLimitsV2};
+use axon_scan_task::{AggFuncV2, AggSpecV2, FileTaskV1, PartialAggSpecV2, TaskLimitsV2};
 use delta_kernel::expressions::{Expression, Scalar};
 use delta_kernel::Predicate;
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use object_store::ObjectStore;
 
 use crate::api::{
-    AggFuncV1, CmpOpV1, ComparisonV1, InputV1, PartitioningV1, QuerySpecV1, RouteV1, SortKeyV1,
+    AggFuncV1, CmpOpV1, ComparisonV1, InputV1, PartitioningV1, QuerySpecV1, ReducerPartitionsV1,
+    RouteV1, SortKeyV1,
 };
 use crate::budget::{PlanShape, ScanShape};
 
@@ -73,6 +74,12 @@ pub struct PlanDefaults {
     pub max_output_bytes: u64,
     pub max_groups: u64,
     pub max_distinct_values: u64,
+    /// Per-slot planning allowance for adaptive reducers. Zero disables coalescing.
+    /// Set no higher than the smallest eligible native executor's share.
+    pub adaptive_reducer_bytes: u64,
+    /// Reserve whole files for candidate aggregate leaf tasks before enabling
+    /// AXON_SMALL_PARQUET_READS on any scan Worker.
+    pub small_parquet_reads: bool,
 }
 
 impl Default for PlanDefaults {
@@ -83,6 +90,8 @@ impl Default for PlanDefaults {
             max_output_bytes: 32 << 20,
             max_groups: 1 << 20,
             max_distinct_values: 1 << 24,
+            adaptive_reducer_bytes: 64 << 20,
+            small_parquet_reads: false,
         }
     }
 }
@@ -219,12 +228,94 @@ fn request(
     })
 }
 
-/// Plans `request` once (metadata only), pins its snapshot version and returns its shape.
+/// This intentionally uses physical rows before DVs and filters. Each selected row
+/// contributes at most one partial group and at most one final group. No reliance
+/// on selectivity, cardinality estimates, compression ratio or hash uniformity.
+fn fits_one_reducer(
+    stats: &PlanStats,
+    schema: &serde_json::Value,
+    aggregate: &PartialAggSpecV2,
+    limits: &TaskLimitsV2,
+    allowance: u64,
+) -> bool {
+    // One fixed-width key and at most two integer states cost 64 + 3 * 32
+    // bytes/group in scan-reducer::group_state_bytes. reduce-task::Held charges
+    // twice that. Allow a further 256 bytes per serialized group, 192 bytes
+    // slack per row, and 16 MiB for chunk, ledger, protocol documents and encoder.
+    // This is a planning screen. Actual task and executor limits remain in force.
+    const BYTES_PER_ROW: u64 = 2 * 160 + 256 + 192;
+    const OVERHEAD: u64 = 16 << 20;
+    if !(1..=65_536).contains(&stats.rows)
+        || stats.rows > limits.max_groups
+        || stats.rows * 256 > limits.max_output_bytes
+        || OVERHEAD + stats.rows * BYTES_PER_ROW > allowance.min(DEFAULT_REDUCER_BUFFERED_BYTES)
+        || !(1..=128).contains(&stats.tasks)
+        || !(1..=128).contains(&stats.row_groups)
+        || !(1..=16 << 20).contains(&stats.projected_uncompressed_bytes)
+        || !(1..=2).contains(&aggregate.aggs.len())
+    {
+        return false;
+    }
+    let [key] = aggregate.group_by.as_slice() else {
+        return false;
+    };
+    let Some(fields) = schema.get("fields").and_then(|f| f.as_array()) else {
+        return false;
+    };
+    let integer = |column: &str| {
+        let mut found = fields.iter().filter(|f| f["name"].as_str() == Some(column));
+        let ty = found.next().and_then(|f| f["type"].as_str());
+        found.next().is_none() && matches!(ty, Some("byte" | "short" | "integer" | "long"))
+    };
+    integer(key)
+        && aggregate
+            .aggs
+            .iter()
+            .all(|a| match (a.func, a.column.as_deref()) {
+                (AggFuncV2::CountStar, None) => true,
+                (AggFuncV2::Count | AggFuncV2::Sum, Some(column)) => integer(column),
+                _ => false,
+            })
+}
+
+/// Mirror the static bounds of scan-leaf-worker's Staging::plan. Worker-local
+/// headroom and key checks may rule out staging later, so reserve conservatively.
+/// Staging is private to one task: a file split across tasks is charged each time.
+fn staged_scan_bytes(files: &[FileTaskV1], projected: u64) -> Result<u64, PlanFailure> {
+    const MAX_FILES: usize = 8;
+    const MAX_FILE: u64 = 768 << 10;
+    const MAX_TOTAL: u64 = 5 << 20;
+    if files.len() > MAX_FILES {
+        return Ok(projected);
+    }
+    let mut total = 0u64;
+    for file in files {
+        if file.deletion_vector.is_some() || !(1..=MAX_FILE).contains(&file.size) {
+            return Ok(projected);
+        }
+        total = add_scan_bytes(total, file.size)?;
+        if total > MAX_TOTAL {
+            return Ok(projected);
+        }
+    }
+    Ok(projected.max(total))
+}
+
+fn add_scan_bytes(total: u64, bytes: u64) -> Result<u64, PlanFailure> {
+    total
+        .checked_add(bytes)
+        .ok_or_else(|| PlanFailure::Plan("scan byte estimate overflow".into()))
+}
+
+/// Plans `request` once (metadata only), pinning snapshot version and output
+/// partition count together. The shape used for admission and the driver spec
+/// both come from this same request. Only an opt-in aggregate passes an allowance.
 async fn scan_shape(
     uri: &str,
     store: &Arc<dyn ObjectStore>,
     request: &mut ScanRequest,
-    aggregate: bool,
+    adaptive_bytes: Option<u64>,
+    small_parquet_reads: bool,
 ) -> Result<(ScanShape, u64), PlanFailure> {
     let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
     let plan = ScanCoordinator::new(uri, engine, store.clone())
@@ -232,16 +323,39 @@ async fn scan_shape(
         .await
         .map_err(|e| PlanFailure::Plan(e.to_string()))?;
     request.snapshot_version = Some(plan.snapshot_version);
+    if let (Some(bytes), Some(aggregate), Some(2..)) = (
+        adaptive_bytes,
+        &request.aggregate,
+        request.output_partitions,
+    ) {
+        if fits_one_reducer(
+            &plan.stats,
+            &plan.template.logical_schema,
+            aggregate,
+            &request.limits,
+            bytes,
+        ) {
+            request.output_partitions = Some(1);
+        }
+    }
     let mut shape = ScanShape {
         files: plan.stats.files,
         row_groups: plan.stats.row_groups,
         columns: request.projection.len() as u64,
-        aggregate,
+        aggregate: request.aggregate.is_some(),
         ..ScanShape::default()
     };
+    let reserve_files =
+        small_parquet_reads && shape.aggregate && !crate::synthetic::is_fixture(uri);
     for task in &plan.tasks {
-        shape.compressed_bytes += task.projected_compressed_bytes;
-        shape.uncompressed_bytes += task.projected_uncompressed_bytes;
+        let bytes = if reserve_files && task.placement == Placement::Leaf {
+            staged_scan_bytes(task.task.files(), task.projected_compressed_bytes)?
+        } else {
+            task.projected_compressed_bytes
+        };
+        shape.compressed_bytes = add_scan_bytes(shape.compressed_bytes, bytes)?;
+        shape.uncompressed_bytes =
+            add_scan_bytes(shape.uncompressed_bytes, task.projected_uncompressed_bytes)?;
         match task.placement {
             Placement::Leaf => shape.leaf_tasks += 1,
             Placement::Native => shape.native_tasks += 1,
@@ -310,15 +424,24 @@ pub async fn plan(
                     })
                     .collect(),
             });
-            let p = partitions(q.partitions)?;
-            req.output_partitions = (!q.group_by.is_empty()).then_some(p);
-            let (scan, version) = scan_shape(&uri, store, &mut req, true).await?;
-            shape.snapshot_versions.push(version);
-            shape.run_tasks = if q.group_by.is_empty() {
-                1
-            } else {
-                u64::from(p)
+            let (fallback, adaptive_bytes) = match q.partitions {
+                ReducerPartitionsV1::Fixed(p) => (partitions(p)?, None),
+                ReducerPartitionsV1::Auto { auto } => {
+                    (partitions(auto)?, Some(defaults.adaptive_reducer_bytes))
+                }
             };
+            req.output_partitions = (!q.group_by.is_empty()).then_some(fallback);
+            let (scan, version) = scan_shape(
+                &uri,
+                store,
+                &mut req,
+                adaptive_bytes,
+                defaults.small_parquet_reads,
+            )
+            .await?;
+            let p = req.output_partitions.unwrap_or(1);
+            shape.snapshot_versions.push(version);
+            shape.run_tasks = u64::from(p);
             shape.run_stages = 1;
             shape.run_bytes = (scan.uncompressed_bytes / 20).max(1);
             shape.scans.push(scan);
@@ -345,7 +468,7 @@ pub async fn plan(
                     num_partitions: partitions(*n)?,
                 },
             };
-            let (scan, version) = scan_shape(&uri, store, &mut req, false).await?;
+            let (scan, version) = scan_shape(&uri, store, &mut req, None, false).await?;
             shape.snapshot_versions.push(version);
             shape.scans.push(scan);
             Planned::Export {
@@ -374,8 +497,8 @@ pub async fn plan(
                 RouteV1::Broadcast => JoinRoute::Broadcast,
             };
             spec.output_names = q.output_names.clone();
-            let (left, lv) = scan_shape(&luri, store, &mut lreq, false).await?;
-            let (right, rv) = scan_shape(&ruri, store, &mut rreq, false).await?;
+            let (left, lv) = scan_shape(&luri, store, &mut lreq, None, false).await?;
+            let (right, rv) = scan_shape(&ruri, store, &mut rreq, None, false).await?;
             shape.snapshot_versions = vec![lv, rv];
             shape.run_tasks = u64::from(p).max(left.leaf_tasks + left.native_tasks);
             shape.run_stages = 1;
@@ -398,7 +521,7 @@ pub async fn plan(
             let mut spec = OrderBySpec::new(output_root, sort_keys(&q.order), q.sort_tasks);
             spec.limit = q.limit;
             spec.offset = q.offset;
-            let (scan, version) = scan_shape(&uri, store, &mut req, false).await?;
+            let (scan, version) = scan_shape(&uri, store, &mut req, None, false).await?;
             shape.snapshot_versions.push(version);
             let sorts = u64::from(q.sort_tasks);
             let fan_in = u64::from(spec.fan_in.max(2));
@@ -425,7 +548,7 @@ pub async fn plan(
             let by: Vec<&str> = q.partition_by.iter().map(String::as_str).collect();
             let spec =
                 RowNumberSpec::new(output_root, p, &by, sort_keys(&q.order), sort_keys(&q.ties));
-            let (scan, version) = scan_shape(&uri, store, &mut req, false).await?;
+            let (scan, version) = scan_shape(&uri, store, &mut req, None, false).await?;
             shape.snapshot_versions.push(version);
             shape.run_tasks = u64::from(p);
             shape.run_stages = 1;
@@ -444,6 +567,162 @@ pub async fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_file_floor_never_discounts_projected_bytes_or_partially_stages_a_task() {
+        let file = FileTaskV1 {
+            path: "a.parquet".into(),
+            size: 640 << 10,
+            modification_time: 0,
+            num_records: None,
+            partition_values: Default::default(),
+            deletion_vector: None,
+            transform: None,
+            row_groups: vec![],
+            non_finite_partitions: vec![],
+        };
+        let mut files = vec![file; 8];
+        for (i, f) in files.iter_mut().enumerate() {
+            f.path = format!("{i}.parquet");
+        }
+        assert_eq!(staged_scan_bytes(&files, 7).unwrap(), 5 << 20);
+        assert_eq!(staged_scan_bytes(&files, 6 << 20).unwrap(), 6 << 20);
+        files[0].size += 1;
+        assert_eq!(staged_scan_bytes(&files, 7).unwrap(), 7);
+        files[0].size = (768 << 10) + 1;
+        assert_eq!(staged_scan_bytes(&files[..2], 7).unwrap(), 7);
+        assert!(matches!(
+            add_scan_bytes(u64::MAX, 1),
+            Err(PlanFailure::Plan(_))
+        ));
+    }
+
+    #[test]
+    fn adaptive_reducer_requires_known_bounded_state() {
+        let schema = serde_json::json!({"type": "struct", "fields": [
+            {"name": "k", "type": "long"}, {"name": "id", "type": "integer"}
+        ]});
+        let mut stats = PlanStats {
+            tasks: 1,
+            row_groups: 4,
+            rows: 65_536,
+            projected_uncompressed_bytes: 2 << 20,
+            ..PlanStats::default()
+        };
+        let mut limits = TaskLimitsV2 {
+            max_buffered_bytes: 16 << 20,
+            max_groups: 65_536,
+            max_output_bytes: 32 << 20,
+            deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
+        };
+        let mut agg = PartialAggSpecV2 {
+            group_by: vec!["k".into()],
+            aggs: vec![
+                AggSpecV2 {
+                    func: AggFuncV2::CountStar,
+                    column: None,
+                    alias: "n".into(),
+                },
+                AggSpecV2 {
+                    func: AggFuncV2::Sum,
+                    column: Some("id".into()),
+                    alias: "s".into(),
+                },
+            ],
+        };
+        let bytes = PlanDefaults::default().adaptive_reducer_bytes;
+        assert!(fits_one_reducer(&stats, &schema, &agg, &limits, bytes));
+        assert!(!fits_one_reducer(&stats, &schema, &agg, &limits, bytes - 1));
+        assert!(!fits_one_reducer(&stats, &schema, &agg, &limits, 0));
+        let fits = |s: &PlanStats, a: &PartialAggSpecV2, l: &TaskLimitsV2| {
+            fits_one_reducer(s, &schema, a, l, bytes)
+        };
+        limits.max_groups -= 1;
+        assert!(!fits(&stats, &agg, &limits));
+        limits.max_groups = u64::MAX;
+        limits.max_output_bytes = 1;
+        assert!(!fits(&stats, &agg, &limits));
+        limits.max_output_bytes = 32 << 20;
+        // A DV or a selective predicate can't make a large input qualify.
+        stats.rows_deleted_by_dv = 65_535;
+        for n in [65_537, u64::MAX, 0] {
+            stats.rows = n;
+            assert!(!fits_one_reducer(&stats, &schema, &agg, &limits, u64::MAX));
+        }
+        stats.rows_deleted_by_dv = 0;
+        stats.rows = 1;
+        for s in [
+            PlanStats {
+                tasks: 0,
+                ..stats.clone()
+            },
+            PlanStats {
+                row_groups: 129,
+                ..stats.clone()
+            },
+            PlanStats {
+                projected_uncompressed_bytes: 0,
+                ..stats.clone()
+            },
+            PlanStats {
+                projected_uncompressed_bytes: (16 << 20) + 1,
+                ..stats.clone()
+            },
+        ] {
+            assert!(!fits(&s, &agg, &limits));
+        }
+        assert!(fits(&stats, &agg, &limits));
+        for ty in ["string", "binary", "double", "decimal(10,2)", "array"] {
+            for i in [0, 1] {
+                let mut bad = schema.clone();
+                bad["fields"][i]["type"] = ty.into();
+                assert!(!fits_one_reducer(&stats, &bad, &agg, &limits, bytes));
+            }
+        }
+        assert!(!fits_one_reducer(
+            &stats,
+            &serde_json::Value::Null,
+            &agg,
+            &limits,
+            bytes
+        ));
+        agg.aggs[1].func = AggFuncV2::CountDistinct;
+        assert!(!fits(&stats, &agg, &limits));
+        agg.aggs[1].func = AggFuncV2::Count;
+        assert!(fits(&stats, &agg, &limits));
+        agg.group_by.push("id".into());
+        assert!(!fits(&stats, &agg, &limits));
+        agg.group_by.clear();
+        assert!(!fits(&stats, &agg, &limits));
+    }
+
+    #[test]
+    fn adaptive_partitions_are_opt_in_and_strict() {
+        for (text, expected) in [
+            ("4", ReducerPartitionsV1::Fixed(4)),
+            (r#"{"auto":4}"#, ReducerPartitionsV1::Auto { auto: 4 }),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<ReducerPartitionsV1>(text).unwrap(),
+                expected
+            );
+            assert_eq!(serde_json::to_string(&expected).unwrap(), text);
+        }
+        for bad in [
+            r#"{"auto":2,"partitions":4}"#,
+            r#"{"auto":null}"#,
+            r#"{"auto":"2"}"#,
+            "null",
+            "true",
+            "-1",
+        ] {
+            assert!(
+                serde_json::from_str::<ReducerPartitionsV1>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn the_catalog_is_an_allowlist_of_table_roots() {

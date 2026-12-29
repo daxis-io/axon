@@ -720,7 +720,7 @@ fn count_query(version: u64) -> QuerySpecV1 {
             column: None,
             alias: "row_count".into(),
         }],
-        partitions: 1,
+        partitions: 1.into(),
     })
 }
 
