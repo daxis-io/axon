@@ -57,6 +57,8 @@ impl Principal {
 pub(crate) struct Tenant {
     policy: Policy,
     requests: Arc<Semaphore>,
+    monitors: Mutex<fleet::Monitors>,
+    controls: Arc<Semaphore>,
     used: Mutex<Used>,
     refused: AtomicU64,
 }
@@ -112,6 +114,8 @@ impl Tenants {
             }
             tenants.push(Arc::new(Tenant {
                 requests: Arc::new(Semaphore::new(policy.max_outstanding)),
+                monitors: Mutex::default(),
+                controls: Arc::new(Semaphore::new(policy.max_outstanding.min(8))),
                 policy,
                 used: Mutex::default(),
                 refused: AtomicU64::new(0),
@@ -170,6 +174,18 @@ pub(crate) struct RequestShare {
 }
 
 impl Tenant {
+    // Keep a control path available when every request slot is occupied.
+    // Do not allow unbounded remote lookups for arbitrary client ids.
+    pub(crate) fn try_control(&self) -> Option<OwnedSemaphorePermit> {
+        self.controls
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            })
+            .ok()
+    }
+
     pub fn owns(&self, id: &str) -> bool {
         id.split_once('_')
             .is_some_and(|(name, suffix)| name == self.policy.id && !suffix.is_empty())

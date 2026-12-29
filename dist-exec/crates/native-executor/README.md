@@ -49,3 +49,95 @@ Supply the environment and secret to the container through the container's Worke
 Pin the base images by digest for reproducible production builds.
 
 `Dockerfile.dockerignore` beside the Dockerfile applies to the workspace-wide build context when Docker builds this Dockerfile. Wrangler's Containers build ignores per-Dockerfile ignore files and reads only `.dockerignore` at the context root, so `dist-exec/.dockerignore` mirrors it (a test keeps the two in sync). Without it, `target/` and `node_modules/` directories would be sent as build context.
+
+## Shared tenant limits for native V3 attempts
+
+A coordinator can close a query and free its grant while a buffering proxy keeps
+a native handler alive. To bound those copies, configure a dedicated pool of
+V3 executors with a shared attempt store. Every physical delivery gets a
+fresh, worker-generated 128-bit token, even if the task, fence and invocation
+ID are identical. All workers in the pool must use the same policy and store.
+
+### Configuration
+
+Use a separate dispatch secret held only by tenant-aware coordinators.
+Authenticate the end user at the front door. Executors require exactly one
+valid `x-leaf-shared-secret` header on V3 dispatches and derive the tenant
+from the validated `<tenant>_<suffix>` execution ID. A client-supplied tenant
+header cannot select a share. Anyone holding the dispatch secret can act for
+any configured tenant. Never give it to clients. Use a separate pool and
+secret for legacy scans and COUNT qualification.
+
+Set `AXON_WORKER_TENANTS` to a JSON array with no user credentials. For
+example, this policy needs at least two local slots and 320 MiB of worker
+buffer capacity. To allow the second tenant 256 MiB per slot on a two-slot
+worker, provision at least 512 MiB of worker buffers.
+
+```json
+[
+  {"id":"alpha","max_cpu_slots":1,"max_memory_bytes":67108864},
+  {"id":"beta","max_cpu_slots":1,"max_memory_bytes":268435456}
+]
+```
+
+- Configure 1–256 unique tenants, matching the front-door IDs. Each gets
+  1–512 concurrent attempts across the native pool. Keep the total slots
+  and bytes within each worker's `MAX_CONCURRENT_SCANS` and `MAX_BUFFERED_BYTES`.
+  The per-attempt buffer share is the smaller of the worker budget divided
+  by worker slots and the tenant budget divided by tenant slots, rounded
+  down. Use at least four bytes per slot for the join and sort subdivisions.
+  Allow headroom for bodies, codecs, transient allocations and other services.
+- Use a **dedicated AWS S3 bucket** in `AXON_ATTEMPT_BUCKET`. Set
+  `AXON_ATTEMPT_AWS_REGION`, `AXON_ATTEMPT_AWS_ACCESS_KEY_ID` and
+  `AXON_ATTEMPT_AWS_SECRET_ACCESS_KEY` through the deployment's secret manager.
+  Set `AXON_ATTEMPT_AWS_SESSION_TOKEN` for temporary credentials. Rotate these
+  settings before expiry. The binary uses explicit credentials for this
+  bucket and will not fall back to table, control or output credentials.
+- Grant the worker identity read and conditional create/replace access on
+  `worker-attempts/v1/<tenant>.json` only. S3 must report absent keys as
+  missing. Supply narrowly scoped list permission if required, or pre-create
+  the initial records with the same policy before restricting access.
+  Forbid deletes, expiration, old-version restoration and unconditional
+  overwrites. Keep coordinator control permissions read-only at workers.
+  Protect the bucket from other writers. The binary rejects overlap with
+  configured table, output and control bucket names.
+- Omit the policy and all attempt settings to keep legacy behavior.
+  Partial configuration, COUNT qualification and scan-only mode are
+  incompatible with this policy. With the policy enabled, `/scan` returns
+  403. The hosted Worker does not pass these settings to containers.
+  Configure the native service directly. Drain old workers and pending
+  requests before rollout, rollback or changing policy. Mixed pools bypass
+  the limit.
+
+### Accounting and recovery
+
+A request must pass the global connection, body and concurrency guards.
+After authentication and envelope parsing the worker obtains a local
+permit and conditionally records a charge before operator I/O. A busy
+worker or fleet returns retryable `503 busy`. An unknown tenant gets 403.
+Invalid records, policy mismatch or an unavailable ledger return
+`503 worker_admission_unavailable`. Do not retry these as ordinary busy
+responses. The normal path adds two reads and two conditional writes per
+task. Budget for this cost, including retries. Each mutation is bounded
+to 16 rounds and five seconds. Responses wait for release only within
+the remaining worker and task deadlines. If the budget expires, the original
+outcome is preserved and the release continues in a separate actor.
+A dropped HTTP future signals the same actor to finish release even if
+a conditional create is already in flight.
+
+Monitor `worker_tenants` (local gauges and refusal counts) and
+`worker_attempt_ops` (store calls and byte counts) on `/v1/metrics`.
+Inspect the store's `active` tokens for fleet occupancy. A crash or lost
+write acknowledgement can strand capacity. No timer, coordinator
+cancellation or STOP releases a worker token. On `claim_unconfirmed`,
+`release_unconfirmed` or unresolved admission failures, stop dispatch,
+fence the entire prior pool and drain all handlers, retries, proxies and
+pending store writes.
+Retain the records for audit. Start a coordinated replacement with an
+empty dedicated bucket only after proving the prior pool cannot resume.
+Never clear tokens solely because a deadline elapsed.
+
+The limit covers native V3 handler concurrency and operator buffer shares.
+It does not bound CPU time, resident memory, pre-admission HTTP buffers,
+asynchronous cleanup, provider work after handler exit or other execution
+environments. Monitor process and cgroup limits independently.

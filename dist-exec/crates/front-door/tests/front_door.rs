@@ -1841,7 +1841,12 @@ mod tenant_admission {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tenant_cancellation_during_a_native_read() {
-        probe_native_cancellation(false).await;
+        probe_native_cancellation(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_on_another_coordinator_interrupts_the_owners_native_read() {
+        probe_native_cancellation(false, true).await;
     }
 
     // Fault injection. A buffered intermediary can keep executing the downstream
@@ -1849,10 +1854,134 @@ mod tenant_admission {
     // without requiring future workers to continue doing cancelled work.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tenant_cancellation_with_buffered_worker_request() {
-        probe_native_cancellation(true).await;
+        probe_native_cancellation(true, false).await;
     }
 
-    async fn probe_native_cancellation(buffered: bool) {
+    // Two distinct coordinator and worker instances. The proxy keeps the
+    // first handler alive after cancellation, so a local semaphore at the
+    // second worker cannot account for the occupied slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn buffered_attempt_stays_charged_when_retry_moves_to_another_worker() {
+        use axon_object_commit::{CommitStore, MemoryCommitStore};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let ledger: Arc<dyn CommitStore> = Arc::new(MemoryCommitStore::new(Arc::new(
+            axon_object_commit::clock::SystemClock,
+        )));
+        let workers = json!([
+            {"id":"alpha","max_cpu_slots":1,"max_memory_bytes":64 << 20},
+            {"id":"beta","max_cpu_slots":1,"max_memory_bytes":256 << 20}
+        ])
+        .to_string();
+        let slow = || {
+            Arc::new(SlowStore::new(Arc::new(
+                object_store::local::LocalFileSystem::new(),
+            )))
+        };
+        let first = slow();
+        let held = first.hold_next_read();
+        let reader = axon_scan_leaf::ObjectStoreRangeReader::new(first.clone(), "file:///");
+        let mut stack = Stack::with_native(4, reader, Some((&workers, ledger.clone())), |app| {
+            app.layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    tokio::spawn(next.run(req)).await.unwrap()
+                },
+            ))
+        })
+        .await;
+        stack.tenant_policy = Some(policy(64 << 20, 1));
+        let second = slow();
+        let mut peer = axon_native_executor::Config::new(
+            LEAF_SECRET.into(),
+            axon_scan_leaf::ObjectStoreRangeReader::new(second.clone(), "file:///"),
+            file_url(&stack.tables),
+        );
+        peer.set_concurrency(4);
+        peer.output = Some(axon_native_executor::OutputConfig {
+            root: stack.authorized.clone(),
+            store: stack.output.clone(),
+        });
+        peer.set_worker_tenants(&workers, ledger.clone()).unwrap();
+        let peer = Arc::new(peer);
+        let (second_url, peer_server) = serve(axon_native_executor::app(peer.clone())).await;
+        let pool = stack.executor_url.clone();
+        let (owner, _a) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let (other, _b) = stack.front_door(&second_url, LEAF_SECRET, 3, 2, None).await;
+        let original = tokio::spawn(async move {
+            post_query(&owner, Some(ALPHA), &export_query("alpha_blocked", 60_000)).await
+        });
+        timeout(WAIT, async {
+            while !first.held.load(SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("no first read");
+        let cancel = reqwest::Client::new()
+            .post(format!("{other}/v1/queries/alpha_blocked/cancel"))
+            .header(HEADER, ALPHA)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), 202);
+        let (status, _, body) = timeout(WAIT, original).await.unwrap().unwrap();
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "cancelled");
+        assert_eq!(
+            stack.execution_state("alpha_blocked").await.as_deref(),
+            Some("Cancelled")
+        );
+        assert!(!held.is_closed());
+        let (status, _, body) = post_query(
+            &other,
+            Some(BETA),
+            &aggregate_query("beta_while_held", 60_000),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let calls = second.calls.load(SeqCst);
+        let retry = tokio::spawn(async move {
+            post_query(&other, Some(ALPHA), &export_query("alpha_retry", 60_000)).await
+        });
+        timeout(WAIT, async {
+            while peer.counters().refused_busy.load(SeqCst) == 0 {
+                assert!(!retry.is_finished(), "retry bypassed the occupied slot");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("second worker failed to reject the retry");
+        assert_eq!(
+            second.calls.load(SeqCst),
+            calls,
+            "retry performed I/O while old read was held"
+        );
+        assert!(!held.is_closed());
+        let active = || async {
+            let raw = ledger
+                .get("worker-attempts/v1/alpha.json", 128 << 10)
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice::<Value>(&raw.bytes).unwrap()["active"].clone()
+        };
+        let charges = active().await;
+        assert_eq!(charges.as_array().unwrap().len(), 1);
+        assert_eq!(charges[0]["execution"], "alpha_blocked");
+        drop(held);
+        let (status, _, body) = timeout(WAIT, retry).await.unwrap().unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(second.calls.load(SeqCst) > calls);
+        assert_eq!(active().await, json!([]));
+        assert_eq!(
+            stack.execution_state("alpha_blocked").await.as_deref(),
+            Some("Cancelled")
+        );
+        eprintln!("BUFFERED_FLEET refused_busy={} peer_reads_before_release=0 beta_status=200 retry_status={status} remaining_charges=0",peer.counters().refused_busy.load(SeqCst));
+        peer_server.abort();
+    }
+
+    async fn probe_native_cancellation(buffered: bool, remote: bool) {
         use std::sync::atomic::Ordering::SeqCst;
         use std::time::Instant;
 
@@ -1861,7 +1990,7 @@ mod tenant_admission {
         )));
         let mut read = store.hold_next_read();
         let reader = axon_scan_leaf::ObjectStoreRangeReader::new(store.clone(), "file:///");
-        let mut stack = Stack::with_native(4, reader, |app| {
+        let mut stack = Stack::with_native(4, reader, None, |app| {
             if buffered {
                 app.layer(axum::middleware::from_fn(
                     |req: axum::extract::Request, next: axum::middleware::Next| async move {
@@ -1876,6 +2005,11 @@ mod tenant_admission {
         stack.tenant_policy = Some(policy(64 << 20, 1));
         let pool = stack.executor_url.clone();
         let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let control_url = if remote {
+            stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await.0
+        } else {
+            url.clone()
+        };
         let native = &stack.executor_config;
         let submit = |query| {
             let url = url.clone();
@@ -1903,9 +2037,16 @@ mod tenant_admission {
         assert_eq!(status, 429, "{body}");
         assert_eq!(body["error"], "tenant_busy");
         let client = reqwest::Client::new();
+        if remote {
+            let path = "/v1/queries/alpha_held";
+            assert_eq!(get_json(&control_url, path, Some(BETA)).await.0, 403);
+            let (status, body) = get_json(&control_url, path, Some(ALPHA)).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["state"], "admitted");
+        }
         let cancel = |token: &str| {
             client
-                .post(format!("{url}/v1/queries/alpha_held/cancel"))
+                .post(format!("{control_url}/v1/queries/alpha_held/cancel"))
                 .header(HEADER, token)
                 .send()
         };
@@ -1970,6 +2111,9 @@ mod tenant_admission {
         if !buffered {
             assert_eq!(overlap, 1);
         }
+        if remote {
+            assert_eq!(cancel(ALPHA).await.unwrap().status(), 404);
+        }
         let retry_us = cancelling.elapsed().as_micros();
         drop(read);
         drop(retry_read);
@@ -1987,6 +2131,7 @@ mod tenant_admission {
             "TENANT_PROBE {}",
             json!({
                 "buffered": buffered,
+                "remote": remote,
                 "first_read_us": dispatch_us,
                 "beta_aggregate_us": beta_us,
                 "cancel_accepted_us": accepted_us,

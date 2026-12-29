@@ -128,6 +128,7 @@ impl Stack {
         Self::with_native(
             concurrency,
             axon_scan_leaf::ObjectStoreRangeReader::local(),
+            None,
             |router| router,
         )
         .await
@@ -137,6 +138,7 @@ impl Stack {
     pub async fn with_native(
         concurrency: usize,
         reader: axon_scan_leaf::ObjectStoreRangeReader,
+        workers: Option<(&str, Arc<dyn CommitStore>)>,
         wrap: impl FnOnce(axum::Router) -> axum::Router,
     ) -> Stack {
         let dir = tempfile::tempdir().unwrap();
@@ -162,6 +164,9 @@ impl Stack {
             root: authorized.clone(),
             store: output.clone(),
         });
+        if let Some((policy, ledger)) = workers {
+            config.set_worker_tenants(policy, ledger).unwrap();
+        }
         let config = Arc::new(config);
         let (executor_url, server) = serve(wrap(axon_native_executor::app(config.clone()))).await;
         Stack {
