@@ -130,6 +130,22 @@ pub struct SortKeyV1 {
     pub nulls_first: bool,
 }
 
+/// A numeric width always means exactly that width for grouped aggregates.
+/// Only `{"auto": P}` permits the planner to coalesce to one reducer. P is the
+/// fallback, validated even if the input turns out to be tiny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ReducerPartitionsV1 {
+    Fixed(u32),
+    Auto { auto: u32 },
+}
+
+impl From<u32> for ReducerPartitionsV1 {
+    fn from(width: u32) -> Self {
+        Self::Fixed(width)
+    }
+}
+
 /// `GROUP BY` aggregate through remote partitioned reducers (workloads W1, W3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,7 +153,7 @@ pub struct AggregateQueryV1 {
     pub input: InputV1,
     pub group_by: Vec<String>,
     pub aggregates: Vec<AggregateV1>,
-    pub partitions: u32,
+    pub partitions: ReducerPartitionsV1,
 }
 
 /// Manifest-only Parquet export (W2, W4).

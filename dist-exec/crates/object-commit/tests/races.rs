@@ -96,8 +96,8 @@ fn publish_paused_before_its_commit_cannot_cross_the_deadline() {
         let r = write(&store, &root, &id, &[(0, "a", "x")]).await;
         c.accept(&id, &r).await.unwrap();
         let seal = c.seal_stage("e", "s").await.unwrap();
-        // The second read of the execution record is the commit's own read.
-        let paused = Pause::new(&store, "get", "_execution.json", 1);
+        // Pause at the last independent winner read, before the publish deadline check.
+        let paused = Pause::new(&store, "get", "/t/_fence.json", 0);
         let pc = coord(&paused, &root, &clock, "b");
         let (published, ()) = join(pc.publish("e", "s", &seal), async {
             paused.gate.reached().await;

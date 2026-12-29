@@ -906,13 +906,22 @@ pub async fn stale_fences<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenario
 pub async fn coordinator_restart<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenario {
     let exec = "restart";
     env.setup(exec, &[("scan", &["t0", "t1"])]).await?;
-    let crashing = FaultyStore::new(env.store)
-        .with_rule(FaultRule::new(Op::PutIfMatch, "/t1/_fence.json", Fault::FailAfter).skip(1))
-        .with_rule(
-            FaultRule::new(Op::Get, "/t1/_fence.json", Fault::FailBefore)
-                .skip(3)
-                .times(100),
-        );
+    // Lose the winner CAS acknowledgement and prevent read-back until restart.
+    // Anchor the crash to the writes (grant, then winner), independent of GET count.
+    let mut swaps = 0;
+    let crashing = FaultyStore::new(env.store).with_injector(Box::new(move |op, key| {
+        if !key.ends_with("/t1/_fence.json") {
+            return None;
+        }
+        match op {
+            Op::PutIfMatch => {
+                swaps += 1;
+                (swaps == 2).then_some(Fault::FailAfter)
+            }
+            Op::Get if swaps >= 2 => Some(Fault::FailBefore),
+            _ => None,
+        }
+    }));
     let a = env.coordinator_on(&crashing);
     let mut receipts = Vec::new();
     for task in ["t0", "t1"] {

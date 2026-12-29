@@ -35,9 +35,10 @@ axon-front-door serve (the coordinator process)
 equivalent of "Worker + one Durable Object per execution"): the planner and drivers are native
 Rust (Delta Kernel's default engine, `object_store`, DataFusion-free but tokio-based) and do not
 build for wasm32. The per-execution Durable Object owns what must be per execution and durable
-(the answer, the deadline alarm, the authenticated hop); the coordinator container owns what
-must be global (admission, STOP polling). One coordinator instance (`max_instances = 1`) makes
-its admission global; the spend ledger is a durable record in the control bucket either way.
+(the answer, the coordinator index, the deadline alarm and the authenticated hop). The
+coordinator handles planning, execution slots, queueing and STOP polling. The default
+single instance makes its slot limits global. With multiple instances, each coordinator
+has its own slots and queue. All instances share one durable spend ledger and STOP root.
 
 **Two entries.** `worker/src/index.js` is the **hosted** entry (`wrangler.hosted.toml`'s
 `main`): it has no container stand-in at all and always requires the hosted authorization.
@@ -48,6 +49,79 @@ container port offers; it refuses outright any real container, any hosted settin
 (`ALLOW_HOSTED`, `CLOUDFLARE_ACCOUNT_ID`, `SPEND_CAP_USD`, `BUCKET_ALLOWLIST`) and any non-loopback
 target. Both build on `worker/src/shared.js`; the hosted bundle (index, shared, lib) never names
 the local settings (`tests/hosted_config.rs`).
+
+### Optional coordinator pool
+
+The checked-in configuration starts a single coordinator on demand. Public hosted
+deployments can opt into two, three or four independent coordinators. Use one
+Execution namespace, the same catalog and credentials, and identical output, control,
+STOP and budget settings across the pool. Keep the application-managed scheduling
+policy. Set the CoordinatorContainer `max_instances` and the string-valued Worker
+variable `COORDINATOR_INSTANCES` to the same width. Provision one scan Worker service
+per coordinator, each with its own isolate admission guard, pointing to the same
+table and exchange bindings. Supply exactly that many distinct HTTPS origins in
+`LEAF_ENDPOINTS`, comma-separated in stable index order, without trailing slashes.
+Separate origins must actually resolve to independent services. The Worker cannot
+verify the placement or the provider's configured capacity from an origin string.
+The native executor pool is still shared. Private and bounded export deployments
+retain their single coordinator.
+
+For example, in a two-coordinator deployment the Worker variables would include
+
+```toml
+COORDINATOR_INSTANCES = "2"
+LEAF_ENDPOINTS = "https://scan-a.example.invalid,https://scan-b.example.invalid"
+```
+
+Each hosted multi-instance coordinator admits one execution, two queued executions and
+one planner. These fixed partitions keep the four-instance pool within the original
+4/8/4 ceilings. Smaller pools leave some of that capacity unused. Skew can yield
+a busy response even while another process is idle. No other coordinator retries
+that work. The estimates endpoint and metrics endpoint use index zero. For pooled
+metrics, the response headers `x-axon-coordinator-index` and
+`x-axon-coordinator-instances` distinguish that single process from fleet totals.
+
+With tenant credentials, the entire policy must fit each individual coordinator.
+In a hosted pool, each member has one planning slot, one running slot and one
+scan origin. This permits a single tenant with one outstanding grant across
+the fleet. Its CPU slots must fit that one scan origin and the native pool.
+An incompatible policy returns a refusal before starting a container. Keep
+a single coordinator for larger tenant policies, or use separately configured
+local coordinators for qualification. The shared grant store still enforces
+each tenant's limits across replicas.
+
+The default placement policy hashes the ASCII execution ID with FNV-1a modulo
+the pool width. The optional [two-choice policy](worker/PLACEMENT.md) compares
+two candidates on first submission. The Execution Durable Object persists the
+chosen index before dispatch. Existing records with no index belong to the
+original coordinator at index zero. The same
+owner handles a resubmission, status, cancellation and deadline alarm. An in-flight
+duplicate receives 409. Cached results remain replayable. If a saved index is
+unavailable, the operation fails closed. A process restart can lose in-memory
+status. Recover ambiguous attempts against durable markers and published results
+before admitting replacement work.
+
+**Resize only after draining all coordinators.** Pause new submissions and
+reconcile every in-flight and queued execution and open reservation. Let the old
+containers stop before changing the pool or endpoints. A per-container generation
+check refuses a stale running configuration. It cannot enforce a fleet-wide drain
+or safely support a mixed-version rollout. Preserve the control root, credentials
+and previous owner assignments through recovery. Avoid removing an index while
+its records still need control operations. No request fans out to boot all processes.
+Each used container has its own idle tail, which must be included in cost analysis.
+
+The local entry accepts `COORDINATOR_URLS`, a JSON array encoded as a string of
+distinct `http://127.0.0.1:PORT` origins, one per index. The existing
+`COORDINATOR_URL` works for a singleton. The local fixture launcher binds each
+process to a different scan service and keeps one shared exchange.
+
+Only the local entry additionally accepts `COORDINATOR_INSTANCES = "8"`.
+This qualification setting requires eight loopback origins in stable index
+order. The launcher controls the running, queued and planning limits on each
+native process independently. Keep one running slot per process when comparing
+four versus eight lanes. Use separate trial namespaces and reconcile the
+shared spend ledger before retiring either pool. The public hosted limit
+remains four and the private paths remain singletons.
 
 ## Authentication at every hop
 
@@ -302,7 +376,7 @@ different intent a fresh execution ID. Whitespace or field order changes can als
 `409 execution_conflict`. Hashing the forwarded bytes preserves large integer versions across the
 JS and Rust boundary. Service credentials are checked anew and excluded from the hash.
 
-The ordinary Worker commits the binding, execution ID and cancellation alarm in one transaction
+The ordinary Worker commits the binding, execution ID, coordinator index and cancellation alarm in one transaction
 before sending. The binding includes the authenticated tenant ID (in tenant mode), configured
 catalog, table and output prefixes, control bucket and synthetic profile digest. Keep a separate DO namespace per deployment trust boundary.
 The host must bind the customer, invocation and frozen input to the ID and reauthorize disclosure.
@@ -317,7 +391,9 @@ After `busy`, `tenant_busy`, an explicit pre-admission STOP refusal or global qu
 resend the same request. During submission a concurrent copy gets `409 execution_in_progress`.
 After a transport error or restart an identical POST with an unresolved claim probes the
 authenticated coordinator status route. The coordinator returns the SHA-256 of its received
-request in `x-axon-query-sha256`. Only a matching finished entry can repair the DO's cached
+request in `x-axon-query-sha256`. When two-choice placement inserts an absolute deadline,
+the DO checks resubmissions against the original caller bytes and the status digest against the
+bytes sent to the pinned coordinator. Only a matching finished entry can repair the DO's cached
 answer. No second query POST is sent for an ambiguous claim. A missing entry, missing digest,
 incompatible reply or unconfirmed publication yields `500 outcome_unknown`. Preserve the ID for
 operator reconciliation. Issuing another ID can incur new work and charges.
@@ -529,6 +605,33 @@ executors: results go to `<root>x/<execution>/`, the STOP record to `<root>_ops/
 query's `target_task_bytes` may only lower it and is refused at zero),
 `NATIVE_MAX_BUFFERED_BYTES` (256 MiB), `LISTEN_ADDR` (127.0.0.1:8090).
 
+**Whole-file Parquet reads.** Enable `AXON_SMALL_PARQUET_READS=1` on every
+coordinator first, then drain requests admitted under the old settings before
+enabling the same flag on any scan Worker. For rollback, disable and drain the
+Workers first. The default is off (`0`). Set the coordinator process environment
+explicitly. A Worker binding alone cannot change the coordinator's estimate.
+There is no per-task negotiation, so a Worker enabled alone can exceed its
+reservation. Keep the coordinator bounds at least as permissive as the Worker
+when changing the read policy.
+
+With the coordinator flag on, both estimates and admission charge each candidate
+aggregate leaf task the larger of the projected compressed bytes and the sum of
+its file sizes. The bounds are eight files, 768 KiB each and 5 MiB total, excluding
+deletion vectors and reserved synthetic tables. A file spanning two tasks counts
+twice. The charge remains even if the Worker later falls back to ranges due to
+key or memory checks. This is a planned scan charge per task. Track metadata
+reads, retries and actual transferred bytes separately.
+
+On the coordinator, `AXON_REDUCE_SEAL_READS` bounds concurrent task fence
+reads per reduction. The default of 1 preserves serial fence
+reads and serial totals verification. Explicit unsigned integers are clamped
+to 1–4 and capped by reducer concurrency. Invalid values select 1.
+Above 1, the two sealed totals can be read together when their combined
+size fits the single stage outcome limit. Verification preserves plan order.
+A failed seal can issue up to three extra fence reads, and reads across
+active reductions add up. Include that fan-out in the object store budget.
+This setting does not increase native task permits or executor slots.
+
 ## Hosted shape (configuration only)
 
 - `worker/wrangler.hosted.toml` (front door, Durable Objects, both Containers classes) and
@@ -561,8 +664,9 @@ query's `target_task_bytes` may only lower it and is refused at zero),
 
 ## Limits
 
-- One coordinator instance: its admission is global only while there is one
-  (`max_instances = 1`); the ledger is durable and shared regardless.
+- Admission slots are global only with one coordinator instance
+  (`max_instances = 1`). The optional pool partitions the slots among
+  processes. The ledger is durable and shared regardless.
 - Planning runs before admission, bounded by `MAX_PLANNING`; it reads the Delta log and footers
   (billable GETs) even for a query the budget then refuses.
 - The estimate model is linear and its throughput inputs are assumptions; the scorecard measures

@@ -69,8 +69,8 @@ function query(id = "q-1", secret = COORDINATOR_SECRET) {
 }
 
 test("both hosted entries share the named STOP entrypoint", async () => {
-  assert.deepEqual(Object.keys(localEntry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
-  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "StopStatus", "default"]);
+  assert.deepEqual(Object.keys(localEntry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "PlacementHints", "default"]);
+  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "PlacementHints", "StopStatus", "default"]);
   assert.deepEqual(Object.getOwnPropertyNames(StopStatus.prototype).sort(), ["constructor", "fetch"]);
   const syntheticEntry = await import("../src/synthetic-hosted.js");
   assert.equal(syntheticEntry.StopStatus, StopStatus);
@@ -463,7 +463,7 @@ function storage() {
   return {
     map,
     get: async (k) => map.get(k),
-    put: async (k, v) => map.set(k, v),
+    put: async (k, v) => typeof k === "object" ? Object.entries(k).forEach(([key, value]) => map.set(key, value)) : map.set(k, v),
     setAlarm: async (at) => map.set("alarm", at),
     transaction(run) {
       const result = head.then(async () => {
@@ -746,7 +746,7 @@ test("a hosted container starts with every guard and stops when idle", async () 
     setInactivityTimeout: async (ms) => calls.push(["inactivity", ms]),
     getTcpPort: (port) => ({ fetch: async (url) => { calls.push(["fetch", port, url]); return new Response("ok"); } }),
   };
-  const ctx = { container, storage: { setAlarm: async (at) => alarms.push(at) } };
+  const ctx = { container, storage: { ...storage(), setAlarm: async (at) => alarms.push(at) } };
   const e = hosted({
     CONTAINER_IDLE_TIMEOUT_MS: "1000",
     SPEND_CAP_USD: "35",
@@ -899,6 +899,541 @@ test("synthetic expiry is bound to the route and /native still uses #186 authent
   assert.equal(e.EXECUTION.calls.length, 0);
   assert.equal((await synthetic.fetch(syntheticQuery(String(expiry)), e)).status, 200);
   assert.equal(e.EXECUTION.calls.length, 1);
+});
+
+const scanOrigins = Array.from({length:4}, (_, i) => `https://scan-${i}.example.invalid`);
+const localOrigins = Array.from({length:8}, (_, i) => `http://127.0.0.1:${7000 + i}`);
+const pool = n => env({
+  COORDINATOR: namespace(async (_, req) => new URL(req.url).pathname === "/v1/queries"
+    ? Response.json({ ...published, execution_id: (await req.json()).execution_id })
+    : Response.json({ state: "running" })),
+  COORDINATOR_INSTANCES: String(n),
+  COORDINATOR_URLS: JSON.stringify(localOrigins.slice(0,n)),
+});
+const control = (id, cancel = false) => new Request(`https://door/v1/queries/${id}${cancel ? "/cancel" : ""}`, {
+  method: cancel ? "POST" : "GET",
+  headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET },
+});
+
+test("placement precedes dispatch and survives refusal, restart, growth, status, cancel and alarm", async () => {
+  const ctx = { storage: storage() };
+  const first = pool(2);
+  const calls = [];
+  first.COORDINATOR = namespace(async (name, req) => {
+    assert.equal(await ctx.storage.get("execution_id"), "q-2");
+    assert.equal(await ctx.storage.get("coordinator_index"), 1);
+    calls.push([name, new URL(req.url).pathname]);
+    return Response.json({ error: "busy" }, { status: 503 });
+  });
+  assert.equal((await new Execution(ctx, first).fetch(query("q-2"))).status, 503);
+  const grown = { ...pool(4), COORDINATOR: first.COORDINATOR };
+  const next = new Execution(ctx, grown);
+  await next.fetch(control("q-2"));
+  await next.fetch(control("q-2", true));
+  await next.alarm(); // An explicit refusal disarms the old attempt.
+  await next.fetch(query("q-2")); // A new placement at width four would choose index three.
+  assert.deepEqual(calls, ["/v1/queries", "/v1/queries/q-2", "/v1/queries/q-2/cancel",
+    "/v1/queries"].map(path => ["coordinator-1", path]));
+  const shrunk = new Execution(ctx, { ...env(), COORDINATOR: first.COORDINATOR });
+  for (const req of [query("q-2"), control("q-2"), control("q-2", true)]) {
+    assert.equal((await shrunk.fetch(req)).status, 503);
+  }
+  await shrunk.alarm();
+  assert.equal(calls.length, 4, "removing the owner cannot authorize another process");
+});
+
+test("the prior singleton keeps legacy execution ownership and answers replay across resize", async () => {
+  const ctx = { storage: storage() };
+  const e = pool(4);
+  await ctx.storage.put("execution_id", "q-2");
+  const legacy = new Execution(ctx, e);
+  await legacy.fetch(control("q-2"));
+  assert.deepEqual(await (await legacy.fetch(query("q-2"))).json(), { error: "execution_unbound" });
+  assert.equal(await ctx.storage.get("coordinator_index"), undefined);
+  assert.deepEqual(e.COORDINATOR.calls.map(r => r.id), ["coordinator"]);
+  const own = { storage: storage() };
+  await new Execution(own, e).fetch(query("q-2"));
+  assert.equal(await own.storage.get("coordinator_index"), 3);
+  const singleton = env();
+  assert.equal((await new Execution(own, singleton).fetch(query("q-2"))).status, 200);
+  assert.deepEqual(singleton.COORDINATOR.calls, []);
+});
+
+test("an unresolved pre-pool binding is repaired at owner zero without a new POST or a hint", async () => {
+  const ctx = { storage: storage() };
+  const initial = env({ COORDINATOR: namespace(() => { throw new Error("lost response"); }) });
+  assert.equal((await new Execution(ctx, initial).fetch(query())).status, 500);
+  const claim = await ctx.storage.get("request_v1");
+  // These two fields did not exist in the singleton implementation.
+  delete claim.wireRequest;
+  ctx.storage.map.delete("coordinator_index");
+  const { e } = adaptivePool();
+  e.COORDINATOR = namespace(() => Response.json({ state: "finished", status: 200, answer: published },
+    { headers: { "x-axon-query-sha256": claim.request } }));
+  const restored = new Execution(ctx, e);
+  assert.deepEqual(await (await restored.fetch(query())).json(), published);
+  assert.deepEqual(e.COORDINATOR.calls.map(({ id, method }) => [id, method]), [["coordinator", "GET"]]);
+  assert.equal(e.PLACEMENT_HINTS.calls.length, 0);
+});
+
+test("an overdue backstop stays on the original coordinator after expansion", async () => {
+  const ctx = { storage: storage() };
+  const e = pool(2);
+  e.COORDINATOR = namespace(() => { throw new Error("lost response"); });
+  assert.equal((await new Execution(ctx, e).fetch(query("q-2"))).status, 500);
+  const grown = pool(4);
+  const restored = new Execution(ctx, grown);
+  await restored.alarm();
+  assert.equal(grown.COORDINATOR.calls.length, 0);
+  const claim = await ctx.storage.get("request_v1");
+  await ctx.storage.put("request_v1", { ...claim, cancelAt: Date.now() - 1 });
+  await restored.alarm();
+  assert.deepEqual(grown.COORDINATOR.calls.map(({ id, method, url }) => [id, method, new URL(url).pathname]),
+    [["coordinator-1", "POST", "/v1/queries/q-2/cancel"]]);
+});
+
+test("interleaved duplicate is refused while status and cancellation still reach the owner", async () => {
+  const ctx = { storage: storage() };
+  const entered = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const e = pool(4);
+  e.COORDINATOR = namespace(async (_, req) => {
+    if (new URL(req.url).pathname === "/v1/queries") {
+      entered.resolve();
+      return answer.promise;
+    }
+    return Response.json({ state: "running" });
+  });
+  const execution = new Execution(ctx, e);
+  const first = execution.fetch(query());
+  await entered.promise;
+  assert.equal((await execution.fetch(query())).status, 409);
+  assert.equal((await execution.fetch(control("q-1"))).status, 200);
+  assert.equal((await execution.fetch(control("q-1", true))).status, 200);
+  answer.resolve(Response.json(published));
+  assert.equal((await first).status, 200);
+  assert.equal((await execution.fetch(query())).status, 200);
+  assert.deepEqual(e.COORDINATOR.calls.map(c => c.id), Array(3).fill("coordinator-2"));
+});
+
+test("ambiguous transport errors preserve placement and a corrupt owner never causes fallback", async () => {
+  const ctx = { storage: storage() };
+  const e = pool(2);
+  e.COORDINATOR = namespace(() => { throw new Error("lost response"); });
+  assert.deepEqual(await (await new Execution(ctx, e).fetch(query("q-2"))).json(), { error: "outcome_unknown" });
+  const grown = pool(4);
+  await new Execution(ctx, grown).fetch(query("q-2"));
+  assert.equal(grown.COORDINATOR.calls[0].id, "coordinator-1");
+  assert.equal(grown.COORDINATOR.calls[0].method, "GET");
+  for (const invalid of [-1, 1.5, null, "1", 4]) {
+    await ctx.storage.put("coordinator_index",invalid);
+    assert.equal((await new Execution(ctx, grown).fetch(control("q-2"))).status, 503);
+  }
+  assert.equal(grown.COORDINATOR.calls.length, 1);
+});
+
+test("pool configuration is bounded and invalid origins are refused before R2 or DO work", async () => {
+  for (const n of ["0", "2.0", 2, " 2", "02", "2x", "5", null]) {
+    const e = { ...pool(2), COORDINATOR_INSTANCES: n };
+    assert.equal((await worker.fetch(query(), e)).status, 503);
+    assert.equal(e.EXECUTION.calls.length, 0);
+  }
+  for (const bad of ["http://127.0.0.1:7000", "http://example.invalid:7001", "http://127.0.0.1:7001/",
+    "http://test@127.0.0.1:7001", "http://127.0.0.1:7001/path"]) {
+    const e = { ...pool(2), COORDINATOR_URLS: JSON.stringify([localOrigins[0], bad]) };
+    assert.equal((await worker.fetch(query(), e)).status, 503);
+    assert.equal(e.EXECUTION.calls.length, 0);
+  }
+  let reads = 0;
+  for (const bad of [undefined, [], "https://one.invalid", "https://one.invalid,https://one.invalid",
+    "https://one.invalid,http://two.invalid", "https://one.invalid,https://two.invalid/path",
+    "https://one.invalid,https://name@two.invalid"]) {
+    const e = hosted({COORDINATOR_INSTANCES:"2", LEAF_ENDPOINTS:bad, CONTROL:{head: async () => {reads++; return null;}}});
+    assert.equal((await hostedWorker.fetch(query(), e)).status, 503);
+    assert.equal(e.EXECUTION.calls.length, 0);
+  }
+  assert.equal(reads, 0);
+  const stopped = hosted({COORDINATOR_INSTANCES:"4", LEAF_ENDPOINTS:scanOrigins.join(","), CONTROL:{head:async () => ({})}});
+  assert.equal((await hostedWorker.fetch(query(),stopped)).status,503);
+  assert.equal(stopped.EXECUTION.calls.length,0);
+});
+
+test("the eight-lane experiment only accepts eight distinct local origins", async () => {
+  const origins = Array.from({ length: 8 }, (_, i) => `https://scan-${i}.example.invalid`);
+  const publicPool = hosted({ COORDINATOR_INSTANCES: "8", LEAF_ENDPOINTS: origins.join(",") });
+  let reads = 0;
+  for (const e of [publicPool, pool(5), pool(6), pool(7), { ...pool(8), COORDINATOR_INSTANCES: 8 },
+                   { ...pool(8), COORDINATOR_INSTANCES: "08" }, { ...pool(4), COORDINATOR_INSTANCES: "8" },
+                   { ...pool(8), COORDINATOR_URLS: JSON.stringify([...localOrigins.slice(0, 7), localOrigins[1]]) },
+                   { ...pool(8), COORDINATOR_URLS: JSON.stringify([...localOrigins.slice(0, 7), origins[7]]) }]) {
+    e.CONTROL = { head: async () => { reads++; return null; } };
+    const entry = e === publicPool ? hostedWorker : worker;
+    const response = await entry.fetch(query(), e);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, "invalid_coordinator_pool");
+    assert.equal(e.EXECUTION.calls.length, 0);
+    assert.equal(e.COORDINATOR.calls.length, 0);
+  }
+  assert.equal(reads, 0);
+});
+
+test("eight local hash owners stay pinned for control calls and reject removal", async () => {
+  const e = pool(8);
+  const shrunk = pool(4);
+  for (const [i, owner] of [1, 6, 3, 0, 5, 2, 7, 4].entries()) {
+    const id = `q-${i}`;
+    const ctx = { storage: storage() };
+    const name = owner === 0 ? "coordinator" : "coordinator-" + owner;
+    assert.equal((await new Execution(ctx, e).fetch(query(id))).status, 200);
+    assert.equal(await ctx.storage.get("coordinator_index"), owner);
+    assert.equal(e.COORDINATOR.calls.at(-1).id, name);
+    assert.equal((await new Execution(ctx, e).fetch(control(id, true))).status, 200);
+    assert.equal(e.COORDINATOR.calls.at(-1).id, name);
+    if (owner >= 4) assert.equal((await new Execution(ctx, shrunk).fetch(control(id))).status, 503);
+  }
+  assert.equal(shrunk.COORDINATOR.calls.length, 0);
+});
+
+test("each public coordinator gets one scan origin and a partition of global process limits", async () => {
+  const e = hosted({COORDINATOR_INSTANCES:"4",LEAF_ENDPOINTS:scanOrigins.join(",")});
+  const starts = [];
+  for (const [i, name] of ["coordinator","coordinator-1","coordinator-2","coordinator-3"].entries()) {
+    const ctx = {
+      id: { equals: other => other === name },
+      storage: storage(),
+      container: {
+        running:false,
+        start(options) { starts.push(options); this.running=true; },
+        getTcpPort: () => ({ fetch: async () => Response.json({state:"ok"}) }),
+      },
+    };
+    const instance = new HostedCoordinator(ctx,e);
+    assert.equal((await instance.fetch(query())).status,200);
+    assert.equal((await new HostedCoordinator(ctx,e).fetch(query())).status,200);
+    const options = starts.at(-1);
+    assert.equal(options.env.LEAF_ENDPOINTS,scanOrigins[i]);
+    assert.equal(options.env.CONTROL_BUCKET,e.CONTROL_BUCKET);
+    assert.equal(options.env.OUTPUT_URI_PREFIX,e.OUTPUT_URI_PREFIX);
+    assert.equal(options.entrypoint[options.entrypoint.indexOf("--spend-cap-usd")+1],e.SPEND_CAP_USD);
+    assert.equal(options.entrypoint[options.entrypoint.indexOf("--stop-owner")+1],e.STOP_OWNER);
+    assert.equal(options.env.MAX_CONCURRENT_EXECUTIONS,"1");
+    assert.equal(options.env.MAX_QUEUED_EXECUTIONS,"2");
+    assert.equal(options.env.MAX_PLANNING,"1");
+    const changed = {...e,LEAF_ENDPOINTS:scanOrigins.slice().reverse().join(",")};
+    assert.equal((await new HostedCoordinator(ctx,changed).fetch(query())).status,503);
+    assert.equal((await new HostedCoordinator(ctx,hosted()).fetch(query())).status,503);
+    ctx.storage.map.delete("coordinator_pool"); // live legacy singleton
+    assert.equal((await new HostedCoordinator(ctx,e).fetch(query())).status,503);
+  }
+  assert.equal(starts.length,4);
+  const req = new Request("https://door/v1/metrics",{headers:{[COORDINATOR_HEADER]:COORDINATOR_SECRET}});
+  const metrics = await hostedWorker.fetch(req,e);
+  assert.equal(metrics.headers.get("x-axon-coordinator-index"),"0");
+  assert.equal(metrics.headers.get("x-axon-coordinator-instances"),"4");
+});
+
+function adaptivePool() {
+  const e = { ...pool(4), COORDINATOR_PLACEMENT: "two-choice" };
+  const hints = new localEntry.PlacementHints({}, e);
+  e.PLACEMENT_HINTS = namespace((_, req) => hints.fetch(req));
+  return { e, hints };
+}
+
+test("two choices count pending submissions and persist one winner before dispatch", async () => {
+  // Both IDs hash to 2, with 1 as their alternate. Only the first is running.
+  const { e, hints } = adaptivePool();
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const first = { storage: storage() };
+  const second = { storage: storage() };
+  let attempts = 0;
+  let wireDigest;
+  let replyDigest;
+  e.COORDINATOR = namespace(async (name, req) => {
+    if (new URL(req.url).pathname === "/v1/queries") {
+      const wire = await req.text();
+      const id = JSON.parse(wire).execution_id;
+      if (id === "q-1") {
+        assert.equal(name, "coordinator-2");
+        assert.deepEqual(await first.storage.get("placement_decision"),
+          { primary: 2, secondary: 1, choice: 2, primary_load: 0, secondary_load: 0 });
+        entered.resolve();
+        return finish.promise;
+      }
+      assert.equal(id, "q-9");
+      assert.equal(await second.storage.get("execution_id"), id);
+      assert.equal(await second.storage.get("coordinator_index"), 1);
+      attempts++;
+      wireDigest = createHash("sha256").update(wire).digest("hex");
+      throw new Error("ambiguous delivery");
+    }
+    assert.equal(name, "coordinator-1");
+    return Response.json({ state: "finished", status: 200, answer: { ...published, execution_id: "q-9" } },
+      { headers: { "x-axon-query-sha256": replyDigest } });
+  });
+  const original = new Execution(first, e).fetch(query("q-1"));
+  await entered.promise;
+  assert.deepEqual(await (await new Execution(second, e).fetch(query("q-9"))).json(), { error: "outcome_unknown" });
+  replyDigest = createHash("sha256").update(await query("q-9").text()).digest("hex");
+  assert.notEqual(wireDigest, replyDigest, "the dispatched wire includes a placement deadline");
+  assert.equal((await second.storage.get("request_v1")).request, replyDigest);
+  assert.equal((await second.storage.get("request_v1")).wireRequest, wireDigest);
+  assert.deepEqual(await second.storage.get("placement_decision"),
+    { primary: 2, secondary: 1, choice: 1, primary_load: 1, secondary_load: 0 });
+  assert.equal(hints.leases.size, 1);
+  finish.resolve(Response.json(published));
+  assert.equal((await original).status, 200);
+  assert.equal(hints.leases.size, 0);
+  assert.equal(e.PLACEMENT_HINTS.calls.length, 4);
+  assert(e.PLACEMENT_HINTS.calls.every(c => c.id === "coordinators-v1-4"));
+  // A new choice would select the now-idle primary. Neither retries nor
+  // controls should even consult PLACEMENT_HINTS after the durable write.
+  e.PLACEMENT_HINTS = namespace(() => { throw new Error("no hints"); });
+  const retry = new Execution(second, e);
+  await retry.fetch(control("q-9"));
+  await retry.fetch(control("q-9", true));
+  await retry.alarm(); // A stale alarm cannot cancel a later attempt.
+  assert.equal((await retry.fetch(submission({ execution_id: "q-9", deadline_ms: 900 }))).status, 409);
+  assert.deepEqual(await (await retry.fetch(query("q-9"))).json(), { error: "outcome_unknown" });
+  replyDigest = wireDigest;
+  assert.equal((await retry.fetch(query("q-9"))).status, 200);
+  assert.equal((await retry.fetch(query("q-9"))).status, 200);
+  assert.equal(attempts, 1, "lost delivery can only be repaired with a bound GET");
+  assert.equal(e.PLACEMENT_HINTS.calls.length, 0);
+  assert.deepEqual(e.COORDINATOR.calls.map(r => r.id), ["coordinator-2", ...Array(5).fill("coordinator-1")]);
+});
+
+test("interleaved status and duplicate cannot race the first two-choice selection", async () => {
+  const { e, hints } = adaptivePool();
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  e.PLACEMENT_HINTS = namespace(async (_, req) => {
+    if (req.url.endsWith("/choose")) {
+      entered.resolve();
+      await resume.promise;
+    }
+    return hints.fetch(req);
+  });
+  const instance = new Execution({ storage: storage() }, e);
+  const first = instance.fetch(query());
+  await entered.promise;
+  assert.equal((await instance.fetch(query())).status, 409);
+  assert.equal((await instance.fetch(control("q-1"))).status, 503);
+  assert.equal((await instance.fetch(control("q-1", true))).status, 503);
+  assert.equal(e.COORDINATOR.calls.length, 0);
+  resume.resolve();
+  assert.equal((await first).status, 200);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  assert.equal(hints.leases.size, 0);
+});
+
+test("hint failures are advisory and cannot transfer ownership after a refusal", async () => {
+  for (const failure of [
+    undefined,
+    namespace(() => { throw new Error("unavailable"); }),
+    namespace(() => new Promise(() => {})),
+    namespace(() => new Response(null, { status: 204, headers: {
+      "x-axon-choice": "3", "x-axon-first-load": "1", "x-axon-second-load": "0",
+    } })),
+    namespace(() => new Response(null, { status: 204, headers: {
+      "x-axon-choice": "1", "x-axon-first-load": "0", "x-axon-second-load": "0",
+    } })),
+  ]) {
+    const ctx = { storage: storage() };
+    const { e } = adaptivePool();
+    e.PLACEMENT_HINTS = failure;
+    e.COORDINATOR = namespace(() => Response.json({ error: "busy" }, { status: 503 }));
+    assert.equal((await new Execution(ctx, e).fetch(query())).status, 503);
+    assert.deepEqual(await ctx.storage.get("placement_decision"),
+      { primary: 2, secondary: 1, choice: 2, primary_load: null, secondary_load: null });
+    const next = adaptivePool().e;
+    assert.equal((await new Execution(ctx, next).fetch(query())).status, 200);
+    assert.deepEqual(next.COORDINATOR.calls.map(c => c.id), ["coordinator-2"]);
+    assert.equal(next.PLACEMENT_HINTS.calls.length, 0);
+  }
+});
+
+test("the hint service bounds abandoned leases, validates candidates and expires stale occupancy", async t => {
+  const { e, hints } = adaptivePool();
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const request = (token, overrides = {}, path = "choose") => new Request("https://placement/" + path, {
+    method: "POST",
+    headers: {
+      [COORDINATOR_HEADER]: e.COORDINATOR_SECRET,
+      "x-axon-lease": token,
+      "x-axon-first": "2", "x-axon-second": "1", "x-axon-expires": "1100",
+      ...overrides,
+    },
+  });
+  const token = crypto.randomUUID();
+  assert.equal((await hints.fetch(request(token, { [COORDINATOR_HEADER]: "bad" }))).status, 401);
+  for (const bad of [{ "x-axon-first": "1" }, { "x-axon-second": "4" }, { "x-axon-first": "02" },
+                     { "x-axon-expires": "999" }, { "x-axon-expires": "11001" }]) {
+    assert.equal((await hints.fetch(request(token, bad))).status, 400);
+  }
+  assert.equal(hints.leases.size, 0);
+  assert.equal((await hints.fetch(request(token))).headers.get("x-axon-choice"), "2");
+  assert.equal((await hints.fetch(request(token))).status, 409);
+  assert.equal((await hints.fetch(request(crypto.randomUUID()))).headers.get("x-axon-choice"), "1");
+  for (let i = 2; i < 64; i++) assert.equal((await hints.fetch(request(crypto.randomUUID()))).status, 204);
+  assert.equal((await hints.fetch(request(crypto.randomUUID()))).status, 503);
+  now = 1100;
+  const after = await hints.fetch(request(crypto.randomUUID(), { "x-axon-expires": "2100" }));
+  assert.equal(after.headers.get("x-axon-first-load"), "0");
+  assert.equal(after.headers.get("x-axon-second-load"), "0");
+  assert.equal(after.headers.get("x-axon-choice"), "2");
+  assert.equal((await hints.fetch(request(token, {}, "release"))).status, 204);
+  assert.equal(hints.leases.size, 1, "a late release cannot revoke the newer lease");
+});
+
+test("two-choice release covers storage failure and a lost release cannot erase the answer", async () => {
+  const { e, hints } = adaptivePool();
+  const broken = storage();
+  broken.transaction = async () => { throw new Error("write failed"); };
+  await assert.rejects(new Execution({ storage: broken }, e).fetch(query()), /write failed/);
+  assert.equal(hints.leases.size, 0);
+  assert.equal(e.COORDINATOR.calls.length, 0);
+  e.PLACEMENT_HINTS = namespace((_, request) => {
+    if (request.url.endsWith("/release")) throw new Error("release lost");
+    return hints.fetch(request);
+  });
+  const ctx = { storage: storage() };
+  assert.equal((await new Execution(ctx, e).fetch(query())).status, 200);
+  assert.equal((await new Execution(ctx, e).fetch(query())).status, 200);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+});
+
+test("legacy owners, singleton, default hash and unauthorized submissions do not consult hints", async () => {
+  const { e } = adaptivePool();
+  const ctx = { storage: storage() };
+  // Simulate a bound, retryable singleton created before coordinator_index existed.
+  const singleton = env({ COORDINATOR: namespace(() => Response.json({ error: "busy" }, { status: 503 })) });
+  assert.equal((await new Execution(ctx, singleton).fetch(query())).status, 503);
+  ctx.storage.map.delete("coordinator_index");
+  assert.equal((await new Execution(ctx, e).fetch(query())).status, 200);
+  assert.equal(await ctx.storage.get("coordinator_index"), 0);
+  assert.equal((await new Execution({ storage: storage() }, e).fetch(query("q-1", "wrong"))).status, 401);
+  for (const config of [pool(1), { COORDINATOR_PLACEMENT: undefined }, { COORDINATOR_PLACEMENT: "hash" }]) {
+    const s = storage();
+    assert.equal((await new Execution({ storage: s }, { ...e, ...config }).fetch(query())).status, 200);
+    assert.equal(await s.get("placement_decision"), undefined);
+  }
+  assert.equal(e.PLACEMENT_HINTS.calls.length, 0);
+  assert.equal((await worker.fetch(query(), { ...e, COORDINATOR_PLACEMENT: "bad" })).status, 503);
+});
+
+function timedQuery(body) {
+  return new Request("https://door/v1/queries", {
+    method: "POST", headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET }, body,
+  });
+}
+
+test("short or non-rewritable deadlines bypass a stalled hint and preserve the wire request", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  const { e } = adaptivePool();
+  e.PLACEMENT_HINTS = namespace(() => new Promise(() => {}));
+  const bodies = [];
+  e.COORDINATOR = namespace(async (name, req) => {
+    assert.equal(name, "coordinator-2");
+    bodies.push(await req.text());
+    return Response.json(published);
+  });
+  const body = (duration, absolute) => JSON.stringify({
+    execution_id: "q-1", deadline_ms: duration, deadline_at_ms: absolute, query: {},
+  });
+  const nearLimit = body(500);
+  for (const raw of [
+    body(10), body(500, 10010), body(500, 10600), body(500, null),
+    nearLimit + " ".repeat(65536 - nearLimit.length),
+  ]) {
+    const ctx = { storage: storage() };
+    assert.equal((await new Execution(ctx, e).fetch(timedQuery(raw))).status, 200);
+    assert.equal(bodies.at(-1), raw);
+    assert.equal(await ctx.storage.get("coordinator_index"), 2);
+    assert.equal((await ctx.storage.get("placement_decision")).primary_load, null);
+  }
+  assert.equal(e.PLACEMENT_HINTS.calls.length, 0);
+});
+
+test("a stalled hint consumes at most a tenth of the remaining time and never resets the deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  const { e } = adaptivePool();
+  const ctx = { storage: storage() };
+  const originalRead = ctx.storage.get;
+  ctx.storage.get = async key => {
+    if (key === "execution_id") t.mock.timers.tick(40);
+    return originalRead(key);
+  };
+  const entered = Promise.withResolvers();
+  e.PLACEMENT_HINTS = namespace(() => {
+    entered.resolve();
+    return new Promise(() => {});
+  });
+  const original = ' {"execution_id":"q-1", "deadline_ms":240,"query":{"n":9007199254740993}}';
+  e.COORDINATOR = namespace(async (name, req) => {
+    assert.equal(name, "coordinator-2");
+    assert.equal(Date.now(), 10060);
+    const wire = await req.text();
+    assert.equal(wire, original.replace("{", '{"deadline_at_ms":10240,'));
+    // This is the coordinator's effective deadline calculation.
+    const query = JSON.parse(wire);
+    assert.equal(Math.min(Date.now() + query.deadline_ms, query.deadline_at_ms) - Date.now(), 180);
+    return Response.json(published);
+  });
+  const pending = new Execution(ctx, e).fetch(timedQuery(original));
+  await entered.promise;
+  t.mock.timers.tick(19);
+  await Promise.resolve();
+  assert.equal(e.COORDINATOR.calls.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal((await pending).status, 200);
+  assert.equal(e.COORDINATOR.calls.length, 1);
+  assert.equal(await ctx.storage.get("alarm"), 15240);
+});
+
+test("caller-pinned absolute deadline survives advisory timeout without changing request identity", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  const { e } = adaptivePool();
+  const entered = Promise.withResolvers();
+  e.PLACEMENT_HINTS = namespace(() => {
+    entered.resolve();
+    return new Promise(() => {});
+  });
+  const raw = '{"execution_id":"q-1", "deadline_ms":1000,"deadline_at_ms":10150,"query":{}}';
+  e.COORDINATOR = namespace(async (_, req) => {
+    assert.equal(await req.text(), raw);
+    return Response.json(published);
+  });
+  const ctx = { storage: storage() };
+  const pending = new Execution(ctx, e).fetch(timedQuery(raw));
+  await entered.promise;
+  t.mock.timers.tick(15);
+  assert.equal((await pending).status, 200);
+  assert.equal(await ctx.storage.get("alarm"), 15150);
+});
+
+test("a late timer cannot dispatch expired work or cache a refusal on the pinned owner", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  const { e } = adaptivePool();
+  const entered = Promise.withResolvers();
+  e.PLACEMENT_HINTS = namespace(() => {
+    entered.resolve();
+    return new Promise(() => {});
+  });
+  const ctx = { storage: storage() };
+  const pending = new Execution(ctx, e).fetch(query());
+  await entered.promise;
+  t.mock.timers.tick(1100);
+  assert.equal((await pending).status, 504);
+  assert.equal(e.COORDINATOR.calls.length, 0);
+  assert.equal(await ctx.storage.get("answer"), undefined);
+  assert.equal(await ctx.storage.get("alarm"), undefined);
+  assert.equal(await ctx.storage.get("coordinator_index"), 2);
+  const retry = new Execution(ctx, e);
+  assert.equal((await retry.fetch(query())).status, 200);
+  assert.equal(e.PLACEMENT_HINTS.calls.length, 1);
+  assert.deepEqual(e.COORDINATOR.calls.map(c => c.id), ["coordinator-2"]);
 });
 
 const tenantShares = ["alpha", "beta"].map((id, i) => ({
@@ -1057,7 +1592,7 @@ test("only the coordinator receives the tenant policy", async () => {
   let started;
   const coordinator = new HostedCoordinator({
     container: { running: false, start: opts => { started = opts; }, getTcpPort: () => ({ fetch: async () => new Response("ok") }) },
-    storage: { setAlarm: async () => {} },
+    storage: storage(),
   }, { ...e, MAX_PLANNING: "3", MAX_OUTSTANDING_PER_TABLE: "2", NATIVE_TASK_BUFFER_FLOOR_BYTES: "67108864" });
   assert.equal((await coordinator.fetch(query("alpha_test", COORDINATOR_SECRET))).status, 401);
   assert.equal(started, undefined);
@@ -1068,4 +1603,62 @@ test("only the coordinator receives the tenant policy", async () => {
   assert.equal(started.env.NATIVE_CONCURRENCY, "4");
   assert.equal(started.env.LEAF_CONCURRENCY, "4");
   assert.equal(started.env.NATIVE_MAX_BUFFERED_BYTES, "67108864");
+});
+
+test("a tenant's status, cancellation and rotated alarm follow the saved owner after pool growth", async () => {
+  const [alpha, beta] = tenantShares;
+  const id = "alpha_a"; // owner one at width two, owner three at width four
+  const ctx = { storage: storage() };
+  const coordinator = namespace(async (_, request) => {
+    if (new URL(request.url).pathname === "/v1/queries") throw new Error("lost reply");
+    return Response.json({ state: "cancelling" });
+  });
+  const first = { ...pool(2), AXON_TENANTS: JSON.stringify(tenantShares), COORDINATOR: coordinator };
+  const reply = await new Execution(ctx, first).fetch(query(id, alpha.secret));
+  assert.equal((await reply.json()).error, "outcome_unknown");
+  assert.equal(await ctx.storage.get("coordinator_index"), 1);
+  const rotated = { ...alpha, secret: "replacement-test-credential".repeat(2) };
+  const grown = { ...pool(4), AXON_TENANTS: JSON.stringify([rotated, beta]), COORDINATOR: coordinator };
+  const execution = new Execution(ctx, grown);
+  const route = (secret, cancel) => {
+    const req = control(id, cancel);
+    req.headers.set(COORDINATOR_HEADER, secret);
+    return execution.fetch(req);
+  };
+  for (const cancel of [false, true]) {
+    assert.equal((await route(alpha.secret, cancel)).status, 401);
+    assert.equal((await route(beta.secret, cancel)).status, 401);
+    assert.equal((await route(rotated.secret, cancel)).status, 200);
+  }
+  const claim = await ctx.storage.get("request_v1");
+  await ctx.storage.put("request_v1", { ...claim, cancelAt: 1 });
+  await execution.alarm();
+  assert.deepEqual(coordinator.calls.map(c => c.id), Array(4).fill("coordinator-1"));
+  assert.deepEqual(coordinator.calls.map(c => new URL(c.url).pathname),
+    ["/v1/queries", "/v1/queries/alpha_a", "/v1/queries/alpha_a/cancel", "/v1/queries/alpha_a/cancel"]);
+  assert.deepEqual(coordinator.calls.map(c => c.headers.get(COORDINATOR_HEADER)),
+    [alpha.secret, rotated.secret, rotated.secret, rotated.secret]);
+  for (const secret of [alpha.secret, rotated.secret]) {
+    assert.ok(!JSON.stringify([...ctx.storage.map]).includes(secret));
+  }
+});
+
+test("a hosted pool checks tenant capacity against one coordinator and one scan origin", async () => {
+  let reads = 0;
+  const [alpha] = tenantShares;
+  const e = hosted({
+    COORDINATOR_INSTANCES: "2", LEAF_ENDPOINTS: scanOrigins.slice(0, 2).join(","),
+    CONTROL: { head: async () => { reads++; return null; } },
+  });
+  for (const policy of [tenantShares.map(t => ({ ...t, max_cpu_slots: 1 })), [alpha], [{ ...alpha, max_cpu_slots: 1, max_outstanding: 2 }]]) {
+    e.AXON_TENANTS = JSON.stringify(policy);
+    const denied = await hostedWorker.fetch(query("alpha_a", alpha.secret), e);
+    assert.equal(denied.status, 503);
+    assert.equal((await denied.json()).error, "invalid_coordinator_pool");
+  }
+  assert.equal(reads, 0);
+  assert.equal(e.EXECUTION.calls.length, 0);
+  e.AXON_TENANTS = JSON.stringify([{ ...alpha, max_cpu_slots: 1 }]);
+  assert.equal((await hostedWorker.fetch(query("alpha_a", alpha.secret), e)).status, 200);
+  assert.equal(e.EXECUTION.calls[0].id, "tenant:alpha_a");
 });

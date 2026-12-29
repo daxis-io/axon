@@ -2,6 +2,7 @@
 mod pure;
 #[cfg(target_arch = "wasm32")]
 mod r2_store;
+mod small_parquet;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
@@ -65,12 +66,16 @@ mod worker_impl {
     }
     thread_local! { static GATE: Rc<Gate> = Rc::new(Gate::default()); }
     thread_local! { static COUNTERS: Rc<Counters> = Rc::new(Counters::default()); }
+    // Diagnostic patch for one admitted task per local isolate only.
+    #[cfg(feature = "local-stop")]
+    thread_local! { static RANGES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) }; }
     struct R2Reader {
         bucket: Bucket,
         verified: synthetic::VerifiedObjects,
         prefix: Prefix,
         counts: Arc<OpCounts>,
         count_read: Option<CountRead>,
+        staging: super::small_parquet::Staging,
     }
 
     struct CountRead {
@@ -172,11 +177,21 @@ mod worker_impl {
                         .await
                         .map_err(IoError::new);
                 }
+                if self.staging.enabled() {
+                    return self
+                        .staging
+                        .read(&key, range, |size| self.bounded_object(key.clone(), size))
+                        .await
+                        .map(Bytes::from)
+                        .map_err(IoError::new);
+                }
                 let length = range
                     .end
                     .checked_sub(range.start)
                     .filter(|n| *n > 0)
                     .ok_or_else(|| IoError::new("invalid range"))?;
+                #[cfg(feature = "local-stop")]
+                let read_at = WallClock.now_ms();
                 let bytes = self
                     .counts
                     .count_range_get(async {
@@ -199,6 +214,13 @@ mod worker_impl {
                             .map_err(|e| IoError::new(e.to_string()))
                     })
                     .await?;
+                #[cfg(feature = "local-stop")]
+                RANGES.with(|v| {
+                    if v.borrow().len() < 128 {
+                        v.borrow_mut()
+                            .push(WallClock.now_ms().saturating_sub(read_at));
+                    }
+                });
                 if bytes.len() as u64 != length {
                     return Err(IoError::new("short R2 range"));
                 }
@@ -233,6 +255,8 @@ mod worker_impl {
     }
     #[event(fetch)]
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
+        #[cfg(feature = "local-stop")]
+        let entered = WallClock.now_ms();
         let path = req.path();
         let stream_started = (path == axon_scan_task::stream::PATH).then(|| WallClock.now_ms());
         let v3 = path == V3_TASKS || path == V3_COUNT;
@@ -398,7 +422,9 @@ mod worker_impl {
             return stream::respond(json, started, &env, config, permit, counters, stop);
         }
         if v3 {
-            return v3_task(
+            #[cfg(feature = "local-stop")]
+            RANGES.with(|v| v.borrow_mut().clear());
+            let reply = v3_task(
                 json,
                 &env,
                 config,
@@ -408,6 +434,19 @@ mod worker_impl {
                 count_reservation.as_deref(),
             )
             .await;
+            #[cfg(feature = "local-stop")]
+            {
+                let mut result = reply?;
+                let wall = WallClock.now_ms().saturating_sub(entered);
+                let ranges = RANGES.with(|v| format!("{:?}", v.borrow()));
+                result
+                    .headers_mut()
+                    .set("x-local-wall", &wall.to_string())?;
+                result.headers_mut().set("x-local-ranges", &ranges)?;
+                return Ok(result);
+            }
+            #[cfg(not(feature = "local-stop"))]
+            return reply;
         }
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
@@ -436,6 +475,7 @@ mod worker_impl {
             prefix: config.prefix,
             counts: counters.table.clone(),
             count_read: None,
+            staging: Default::default(),
         };
         match axon_scan_leaf::execute(&task, &reader, &WallClock).await {
             Ok(result) => Response::from_json(&result),
@@ -642,6 +682,7 @@ mod worker_impl {
         };
         let share = config.ceiling / config.concurrency as u64;
         let mut max_task_bytes = None;
+        let mut staging = super::small_parquet::Staging::default();
         if let TaskKindV3::ScanToObjects { scan, sink } = &mut task.task {
             scan.limits.deadline_ms = clamp(scan.limits.deadline_ms, remaining);
             if matches!(
@@ -653,6 +694,21 @@ mod worker_impl {
                 max_task_bytes = Some(share);
             } else {
                 scan.limits.max_buffered_bytes = clamp(scan.limits.max_buffered_bytes, share);
+                if count_read.is_none()
+                    && sink.output == OutputKindV3::AggregateStateExchange
+                    && env
+                        .var("AXON_SMALL_PARQUET_READS")
+                        .is_ok_and(|v| v.to_string() == "1")
+                {
+                    if let Some(plan) = super::small_parquet::Staging::plan(
+                        &config.prefix,
+                        &scan.table.root_uri,
+                        &scan.files,
+                        share.saturating_sub(scan.limits.max_buffered_bytes),
+                    ) {
+                        staging = plan;
+                    }
+                }
             }
         }
         let tables = match env.bucket("TABLES") {
@@ -690,6 +746,7 @@ mod worker_impl {
             prefix: config.prefix,
             counts: counters.table.clone(),
             count_read,
+            staging,
         };
         let before = wasm_memory_bytes();
         let outcome = match axon_scan_leaf::execute_scan_to_objects(
@@ -714,6 +771,10 @@ mod worker_impl {
             Err(TaskRejectedV3::InvalidIdentity(_)) => return error(400, "invalid_task_identity"),
         };
         let metrics = outcome.metrics.header_json(&[
+            ("small_parquet_gets", reader.staging.gets.get()),
+            ("small_parquet_bytes", reader.staging.loaded.get()),
+            ("small_parquet_hits", reader.staging.hits.get()),
+            ("small_parquet_reserved", reader.staging.reserved),
             ("wasm_memory_before_bytes", before),
             ("wasm_memory_bytes", wasm_memory_bytes()),
         ]);

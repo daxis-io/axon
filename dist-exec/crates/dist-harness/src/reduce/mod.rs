@@ -799,7 +799,16 @@ pub async fn run_reduce(
     let reader = ObjectStoreRangeReader::new(table_store, url.as_str());
     let clock = axon_object_commit::clock::SystemClock;
     let inspector = axon_scan_leaf::export::ExchangePartInspector;
-    let stages = Stages::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
+    // Per execution. A width of one restores serial verification and totals.
+    // Respect the configured reducer bound even when the override is higher.
+    let seal_reads = std::env::var("AXON_REDUCE_SEAL_READS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(options.reducer_concurrency);
+    let stages = Stages::new(output.as_ref(), root, &clock, &inspector, options.lease_ms)
+        .with_seal_reads(seal_reads);
     // The run commits under its own digest (the plan's, bound to this run's owner token), as an
     // export does: the execution record it creates is provably this run's, so only this run
     // grants fences, cancels or publishes; every stage plan, envelope and seal carries it.
@@ -910,14 +919,14 @@ pub async fn run_reduce(
             .map_err(ReduceRunError::Commit)?;
         // Both stages' totals are the frozen winners', read back from the verified seals
         // **before** publication, so nothing after a successful publish can fail.
-        for (stage, sealed) in [
-            (&mut summary.partial, &partial_seal),
-            (&mut summary.final_stage, &seal),
-        ] {
-            let (totals, winners) = stages
-                .sealed_totals(output.as_ref(), sealed)
-                .await
-                .map_err(ReduceRunError::Commit)?;
+        let verified = stages
+            .reduction_totals(output.as_ref(), &partial_seal, &seal, seal_reads > 1)
+            .await
+            .map_err(ReduceRunError::Commit)?;
+        for (stage, (totals, winners)) in [&mut summary.partial, &mut summary.final_stage]
+            .into_iter()
+            .zip(verified)
+        {
             stage.accepted = winners;
             stage.parts = totals.parts;
             stage.rows = totals.rows;

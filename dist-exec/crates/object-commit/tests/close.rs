@@ -667,7 +667,7 @@ fn an_accept_whose_checks_end_after_the_decision_does_not_land() {
 
 #[test]
 fn concurrent_identical_publishes_both_succeed() {
-    // One publish is paused at its second read of the execution record while an identical one
+    // One publish is paused before its execution CAS while an identical one
     // completes; the first must still report success for the exact same seal.
     let (clock, store) = mem();
     let root = root();
@@ -682,7 +682,7 @@ fn concurrent_identical_publishes_both_succeed() {
         let rt = write(&store, &root, &t, &[(0, "a", "t")]).await;
         c.accept(&t, &rt).await.unwrap();
         let seal = c.seal_stage("e", "s").await.unwrap();
-        let paused = Pause::new(&store, "get", "_execution.json", 1);
+        let paused = Pause::new(&store, "put_if_match", "_execution.json", 0);
         let (first, second) = join(
             coord(&paused, &root, &clock, "p1").publish("e", "s", &seal),
             async {

@@ -634,6 +634,18 @@ fn build(
         defaults: PlanDefaults {
             leaf_max_buffered_bytes: parse(env, "LEAF_MAX_BUFFERED_BYTES", 16u64 << 20)?,
             target_task_bytes: parse(env, "TARGET_TASK_BYTES", 32u64 << 20)?,
+            small_parquet_reads: match var(env, "AXON_SMALL_PARQUET_READS").as_deref() {
+                None | Some("0") => false,
+                Some("1") => true,
+                _ => return Err("AXON_SMALL_PARQUET_READS must be 0 or 1".into()),
+            },
+            adaptive_reducer_bytes: parse(
+                env,
+                "ADAPTIVE_REDUCER_BYTES",
+                PlanDefaults::default()
+                    .adaptive_reducer_bytes
+                    .min(run.native_max_buffered_bytes),
+            )?,
             ..PlanDefaults::default()
         },
         pricing,
@@ -713,6 +725,21 @@ mod tests {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/config/spend-guard.local.json"),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn small_parquet_reservations_require_explicit_opt_in() {
+        for (setting, expected) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+            let mut vars = local();
+            if let Some(v) = setting {
+                vars.push(("AXON_SMALL_PARQUET_READS", v));
+            }
+            let (cfg, _) = from_env(&env(&vars)).unwrap();
+            assert_eq!(cfg.defaults.small_parquet_reads, expected);
+        }
+        let mut vars = local();
+        vars.push(("AXON_SMALL_PARQUET_READS", "yes"));
+        assert!(from_env(&env(&vars)).is_err());
     }
 
     #[tokio::test]

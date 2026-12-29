@@ -13,6 +13,7 @@ import { hosted } from "./hosted.js";
 export class Execution extends hosted.Execution {}
 export class CoordinatorContainer extends hosted.CoordinatorContainer {}
 export class NativeExecutor extends hosted.NativeExecutor {}
+export class PlacementHints extends hosted.PlacementHints {}
 // Reachable only through a Service binding targeting this named entrypoint.
 export class StopStatus extends WorkerEntrypoint {
   fetch(request) {

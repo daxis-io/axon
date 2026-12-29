@@ -468,6 +468,87 @@ async fn stop_refuses_new_queries_cancels_running_ones_and_executors_drain() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_parquet_reservations_cover_packed_and_split_tasks_across_coordinators() {
+    async fn quote(url: &str, query: &serde_json::Value) -> serde_json::Value {
+        reqwest::Client::new()
+            .post(format!("{url}/v1/estimates"))
+            .header("x-axon-coordinator-secret", COORDINATOR_SECRET)
+            .json(query)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    let mut stack = Stack::new(4).await;
+    let executor = stack.executor_url.clone();
+    let file_bytes: u64 = (0..FILES)
+        .map(|i| {
+            std::fs::metadata(stack.tables.join(format!("fact/part-{i:05}.parquet")))
+                .unwrap()
+                .len()
+        })
+        .sum();
+    let mut guard = guard_with_global(10);
+    guard.global.max_scan_bytes = file_bytes;
+    let mut urls = vec![];
+    for enabled in [false, true, true] {
+        let (url, _) = stack
+            .front_door_with(&executor, LEAF_SECRET, 2, 2, Some(guard.clone()), |cfg| {
+                cfg.defaults.target_task_bytes = 32 << 20;
+                cfg.defaults.small_parquet_reads = enabled;
+            })
+            .await;
+        urls.push(url);
+    }
+    let [baseline, first, peer] = urls.as_slice() else {
+        unreachable!()
+    };
+    let mut query = aggregate_query("packed", 60_000);
+    let base = quote(baseline, &query).await;
+    assert_eq!(base["estimate"]["leaf_tasks"], 1);
+    let projected = base["estimate"]["scan_bytes"].as_u64().unwrap();
+    assert!(projected > 0 && projected < file_bytes);
+
+    // Each file has two row groups. Splitting into one task per group
+    // doubles whole-file reads but does not duplicate projected column bytes.
+    let mut split = query.clone();
+    split["query"]["spec"]["input"]["target_task_bytes"] = 1.into();
+    assert_eq!(
+        quote(baseline, &split).await["estimate"]["scan_bytes"],
+        projected
+    );
+    let split_quote = quote(first, &split).await;
+    assert_eq!(split_quote["estimate"]["leaf_tasks"], 2 * FILES);
+    assert_eq!(split_quote["estimate"]["scan_bytes"], 2 * file_bytes);
+
+    let mut tight = aggregate_query("tight", 60_000);
+    tight["budget"] = serde_json::json!({"max_scan_bytes": (projected + file_bytes) / 2});
+    assert_eq!(quote(baseline, &tight).await["within_limits"], true);
+    assert_eq!(quote(first, &tight).await["within_limits"], false);
+    let (status, _, body) = post_query(first, Some(COORDINATOR_SECRET), &tight).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["detail"]["refusal"]["dimension"], "scan_bytes");
+    assert_eq!(body["detail"]["estimate"]["scan_bytes"], file_bytes);
+    assert_eq!(stack.execution_state("tight").await, None);
+
+    let (status, _, body) = post_query(first, Some(COORDINATOR_SECRET), &query).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["estimate"]["scan_bytes"], file_bytes);
+    query["execution_id"] = "second".into();
+    let (status, _, body) = post_query(peer, Some(COORDINATOR_SECRET), &query).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["detail"]["refusal"]["dimension"], "global_scan_bytes");
+    let (_, metrics) = get_json(peer, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+    assert_eq!(metrics["ledger"]["executions"], 1);
+    assert_eq!(metrics["ledger"]["scan_bytes"], file_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spend_guards_refuse_before_admission() {
     let mut stack = Stack::new(4).await;
     let executor = stack.executor_url.clone();

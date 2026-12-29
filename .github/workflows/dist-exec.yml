@@ -85,7 +85,9 @@ jobs:
           test -x "$AXON_ORDERS_REVENUE_TEST_BIN"
           export AXON_ORDERS_REVENUE_TEST_BIN
           cd crates/front-door/worker
-          node --test
+          # These suites start independent workerd processes and exercise real
+          # deadlines. Serialize files while retaining the races inside each test.
+          node --test --test-concurrency=1
       - run: node --test
         working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
       - run: node --test crates/dist-bench/scripts/worker-range-cap.test.mjs

@@ -44,6 +44,10 @@ function policies(env) {
   return entries;
 }
 
+export function validTenantPolicy(env) {
+  return policies(env) !== null;
+}
+
 export function owns(principal, id) {
   return principal.id === null || (validExecutionId(id) && id.startsWith(principal.id + "_") && id.length > principal.id.length + 1);
 }

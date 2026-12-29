@@ -245,10 +245,17 @@ impl LeafClient {
     /// fan-out can opt in to this gate across queries sharing this pool. It is separate
     /// from the dispatch permits acquired inside the client.
     pub async fn acquire_call_slot(&self) -> SemaphorePermit<'_> {
-        self.call_slots
+        let start = Instant::now();
+        let permit = self
+            .call_slots
             .acquire()
             .await
-            .expect("call admission semaphore is never closed")
+            .expect("call admission semaphore is never closed");
+        if std::env::var_os("AXON_LOCAL_SPANS").is_some() {
+            let native = self.endpoints[0].v3_url.contains("/native/");
+            eprintln!("CALL {native} {}", start.elapsed().as_micros());
+        }
+        permit
     }
 
     pub async fn execute(&self, task: &ScanTaskV1) -> Result<LeafResultV1, ClientError> {
@@ -475,6 +482,7 @@ impl LeafClient {
             if remaining.is_zero() {
                 return Err(ClientError::Deadline);
             }
+            let dispatch_at = Instant::now();
             let (pool_permit, index, permit) =
                 tokio::time::timeout(self.timeout_slack, self.slot(previous))
                     .await
@@ -486,6 +494,16 @@ impl LeafClient {
             let wall = sent_at.elapsed();
             drop(permit);
             drop(pool_permit);
+            if std::env::var_os("AXON_LOCAL_SPANS").is_some() {
+                let native = endpoint.v3_url.contains("/native/");
+                let status = response.as_ref().map_or(0, |r| r.0.as_u16());
+                eprintln!(
+                    "HTTP {native} {} {resend} {status} {} {}",
+                    task.identity.execution_id,
+                    (sent_at - dispatch_at).as_micros(),
+                    wall.as_micros()
+                );
+            }
             dispatches.push(EndpointAttempt {
                 endpoint: endpoint.v3_url.clone(),
                 wall,
@@ -626,6 +644,11 @@ impl LeafClient {
         };
         let retry_after =
             header(reqwest::header::RETRY_AFTER.as_str()).and_then(|v| v.parse().ok());
+        if std::env::var_os("AXON_LOCAL_SPANS").is_some() {
+            if let (Some(wall), Some(ranges)) = (header("x-local-wall"), header("x-local-ranges")) {
+                eprintln!("LEAF {} {wall} {ranges}", task.identity.execution_id);
+            }
+        }
         let metrics = header(EXPORT_METRICS_HEADER);
         if response
             .content_length()

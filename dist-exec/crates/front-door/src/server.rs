@@ -897,6 +897,7 @@ impl FrontDoor {
             let (status, value) = self.failure(RunError::Cancelled(reason));
             reply(status, value, None)
         };
+        let planner_start = Instant::now();
         let capacity = match pending
             .wait(tokio::time::timeout(wait, self.planning.acquire()))
             .await
@@ -915,6 +916,7 @@ impl FrontDoor {
                 Some(self.config.retry_after_secs),
             ));
         };
+        let planner_us = planner_start.elapsed().as_micros();
         if past_cutoff() {
             return refuse(deadline_response());
         }
@@ -1079,6 +1081,7 @@ impl FrontDoor {
         let wait = ticket
             .wait_left(start_before_ms.saturating_sub(now_ms()))
             .min(start_before.saturating_duration_since(Instant::now()));
+        let admission_start = Instant::now();
         let permit = match pending.wait(self.admission.admit(wait)).await {
             Ok(Ok(permit)) => permit,
             refusal => {
@@ -1106,6 +1109,12 @@ impl FrontDoor {
             }
         };
         let queued_ms = received.elapsed().as_millis() as u64;
+        if std::env::var_os("AXON_LOCAL_SPANS").is_some() {
+            eprintln!(
+                "SLOT {id} {planner_us} {} {queued_ms}",
+                admission_start.elapsed().as_micros()
+            );
+        }
         // A STOP set while it waited still refuses it.
         let refusal = match pending.wait(self.stop_state()).await {
             Ok(state) => self.stopped_response(state),
