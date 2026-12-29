@@ -216,7 +216,12 @@ prefix alone cannot fence work with the old prefix.
 
 A slot represents a driver task, regardless of CPU time or internal parallelism.
 Retries, delayed cancellation at a remote executor and process restarts can leave
-physical work outside those reservations. Use process limits for physical memory.
+physical work outside those reservations. For a dedicated native V3 pool,
+[configure the shared attempt store](../native-executor/README.md#shared-tenant-limits-for-native-v3-attempts)
+on every executor to keep each buffered copy charged through handler exit.
+The attempt policy and bucket are independent of coordinator grants. Never
+forward front-door credentials to the worker. Use process and cgroup limits
+for resident memory.
 The hosted Worker's `NATIVE_TASK_BUFFER_FLOOR_BYTES` maps to the coordinator's
 per-task `NATIVE_MAX_BUFFERED_BYTES`.
 The catalog, spend ledger, STOP, table caps and physical executor queues remain

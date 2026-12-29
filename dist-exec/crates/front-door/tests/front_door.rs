@@ -1857,6 +1857,130 @@ mod tenant_admission {
         probe_native_cancellation(true, false).await;
     }
 
+    // Two distinct coordinator and worker instances. The proxy keeps the
+    // first handler alive after cancellation, so a local semaphore at the
+    // second worker cannot account for the occupied slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn buffered_attempt_stays_charged_when_retry_moves_to_another_worker() {
+        use axon_object_commit::{CommitStore, MemoryCommitStore};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let ledger: Arc<dyn CommitStore> = Arc::new(MemoryCommitStore::new(Arc::new(
+            axon_object_commit::clock::SystemClock,
+        )));
+        let workers = json!([
+            {"id":"alpha","max_cpu_slots":1,"max_memory_bytes":64 << 20},
+            {"id":"beta","max_cpu_slots":1,"max_memory_bytes":256 << 20}
+        ])
+        .to_string();
+        let slow = || {
+            Arc::new(SlowStore::new(Arc::new(
+                object_store::local::LocalFileSystem::new(),
+            )))
+        };
+        let first = slow();
+        let held = first.hold_next_read();
+        let reader = axon_scan_leaf::ObjectStoreRangeReader::new(first.clone(), "file:///");
+        let mut stack = Stack::with_native(4, reader, Some((&workers, ledger.clone())), |app| {
+            app.layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    tokio::spawn(next.run(req)).await.unwrap()
+                },
+            ))
+        })
+        .await;
+        stack.tenant_policy = Some(policy(64 << 20, 1));
+        let second = slow();
+        let mut peer = axon_native_executor::Config::new(
+            LEAF_SECRET.into(),
+            axon_scan_leaf::ObjectStoreRangeReader::new(second.clone(), "file:///"),
+            file_url(&stack.tables),
+        );
+        peer.set_concurrency(4);
+        peer.output = Some(axon_native_executor::OutputConfig {
+            root: stack.authorized.clone(),
+            store: stack.output.clone(),
+        });
+        peer.set_worker_tenants(&workers, ledger.clone()).unwrap();
+        let peer = Arc::new(peer);
+        let (second_url, peer_server) = serve(axon_native_executor::app(peer.clone())).await;
+        let pool = stack.executor_url.clone();
+        let (owner, _a) = stack.front_door(&pool, LEAF_SECRET, 3, 2, None).await;
+        let (other, _b) = stack.front_door(&second_url, LEAF_SECRET, 3, 2, None).await;
+        let original = tokio::spawn(async move {
+            post_query(&owner, Some(ALPHA), &export_query("alpha_blocked", 60_000)).await
+        });
+        timeout(WAIT, async {
+            while !first.held.load(SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("no first read");
+        let cancel = reqwest::Client::new()
+            .post(format!("{other}/v1/queries/alpha_blocked/cancel"))
+            .header(HEADER, ALPHA)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), 202);
+        let (status, _, body) = timeout(WAIT, original).await.unwrap().unwrap();
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "cancelled");
+        assert_eq!(
+            stack.execution_state("alpha_blocked").await.as_deref(),
+            Some("Cancelled")
+        );
+        assert!(!held.is_closed());
+        let (status, _, body) = post_query(
+            &other,
+            Some(BETA),
+            &aggregate_query("beta_while_held", 60_000),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let calls = second.calls.load(SeqCst);
+        let retry = tokio::spawn(async move {
+            post_query(&other, Some(ALPHA), &export_query("alpha_retry", 60_000)).await
+        });
+        timeout(WAIT, async {
+            while peer.counters().refused_busy.load(SeqCst) == 0 {
+                assert!(!retry.is_finished(), "retry bypassed the occupied slot");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("second worker failed to reject the retry");
+        assert_eq!(
+            second.calls.load(SeqCst),
+            calls,
+            "retry performed I/O while old read was held"
+        );
+        assert!(!held.is_closed());
+        let active = || async {
+            let raw = ledger
+                .get("worker-attempts/v1/alpha.json", 128 << 10)
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice::<Value>(&raw.bytes).unwrap()["active"].clone()
+        };
+        let charges = active().await;
+        assert_eq!(charges.as_array().unwrap().len(), 1);
+        assert_eq!(charges[0]["execution"], "alpha_blocked");
+        drop(held);
+        let (status, _, body) = timeout(WAIT, retry).await.unwrap().unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(second.calls.load(SeqCst) > calls);
+        assert_eq!(active().await, json!([]));
+        assert_eq!(
+            stack.execution_state("alpha_blocked").await.as_deref(),
+            Some("Cancelled")
+        );
+        eprintln!("BUFFERED_FLEET refused_busy={} peer_reads_before_release=0 beta_status=200 retry_status={status} remaining_charges=0",peer.counters().refused_busy.load(SeqCst));
+        peer_server.abort();
+    }
+
     async fn probe_native_cancellation(buffered: bool, remote: bool) {
         use std::sync::atomic::Ordering::SeqCst;
         use std::time::Instant;
@@ -1866,7 +1990,7 @@ mod tenant_admission {
         )));
         let mut read = store.hold_next_read();
         let reader = axon_scan_leaf::ObjectStoreRangeReader::new(store.clone(), "file:///");
-        let mut stack = Stack::with_native(4, reader, |app| {
+        let mut stack = Stack::with_native(4, reader, None, |app| {
             if buffered {
                 app.layer(axum::middleware::from_fn(
                     |req: axum::extract::Request, next: axum::middleware::Next| async move {

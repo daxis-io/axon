@@ -387,3 +387,89 @@ fn tempfile_dir() -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+#[tokio::test]
+async fn worker_tenants_require_authenticated_v3_and_limit_operator_bytes() {
+    let store = Arc::new(MemoryCommitStore::new(Arc::new(
+        axon_object_commit::ManualClock::new(1),
+    )));
+    let mut config = config(Some(store.clone()));
+    config.set_concurrency(2);
+    config
+        .set_worker_tenants(
+            r#"[{"id":"small","max_cpu_slots":1,"max_memory_bytes":1024},
+            {"id":"other","max_cpu_slots":1,"max_memory_bytes":67108864}]"#,
+            Arc::new(MemoryCommitStore::new(Arc::new(
+                axon_object_commit::ManualClock::new(1),
+            ))),
+        )
+        .unwrap();
+    let (url, server) = serve(config).await;
+    let client = reqwest::Client::new();
+    let request = |id: &str| {
+        let mut task = envelope("s3://exports/out/q/", "inv-1");
+        task.identity.execution_id = id.into();
+        if let TaskKindV3::ScanToObjects { scan, .. } = &mut task.task {
+            scan.query_id = id.into();
+        }
+        client
+            .post(format!("{url}/v3/tasks"))
+            .header("x-axon-tenant", "other")
+            .json(&task)
+    };
+    let header = "x-leaf-shared-secret";
+    for invalid in [
+        request("other_q"),
+        request("other_q").header(header, "invalid"),
+        request("other_q")
+            .header(header, SECRET)
+            .header(header, "ambiguous"),
+    ] {
+        assert_eq!(invalid.send().await.unwrap().status(), 401);
+    }
+    for unknown in ["exec", "smallish_query", "unknown_q", "small_"] {
+        assert_eq!(
+            request(unknown)
+                .header(header, SECRET)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(post(&url, "/scan", "{}".into()).await.0, 403);
+    let result = |id: &'static str| {
+        let req = request(id).header(header, SECRET);
+        async move {
+            let response = req.send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            TaskResultV3::from_json(&response.text().await.unwrap()).unwrap()
+        }
+    };
+    // The bogus tenant header cannot widen the 1 KiB operator share.
+    let failed = result("small_q").await;
+    assert_eq!(
+        failed.outcome.unwrap_err().kind,
+        LeafErrorKindV1::LimitExceeded
+    );
+    assert!(store.keys().is_empty());
+    assert!(result("other_q").await.outcome.is_ok());
+    let snapshot: serde_json::Value = client
+        .get(format!("{url}/v1/metrics"))
+        .header(header, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["worker_tenants"][0]["slot_bytes"], 1024);
+    assert_eq!(snapshot["worker_attempt_ops"]["get"], 4);
+    assert_eq!(snapshot["worker_attempt_ops"]["put"], 4);
+    for tenant in snapshot["worker_tenants"].as_array().unwrap() {
+        assert_eq!(tenant["reserved_bytes"], 0);
+        assert_eq!(tenant["cpu_slots"], 0);
+    }
+    server.abort();
+}

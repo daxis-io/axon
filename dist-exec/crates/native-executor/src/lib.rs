@@ -1,3 +1,4 @@
+mod attempts;
 use axon_object_commit::{
     CommitStore, CountingStore, ETag, ListedObject, OpCounts, OpSnapshot, PutIfAbsent, PutIfMatch,
     StopRecordV1, StoreError, StoreFuture, StoredObject,
@@ -72,6 +73,7 @@ pub struct Config {
     /// task makes no new (non-cleanup) writes.
     pub stop_check: Duration,
     gate: Arc<Semaphore>,
+    worker_tenants: Option<attempts::Tenants>,
     queued: AtomicUsize,
     /// The last STOP read: when that read **started**, and what it found.
     stop_cache: Mutex<Option<(Instant, StopState)>>,
@@ -131,11 +133,32 @@ impl Config {
             retry_after_secs: 1,
             stop_check: Duration::from_secs(1),
             gate: Arc::new(Semaphore::new(concurrency)),
+            worker_tenants: None,
             queued: AtomicUsize::new(0),
             stop_cache: Mutex::new(None),
             stop_refresh: tokio::sync::Mutex::new(()),
             counters: Arc::new(ExecutorCounters::default()),
         }
+    }
+    /// Enable per-delivery limits on a dedicated V3 pool. The caller must
+    /// provide an isolated, strongly consistent, conditional-write store
+    /// shared by all native workers, separate from the query control store.
+    /// Only trusted tenant-aware coordinators may hold the dispatch secret.
+    pub fn set_worker_tenants(
+        &mut self,
+        policy: &str,
+        store: Arc<dyn CommitStore>,
+    ) -> Result<(), &'static str> {
+        if self.output.is_none() || self.output_error.is_some() {
+            return Err("AXON_WORKER_TENANTS requires a V3 output");
+        }
+        self.worker_tenants = Some(attempts::Tenants::parse(
+            policy,
+            self.concurrency,
+            self.max_buffered_bytes,
+            store,
+        )?);
+        Ok(())
     }
     pub fn counters(&self) -> &Arc<ExecutorCounters> {
         &self.counters
@@ -464,7 +487,7 @@ async fn metrics(State(config): State<Arc<Config>>, req: Request) -> Response {
         Some(Err(_)) => serde_json::json!("unknown"),
         None => serde_json::Value::Null,
     };
-    Json(serde_json::json!({
+    let mut snapshot = serde_json::json!({
         "in_flight": config.in_flight(),
         "queued_now": config.queued.load(Ordering::SeqCst),
         "max_concurrent": config.concurrency,
@@ -478,8 +501,12 @@ async fn metrics(State(config): State<Arc<Config>>, req: Request) -> Response {
         "stopped": stopped,
         "table": c.table.snapshot(),
         "output": c.output.snapshot(),
-    }))
-    .into_response()
+    });
+    if let Some(tenants) = &config.worker_tenants {
+        snapshot["worker_tenants"] = serde_json::Value::Array(tenants.metrics());
+        snapshot["worker_attempt_ops"] = serde_json::json!(tenants.ops.snapshot());
+    }
+    Json(snapshot).into_response()
 }
 
 /// `None` when the request carries the shared secret; otherwise the `401` to answer (an
@@ -530,6 +557,10 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
             .refused_unauthorized
             .fetch_add(1, Ordering::Relaxed);
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if config.worker_tenants.is_some() {
+        // Legacy scans have no V3 execution identity.
+        return error(StatusCode::FORBIDDEN, "tenant_identity_required");
     }
     if config.concurrency == 0
         || config.max_buffered_bytes < config.concurrency as u64
@@ -651,7 +682,10 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         },
         None => &b""[..],
     };
-    if !bool::from(config.secret.as_bytes().ct_eq(supplied)) {
+    if !bool::from(config.secret.as_bytes().ct_eq(supplied))
+        || (config.worker_tenants.is_some()
+            && req.headers().get_all("x-leaf-shared-secret").iter().count() != 1)
+    {
         config
             .counters
             .refused_unauthorized
@@ -681,6 +715,9 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
     }
     let _busy = Busy(&config.counters.busy_ms, Instant::now());
     let start = Instant::now();
+    // Outlive the execution future, including all its local buffers. If
+    // this HTTP future is dropped the worker actor still releases the token.
+    let mut attempt = None;
     let result = tokio::time::timeout(config.timeout, async {
         let length = req
             .headers()
@@ -719,6 +756,42 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             (Some(output), None) => output,
             (None, None) => return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured"),
         };
+        let share = if let Some(tenants) = &config.worker_tenants {
+            let permit = match tenants
+                .acquire(
+                    &task.identity.execution_id,
+                    config.concurrency,
+                    config.max_buffered_bytes,
+                )
+                .await
+            {
+                Ok(permit) => permit,
+                Err(attempts::Refusal::Unknown) => {
+                    return error(StatusCode::FORBIDDEN, "unknown_tenant")
+                }
+                Err(attempts::Refusal::Busy) => {
+                    config.counters.refused_busy.fetch_add(1, Ordering::Relaxed);
+                    return retry_after(
+                        error(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+                        config.retry_after_secs,
+                    );
+                }
+                Err(attempts::Refusal::Unavailable) => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "worker_admission_unavailable",
+                    )
+                }
+            };
+            let share = permit.bytes;
+            attempt = Some(permit);
+            if let Some(stopped) = stop_gate(&config).await {
+                return stopped;
+            }
+            share
+        } else {
+            config.max_buffered_bytes / config.concurrency as u64
+        };
         let counted = CountingStore::new(output.store.as_ref(), config.counters.output.clone());
         // Once STOP is seen, the task makes no new writes (cleanup deletes still pass).
         let counted = StopFenced {
@@ -735,7 +808,6 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         if remaining == 0 {
             return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
         }
-        let share = config.max_buffered_bytes / config.concurrency as u64;
         if let TaskKindV3::RunPartition { operator, .. } = &mut task.task {
             // A reducer or a join reads sealed inputs from and writes to the output store only
             // (a broadcast join also scans its probe table, through the scoped reader); its
@@ -907,6 +979,11 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         }
     })
     .await;
+    if let Some(permit) = attempt {
+        // A failed release strands capacity. It must never turn a completed
+        // task into a retryable response and cause a duplicate execution.
+        permit.release().await;
+    }
     result.unwrap_or_else(|_| error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired"))
 }
 
