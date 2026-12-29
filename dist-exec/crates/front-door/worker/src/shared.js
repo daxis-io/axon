@@ -9,7 +9,7 @@
 // `makeFrontDoor(mode)` builds the Durable Object classes and the fetch handler of one entry:
 //   mode.gate(env)   null when a request may proceed, else the refusal Response
 //   mode.local       true for the local entry (a real container is then refused)
-//   mode.standIn     (role, env, path, init) => Response: the local entry's container stand-in
+//   mode.standIn     (role, env, path, init, index) => Response: the local entry's container stand-in
 //                    (absent in the hosted entry)
 //
 //   client ──x-axon-coordinator-secret──▶ this Worker (fetch)
@@ -86,7 +86,168 @@ function leaseBody(response, onDone) {
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
+// Execution IDs are already restricted to ASCII. Select *only* on first
+// submission. The index in the Execution DO, not the current ring width,
+// owns retries and control operations after that point.
+function candidates(id, width) {
+  let h = 2166136261;
+  for (const c of id) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  const first = (h >>> 0) % width;
+  const second = width === 1 ? first : (first + 1 + ((h >>> 8) % (width - 1))) % width;
+  return [first, second];
+}
+
+const coordinatorName = i => i === 0 ? "coordinator" : "coordinator-" + i;
+const width = env => Number(env.COORDINATOR_INSTANCES ?? "1");
+
+// A hint is never a query, an admission permit or the durable owner. A
+// restarted object starts empty. A lost reply or release leaves at most a
+// short-lived overcount. The hint service sees no table, execution ID or query.
+const HINT_BUDGET_MS = 50;
+const MIN_HINT_REMAINING_MS = 100;
+const HINT_TTL_MS = 10_000;
+const MAX_HINTS = 64;
+const adaptive = env => env.COORDINATOR_PLACEMENT === "two-choice" && width(env) > 1;
+
+function hintRequest(env, action, token, headers = {}) {
+  return new Request(`https://placement/${action}`, {
+    method: "POST",
+    headers: { [COORDINATOR_HEADER]: env.COORDINATOR_SECRET, "x-axon-lease": token, ...headers },
+  });
+}
+
+async function hintFetch(stub, request, budgetMs = HINT_BUDGET_MS) {
+  // A delayed, disconnected or overloaded hint object cannot block admission.
+  let timer;
+  try {
+    return await Promise.race([
+      stub.fetch(request),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), budgetMs); }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The coordinator takes the earlier of its receipt + deadline_ms and
+// deadline_at_ms. Keep the original duration for budget validation and query
+// identity. Never rewrite a caller-supplied absolute deadline (it may be pinned).
+function hintWindow({ received, duration, absolute, body }) {
+  if (!Number.isSafeInteger(duration) || duration <= 0) return null;
+  const relativeCutoff = received + duration;
+  if (!Number.isSafeInteger(relativeCutoff)) return null;
+  if (absolute !== undefined && (!Number.isSafeInteger(absolute) || absolute > relativeCutoff)) return null;
+  const cutoff = absolute ?? relativeCutoff;
+  const remaining = cutoff - Date.now();
+  if (remaining < MIN_HINT_REMAINING_MS) return null;
+  if (absolute === undefined) {
+    // The input is a valid nonempty JSON object. Insert only the new field.
+    // Stringifying the parsed query would round large integer literals.
+    body = body.replace("{", `{"deadline_at_ms":${cutoff},`);
+    if (new TextEncoder().encode(body).length > MAX_QUERY_BYTES) return null;
+  }
+  return { cutoff, body };
+}
+
+async function choose(env, first, second, submission) {
+  const primary = { index: first, primary_load: null, secondary_load: null };
+  const window = hintWindow(submission);
+  if (!window) return primary;
+  const now = Date.now();
+  const remaining = window.cutoff - now;
+  if (remaining < MIN_HINT_REMAINING_MS) return primary;
+  submission.window = window;
+  const budgetMs = Math.min(HINT_BUDGET_MS, Math.floor(remaining / 10));
+  const expires = Math.min(window.cutoff, now + HINT_TTL_MS);
+  try {
+    const token = crypto.randomUUID();
+    const pool = env.PLACEMENT_HINTS;
+    const stub = pool.get(pool.idFromName(`coordinators-v1-${width(env)}`));
+    const response = await hintFetch(stub, hintRequest(env, "choose", token, {
+      "x-axon-first": String(first), "x-axon-second": String(second), "x-axon-expires": String(expires),
+    }), budgetMs);
+    if (response?.status === 204 && Date.now() < now + budgetMs) {
+      const a = response.headers.get("x-axon-first-load");
+      const b = response.headers.get("x-axon-second-load");
+      if ([a, b].every(v => /^(0|[1-9][0-9]?)$/.test(v)) && Number(a) + Number(b) < MAX_HINTS) {
+        const index = Number(a) > Number(b) ? second : first;
+        if (response.headers.get("x-axon-choice") === String(index)) {
+          return { index, primary_load: Number(a), secondary_load: Number(b),
+            release: () => hintFetch(stub, hintRequest(env, "release", token)) };
+        }
+      }
+    }
+  } catch {
+    // Hints are optional. No coordinator request has been made at this point.
+  }
+  return primary;
+}
+
 export function makeFrontDoor(mode) {
+  function gate(env) {
+    const refusal = mode.gate(env);
+    if (refusal) return refusal;
+    const count = env.COORDINATOR_INSTANCES;
+    // Only the local entry can exercise eight independent loopback stand-ins.
+    // A hosted pool must fit the existing aggregate 4/8/4 container limits.
+    const localEight = mode.local === true && count === "8";
+    if (count !== undefined && !localEight && !["1", "2", "3", "4"].includes(count)) {
+      return refuse(503, "invalid_coordinator_pool");
+    }
+    // Private and bounded export have their own fixed endpoints and one owner.
+    if (width(env) > 1 && !mode.coordinatorOrigins?.(env, width(env))) return refuse(503, "invalid_coordinator_pool");
+    const policy = env.COORDINATOR_PLACEMENT;
+    if (policy !== undefined && policy !== "hash" && policy !== "two-choice") return refuse(503, "invalid_coordinator_pool");
+    return null;
+  }
+
+  // One advisory object per bounded pool. The synchronous critical section
+  // includes choosing AND incrementing so simultaneous arrivals see each other.
+  class PlacementHints {
+    constructor(ctx, env) {
+      this.env = env;
+      this.leases = new Map();
+    }
+
+    async fetch(request) {
+      if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) return refuse(401, "unauthorized");
+      const unauthorized = gate(this.env);
+      if (unauthorized) return unauthorized;
+      if (!adaptive(this.env) || request.method !== "POST") return refuse(404, "not_found");
+      const token = request.headers.get("x-axon-lease");
+      if (!token || !/^[0-9a-f-]{36}$/.test(token)) return refuse(400, "invalid_hint");
+      const path = new URL(request.url).pathname;
+      if (path === "/release") {
+        this.leases.delete(token);
+        return new Response(null, { status: 204 });
+      }
+      if (path !== "/choose") return refuse(404, "not_found");
+      const first = request.headers.get("x-axon-first");
+      const second = request.headers.get("x-axon-second");
+      const expires = Number(request.headers.get("x-axon-expires"));
+      const now = Date.now();
+      if (![first, second].every(v => /^[0-9]$/.test(v) && Number(v) < width(this.env)) || first === second
+          || !Number.isSafeInteger(expires) || expires <= now || expires > now + HINT_TTL_MS) {
+        return refuse(400, "invalid_hint");
+      }
+      let a = 0, b = 0;
+      for (const [key, lease] of this.leases) {
+        if (lease.expires <= now) this.leases.delete(key);
+        else if (lease.index === first) a++;
+        else if (lease.index === second) b++;
+      }
+      if (this.leases.has(token)) return refuse(409, "duplicate_hint");
+      if (this.leases.size >= MAX_HINTS) return refuse(503, "hints_busy");
+      const index = a > b ? second : first;
+      this.leases.set(token, { index, expires });
+      return new Response(null, { status: 204, headers: {
+        "x-axon-choice": index, "x-axon-first-load": String(a), "x-axon-second-load": String(b),
+      } });
+    }
+  }
+
   // A Containers class's process: hosted, the container's port (started on first use with the
   // deployment's settings; it sleeps after CONTAINER_IDLE_TIMEOUT_MS of inactivity
   // (setInactivityTimeout), and an alarm destroys it if it is still running with nothing in flight,
@@ -118,35 +279,42 @@ export function makeFrontDoor(mode) {
       };
       if (mode.internalNativeOnly) init.redirect = "manual";
       // Never start (or reach) a container, or its stand-in, without the mode's authorization.
-      const unauthorized = mode.gate(this.env);
+      const unauthorized = gate(this.env);
       if (unauthorized) return unauthorized;
+      let index = 0;
+      if (this.role === "coordinator" && width(this.env) > 1) {
+        // Identity comes from the Durable Object binding, never client headers.
+        const id = this.ctx.id;
+        const namespace = this.env.COORDINATOR;
+        if (typeof id?.equals !== "function") return refuse(503, "coordinator_unavailable");
+        while (index < width(this.env) && !id.equals(namespace.idFromName(coordinatorName(index)))) index++;
+        if (index === width(this.env)) return refuse(503, "coordinator_unavailable");
+      }
       const container = this.ctx && this.ctx.container;
       if (container) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
         if (mode.readiness) return this.forwardWhenReady(container, request, path, init, deadlineAtMs);
+        if (this.role === "coordinator" && mode.pinCoordinator) {
+          const refused = await mode.pinCoordinator(this.ctx, this.env, index);
+          if (refused) return refused;
+        }
         if (!container.running) {
-          // Cold start. Private mode serializes it: overlapping cold requests share ONE
-          // prepare-then-start (the DO interleaves at awaits), and a refusal is returned to all.
+          // Serialize cold starts across awaits, including the inactivity timeout.
           const begin = async () => {
             // The private mode registers its fixed outbound intercepts first and fails closed.
             const refused = mode.prepareContainer ? await mode.prepareContainer(this.role, this.ctx, this.env) : null;
             if (refused) return refused;
-            container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+            container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env, index), enableInternet: true });
             // Sleep after this long without activity (the documented inactivity timeout).
             if (typeof container.setInactivityTimeout === "function") {
               await container.setInactivityTimeout(this.idleTimeoutMs());
             }
             return null;
           };
-          let refused;
-          if (mode.prepareContainer) {
-            this.starting ??= begin().finally(() => { this.starting = null; });
-            refused = (await this.starting)?.clone() ?? null;
-          } else {
-            refused = await begin();
-          }
-          if (refused) return refused;
+          this.starting ??= begin().finally(() => { this.starting = null; });
+          const refused = await this.starting;
+          if (refused) return refused.clone();
         }
         this.inflight++;
         try {
@@ -158,7 +326,7 @@ export function makeFrontDoor(mode) {
       }
       // No container: only the local entry has a stand-in (the hosted entry has none at all).
       if (!mode.standIn) return refuse(503, "container_unavailable");
-      return mode.standIn(this.role, this.env, path, init);
+      return mode.standIn(this.role, this.env, path, init, index);
     }
 
     // Opt-in readiness (mode.readiness; see readiness.js). Admission, the shared setup, retirement and every
@@ -304,15 +472,22 @@ export function makeFrontDoor(mode) {
           "--spend-cap-usd", env.SPEND_CAP_USD, "--stop-owner", env.STOP_OWNER,
           "--bucket-allowlist", env.BUCKET_ALLOWLIST,
         ],
-        startEnv: (env) => ({
+        startEnv: (env, index) => ({
           ...storeEnv(env, { accessKeyId: env.CONTROL_ACCESS_KEY_ID, secretAccessKey: env.CONTROL_SECRET_ACCESS_KEY }),
           COORDINATOR_SECRET: env.COORDINATOR_SECRET,
           LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
           CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
           TABLES: env.TABLES_CATALOG,
           // The private mode pins both to its fixed virtual hostnames, never a deployment var.
-          LEAF_ENDPOINTS: mode.endpoints?.leaf ?? env.LEAF_ENDPOINTS,
           NATIVE_ENDPOINTS: mode.endpoints?.native ?? env.NATIVE_ENDPOINTS,
+          // Preserve the Rust singleton's aggregate 4/8/4 ceilings even at
+          // width four. These are static partitions, not a cross-DO queue.
+          ...(width(env) > 1 ? {
+            LEAF_ENDPOINTS: mode.coordinatorOrigins(env, width(env))[index],
+            MAX_CONCURRENT_EXECUTIONS: "1",
+            MAX_QUEUED_EXECUTIONS: "2",
+            MAX_PLANNING: "1",
+          } : { LEAF_ENDPOINTS: mode.endpoints?.leaf ?? env.LEAF_ENDPOINTS }),
         }),
       });
       this.env = env;
@@ -323,7 +498,7 @@ export function makeFrontDoor(mode) {
         return refuse(401, "unauthorized");
       }
       if (this.exportLaunch) {
-        const refused = mode.gate(this.env);
+        const refused = gate(this.env);
         if (refused) return refused;
         return this.exportLaunch.forward(request, this.process);
       }
@@ -370,8 +545,8 @@ export function makeFrontDoor(mode) {
     }
   }
 
-  function coordinator(env) {
-    return env.COORDINATOR.get(env.COORDINATOR.idFromName(mode.boundedExport?.(env) ? "private-export" : "coordinator"));
+  function coordinator(env, index = 0) {
+    return env.COORDINATOR.get(env.COORDINATOR.idFromName(mode.boundedExport?.(env) ? "private-export" : coordinatorName(index)));
   }
 
   // A request binding is per execution, not per coordinator process. Hash the exact wire
@@ -417,10 +592,34 @@ export function makeFrontDoor(mode) {
       this.env = env;
     }
 
-    async claim(parsed, intent) {
+    async owner(id) {
+      const store = this.ctx.storage;
+      const [previous, saved] = await Promise.all([store.get("execution_id"), store.get("coordinator_index")]);
+      if (previous !== undefined && previous !== id) return null;
+      // Never guess a two-choice owner while the first placement is in flight.
+      if (previous === undefined && (saved !== undefined || adaptive(this.env))) return null;
+      const index = saved !== undefined ? saved : previous !== undefined ? 0 : candidates(id, width(this.env))[0];
+      if (!Number.isInteger(index) || index < 0 || index >= width(this.env)) return null;
+      return coordinator(this.env, index);
+    }
+
+    async claim(parsed, intent, submission) {
       const id = parsed.execution_id;
+      const [first, second] = candidates(id, width(this.env));
+      let decision;
+      // External hints must never be issued from a retryable storage transaction.
+      if (adaptive(this.env) && await this.ctx.storage.get("execution_id") === undefined) {
+        const choice = await choose(this.env, first, second, submission);
+        submission.release = choice.release;
+        decision = { primary: first, secondary: second, choice: choice.index,
+          primary_load: choice.primary_load, secondary_load: choice.secondary_load };
+      }
+      // Replays bind to the caller's exact bytes. A status repair must match what
+      // the coordinator actually received, including any deadline added by choose().
+      const wireRequest = submission.window && submission.window.body !== submission.body
+        ? await digest(submission.window.body) : intent.request;
       return this.ctx.storage.transaction(async tx => {
-        const saved = await tx.get(["execution_id", "request_v1", "answer"]);
+        const saved = await tx.get(["execution_id", "coordinator_index", "request_v1", "answer"]);
         const previous = saved.get("request_v1");
         const finished = saved.get("answer");
         if (saved.size) {
@@ -435,13 +634,18 @@ export function makeFrontDoor(mode) {
             return { error: "execution_conflict" };
           }
           if (finished) return { finished };
-          if (!previous.retryable) return { pending: previous };
         }
-        const deadline = Math.min(Date.now() + parsed.deadline_ms, parsed.deadline_at_ms ?? Infinity);
-        const claim = { ...intent, attempt: (previous?.attempt ?? 0) + 1, cancelAt: deadline + 5000 };
-        await tx.put({ execution_id: id, request_v1: claim });
+        // Bound executions created before the pool belong to coordinator zero.
+        const index = saved.has("coordinator_index") ? saved.get("coordinator_index")
+          : previous ? 0 : decision?.choice ?? first;
+        if (!Number.isInteger(index) || index < 0 || index >= width(this.env)) return { unavailable: true };
+        if (previous && !previous.retryable) return { pending: previous, index };
+        const deadline = submission.window?.cutoff ?? Math.min(Date.now() + parsed.deadline_ms, parsed.deadline_at_ms ?? Infinity);
+        const claim = { ...intent, wireRequest, attempt: (previous?.attempt ?? 0) + 1, cancelAt: deadline + 5000 };
+        await tx.put({ execution_id: id, coordinator_index: index, request_v1: claim,
+          ...(decision && { placement_decision: decision }) });
         await tx.setAlarm(claim.cancelAt);
-        return { claim };
+        return { claim, index };
       });
     }
 
@@ -468,7 +672,37 @@ export function makeFrontDoor(mode) {
       return json(answer, status, retryAfter ? { "retry-after": retryAfter } : {});
     }
 
-    async submit(body, parsed) {
+    async fetch(request) {
+      if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
+        return refuse(401, "unauthorized");
+      }
+      const unauthorized = gate(this.env);
+      if (unauthorized) return unauthorized;
+      const url = new URL(request.url);
+      if (request.method === "POST" && url.pathname === "/v1/queries") {
+        return this.submit(request);
+      }
+      const id = url.pathname.split("/")[3];
+      if (!validExecutionId(id)) return refuse(400, "invalid_execution_id");
+      const owner = await this.owner(id);
+      if (!owner) return refuse(503, "coordinator_unavailable");
+      return owner.fetch(
+        new Request(`https://coordinator${url.pathname}`, {
+          method: request.method,
+          headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
+        }),
+      );
+    }
+
+    async submit(request) {
+      const received = Date.now();
+      const body = await request.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        return refuse(400, "invalid_request");
+      }
       if (!validExecutionId(parsed?.execution_id)) return refuse(400, "invalid_execution_id");
       if (!Number.isSafeInteger(parsed.deadline_ms) || parsed.deadline_ms <= 0 ||
           !Number.isSafeInteger(Date.now() + parsed.deadline_ms + 5000) ||
@@ -476,16 +710,37 @@ export function makeFrontDoor(mode) {
         return refuse(400, "invalid_deadline");
       }
       const intent = await binding(body, parsed, this.env);
-      const { error, finished, pending, claim } = await this.claim(parsed, intent);
+      // DO fetches can interleave during a hint lookup. Compare the complete
+      // binding on overlap while leaving status, cancel and alarms available.
+      if (this.submitting) {
+        const same = this.submitting.request === intent.request && this.submitting.profile === intent.profile;
+        return refuse(409, same ? "execution_in_progress" : "execution_conflict");
+      }
+      this.submitting = intent;
+      const submission = { received, duration: parsed.deadline_ms, absolute: parsed.deadline_at_ms, body };
+      try {
+        return await this.dispatch(parsed, intent, submission);
+      } finally {
+        this.submitting = null;
+        if (submission.release) {
+          // Best effort only. A slow release must never hold up the result.
+          const released = submission.release();
+          this.ctx.waitUntil?.(released);
+        }
+      }
+    }
+
+    async dispatch(parsed, intent, submission) {
+      const { error, finished, pending, claim, index, unavailable } = await this.claim(parsed, intent, submission);
+      if (unavailable) return refuse(503, "coordinator_unavailable");
       if (error) return refuse(409, error);
       if (finished) return json(finished.body, finished.status);
       const headers = { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET };
       if (pending) {
-        if (this.sending) return refuse(409, "execution_in_progress");
-        const response = await coordinator(this.env).fetch(
+        const response = await coordinator(this.env, index).fetch(
           new Request(`https://coordinator/v1/queries/${parsed.execution_id}`, { headers }),
         ).catch(() => null);
-        if (response?.status !== 200 || response.headers.get("x-axon-query-sha256") !== intent.request) {
+        if (response?.status !== 200 || response.headers.get("x-axon-query-sha256") !== (pending.wireRequest ?? pending.request)) {
           response?.body?.cancel().catch(() => {});
           return refuse(500, "outcome_unknown");
         }
@@ -494,56 +749,40 @@ export function makeFrontDoor(mode) {
         if (result?.state !== "finished") return refuse(500, "outcome_unknown");
         return this.settle(pending, parsed, result.status, result.answer);
       }
-      this.sending = true;
-      try {
-        const response = await coordinator(this.env).fetch(
-          new Request("https://coordinator/v1/queries", {
-            method: "POST", headers: { ...headers, "content-type": "application/json" }, body,
-          }),
-        ).catch(() => null);
-        if (!response) return refuse(500, "outcome_unknown");
-        const answer = await response.json().catch(() => null);
-        return await this.settle(claim, parsed, response.status, answer, response.headers.get("retry-after"));
-      } finally {
-        this.sending = false;
+      if (submission.window && Date.now() >= submission.window.cutoff) {
+        // No POST has left this object. Keep the binding and owner, but allow
+        // another attempt and disarm the backstop for this unused claim.
+        await this.ctx.storage.transaction(async tx => {
+          const current = await tx.get("request_v1");
+          if (current?.attempt !== claim.attempt || await tx.get("answer")) return;
+          await tx.put("request_v1", { ...claim, retryable: true });
+          await tx.deleteAlarm();
+        });
+        return refuse(504, "deadline_exceeded");
       }
-    }
-
-    async fetch(request) {
-      if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
-        return refuse(401, "unauthorized");
-      }
-      const unauthorized = mode.gate(this.env);
-      if (unauthorized) return unauthorized;
-      const url = new URL(request.url);
-      if (request.method === "POST" && url.pathname === "/v1/queries") {
-        const body = await request.text();
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          return refuse(400, "invalid_request");
-        }
-        return this.submit(body, parsed);
-      }
-      return coordinator(this.env).fetch(
-        new Request(`https://coordinator${url.pathname}`, {
-          method: request.method,
-          headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
+      const body = submission.window?.body ?? submission.body;
+      const response = await coordinator(this.env, index).fetch(
+        new Request("https://coordinator/v1/queries", {
+          method: "POST", headers: { ...headers, "content-type": "application/json" }, body,
         }),
-      );
+      ).catch(() => null);
+      if (!response) return refuse(500, "outcome_unknown");
+      const answer = await response.json().catch(() => null);
+      return await this.settle(claim, parsed, response.status, answer, response.headers.get("retry-after"));
     }
 
     async alarm() {
       const id = await this.ctx.storage.get("execution_id");
-      if (!id || (await this.ctx.storage.get("answer"))) return;
+      if (!validExecutionId(id) || (await this.ctx.storage.get("answer"))) return;
+      // The backstop cancel reaches the coordinator only past the mode's gate (hosted: the full
+      // hosted authorization), like every other path.
+      if (gate(this.env)) return;
+      const owner = await this.owner(id);
+      if (!owner) return;
       // A duplicate alarm from a refused attempt must not cancel a later admission.
       const intent = await this.ctx.storage.get("request_v1");
       if (intent?.retryable || intent?.cancelAt > Date.now()) return;
-      // The backstop cancel reaches the coordinator only past the mode's gate (hosted: the full
-      // hosted authorization), like every other path.
-      if (mode.gate(this.env)) return;
-      await coordinator(this.env).fetch(
+      await owner.fetch(
         new Request(`https://coordinator/v1/queries/${id}/cancel`, {
           method: "POST",
           headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
@@ -559,7 +798,7 @@ export function makeFrontDoor(mode) {
     if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
       return refuse(401, "unauthorized");
     }
-    const unauthorized = mode.gate(env);
+    const unauthorized = gate(env);
     if (unauthorized) return unauthorized;
     const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
     const instance = Math.floor(Math.random() * n);
@@ -584,13 +823,18 @@ export function makeFrontDoor(mode) {
       if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
         return refuse(401, "unauthorized");
       }
-      const unauthorized = mode.gate(env);
+      const unauthorized = gate(env);
       if (unauthorized) return unauthorized;
       const bounded = mode.boundedExport?.(env);
       if (bounded && url.search) return refuse(404, "not_found");
       if (bounded && mode.exportControlPath(path)) return coordinator(env).fetch(request);
       if (path === "/v1/metrics") {
-        return coordinator(env).fetch(new Request(`https://coordinator${path}`, request));
+        const response = await coordinator(env).fetch(new Request(`https://coordinator${path}`, request));
+        if (width(env) === 1) return response;
+        const scoped = new Response(response.body, response);
+        scoped.headers.set("x-axon-coordinator-index", "0");
+        scoped.headers.set("x-axon-coordinator-instances", String(width(env)));
+        return scoped;
       }
       if (path === "/v1/queries" || path === "/v1/estimates") {
         const estimating = path === "/v1/estimates";
@@ -653,5 +897,5 @@ export function makeFrontDoor(mode) {
     },
   };
 
-  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler, routeNative };
+  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, PlacementHints, handler, routeNative };
 }

@@ -28,16 +28,31 @@ function localGate(env) {
   return null;
 }
 
-async function standIn(role, env, path, init) {
-  const target = role === "coordinator" ? env.COORDINATOR_URL : env.NATIVE_EXECUTOR_URL;
+function coordinatorOrigins(env, count) {
+  try {
+    const origins = JSON.parse(env.COORDINATOR_URLS);
+    if (Array.isArray(origins) && origins.length === count && new Set(origins).size === count
+        && origins.every(s => typeof s === "string" && /^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/.test(s)
+          && new URL(s).origin === s)) return origins;
+  } catch {
+    // Malformed settings fail before any local dispatch.
+  }
+  return null;
+}
+
+async function standIn(role, env, path, init, index) {
+  const target = role === "native" ? env.NATIVE_EXECUTOR_URL
+    : env.COORDINATOR_URLS === undefined ? env.COORDINATOR_URL
+    : coordinatorOrigins(env, Number(env.COORDINATOR_INSTANCES ?? "1"))?.[index];
   if (!target || !isLoopback(target)) return refuse(503, "container_unavailable");
   const response = await fetch(`${target.replace(/\/$/, "")}${path}`, { ...init, redirect: "manual" });
   return response.status >= 300 && response.status < 400 ? refuse(502, "container_redirect") : response;
 }
 
-const local = makeFrontDoor({ gate: localGate, local: true, standIn });
+const local = makeFrontDoor({ gate: localGate, local: true, coordinatorOrigins, standIn });
 
 export class Execution extends local.Execution {}
 export class CoordinatorContainer extends local.CoordinatorContainer {}
 export class NativeExecutor extends local.NativeExecutor {}
+export class PlacementHints extends local.PlacementHints {}
 export default local.handler;
