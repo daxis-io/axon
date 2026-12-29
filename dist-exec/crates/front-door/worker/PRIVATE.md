@@ -450,3 +450,33 @@ transport, and drain. Record startup, estimate, submit through publication,
 independent readback and drain separately in any later benchmark. A native SQL
 stream timing measures a different output contract. The existing offline W2
 receipt remains an offline result for its original artifacts and settings.
+
+## Pinned read dispatcher for service bindings
+
+A trusted Worker can import `dispatchPinnedRead` from `src/pinned-dispatch.js` for a
+single pre-admitted, authenticated read. It is an opt-in adapter with no public route,
+deployment change or implicit fallback to the native door. See
+`test/pinned-dispatch.test.mjs` for an executable host example.
+
+* Pass a catalog Durable Object namespace, the tenant-scoped `catalogName` derived
+  from authenticated server state, a private `executor` service binding and a signal
+  covering client cancellation and the host deadline. Supply trusted callbacks. Never
+  take the binding, namespace key, grant or callbacks from a query body.
+* `begin(stub, signal)` must check current authorization and return an immutable
+  grant with `ok: true` bound to the principal, tenant, table, version, digest and
+  policy epoch. The dispatcher opens a private POST to `/pipeline` only then.
+* `prepare(grant, signal)` verifies the pinned snapshot, scopes access to authorized
+  objects and returns the bounded JSON envelope. Its work overlaps executor startup.
+  The executor must await the complete body before accessing any tenant data.
+  Limit staged inputs before allocating them. The dispatcher checks the encoded
+  request and streamed JSON reply against independent 256 KiB transport caps.
+* `verify(reply, grant, signal)` checks scope, snapshot and result integrity and
+  returns `{ ok: true, value }`. Callbacks must keep the result private until
+  `dispatchPinnedRead` resolves. `finish(stub, grant, signal)` must reauthorize from
+  current policy and confirm the exact original pin and epoch, returning literal
+  `true` only on success. Honor cancellation in every callback.
+
+Both catalog calls use the same stub. Nothing is memoized between dispatches.
+A revoked grant, failed validation, disconnect or cancellation fails the read.
+The dispatcher never reconnects and replays an operation. The host owns admission,
+retry policy, and disposal of any staged inputs.
