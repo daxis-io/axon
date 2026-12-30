@@ -125,3 +125,35 @@ llvm-objcopy --dump-section=CODE="$OUT/code" --dump-section=DATA="$OUT/data" \
 brotli -q 11 "$OUT/code" "$OUT/data"
 wc -c "$OUT/code.br" "$OUT/data.br"
 ```
+
+## Optional Cloudflare Delta executor
+
+The private Worker experiment uses the **checksum** facade from
+[`kernel-candidate`](../kernel-candidate/checksum-package.tar.gz). It differs
+from the browser measurements above. Its original module is 38,772,447 bytes.
+Binaryen 129 `-Oz` reduces the decoded module to 31,491,528 bytes (18.8%).
+These are module bytes only. Deployment charges, startup latency, peak memory
+and query speed need separate measurements.
+
+On Linux x86-64 use Node 24.2 or later, tar and the official Binaryen 129
+x86_64-linux release. The [verification job](../../../.github/workflows/compact-delta-worker.yml)
+checks the release archive before extracting the compiler. From this directory
+run the following commands with a new output path.
+
+```sh
+node --test cloudflare.test.mjs
+WASM_OPT=/path/to/binaryen-version_129/bin/wasm-opt node cloudflare.mjs /tmp/compact-worker
+```
+
+The builder pins the compiler binary, source archive, JS glue and both Wasm
+digests. It also compares imported and exported names and kinds. This check
+cannot verify function signatures or equivalent query behavior. Keep the
+generated `proof.js` and `proof_bg.wasm` together. For a Worker bundling
+that same glue, bind the generated module in place of the original compiled
+module and retain per-query instances. Keep the original package as the
+rollback option.
+
+This offline recipe changes no browser assets or runtime defaults. Before
+promotion, compare results, errors, cancellation, authorization and memory
+on the target host. Use separate fresh deployments for first-use timings
+and control for storage staging on both builds.

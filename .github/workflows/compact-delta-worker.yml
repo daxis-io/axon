@@ -1,0 +1,36 @@
+name: Compact Delta Worker
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/compact-delta-worker.yml'
+      - 'poc/roeap-browser/size/cloudflare*.mjs'
+      - 'poc/roeap-browser/kernel-candidate/checksum-package.tar.gz'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check rejection paths
+        run: node --test poc/roeap-browser/size/cloudflare.test.mjs
+      - name: Verify pinned Linux compiler and reproduce Worker module
+        working-directory: poc/roeap-browser/size
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output binaryen.tar.gz \
+            https://github.com/WebAssembly/binaryen/releases/download/version_129/binaryen-version_129-x86_64-linux.tar.gz
+          echo '50b9fa62b9abea752da92ec57e0c555fee578760cd237c40107957715d2976ba  binaryen.tar.gz' | sha256sum --check
+          tar -xzf binaryen.tar.gz binaryen-version_129/bin/wasm-opt
+          WASM_OPT="$PWD/binaryen-version_129/bin/wasm-opt" node "$GITHUB_WORKSPACE/poc/roeap-browser/size/cloudflare.mjs" "$PWD/worker"
+          test -s worker/manifest.json
