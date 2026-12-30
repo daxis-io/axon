@@ -722,3 +722,44 @@ async fn a_second_handle_on_an_open_reservation_never_allows_a_retry() {
     assert_eq!(second.state(13).await.unwrap().executions, 2);
     assert!(!retry);
 }
+
+#[tokio::test(start_paused = true)]
+async fn expired_cleanup_never_issues_another_mutation() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let store = axon_object_commit::MemoryCommitStore::new(Arc::new(ManualClock::new(1)));
+    let caps = GlobalCapsV1 {
+        window_ms: 1_000_000,
+        max_usd: 100.,
+        max_scan_bytes: 1000,
+        max_executions: 5,
+    };
+    let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+    let ledger = Ledger::new(caps, Arc::new(store), &root);
+    let (polls, releases) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    for (expired, polled) in [(true, 0), (false, 1)] {
+        let mut mine = reserve(&ledger, "mine").await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        mine.settle_by = if expired { Instant::now() } else { deadline };
+        polls.store(0, SeqCst);
+        // The DELETE finishes after the deadline, then the slot release would follow.
+        let cleanup = async {
+            polls.fetch_add(1, SeqCst);
+            if !expired {
+                sleep_until(deadline + Duration::from_millis(5)).await;
+            }
+            releases.fetch_add(1, SeqCst);
+        };
+        let mut work = Box::pin(ledger.refund_with(&mine, cleanup));
+        // By the next poll both the deadline and the DELETE are ready.
+        let (_, cleaned) = match futures::poll!(work.as_mut()) {
+            std::task::Poll::Ready(done) => done,
+            std::task::Poll::Pending => {
+                tokio::time::advance(Duration::from_secs(6)).await;
+                work.await
+            }
+        };
+        assert_eq!(releases.load(SeqCst), 0, "expired at the start: {expired}");
+        assert_eq!(polls.load(SeqCst), polled);
+        assert_eq!(cleaned, None);
+    }
+}

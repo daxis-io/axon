@@ -1027,11 +1027,11 @@ impl Ledger {
         reservation: &Reservation,
         cleanup: impl std::future::Future<Output = T>,
     ) -> (Result<Refund, LedgerError>, Option<T>) {
-        let (refund, cleaned) = tokio::join!(
+        // `start_io` checks the deadline before each poll, so expired cleanup sends nothing more.
+        tokio::join!(
             self.refund(reservation),
-            timeout_at(reservation.settle_by, cleanup)
-        );
-        (refund, cleaned.ok())
+            start_io(reservation.settle_by, cleanup)
+        )
     }
 
     /// Consumes the exact open reservation before handoff. Only the open entry is removed.

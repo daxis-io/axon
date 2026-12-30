@@ -561,6 +561,28 @@ async fn only_confirmed_tombstones_count_toward_stop_coverage() {
 }
 
 #[tokio::test]
+async fn a_marker_failure_says_whether_a_claim_was_sent() {
+    use axon_object_commit::{Fault, FaultRule, FaultyStore, Op};
+    let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+    let marker = owned_marker(&root, "q1", "token-a");
+    let fail = |op, key: &str| FaultRule::new(op, key, Fault::FailBefore);
+    let early = FaultyStore::new(Arc::new(store())).with_rule(fail(Op::Get, "running/q1"));
+    assert!(matches!(
+        mark_running(&early, &root, &marker).await,
+        Err(MarkerError::Unclaimed(_))
+    ));
+    let sent = FaultyStore::new(Arc::new(store()))
+        .with_rule(fail(Op::PutIfAbsent, "owners/q1"))
+        .with_rule(fail(Op::Get, "owners/q1"));
+    assert!(matches!(
+        mark_running(&sent, &root, &marker).await,
+        Err(MarkerError::Store(_))
+    ));
+    // The slot is empty now, but the claim could still land.
+    assert!(!unmark_running(&sent, &root, "q1", "token-a").await.unwrap());
+}
+
+#[tokio::test]
 async fn a_marker_belongs_to_one_owner_and_only_its_owner_removes_it() {
     let store = store();
     let root = OutputRootV3::parse("s3://exports/bench/").unwrap();

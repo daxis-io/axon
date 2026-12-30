@@ -651,8 +651,8 @@ impl FrontDoor {
         }
     }
 
-    /// Refunds and releases the marker side by side for a query whose driver never ran. False if
-    /// the release did not complete by the deadline: the slot may still be held.
+    /// Refunds and releases the marker side by side for a query whose driver never ran. True
+    /// only if the release was acknowledged by the deadline.
     async fn refund_and_unmark(
         &self,
         id: &str,
@@ -666,10 +666,14 @@ impl FrontDoor {
             owner,
         );
         let (refund, unmarked) = self.ledger.refund_with(reservation, unmark).await;
-        if !matches!(unmarked, Some(Ok(true))) {
+        // `Ok(false)` only says the slot did not hold this token when read or released. An
+        // uncertain claim can still land after that. After an acknowledged claim nothing else
+        // should have changed the slot, so that is unexplained. Neither permits a retry.
+        let released = matches!(unmarked, Some(Ok(true)));
+        if !released {
             eprintln!("refused {id}; running marker release unconfirmed: {unmarked:?}");
         }
-        (refund, matches!(unmarked, Some(Ok(_))))
+        (refund, released)
     }
 
     /// Final and unmarked, so not retryable: the owner slot would refuse the same id.
@@ -1261,7 +1265,7 @@ impl FrontDoor {
         {
             drop(permit);
             drop(ticket);
-            // The owner slot can be claimed before the marker write fails.
+            // `Store` means a claim was sent and may land. `Unclaimed` has nothing to release.
             let (refund, unmarked) = if matches!(e, axon_object_commit::MarkerError::Store(_)) {
                 self.refund_and_unmark(&id, &owner, &reservation).await
             } else {

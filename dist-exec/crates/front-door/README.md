@@ -576,7 +576,8 @@ preserves the original refusal, such as `busy` or `control_unavailable`. The
 coordinator releases local slots first. It then runs the refund and the owner-scoped
 marker cleanup side by side, including after a partial marker claim, and answers after
 both. Cleanup stops at the deadline, so it cannot delay the answer past it or skip the
-refund. If cleanup is not confirmed, the owner slot may still be held. The answer is
+refund. If a slot claim may have been sent, only an acknowledged release confirms the
+cleanup. Otherwise the owner slot may still be held, now or later. The answer is
 then a final `503 control_unavailable` without `detail.retryable`, or
 `ledger_charge_uncertain` if the charge is also in doubt.
 

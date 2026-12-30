@@ -1109,9 +1109,21 @@ async fn a_queued_reservation_cannot_start_after_the_durable_window_rolls() {
 async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
     let read = || FaultRule::new(Op::Get, LEDGER_RECORD, Fault::FailBefore);
     let marker = || FaultRule::new(Op::Get, "_ops/running/retry", Fault::FailBefore);
-    for (faults, code) in [
-        (vec![read()], "ledger_unavailable"),
-        (vec![marker()], "control_unavailable"),
+    // Each case: the faults, the code, whether it is final and the charge its refusal leaves.
+    for (faults, code, is_final, charges) in [
+        (vec![read()], "ledger_unavailable", false, 0),
+        // The legacy marker read fails before any claim is sent.
+        (vec![marker()], "control_unavailable", false, 0),
+        // The slot claim may be in flight, and the release then finds no slot.
+        (
+            vec![
+                FaultRule::new(Op::PutIfAbsent, "_ops/owners/retry", Fault::FailBefore),
+                FaultRule::new(Op::Get, "_ops/owners/retry", Fault::FailBefore),
+            ],
+            "control_unavailable",
+            true,
+            0,
+        ),
         // The slot was claimed before the owner-specific marker write failed.
         (
             vec![FaultRule::new(
@@ -1120,6 +1132,8 @@ async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
                 Fault::FailBefore,
             )],
             "control_unavailable",
+            false,
+            0,
         ),
         // Reservation applied, acknowledgement lost, then the reconciliation read fails.
         (
@@ -1128,9 +1142,16 @@ async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
                 read().skip(1),
             ],
             "ledger_charge_uncertain",
+            true,
+            1,
         ),
         // The marker read fails, and the refund cannot read the reservation.
-        (vec![marker(), read().skip(1)], "ledger_charge_uncertain"),
+        (
+            vec![marker(), read().skip(1)],
+            "ledger_charge_uncertain",
+            true,
+            1,
+        ),
     ] {
         let mut stack = Stack::new(1).await;
         let store = Arc::new(faults.into_iter().fold(
@@ -1150,21 +1171,22 @@ async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
             (503, Some(code)),
             "{body}"
         );
-        let uncertain = code == "ledger_charge_uncertain";
-        assert_eq!(retry.as_deref(), (!uncertain).then_some("3"));
-        if !uncertain {
-            assert_eq!(body["detail"]["retryable"], true);
-        }
+        assert_eq!(retry.as_deref(), (!is_final).then_some("3"));
+        assert_eq!(body["detail"]["retryable"] == true, !is_final);
         let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
-        if uncertain {
+        if is_final {
             assert_eq!(status, 503);
             assert_eq!(replay, body);
         } else {
             assert_eq!(status, 200, "{replay}");
         }
         let (_, metrics) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
-        assert_eq!(metrics["started"], usize::from(!uncertain));
-        assert_eq!(metrics["ledger"]["executions"], 1);
+        assert_eq!(metrics["started"], usize::from(!is_final));
+        // A retried ID ran and left its own charge.
+        assert_eq!(
+            metrics["ledger"]["executions"],
+            if is_final { charges } else { 1 }
+        );
     }
 }
 
