@@ -1089,6 +1089,7 @@ async fn a_queued_reservation_cannot_start_after_the_durable_window_rolls() {
         (503, Some("ledger_unavailable"))
     );
     assert_eq!(retry.as_deref(), Some("3"));
+    assert_eq!(body["detail"]["retryable"], true);
     assert_ne!(holder.await.unwrap().0, 200);
     assert!(stack.execution_state("rollover").await.is_none());
     assert!(marker(&stack, "rollover").await.is_none());
@@ -1099,6 +1100,60 @@ async fn a_queued_reservation_cannot_start_after_the_durable_window_rolls() {
     assert_eq!(after["admitted_after_queueing"], 1);
     assert_eq!(ledger.state(boundary).await.unwrap(), next);
     executor.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
+    let read = || FaultRule::new(Op::Get, LEDGER_RECORD, Fault::FailBefore);
+    let marker = || FaultRule::new(Op::Get, "_ops/running/retry", Fault::FailBefore);
+    for (faults, code) in [
+        (vec![read()], "ledger_unavailable"),
+        (vec![marker()], "control_unavailable"),
+        // Reservation applied, acknowledgement lost, then the reconciliation read fails.
+        (
+            vec![
+                FaultRule::new(Op::PutIfAbsent, LEDGER_RECORD, Fault::FailAfter),
+                read().skip(1),
+            ],
+            "ledger_charge_uncertain",
+        ),
+        // The marker read fails, and the refund cannot read the reservation.
+        (vec![marker(), read().skip(1)], "ledger_charge_uncertain"),
+    ] {
+        let mut stack = Stack::new(1).await;
+        let store = Arc::new(faults.into_iter().fold(
+            FaultyStore::new(stack.output.clone()),
+            FaultyStore::with_rule,
+        ));
+        let pool = stack.executor_url.clone();
+        let (url, _) = stack
+            .front_door_with(&pool, LEAF_SECRET, 1, 0, None, |config| {
+                config.run.output = store.clone();
+            })
+            .await;
+        let request = export_query("retry", 60_000);
+        let (status, retry, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (503, Some(code)),
+            "{body}"
+        );
+        let uncertain = code == "ledger_charge_uncertain";
+        assert_eq!(retry.as_deref(), (!uncertain).then_some("3"));
+        if code == "ledger_unavailable" {
+            assert_eq!(body["detail"]["retryable"], true);
+        }
+        let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        if uncertain {
+            assert_eq!(status, 503);
+            assert_eq!(replay, body);
+        } else {
+            assert_eq!(status, 200, "{replay}");
+        }
+        let (_, metrics) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+        assert_eq!(metrics["started"], usize::from(!uncertain));
+        assert_eq!(metrics["ledger"]["executions"], 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1122,9 +1177,9 @@ async fn an_ambiguous_start_never_invokes_the_driver_and_releases_its_admission(
         let (status, retry, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
         assert_eq!(
             (status, body["error"].as_str()),
-            (503, Some("ledger_unavailable"))
+            (503, Some("ledger_charge_uncertain"))
         );
-        assert_eq!(retry.as_deref(), Some("3"));
+        assert_eq!(retry, None);
         assert_eq!(store.faults_fired(), 1);
         assert!(stack.execution_state("ambiguous").await.is_none());
         assert!(marker(&stack, "ambiguous").await.is_none());
@@ -1135,12 +1190,12 @@ async fn an_ambiguous_start_never_invokes_the_driver_and_releases_its_admission(
         assert_eq!(m["ledger"]["executions"], 1);
         assert_eq!(m["ledger"]["open"].as_object().unwrap().len(), open);
 
-        // With one outstanding slot and the same id, this also needs the ticket and owner.
-        let (status, _, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
-        assert_eq!(status, 200, "{body}");
+        let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        assert_eq!(status, 503);
+        assert_eq!(replay, body);
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
-        assert_eq!(m["started"], 1);
-        assert_eq!(m["ledger"]["executions"], 2);
+        assert_eq!(m["started"], 0);
+        assert_eq!(m["ledger"]["executions"], 1);
     }
 }
 
@@ -1239,9 +1294,9 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
         } else {
             assert_eq!(
                 (status, body["error"].as_str()),
-                (503, Some("ledger_unavailable"))
+                (503, Some("ledger_charge_uncertain"))
             );
-            assert_eq!(retry.as_deref(), Some("3"));
+            assert_eq!(retry, None);
             assert!(body["message"]
                 .as_str()
                 .unwrap()

@@ -616,8 +616,21 @@ export function makeFrontDoor(mode) {
   // can also be a settled cancellation, and a transport failure proves nothing.
   function beforeStart(status, answer, retryAfter) {
     if (status === 429 && ["global_budget_exhausted", "tenant_busy"].includes(answer?.error)) return true;
-    return status === 503 && (answer?.error === "busy" || answer?.error === "stop_unknown" ||
-      (answer?.error === "stopped" && retryAfter && answer?.detail?.stopped_by));
+    if (status !== 503) return false;
+    // Older coordinators also used ledger_unavailable with Retry-After for a possible charge.
+    if (answer.error === "ledger_unavailable") return answer.detail?.retryable === true;
+    if (answer.error === "stopped") {
+      return retryAfter && (answer.detail?.retryable === true || answer.detail?.stopped_by);
+    }
+    return [
+      "busy", "stop_unknown", "control_unavailable", "tenant_admission_unavailable",
+      // Container and mode gates refuse before forwarding the coordinator POST.
+      "coordinator_unavailable", "coordinator_drain_required", "container_unavailable",
+      "container_in_local_entry", "container_not_ready", "start_record_unavailable", "container_config_stale",
+      "private_intercept_failed", "private_intercept_unavailable", "private_export_unavailable",
+      "private_not_enabled", "private_binding_missing", "private_configuration_invalid", "hosted_not_authorized",
+      "invalid_coordinator_pool", "not_a_local_deployment", "hosted_settings_in_local_entry",
+    ].includes(answer.error);
   }
 
   // One Durable Object per execution. The claim and alarm must commit before the first

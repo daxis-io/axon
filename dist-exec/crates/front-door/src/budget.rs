@@ -633,6 +633,8 @@ pub enum LedgerError {
     Refused(BudgetRefusalV1),
     /// The record cannot be read or written (fail closed: nothing is admitted).
     Unavailable(String),
+    /// A write may have landed and reconciliation did not confirm its outcome.
+    Ambiguous(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -736,8 +738,15 @@ impl Ledger {
         change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
     ) -> Result<R, LedgerError> {
         let _writer = self.writer.lock().await;
+        let mut ambiguous = false;
         for round in 0..LEDGER_CAS_ROUNDS {
-            let (etag, state) = self.read().await.map_err(LedgerError::Unavailable)?;
+            let (etag, state) = self.read().await.map_err(|message| {
+                if ambiguous {
+                    LedgerError::Ambiguous(message)
+                } else {
+                    LedgerError::Unavailable(message)
+                }
+            })?;
             let mut next = self.rolled(state, now_ms);
             let before = next.clone();
             let out = change(&mut next).map_err(LedgerError::Refused)?;
@@ -762,12 +771,18 @@ impl Ledger {
             match written {
                 Ok(true) => return Ok(out),
                 // A confirmed conflict: another writer changed the record; read it again.
-                Ok(false) => conflict_delay(round).await,
+                Ok(false) => {
+                    ambiguous = false;
+                    conflict_delay(round).await;
+                }
                 // It may have been applied with its acknowledgement lost: read it again (the
                 // operation id makes re-applying it a no-op if it was).
-                Err(e) if e.is_ambiguous() => continue,
+                Err(e) if e.is_ambiguous() => ambiguous = true,
                 Err(e) => return Err(LedgerError::Unavailable(format!("writing the ledger: {e}"))),
             }
+        }
+        if ambiguous {
+            return Err(LedgerError::Ambiguous("ledger write unconfirmed".into()));
         }
         Err(LedgerError::Unavailable(
             "the ledger record kept changing concurrently".into(),
@@ -946,7 +961,13 @@ impl Ledger {
                     )));
                 }
             }
-            check_time()?;
+            if let Err(reason) = check_time() {
+                return Err(if matches!(written, Ok(PutIfMatch::Updated(_))) {
+                    StartError::Ambiguous("ledger start acknowledged after cutoff".into())
+                } else {
+                    reason
+                });
+            }
             match written {
                 Ok(PutIfMatch::Updated(_)) => return Ok(()),
                 Ok(PutIfMatch::PreconditionFailed) => {
@@ -1446,11 +1467,7 @@ mod tests {
                     clock.as_ref(),
                 )
                 .await;
-            if ack_at == start_before {
-                assert_eq!(start, Err(StartError::Deadline));
-            } else {
-                assert_eq!(start, Err(StartError::Window));
-            }
+            assert!(matches!(start, Err(StartError::Ambiguous(_))));
             ledger.refund(&mine, ack_at).await.unwrap();
             let state = ledger.state(12).await.unwrap();
             assert_eq!(state.executions, 1);
