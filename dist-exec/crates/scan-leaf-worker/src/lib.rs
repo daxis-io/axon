@@ -10,7 +10,7 @@ mod worker_impl {
 
     use super::pure::{
         body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, read_header,
-        secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
+        secret_eq, stop_source, Config, Gate, Permit, Prefix, Rejection, StopSource, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
     #[cfg(not(feature = "local-stop"))]
@@ -42,6 +42,8 @@ mod worker_impl {
     /// `GET /v1/metrics`: this isolate's counters (authenticated). Each isolate counts only
     /// what it served; hosted totals come from R2's own analytics.
     const METRICS: &str = "/v1/metrics";
+    /// How long past its deadline a task may still answer for itself before it is stopped.
+    const RELEASE_GRACE_MS: u64 = 250;
 
     /// This isolate's counters since it started.
     #[derive(Default)]
@@ -238,6 +240,20 @@ mod worker_impl {
             js_sys::Date::now() as u64
         }
     }
+    /// Finishes at `at_ms`, timed from its first poll.
+    async fn sleep_until(at_ms: u64) {
+        // `setTimeout` takes a signed 32-bit delay and fires at once beyond it.
+        let delay = at_ms
+            .saturating_sub(WallClock.now_ms())
+            .min(i32::MAX as u64);
+        Delay::from(std::time::Duration::from_millis(delay)).await
+    }
+    /// What an admitted request leaves behind once its handler work is done.
+    enum Admitted {
+        Reply(Result<Response>),
+        /// A scan stream, which goes on using the slot from its response body.
+        Stream(Box<dyn FnOnce(Permit) -> Result<Response>>),
+    }
     /// The response for a refused request: exactly `Rejection`'s status, body and headers.
     fn reject(rejection: Rejection) -> Result<Response> {
         let mut response =
@@ -373,13 +389,14 @@ mod worker_impl {
         };
         if let Some(stop) = &stop {
             if let Some(refused) = stop_refusal(stop, &counters).await {
-                return refused;
+                return reject(refused);
             }
         }
         let gate = GATE.with(Rc::clone);
         let now = WallClock.now_ms();
         let expires_at = now.saturating_add(config.lease_ms);
-        let permit = match gate.acquire(config.concurrency, now, config.lease_ms) {
+        let stop_at = expires_at.saturating_add(RELEASE_GRACE_MS);
+        let permit = match gate.acquire(config.concurrency, now, stop_at.saturating_sub(now)) {
             Some(p) => p,
             None => {
                 bump(&counters.refused_busy);
@@ -387,49 +404,29 @@ mod worker_impl {
             }
         };
         bump(&counters.admitted);
-        // Admitted: a STOP set while this request waited still refuses it.
-        if let Some(stop) = &stop {
-            if let Some(refused) = stop_refusal(stop, &counters).await {
-                return refused;
-            }
-        }
-        let length = match read_header("content-length", req.headers().get("content-length")) {
-            Ok(v) => v,
-            Err(rejection) => return reject(rejection),
-        };
-        if !body_length_ok(length.as_deref(), MAX_BODY) {
-            return error(413, "body_too_large");
-        }
-        let mut stream = match req.stream() {
-            Ok(stream) => stream,
-            Err(_) => return error(400, "invalid_task_json"),
-        };
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(_) => return error(400, "invalid_task_json"),
+        // Everything the request does from here on belongs to the slot.
+        let work = async move {
+            let body = match read_body(&mut req, stop.as_ref(), &counters).await {
+                Ok(body) => body,
+                Err(refused) => return Admitted::Reply(reject(refused)),
             };
-            if !body_chunk_ok(body.len(), chunk.len(), MAX_BODY) {
-                return error(413, "body_too_large");
+            if let Some(started) = stream_started {
+                return Admitted::Stream(Box::new(move |permit| {
+                    let Some(stop) = stop else {
+                        return error(503, "output_not_configured");
+                    };
+                    stream::respond(&body, started, &env, config, permit, counters, stop)
+                }));
             }
-            body.extend_from_slice(&chunk);
-        }
-        let json = match std::str::from_utf8(&body) {
-            Ok(json) => json,
-            Err(_) => return error(400, "invalid_task_json"),
-        };
-        if let Some(started) = stream_started {
-            let Some(stop) = stop else {
-                return error(503, "output_not_configured");
-            };
-            return stream::respond(json, started, &env, config, permit, counters, stop);
-        }
-        if v3 {
+            if !v3 {
+                return Admitted::Reply(
+                    scan_task(&body, &env, config, expires_at, &counters).await,
+                );
+            }
             #[cfg(feature = "local-stop")]
             RANGES.with(|v| v.borrow_mut().clear());
             let reply = v3_task(
-                json,
+                &body,
                 &env,
                 config,
                 expires_at,
@@ -439,19 +436,64 @@ mod worker_impl {
             )
             .await;
             #[cfg(feature = "local-stop")]
-            {
-                let mut result = reply?;
-                let wall = WallClock.now_ms().saturating_sub(entered);
-                let ranges = RANGES.with(|v| format!("{:?}", v.borrow()));
-                result
-                    .headers_mut()
-                    .set("x-local-wall", &wall.to_string())?;
-                result.headers_mut().set("x-local-ranges", &ranges)?;
-                return Ok(result);
-            }
-            #[cfg(not(feature = "local-stop"))]
-            return reply;
+            let reply = reply.and_then(|response| local_timings(response, entered));
+            Admitted::Reply(reply)
+        };
+        match permit.hold(work, sleep_until(stop_at)).await {
+            Some((Admitted::Reply(reply), _permit)) => reply,
+            Some((Admitted::Stream(respond), permit)) => respond(permit),
+            None if stream_started.is_some() => error(408, "deadline_exceeded"),
+            None => error(503, "lease_expired"),
         }
+    }
+
+    #[cfg(feature = "local-stop")]
+    fn local_timings(mut response: Response, entered: u64) -> Result<Response> {
+        let wall = WallClock.now_ms().saturating_sub(entered);
+        let ranges = RANGES.with(|v| format!("{:?}", v.borrow()));
+        let headers = response.headers_mut();
+        headers.set("x-local-wall", &wall.to_string())?;
+        headers.set("x-local-ranges", &ranges)?;
+        Ok(response)
+    }
+
+    async fn read_body(
+        req: &mut Request,
+        stop: Option<&StopAuthority>,
+        counters: &Counters,
+    ) -> std::result::Result<String, Rejection> {
+        // Admitted: a STOP set while this request waited still refuses it.
+        if let Some(stop) = stop {
+            if let Some(refused) = stop_refusal(stop, counters).await {
+                return Err(refused);
+            }
+        }
+        let length = read_header("content-length", req.headers().get("content-length"))?;
+        let too_large = Rejection::new(413, "body_too_large");
+        let invalid = Rejection::new(400, "invalid_task_json");
+        if !body_length_ok(length.as_deref(), MAX_BODY) {
+            return Err(too_large);
+        }
+        let mut stream = req.stream().map_err(|_| invalid)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| invalid)?;
+            if !body_chunk_ok(body.len(), chunk.len(), MAX_BODY) {
+                return Err(too_large);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).map_err(|_| invalid)
+    }
+
+    /// `POST /scan`.
+    async fn scan_task(
+        json: &str,
+        env: &Env,
+        config: Config,
+        expires_at: u64,
+        counters: &Counters,
+    ) -> Result<Response> {
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
             Ok(task) => task,
@@ -563,15 +605,14 @@ mod worker_impl {
         error(503, "stop_unknown")
     }
 
-    async fn stop_refusal(stop: &StopAuthority, counters: &Counters) -> Option<Result<Response>> {
-        match stop.check().await {
-            Ok(false) => None,
-            Ok(true) => {
-                bump(&counters.refused_stopped);
-                Some(error(503, "stopped"))
-            }
-            Err(_) => Some(stop_unknown(counters)),
-        }
+    async fn stop_refusal(stop: &StopAuthority, counters: &Counters) -> Option<Rejection> {
+        let code = match stop.check().await {
+            Ok(false) => return None,
+            Ok(true) => "stopped",
+            Err(_) => "stop_unknown",
+        };
+        bump(&counters.refused_stopped);
+        Some(Rejection::new(503, code))
     }
 
     // The dedicated leaf accepts exactly the task pinned in its trusted binding.

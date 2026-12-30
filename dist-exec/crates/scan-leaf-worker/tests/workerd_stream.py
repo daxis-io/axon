@@ -328,18 +328,34 @@ def lease_recovery(worker, tasks, large, suite):
         await_condition(can_scan, f"{case}: /scan stayed busy after stream expiry")
         print(f"{case}: /scan recovered", flush=True)
 
-    if suite in {"leases", "lease-upload"}:
+    def partial_upload(conn, path):
         admitted = worker.metrics()["admitted"]
-        with socket.create_connection(("127.0.0.1", worker.port), timeout=5) as conn:
-            conn.sendall((
-                f"POST {STREAM} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                f"x-leaf-shared-secret: {SECRET}\r\nx-test-hold: upload\r\n"
-                "Content-Length: 500\r\n\r\n{"
-            ).encode("ascii"))
-            await_condition(lambda: worker.metrics()["admitted"] == admitted + 1,
-                            "partial upload did not take a slot")
-            worker.refuses(request(small), 503, "busy")
-        scan_recovers("disconnect_during_upload")
+        conn.sendall((
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"x-leaf-shared-secret: {SECRET}\r\nx-test-hold: upload\r\n"
+            "Content-Length: 500\r\n\r\n{"
+        ).encode("ascii"))
+        await_condition(lambda: worker.metrics()["admitted"] == admitted + 1,
+                        "partial upload did not take a slot")
+        worker.refuses(request(small), 503, "busy")
+
+    if suite in {"leases", "lease-upload"}:
+        for path, refusal in [("/scan", (503, "lease_expired")),
+                              (STREAM, (408, "deadline_exceeded"))]:
+            with socket.create_connection(("127.0.0.1", worker.port), timeout=5) as conn:
+                partial_upload(conn, path)
+            scan_recovers(f"disconnect_during_upload {path}")
+
+            # Still connected, with no other request to reclaim the slot: the stalled request
+            # stops itself, well before its held upload settles after five seconds.
+            with socket.create_connection(("127.0.0.1", worker.port), timeout=5) as conn:
+                started = time.monotonic()
+                partial_upload(conn, path)
+                with closing(http.client.HTTPResponse(conn, method="POST")) as response:
+                    response.begin()
+                    assert (response.status, json.load(response)["error"]) == refusal
+                assert time.monotonic() - started < 4, "the held upload settled first"
+                scan_recovers(f"connected_stalled_upload {path}")
 
     if suite in {"leases", "lease-first-read"}:
         before = worker.metrics()
@@ -352,6 +368,14 @@ def lease_recovery(worker, tasks, large, suite):
             assert worker.metrics()["table_get"] == before["table_get"]
             worker.refuses(request(small), 503, "busy")
         scan_recovers("disconnect_before_first_read")
+
+        started = time.monotonic()
+        conn, response = worker.submit(request(small), **{"x-test-hold": "before-read"})
+        with closing(conn), response:
+            _, _, _, metrics = decode(response, expected_error="deadline_exceeded")
+            assert metrics["table_gets"] == 0, metrics
+            assert time.monotonic() - started < 4, "the held STOP check settled first"
+            scan_recovers("connected_stalled_stream")
 
     if suite == "lease-unread":
         # The normal lease is 120 seconds, so this must use the scan deadline.

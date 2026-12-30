@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::io::Write;
+use std::pin::Pin;
 use std::task::Poll;
 
 use arrow_array::RecordBatch;
@@ -19,14 +20,12 @@ use futures::stream;
 
 use super::super::pure::Permit;
 use super::{
-    bump, error, Clock, Config, Counters, IoError, RangeFuture, RangeReader, StopAuthority,
-    WallClock,
+    bump, error, sleep_until, Clock, Config, Counters, IoError, RangeFuture, RangeReader,
+    StopAuthority, WallClock, RELEASE_GRACE_MS,
 };
 use std::ops::Range;
 use std::rc::Rc;
 use worker::{Bucket, Env, Response, Result};
-
-const RELEASE_GRACE_MS: u64 = 250;
 
 pub(super) fn respond(
     json: &str,
@@ -114,7 +113,7 @@ pub(super) fn respond(
         progress: progress.clone(),
         failure: Cell::new(None),
     };
-    let mut work = Some(Box::pin(async move {
+    let work = async move {
         let mut metrics = LeafMetricsV1::default();
         match scan_rows(
             &task,
@@ -154,37 +153,43 @@ pub(super) fn respond(
                 failure(identity, code, reader.progress.snapshot())
             }
         }
-    }));
+    };
+    let mut scan = Some(permit.hold(work, sleep_until(deadline)));
     let mut schema_frame = Some(schema_frame);
     let body = stream::poll_fn(move |cx| {
-        // Dropping the body releases its slot before the finite lease would expire.
-        let _permit = &permit;
         if let Some(frame) = schema_frame.take() {
             return Poll::Ready(Some(Ok(frame)));
         }
-        let Some(scan) = work.as_mut() else {
+        let Some(active) = scan.as_mut() else {
             return Poll::Ready(None);
         };
         let now = WallClock.now_ms();
-        if now >= deadline {
-            work = None;
-            return Poll::Ready(Some(failure(
+        let last = if now >= deadline {
+            None
+        } else {
+            if progress.started.get().is_none() {
+                progress.started.set(Some(now));
+            }
+            match Pin::new(active).poll(cx) {
+                // Without a last frame, the deadline passed during an await.
+                Poll::Ready(finished) => finished.map(|(last, _permit)| last),
+                Poll::Pending => {
+                    return match slot.take() {
+                        Some(frame) => Poll::Ready(Some(Ok(frame))),
+                        None => Poll::Pending,
+                    }
+                }
+            }
+        };
+        // The scan is over: drop it, and with it the slot, before the last frame is read.
+        scan = None;
+        Poll::Ready(Some(last.unwrap_or_else(|| {
+            failure(
                 expiry_identity.clone(),
                 FailureCode::DeadlineExceeded,
                 progress.snapshot(),
-            )));
-        }
-        if progress.started.get().is_none() {
-            progress.started.set(Some(now));
-        }
-        if let Poll::Ready(last) = scan.as_mut().poll(cx) {
-            work = None;
-            return Poll::Ready(Some(last));
-        }
-        match slot.take() {
-            Some(frame) => Poll::Ready(Some(Ok(frame))),
-            None => Poll::Pending,
-        }
+            )
+        })))
     });
     let mut response = Response::from_stream(body)?;
     response.headers_mut().set("Content-Type", CONTENT_TYPE)?;

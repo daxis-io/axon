@@ -74,10 +74,14 @@ backend paths and headers are never forwarded as diagnostics.
 
 The body drives the scan and holds at most one in-flight encoded frame
 in Rust. The permit uses the normal admission lease until the response
-is ready. It is then released when the body finishes or is dropped, or
-becomes reclaimable at the scan deadline plus 250 ms. A poll at or after
-the scan deadline emits failure and starts no more reads. Reads already
-issued to R2 may settle after disconnect or expiry.
+is ready. The scan then holds it until the scan finishes, the body is
+dropped, or the scan deadline passes. In each case the scan is dropped
+before the permit is released. At the deadline, a pending body read gets
+the failure frame even if a STOP check or R2 read is stalled. If nothing
+is reading the body, the next request to reach admission at least 250 ms
+after the deadline drops the scan and takes its permit. A stopped scan
+starts no more reads. Reads already issued to R2 may settle after
+disconnect or expiry.
 
 Each ranged table GET also makes a STOP call. Both count toward the
 Worker subrequest limit, along with the admission and final STOP checks.

@@ -56,7 +56,10 @@ mod tests {
 }
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use axon_scan_task::location::{LocationError, TableRoot};
 use axon_scan_task::v3::OutputRootV3;
@@ -305,56 +308,169 @@ impl Config {
         })
     }
 }
+/// This isolate's scan slots. Time alone never frees one: an expired lease is reclaimed only by
+/// first dropping the work bound to it, so a replacement never runs beside the scan it replaces.
 #[derive(Default)]
 pub struct Gate {
-    leases: RefCell<Vec<(u64, u64)>>,
+    leases: RefCell<Vec<Lease>>,
     next_id: Cell<u64>,
 }
+struct Lease {
+    id: u64,
+    expires_at: u64,
+    /// The suspended work, once `Permit::hold` binds it. Without it the slot is not reclaimable.
+    work: Option<Rc<dyn Stop>>,
+}
+/// An occupied slot, released on drop.
 pub struct Permit {
     gate: Rc<Gate>,
     id: u64,
 }
 impl Gate {
     pub fn acquire(self: &Rc<Self>, max: usize, now: u64, ttl: u64) -> Option<Permit> {
+        self.reclaim(now);
         let mut leases = self.leases.borrow_mut();
-        leases.retain(|(_, expires)| *expires > now);
         if leases.len() >= max {
             return None;
         }
         let id = self.next_id.get();
         self.next_id.set(id.checked_add(1)?);
-        leases.push((id, now.saturating_add(ttl)));
+        leases.push(Lease {
+            id,
+            expires_at: now.saturating_add(ttl),
+            work: None,
+        });
         Some(Permit {
             gate: self.clone(),
             id,
         })
     }
+
+    /// The runtime can leave a disconnected request suspended for good, neither polled nor
+    /// dropped. Its own code can then never release the slot, so the next arrival does.
+    fn reclaim(&self, now: u64) {
+        let expired: Vec<_> = self
+            .leases
+            .borrow()
+            .iter()
+            .filter(|lease| lease.expires_at <= now)
+            .filter_map(|lease| Some((lease.id, lease.work.clone()?)))
+            .collect();
+        // Dropping work runs its destructors: no borrow of `leases` may be live here.
+        for (id, work) in expired {
+            if work.stop() {
+                self.release(id);
+            }
+        }
+    }
+
+    fn release(&self, id: u64) {
+        self.leases.borrow_mut().retain(|lease| lease.id != id);
+    }
 }
 impl Permit {
+    /// Moves the lease's end, unless it has already passed.
     pub fn set_expiry(&self, now: u64, expires_at: u64) -> bool {
         let mut leases = self.gate.leases.borrow_mut();
-        let Some((_, expiry)) = leases
+        let Some(lease) = leases
             .iter_mut()
-            .find(|(id, expiry)| *id == self.id && *expiry > now)
+            .find(|lease| lease.id == self.id && lease.expires_at > now)
         else {
             return false;
         };
-        *expiry = expires_at;
+        lease.expires_at = expires_at;
         true
+    }
+
+    /// Binds `work` to this slot. `timer` should finish when the work's time is up.
+    pub fn hold<F, T>(self, work: F, timer: T) -> Scan<F, T>
+    where
+        F: Future + 'static,
+        T: Future<Output = ()>,
+    {
+        let work = Rc::new(Work(RefCell::new(Some(Box::pin(work)))));
+        self.bind(Some(work.clone()));
+        Scan {
+            work,
+            permit: Some(self),
+            timer: Box::pin(timer),
+        }
+    }
+
+    fn bind(&self, work: Option<Rc<dyn Stop>>) {
+        let mut leases = self.gate.leases.borrow_mut();
+        if let Some(lease) = leases.iter_mut().find(|lease| lease.id == self.id) {
+            lease.work = work;
+        }
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.gate
-            .leases
-            .borrow_mut()
-            .retain(|(id, _)| *id != self.id);
+        self.gate.release(self.id);
+    }
+}
+
+trait Stop {
+    /// Drops the work. False if it is being polled right now, and so is still running.
+    fn stop(&self) -> bool;
+}
+struct Work<F>(RefCell<Option<Pin<Box<F>>>>);
+impl<F: Future> Stop for Work<F> {
+    fn stop(&self) -> bool {
+        let Ok(mut work) = self.0.try_borrow_mut() else {
+            return false;
+        };
+        let stopped = work.take();
+        drop(work);
+        drop(stopped);
+        true
+    }
+}
+
+/// Work occupying a slot. Every way it can end drops the work before the slot is released.
+///
+/// Finishes with the output and the still-occupied `Permit`, or with `None` if the work was
+/// stopped: its timer finished, or `Gate::acquire` reclaimed the expired lease.
+pub struct Scan<F: Future, T> {
+    work: Rc<Work<F>>,
+    permit: Option<Permit>,
+    timer: Pin<Box<T>>,
+}
+impl<F: Future, T: Future<Output = ()>> Future for Scan<F, T> {
+    type Output = Option<(F::Output, Permit)>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let output = match this.work.0.borrow_mut().as_mut() {
+            Some(work) => work.as_mut().poll(cx),
+            None => return Poll::Ready(None),
+        };
+        if let Poll::Ready(output) = output {
+            this.work.stop();
+            return Poll::Ready(this.permit.take().map(|permit| {
+                permit.bind(None);
+                (output, permit)
+            }));
+        }
+        if this.timer.as_mut().poll(cx).is_ready() {
+            this.work.stop();
+            this.permit = None;
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+}
+impl<F: Future, T> Drop for Scan<F, T> {
+    fn drop(&mut self) {
+        // `permit` drops after this.
+        self.work.stop();
     }
 }
 
 #[cfg(test)]
 mod review_tests {
     use super::*;
+    use futures::FutureExt;
     #[test]
     fn stop_refusals_ask_to_retry_later_and_need_an_output_root() {
         for code in ["stopped", "stop_unknown"] {
@@ -407,30 +523,165 @@ mod review_tests {
         );
     }
     #[test]
-    fn lease_expiry_and_late_drop_do_not_release_new_permits() {
+    fn an_expired_permit_stays_charged_until_it_is_dropped() {
         let gate = Rc::new(Gate::default());
-        let old = gate.acquire(1, 100, 10).unwrap();
+        let running = gate.acquire(1, 100, 10).unwrap();
         assert!(gate.acquire(1, 109, 10).is_none());
-        let new = gate.acquire(1, 110, 10).unwrap();
-        drop(old);
-        assert!(gate.acquire(1, 111, 10).is_none());
-        drop(new);
+        assert!(gate.acquire(1, 110, 10).is_none());
+        assert!(gate.acquire(1, u64::MAX, 10).is_none());
+        drop(running);
         assert!(gate.acquire(1, 111, 10).is_some());
     }
 
     #[test]
-    fn stream_expiry_allows_replacement_and_late_drop_keeps_replacement_live() {
+    fn a_stream_permit_stays_charged_past_its_scan_deadline() {
         let gate = Rc::new(Gate::default());
         let stream = gate.acquire(1, 100, 1000).unwrap();
         assert!(stream.set_expiry(200, 500));
-        assert!(gate.acquire(1, 499, 1000).is_none());
-        let replacement = gate.acquire(1, 500, 1000).unwrap();
+        assert!(gate.acquire(1, 500, 1000).is_none());
         assert!(!stream.set_expiry(500, 2000));
         drop(stream);
-        assert!(gate.acquire(1, 501, 1000).is_none());
-        drop(replacement);
         assert!(gate.acquire(1, 501, 1000).is_some());
     }
+
+    /// Marks when work is dropped, and records whether its slot was still occupied then.
+    struct Buffers {
+        gate: Rc<Gate>,
+        freed: Rc<Cell<Option<bool>>>,
+    }
+    impl Drop for Buffers {
+        fn drop(&mut self) {
+            let charged = !self.gate.leases.borrow().is_empty();
+            self.freed.set(Some(charged));
+        }
+    }
+    type Input = futures::channel::oneshot::Sender<Result<u8, ()>>;
+    type Held<T> = Scan<Pin<Box<dyn Future<Output = Result<u8, ()>>>>, T>;
+
+    /// A scan that owns buffers and waits for one input, in the only slot until t = 200.
+    fn scan<T: Future<Output = ()>>(
+        gate: &Rc<Gate>,
+        timer: T,
+    ) -> (Held<T>, Input, Rc<Cell<Option<bool>>>) {
+        let (input, wait) = futures::channel::oneshot::channel();
+        let freed = Rc::new(Cell::new(None));
+        let buffers = Buffers {
+            gate: gate.clone(),
+            freed: freed.clone(),
+        };
+        let work: Pin<Box<dyn Future<Output = _>>> = Box::pin(async move {
+            let _buffers = buffers;
+            wait.await.unwrap()
+        });
+        let permit = gate.acquire(1, 100, 100).unwrap();
+        (permit.hold(work, timer), input, freed)
+    }
+    fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        Pin::new(future).poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
+    }
+
+    #[test]
+    fn finished_or_failed_work_is_dropped_before_its_slot_is_handed_back() {
+        for outcome in [Ok(7), Err(())] {
+            let gate = Rc::new(Gate::default());
+            let (mut scan, input, freed) = scan(&gate, std::future::pending());
+            assert!(poll_once(&mut scan).is_pending());
+            assert!(gate.acquire(1, 199, 100).is_none());
+            input.send(outcome).unwrap();
+            let Poll::Ready(Some((output, permit))) = poll_once(&mut scan) else {
+                panic!("the work finished");
+            };
+            assert_eq!(output, outcome);
+            assert_eq!(freed.get(), Some(true));
+            // The permit outlives the work (a stream's reply is built with it), even if expired.
+            assert!(gate.acquire(1, 300, 100).is_none());
+            drop(permit);
+            assert!(gate.acquire(1, 300, 100).is_some());
+        }
+    }
+
+    #[test]
+    fn cancelled_work_is_dropped_before_its_slot_is_released() {
+        for polled in [false, true] {
+            let gate = Rc::new(Gate::default());
+            let (mut scan, _input, freed) = scan(&gate, std::future::pending());
+            if polled {
+                assert!(poll_once(&mut scan).is_pending());
+            }
+            assert!(gate.acquire(1, 199, 100).is_none());
+            drop(scan);
+            assert_eq!(freed.get(), Some(true));
+            assert!(gate.acquire(1, 199, 100).is_some());
+        }
+    }
+
+    #[test]
+    fn a_stalled_await_is_stopped_by_its_timer_and_releases_its_slot() {
+        let gate = Rc::new(Gate::default());
+        let (expire, timer) = futures::channel::oneshot::channel::<()>();
+        let (mut scan, _input, freed) = scan(&gate, async { timer.await.unwrap() });
+        assert!(poll_once(&mut scan).is_pending());
+        assert_eq!(freed.get(), None);
+        expire.send(()).unwrap();
+        assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
+        assert_eq!(freed.get(), Some(true));
+        // Released already, though `scan` is alive and its lease has time left.
+        assert!(gate.acquire(1, 199, 100).is_some());
+    }
+
+    #[test]
+    fn an_abandoned_scan_is_stopped_before_its_expired_slot_is_reused() {
+        let gate = Rc::new(Gate::default());
+        let (mut scan, _input, freed) = scan(&gate, std::future::pending());
+        assert!(poll_once(&mut scan).is_pending());
+        // The client is gone: the runtime neither polls nor drops the scan again.
+        assert!(gate.acquire(1, 199, 100).is_none());
+        assert_eq!(freed.get(), None);
+        let replacement = gate.acquire(1, 200, 100).unwrap();
+        assert_eq!(freed.get(), Some(true));
+        // If the runtime does come back, the old scan cannot run or free the new slot.
+        assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
+        drop(scan);
+        assert!(gate.acquire(1, 201, 100).is_none());
+        drop(replacement);
+        assert!(gate.acquire(1, 201, 100).is_some());
+    }
+
+    #[test]
+    fn a_scan_being_polled_is_never_reclaimed() {
+        let gate = Rc::new(Gate::default());
+        let inner = gate.clone();
+        let mut scan = gate.acquire(1, 100, 100).unwrap().hold(
+            std::future::ready(()).map(move |()| inner.acquire(1, u64::MAX, 100).is_none()),
+            std::future::pending(),
+        );
+        assert!(matches!(poll_once(&mut scan), Poll::Ready(Some((true, _)))));
+    }
+
+    #[test]
+    fn every_ending_returns_exactly_one_slot() {
+        let gate = Rc::new(Gate::default());
+        let hold = |now| {
+            Some(
+                gate.acquire(2, now, 100)?
+                    .hold(std::future::pending::<()>(), std::future::pending()),
+            )
+        };
+        let first = hold(0).unwrap();
+        let second = hold(50).unwrap();
+        assert!(hold(99).is_none());
+        // Only the first has expired, so only one replacement fits.
+        let third = hold(100).unwrap();
+        assert!(hold(100).is_none());
+        drop(first);
+        assert!(hold(100).is_none());
+        drop(second);
+        let fourth = hold(100).unwrap();
+        assert!(hold(100).is_none());
+        drop((third, fourth));
+        assert!(gate.leases.borrow().is_empty());
+    }
+
     #[test]
     fn request_limits_and_config_are_checked() {
         assert!(body_length_ok(Some("5"), 5));
