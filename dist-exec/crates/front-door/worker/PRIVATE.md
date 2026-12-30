@@ -480,3 +480,50 @@ Both catalog calls use the same stub. Nothing is memoized between dispatches.
 A revoked grant, failed validation, disconnect or cancellation fails the read.
 The dispatcher never reconnects and replays an operation. The host owns admission,
 retry policy, and disposal of any staged inputs.
+
+### Optional statistics-guided Parquet staging
+
+A trusted host may use `stagePinnedParquet` from `src/pinned-staging.js` inside
+`prepare`. Enable this only for an executor that supports the hint contract and a
+query whose plan has a known integer equality predicate. The operator decides whether
+speculatively reading a whole file is appropriate. The default dispatcher does not
+stage files and no deployed route enables this helper.
+
+```js
+// Within prepare(grant, signal), after verifying descriptor identity and logs.
+const hints = await stagePinnedParquet({
+  grant, objects: descriptor.objects, logs, column: "v", value: 42,
+  bucket: env.DATA, signal,
+  authorize: (file, stop) => mayReadEntireFile(grant, file, stop),
+  maxFiles: 2, maxBytes: 128 * 1024,
+});
+return { ...envelope, hints };
+```
+
+The host must bind the verified descriptor and the staged log bodies to the
+authenticated grant's tenant, reader, snapshot, policy epoch and canonical relative
+R2 prefix ending in `/`. Each descriptor object carries `path`, `byte_size` and
+lowercase `sha256`. Input logs and output hints carry `tenant`, `path` and a base64
+`body`. The host provides the authoritative column and value from the bound query,
+and `authorize` must return literal `true` for access to each entire candidate.
+Never derive the grant, prefix, manifest, bucket or authority from caller JSON.
+
+The supported case is one or two complete append-only Delta JSON commits from
+version zero, at most 8 KiB combined and at most 512 descriptor objects. A candidate
+needs matching safe integer min/max bounds, a content digest tag
+(`arco.content.sha256`), a canonical simple relative Parquet path and an exact
+descriptor entry. Missing or unsafe statistics, unsupported histories and exhausted
+budgets leave the normal scan responsible for reads. Integrity, authorization,
+ownership and storage failures abort the preparation. The helper validates every
+selected file before issuing the first R2 request. The two transfers can overlap.
+R2 GETs already issued may complete after cancellation.
+
+Limits are two files, 64 KiB per file and 128 KiB total per request. Reduce
+`maxBytes` to account for the remaining 256 KiB encoded envelope, base64 expansion
+and serialization overhead. Account separately for transient copies and executor
+memory. The executor must validate hint scope, manifest membership, size, digest,
+full-object authorization and cache budget before reuse. Keep all files in the
+scan manifest, even if statistics are wrong or a hint is absent. The normal read
+path must handle misses. Continue checking every range and reauthorize before
+disclosure. A hint can cost an unused GET. Measure those costs with target data
+before enabling staging.
