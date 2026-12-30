@@ -35,8 +35,10 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   const grants = new Map();
   const seen = [];
   let planRequests = 0;
-  // Hold the JS response until both independent requests arrive. A serialized
-  // startup cannot satisfy this barrier within the existing query deadline.
+  let assetRequests = 0;
+  // Hold the grant until both static requests arrive. Hold the JS response
+  // until the admitted listing arrives. Neither barrier can pass serially.
+  const glueRequested = Promise.withResolvers();
   const moduleRequested = Promise.withResolvers();
   const listingRequested = Promise.withResolvers();
   function reply(res, status, value, headers = {}) {
@@ -49,9 +51,11 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   }
   async function handle(req, res, next) {
     const url = new URL(req.url, origin);
+    if (url.pathname === FACADE_MODULE || url.pathname === FACADE_GLUE) assetRequests++;
     if (url.pathname === FACADE_MODULE) moduleRequested.resolve();
     if (url.pathname === FACADE_GLUE) {
-      await Promise.all([moduleRequested.promise, listingRequested.promise]);
+      glueRequested.resolve();
+      await listingRequested.promise;
       return next();
     }
     if (url.pathname === '/preview') {
@@ -76,6 +80,11 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
       assert.ok(requestId);
       const renewal = seen.some((r) => r.action === 'plan' && r.requestId === requestId);
       seen.push({ action: 'plan', requestId, ...body });
+      if (requestId === 'approved') {
+        await Promise.all([moduleRequested.promise, glueRequested.promise]);
+        assert.ok(!seen.some((r) => r.action !== 'plan'));
+      }
+      if (requestId === 'refused') return reply(res, 403, { code: 'blocked' });
       if (renewal && requestId === 'withdrawn') return reply(res, 403, { code: 'blocked' });
       const grantId = randomUUID();
       grants.set(grantId, { requestId, fullName, version });
@@ -217,6 +226,14 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   );
   assert.ok(seen.some((r) => r.action === 'range' && r.path === 'part-00000.snappy.parquet'));
 
+  const refusedGrant = await run('refused');
+  assert.match(refusedGrant.error, /did not authorize/);
+  assert.equal(refusedGrant.publications, 0);
+  assert.deepEqual(
+    seen.filter((r) => r.requestId === 'refused').map((r) => r.action),
+    ['plan'],
+  );
+
   for (const phase of ['etag-drift', 'withdrawn', 'blocked']) {
     const denied = await run(phase);
     assert.match(denied.error, /Private Delta read failed/);
@@ -244,6 +261,7 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   );
 
   const priorPlanRequests = planRequests;
+  const priorAssetRequests = assetRequests;
   await page.goto(origin.replace('127.0.0.1', 'localhost') + '/preview');
   const refused = await page.evaluate(
     async (open) => {
@@ -263,4 +281,5 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   );
   assert.match(refused.error, /did not authorize/);
   assert.equal(planRequests, priorPlanRequests);
+  assert.equal(assetRequests, priorAssetRequests);
 });

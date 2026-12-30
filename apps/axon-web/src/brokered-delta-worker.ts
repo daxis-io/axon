@@ -3,8 +3,13 @@ import {
   DaxisObjectGrantError,
   type DaxisObjectGrantObject,
 } from '../examples/daxis-object-grant-adapter.ts';
-import { readGrant, requireSameTable } from './services/brokered-grant.ts';
-import { prepareDeltaRead } from './services/delta-startup.ts';
+import { readGrant, requireSameTable, validFacadeSelection } from './services/brokered-grant.ts';
+import { assertFacadeMode, CONNECTOR_FEATURES } from './services/connector-features.ts';
+import {
+  compileDeltaModule,
+  prepareDeltaRead,
+  startDeltaExecutor,
+} from './services/delta-startup.ts';
 import { FACADE_GLUE, FACADE_MODULE } from './services/facade-assets.ts';
 import type { FacadeOpen, FacadeQuery, FacadeResult } from './services/facade-client.ts';
 import type { BrokeredDeltaReadAccessPlan } from './axon-browser-sdk.ts';
@@ -15,10 +20,18 @@ const root = 'https://delta.invalid/table/';
 const network = globalThis.fetch.bind(globalThis);
 const scan = 'deltalake_core::delta_datafusion::table_provider::next::DeltaScan';
 
+function loadExecutor() {
+  return startDeltaExecutor(
+    () => import(/* @vite-ignore */ FACADE_GLUE),
+    async () => compileDeltaModule(await network(FACADE_MODULE)),
+  );
+}
+
 async function execute(
   input: FacadeOpen,
   query: FacadeQuery,
   initial: BrokeredDeltaReadAccessPlan,
+  assets: ReturnType<typeof loadExecutor>,
 ): Promise<FacadeResult> {
   const objects = new Map<string, DaxisObjectGrantObject>();
   const dataFiles = new Set<string>();
@@ -78,10 +91,8 @@ async function execute(
     return obj;
   }
   const [api, listing] = await prepareDeltaRead(
-    () => import(/* @vite-ignore */ FACADE_GLUE),
-    () => network(FACADE_MODULE),
-    // Pass the original Response to bindgen for streaming instantiation.
-    (glue, response) => glue.default({ module_or_path: response }),
+    assets,
+    (glue, module) => glue.default({ module_or_path: module }),
     () => authorized((p) => client.list(p, '_delta_log/')),
   );
   const manifest = listing.objects.flatMap((obj) => {
@@ -183,12 +194,20 @@ function safePath(path: string) {
 self.onmessage = async ({ data: open }: MessageEvent<FacadeOpen>) => {
   self.onmessage = null;
   try {
-    const initial = await readGrant(open, network);
+    // Only overlap the reviewed asset pair for a valid opt-in request. Keep
+    // legacy opens that do not meet these preconditions on the lazy path.
+    assertFacadeMode(open.mode);
+    const eager =
+      (open.mode === 'turntable_preview' || CONNECTOR_FEATURES.bffAuthServiceConnectors) &&
+      validFacadeSelection(open);
+    const grant = readGrant(open, network);
+    const assets = eager ? loadExecutor() : undefined;
+    const initial = await grant;
     const { fullName, tableRoot, tableId, expiresAtEpochMs } = initial;
     self.onmessage = async ({ data: query }: MessageEvent<FacadeQuery>) => {
       self.onmessage = null;
       try {
-        const result = await execute(open, query, initial);
+        const result = await execute(open, query, initial, assets ?? loadExecutor());
         self.postMessage(result, { transfer: [result.bytes.buffer] });
       } catch {
         self.postMessage({
