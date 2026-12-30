@@ -29,7 +29,7 @@ function matches(stats, column, value) {
 // Only a complete, append-only history from version zero is supported.
 // Inspect all commits even after reaching the budget: a later deletion or
 // unsupported action must disable staging before any data file is fetched.
-async function candidates({ objects, logs, tenant, column, value, maxBytes, maxFiles, signal }) {
+async function candidates({ objects, logs, tenant, column, value, maxBytes, maxFiles, signal, binary }) {
   if (logs.length < 1 || logs.length > 2 || objects.length > 512) return [];
   const pins = new Map(objects.map(({ path, byte_size, sha256 }) =>
     [path, Object.freeze({ path, byte_size, sha256 })]));
@@ -48,10 +48,18 @@ async function candidates({ objects, logs, tenant, column, value, maxBytes, maxF
     }
     logBytes += pin.byte_size;
     if (logBytes > MAX_LOG_BYTES) return [];
-    if (typeof log.body !== "string" || log.body.length !== 4 * Math.ceil(pin.byte_size / 3)) {
-      throw new Error("invalid log length");
+    let bytes;
+    if (binary) {
+      if (!(log.body instanceof Uint8Array) || log.body.byteLength !== pin.byte_size) {
+        throw new Error("invalid log length");
+      }
+      bytes = new Uint8Array(log.body);
+    } else {
+      if (typeof log.body !== "string" || log.body.length !== 4 * Math.ceil(pin.byte_size / 3)) {
+        throw new Error("invalid log length");
+      }
+      bytes = Uint8Array.from(atob(log.body), c => c.charCodeAt(0));
     }
-    const bytes = Uint8Array.from(atob(log.body), c => c.charCodeAt(0));
     if (bytes.length !== pin.byte_size || await digest(bytes) !== pin.sha256) throw new Error("invalid log digest");
     signal.throwIfAborted();
 
@@ -83,7 +91,7 @@ async function candidates({ objects, logs, tenant, column, value, maxBytes, maxF
   return files;
 }
 
-async function readFile(bucket, prefix, tenant, file, signal) {
+async function readFile(bucket, prefix, tenant, file, signal, binary) {
   signal.throwIfAborted();
   const key = prefix + file.path;
   const blob = await bucket.get(key);
@@ -99,6 +107,7 @@ async function readFile(bucket, prefix, tenant, file, signal) {
     throw new Error("invalid staged content");
   }
   signal.throwIfAborted();
+  if (binary) return { tenant, path: file.path, body: bytes };
   let data = "";
   for (let i = 0; i < bytes.length; i += 4096) data += String.fromCharCode(...bytes.subarray(i, i + 4096));
   return { tenant, path: file.path, body: btoa(data) };
@@ -106,7 +115,7 @@ async function readFile(bucket, prefix, tenant, file, signal) {
 
 export async function stagePinnedParquet({
   grant, objects, logs, column, value, bucket, authorize, signal,
-  maxFiles = MAX_FILES, maxBytes = MAX_BYTES,
+  maxFiles = MAX_FILES, maxBytes = MAX_BYTES, binary = false,
 }) {
   signal.throwIfAborted();
   const { tenant, prefix } = grant;
@@ -114,17 +123,18 @@ export async function stagePinnedParquet({
       typeof prefix !== "string" || !prefix.endsWith("/") || !relative(prefix.slice(0, -1))) {
     throw new Error("invalid staging scope");
   }
+  if (typeof binary !== "boolean") throw new TypeError("invalid staging format");
   if (!Number.isSafeInteger(maxFiles) || maxFiles < 0 || maxFiles > MAX_FILES ||
       !Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_BYTES) {
     throw new RangeError("invalid staging budget");
   }
   if (!maxBytes || !maxFiles || typeof column !== "string" || !/^[A-Za-z_]\w*$/.test(column) ||
       !Number.isSafeInteger(value)) return [];
-  const files = await candidates({ objects, logs, tenant, column, value, maxBytes, maxFiles, signal });
+  const files = await candidates({ objects, logs, tenant, column, value, maxBytes, maxFiles, signal, binary });
   signal.throwIfAborted();
   for (const file of files) {
     if (await authorize(file, signal) !== true) throw new Error("staging denied");
     signal.throwIfAborted();
   }
-  return Promise.all(files.map(file => readFile(bucket, prefix, tenant, file, signal)));
+  return Promise.all(files.map(file => readFile(bucket, prefix, tenant, file, signal, binary)));
 }
