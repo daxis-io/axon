@@ -668,3 +668,57 @@ async fn the_private_export_store_shape_also_retries_a_throttled_start() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_late_refund_sends_one_write_even_after_a_412() {
+    // Past the deadline, then just before it.
+    for left_ms in [0, 50] {
+        let (ledger, state) = long_fixture().await;
+        let mut mine = reserve(&ledger, "mine").await;
+        state.lock().unwrap().arm(
+            StatusCode::PRECONDITION_FAILED,
+            StatusCode::PRECONDITION_FAILED,
+        );
+        let began = Instant::now();
+        mine.settle_by = began + Duration::from_millis(left_ms);
+        assert!(ledger.refund(&mine).await.is_err());
+        assert!(began.elapsed() < Duration::from_millis(1_100));
+        assert_eq!(state.lock().unwrap().puts.len(), 1, "{left_ms} ms left");
+    }
+}
+
+#[tokio::test]
+async fn stalled_cleanup_neither_skips_the_refund_nor_passes_the_deadline() {
+    let (ledger, _) = long_fixture().await;
+    let mut mine = reserve(&ledger, "mine").await;
+    let began = Instant::now();
+    mine.settle_by = began + Duration::from_millis(1_200);
+    let work = ledger.refund_with(&mine, std::future::pending::<()>());
+    let (refund, cleaned) = tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .expect("cleanup is bounded by the deadline");
+    assert!(began.elapsed() < Duration::from_millis(1_400));
+    assert_eq!(refund, Ok(Refund::Released));
+    assert_eq!(cleaned, None);
+    assert_eq!(ledger.state(13).await.unwrap().executions, 0);
+}
+
+#[tokio::test]
+async fn a_second_handle_on_an_open_reservation_never_allows_a_retry() {
+    let (first, state) = long_fixture().await;
+    let second = Ledger::new(
+        first.caps.clone(),
+        first.store.clone(),
+        &OutputRootV3::parse("s3://exports/bench/").unwrap(),
+    );
+    reserve(&first, "other").await;
+    state.lock().unwrap().hold = 1;
+    assert!(reserve(&first, "mine").await.uncertain);
+    // The second instance finds the entry open and cannot know about the PUT in flight.
+    let mine = reserve(&second, "mine").await;
+    let retry = refund_allows_retry(&second, &mine).await;
+    assert_eq!(second.state(12).await.unwrap().executions, 1, "released");
+    assert!(state.lock().unwrap().land_held(), "the old ETag is valid");
+    assert_eq!(second.state(13).await.unwrap().executions, 2);
+    assert!(!retry);
+}

@@ -403,6 +403,16 @@ permissions before resending any request that could have retained a charge.
 For rollback, disable client retries first and keep them off throughout rollback
 and until the complete fixed stack is restored.
 
+**Required before enabling client retries:** verify ETags, conditional writes and
+same-key throttling on the real target bucket. Loopback tests do not prove them.
+
+`detail.retryable` describes this submission only. The coordinator checks tenant
+capacity and STOP before it reads the body, so a direct replay of an ID that already
+has a final answer can get a retryable capacity or STOP answer first. Resending is
+still safe while the coordinator keeps that answer (up to 1,024 finished entries): it
+returns the final answer and does not run the query. The ordinary Worker's Durable
+Object answers from its own record and never forwards such a replay.
+
 | Response | Same-ID action |
 | --- | --- |
 | 429 `tenant_busy`, `global_budget_exhausted` | Retry after capacity returns. |
@@ -526,14 +536,16 @@ R2 documents one write per second to a key and answers 429 above that. Reserve,
 start and refund wait 1 s plus up to 250, 500, then 1000 ms of jitter after a 429
 or an uncertain write, for at most 32 writes each. Reserve and start give up when
 the next wait would pass the start cutoff, and refund when it would pass the
-deadline. A refund that begins at or after the deadline gets one attempt within
-1 s. The S3 client does not expose `Retry-After`.
+deadline. A refund that begins less than 1 s before the deadline, or after it, sends
+at most one conditional write and ends within 1 s, whatever the result. The S3 client
+does not expose `Retry-After`.
 
-**Rate limit.** One ledger key covers the whole deployment: every coordinator,
-workspace and table under the same `OUTPUT_URI_PREFIX`. Each query writes it twice
-(reserve, then start or refund), so one write per second sustains at most one query
-every two seconds. An isolated query normally meets one 429 at start, which adds
-less than 1.25 s plus the extra requests. Concurrent queries queue for the key.
+**Rate ceiling.** This limit predates the retry rules above. One ledger key covers the
+whole deployment: every coordinator, workspace and table under the same
+`OUTPUT_URI_PREFIX`. Each query writes it twice (reserve, then start or refund). If the
+store allows one write per second to a key, the ceiling is 0.5 queries per second per
+ledger key. An isolated query then normally meets one 429 at start, which adds less
+than 1.25 s plus the extra requests. Concurrent queries queue for the key.
 
 Only reserve advances the stored window. Refund checks the durable record even
 after local expiry, so a slower coordinator cannot see a charge that this one
@@ -561,8 +573,12 @@ intended: the charge is kept, the driver does not run and the ID is not retryabl
 
 For a refusal before a start PUT, a confirmed release or durable window rollover
 preserves the original refusal, such as `busy` or `control_unavailable`. The
-coordinator releases local slots before attempting owner-scoped marker cleanup,
-including after a partial marker claim.
+coordinator releases local slots first. It then runs the refund and the owner-scoped
+marker cleanup side by side, including after a partial marker claim, and answers after
+both. Cleanup stops at the deadline, so it cannot delay the answer past it or skip the
+refund. If cleanup is not confirmed, the owner slot may still be held. The answer is
+then a final `503 control_unavailable` without `detail.retryable`, or
+`ledger_charge_uncertain` if the charge is also in doubt.
 
 The USD estimate prices the native executors' work, the
 coordinator container awake for the run (until the deadline in the worst case) and each woken

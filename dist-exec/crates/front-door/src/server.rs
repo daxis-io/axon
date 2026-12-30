@@ -631,7 +631,16 @@ impl FrontDoor {
         id: &str,
         reservation: &crate::budget::Reservation,
     ) -> Option<Response> {
-        match self.ledger.refund(reservation).await {
+        self.refund_refusal(id, self.ledger.refund(reservation).await)
+    }
+
+    /// The final answer that replaces a refusal whose refund does not permit a retry.
+    fn refund_refusal(
+        &self,
+        id: &str,
+        refund: Result<Refund, crate::budget::LedgerError>,
+    ) -> Option<Response> {
+        match refund {
             Ok(Refund::Released | Refund::WindowExpired) => None,
             Ok(Refund::NotOpen | Refund::Unresolved) | Err(_) => {
                 self.counters
@@ -640,6 +649,35 @@ impl FrontDoor {
                 Some(self.charge_uncertain(id, "the reservation refund was not confirmed".into()))
             }
         }
+    }
+
+    /// Refunds and releases the marker side by side for a query whose driver never ran. False if
+    /// the release did not complete by the deadline: the slot may still be held.
+    async fn refund_and_unmark(
+        &self,
+        id: &str,
+        owner: &str,
+        reservation: &crate::budget::Reservation,
+    ) -> (Result<Refund, crate::budget::LedgerError>, bool) {
+        let unmark = axon_object_commit::unmark_running(
+            self.config.run.output.as_ref(),
+            &self.config.run.authorized,
+            id,
+            owner,
+        );
+        let (refund, unmarked) = self.ledger.refund_with(reservation, unmark).await;
+        if !matches!(unmarked, Some(Ok(true))) {
+            eprintln!("refused {id}; running marker release unconfirmed: {unmarked:?}");
+        }
+        (refund, matches!(unmarked, Some(Ok(_))))
+    }
+
+    /// Final and unmarked, so not retryable: the owner slot would refuse the same id.
+    fn marker_unconfirmed(&self, id: &str) -> Response {
+        let message = "the running marker release was not confirmed".into();
+        let value = body("control_unavailable", Some(message), None);
+        self.finish(id, StatusCode::SERVICE_UNAVAILABLE, value.clone());
+        reply(StatusCode::SERVICE_UNAVAILABLE, value, None)
     }
 
     /// `POST /v1/queries` (authenticated by the route).
@@ -1224,17 +1262,16 @@ impl FrontDoor {
             drop(permit);
             drop(ticket);
             // The owner slot can be claimed before the marker write fails.
-            if matches!(e, axon_object_commit::MarkerError::Store(_)) {
-                let _ = axon_object_commit::unmark_running(
-                    self.config.run.output.as_ref(),
-                    &self.config.run.authorized,
-                    &id,
-                    &owner,
-                )
-                .await;
-            }
-            if let Some(response) = self.refund_unused(&id, &reservation).await {
+            let (refund, unmarked) = if matches!(e, axon_object_commit::MarkerError::Store(_)) {
+                self.refund_and_unmark(&id, &owner, &reservation).await
+            } else {
+                (self.ledger.refund(&reservation).await, true)
+            };
+            if let Some(response) = self.refund_refusal(&id, refund) {
                 return response;
+            }
+            if !unmarked {
+                return self.marker_unconfirmed(&id);
             }
             if let axon_object_commit::MarkerError::Conflict(_) = e {
                 return refuse(error(
@@ -1282,31 +1319,26 @@ impl FrontDoor {
             // The driver has not been called, even if the ledger start was ambiguous.
             drop(permit);
             drop(ticket);
-            let unmarked = axon_object_commit::unmark_running(
-                self.config.run.output.as_ref(),
-                &self.config.run.authorized,
-                &id,
-                &owner,
-            )
-            .await;
-            if !matches!(unmarked, Ok(true)) {
-                eprintln!(
-                    "start refused for {id}; running marker release unconfirmed: {unmarked:?}"
-                );
-            }
-            return match refusal {
-                Ok(response) => self
-                    .refund_unused(&id, &reservation)
-                    .await
-                    .unwrap_or_else(|| refuse(response)),
+            let (refund, unmarked) = self.refund_and_unmark(&id, &owner, &reservation).await;
+            let response = match refusal {
+                Ok(response) => {
+                    if let Some(response) = self.refund_refusal(&id, refund) {
+                        return response;
+                    }
+                    response
+                }
                 // `Released` excludes a reservation with an uncertain PUT, which can land even
                 // after its refund. What is left here is a start that only met conflicts.
-                Err(message) => match self.ledger.refund(&reservation).await {
-                    Ok(Refund::Released) => refuse(ledger_unavailable(message)),
-                    _ => self
-                        .charge_uncertain(&id, format!("{message}; the write may have committed")),
-                },
+                Err(message) if refund == Ok(Refund::Released) => ledger_unavailable(message),
+                Err(message) => {
+                    return self
+                        .charge_uncertain(&id, format!("{message}; the write may have committed"))
+                }
             };
+            if !unmarked {
+                return self.marker_unconfirmed(&id);
+            }
+            return refuse(response);
         }
         // The publication gate: STOP re-read durably immediately before the publication CAS.
         let gate_door = self.clone();

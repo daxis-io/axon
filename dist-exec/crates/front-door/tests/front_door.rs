@@ -1225,7 +1225,7 @@ async fn a_lost_start_ack_stays_final_and_an_unapplied_start_is_written_again() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup() {
+async fn a_stalled_start_and_marker_cleanup_are_answered_by_the_deadline() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::sync::{watch, Notify};
     use tokio::time::timeout;
@@ -1236,7 +1236,7 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
         let cleaning = Arc::new(Notify::new());
         // Dropping the senders also releases both gates if an assertion fails.
         let (_keep_stalled, stalled) = watch::channel(false);
-        let (release_cleanup, cleanup_gate) = watch::channel(false);
+        let (_keep_cleaning, cleanup_gate) = watch::channel(false);
         let store = Arc::new(HookStore {
             inner: stack.output.clone(),
             authorized: stack.authorized.clone(),
@@ -1274,30 +1274,40 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
             })
             .await;
         let request_timeout = Duration::from_secs(10);
+        let deadline = axon_dist_harness::control::commit_skew_ms() + 250 + 1_500;
+        let request = export_query("stalled", deadline);
+        let sent = std::time::Instant::now();
         let first = tokio::spawn({
-            let url = url.clone();
-            async move {
-                let deadline = axon_dist_harness::control::commit_skew_ms() + 250 + 1_500;
-                post_query(
-                    &url,
-                    Some(COORDINATOR_SECRET),
-                    &export_query("stalled", deadline),
-                )
-                .await
-            }
+            let (url, request) = (url.clone(), request.clone());
+            async move { post_query(&url, Some(COORDINATOR_SECRET), &request).await }
         });
         timeout(request_timeout, entered.notified()).await.unwrap();
         timeout(request_timeout, cleaning.notified()).await.unwrap();
+        // The cleanup gate stays closed. The refund and the reply do not wait for it.
+        let (status, retry, body) = timeout(request_timeout, first).await.unwrap().unwrap();
+        let elapsed = sent.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(deadline + 750),
+            "{elapsed:?} for a deadline of {deadline} ms"
+        );
+        let code = if stall_on == Op::Get {
+            "control_unavailable"
+        } else {
+            "ledger_charge_uncertain"
+        };
+        assert_eq!((status, body["error"].as_str()), (503, Some(code)));
+        assert_eq!(retry, None);
+        assert_ne!(body["detail"]["retryable"], true);
         assert!(marker(&stack, "stalled").await.is_some());
-        assert!(stack.execution_state("stalled").await.is_none());
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
         assert_eq!(m["started"], 0);
         assert_eq!(m["running"], 0);
         assert_eq!(m["queued"], 0);
-        assert_eq!(m["ledger"]["executions"], 1);
-        assert_eq!(m["ledger"]["open"].as_object().unwrap().len(), 1);
-        assert!(!first.is_finished(), "owner cleanup is still blocked");
+        assert_eq!(m["ledger"]["executions"], 0);
 
+        // The same ID stays final. The admission slot is free for another.
+        let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        assert_eq!((status, replay), (503, body));
         let (status, _, body) = timeout(
             request_timeout,
             post_query(
@@ -1309,22 +1319,6 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
         .await
         .unwrap();
         assert_eq!(status, 200, "both in-memory permits were released: {body}");
-        release_cleanup.send(true).unwrap();
-        let (status, retry, body) = timeout(request_timeout, first).await.unwrap().unwrap();
-        if stall_on == Op::Get {
-            assert_eq!(
-                (status, body["error"].as_str()),
-                (504, Some("deadline_exceeded"))
-            );
-        } else {
-            assert_eq!(
-                (status, body["error"].as_str()),
-                (503, Some("ledger_charge_uncertain"))
-            );
-            assert_eq!(retry, None);
-            assert_ne!(body["detail"]["retryable"], true);
-        }
-        assert!(marker(&stack, "stalled").await.is_none());
         assert!(stack.execution_state("stalled").await.is_none());
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
         assert_eq!(m["started"], 1, "only the second query started");

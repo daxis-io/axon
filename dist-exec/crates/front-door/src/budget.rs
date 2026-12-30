@@ -618,16 +618,17 @@ pub const MAX_OPEN_RESERVATIONS: usize = 1024;
 
 // Different coordinators still race on the ETag. Spread confirmed conflict retries
 // over 1..32ms, keeping both the retry count and cumulative delay bounded.
-async fn conflict_delay(round: usize) {
+async fn conflict_delay(round: usize, until: Instant) {
     if round + 1 < LEDGER_CAS_ROUNDS {
         let jitter = RandomState::new().hash_one(round) % (1 << round.min(5));
-        tokio::time::sleep(Duration::from_millis(1 + jitter)).await;
+        sleep_until(until.min(Instant::now() + Duration::from_millis(1 + jitter))).await;
     }
 }
 
 /// R2 documents one write per second to a key, and 429 above that.
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
-/// A refund whose query is at or past its deadline still gets this long for one attempt.
+/// A refund that begins with less than this left before the deadline, or after it, is late. It
+/// gets this long for a single conditional write.
 const LATE_REFUND: Duration = Duration::from_secs(1);
 
 /// Waits before another write after a throttled or uncertain one: `WRITE_INTERVAL` plus jitter
@@ -777,12 +778,13 @@ impl Ledger {
 
     /// Applies `change` (idempotent by operation id) to the current window by compare-and-swap.
     /// Reads, waits and new writes stop at `retry_by`. A write already sent may settle until
-    /// `settle_by`. Also returns whether any PUT had an uncertain result.
+    /// `settle_by`. Sends at most `writes` PUTs. Also returns whether any PUT had an uncertain result.
     async fn update<R>(
         &self,
         roll_at: Option<u64>,
         retry_by: Instant,
         settle_by: Instant,
+        writes: usize,
         change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
     ) -> Result<(R, bool), LedgerError> {
         let _writer = timeout_at(retry_by, self.writer.lock())
@@ -793,7 +795,7 @@ impl Ledger {
         let mut conflicted = false;
         let mut delays = 0;
         let mut last = String::new();
-        for round in 0..=LEDGER_CAS_ROUNDS {
+        for round in 0..=writes {
             // A later failure cannot disprove an earlier PUT that may still land.
             let failure = |message| LedgerError::unsettled(uncertain || conflicted, message);
             let (etag, state) = start_io(retry_by, self.read())
@@ -822,7 +824,7 @@ impl Ledger {
             }
             conflicted = false;
             // Read back the last PUT without granting an extra write attempt.
-            if round == LEDGER_CAS_ROUNDS {
+            if round == writes {
                 break;
             }
             let body = serde_json::to_vec(&next)
@@ -846,7 +848,7 @@ impl Ledger {
                 Some(Ok(true)) => return Ok((out, uncertain)),
                 Some(Ok(false)) => {
                     conflicted = true;
-                    conflict_delay(round).await;
+                    conflict_delay(round, retry_by).await;
                     continue;
                 }
                 None => {
@@ -877,7 +879,8 @@ impl Ledger {
     }
 
     /// Reserves `estimate` (worst case) under operation id `op_id`, or refuses with the
-    /// exhausted dimension. Re-reserving an id that is already open returns that reservation.
+    /// exhausted dimension. Re-reserving an id that is already open returns that reservation,
+    /// marked uncertain because its write history is unknown.
     /// For callers without a query deadline: gives up after a minute.
     pub async fn reserve(
         &self,
@@ -904,14 +907,16 @@ impl Ledger {
             .try_acquire()
             .map_err(|_| LedgerError::Unavailable("ledger reservation queue full".into()))?;
         let caps = &self.caps;
-        let reserved = self.update(Some(now_ms), start_before, settle_by, |state| {
+        let rounds = LEDGER_CAS_ROUNDS;
+        let reserved = self.update(Some(now_ms), start_before, settle_by, rounds, |state| {
             if let Some(open) = state.open.get(op_id) {
                 return Ok(Reservation {
                     op_id: op_id.into(),
                     window_start_ms: state.window_start_ms,
                     usd: open.usd,
                     scan_bytes: open.scan_bytes,
-                    uncertain: false,
+                    // Whoever wrote it may have another PUT in flight.
+                    uncertain: true,
                     settle_by,
                 });
             }
@@ -968,7 +973,7 @@ impl Ledger {
         });
         let (reservation, uncertain) = reserved.await?;
         Ok(Reservation {
-            uncertain,
+            uncertain: uncertain || reservation.uncertain,
             ..reservation
         })
     }
@@ -983,8 +988,13 @@ impl Ledger {
             .finalizations
             .try_acquire()
             .map_err(|_| LedgerError::Unavailable("ledger finalization queue full".into()))?;
-        let until = reservation.settle_by.max(Instant::now() + LATE_REFUND);
-        let refunded = self.update(None, until, until, |state| {
+        let late = Instant::now() + LATE_REFUND;
+        let (until, writes) = if reservation.settle_by < late {
+            (late, 1)
+        } else {
+            (reservation.settle_by, LEDGER_CAS_ROUNDS)
+        };
+        let refunded = self.update(None, until, until, writes, |state| {
             if reservation.is_open_in(state) {
                 state.open.remove(&reservation.op_id);
                 state.usd = (state.usd - reservation.usd).max(0.0);
@@ -1007,6 +1017,21 @@ impl Ledger {
         } else {
             refund
         })
+    }
+
+    /// [`Self::refund`] beside `cleanup`, which is cut at the query's deadline (`None`). The two
+    /// touch different keys and neither permits a retry by itself, so a stalled cleanup cannot
+    /// skip the refund. The caller must wait for both before it answers.
+    pub(crate) async fn refund_with<T>(
+        &self,
+        reservation: &Reservation,
+        cleanup: impl std::future::Future<Output = T>,
+    ) -> (Result<Refund, LedgerError>, Option<T>) {
+        let (refund, cleaned) = tokio::join!(
+            self.refund(reservation),
+            timeout_at(reservation.settle_by, cleanup)
+        );
+        (refund, cleaned.ok())
     }
 
     /// Consumes the exact open reservation before handoff. Only the open entry is removed.
@@ -1096,7 +1121,7 @@ impl Ledger {
                 Some(Ok(PutIfMatch::PreconditionFailed)) => {
                     blocked = Some(unresolved());
                     let (until, _) = check_time().map_err(|_| unresolved())?;
-                    start_io(until, conflict_delay(round))
+                    start_io(until, conflict_delay(round, until))
                         .await
                         .ok_or_else(unresolved)?;
                     continue;
@@ -1867,12 +1892,19 @@ mod tests {
                 )),
         );
         let owner = ledger(stress_caps(), store.clone());
+        // Paused time. The waits total at least 32 s and less than 1.25 + 1.5 + 30 * 2 s,
+        // whatever the jitter, so this deadline never cuts them.
+        let began = Instant::now();
+        let by = began + Duration::from_secs(120);
         let mine = owner
-            .reserve("mine", &EstimateV1::default(), 10)
+            .reserve_by("mine", &EstimateV1::default(), 10, by, by)
             .await
             .unwrap();
         assert_eq!(mine.op_id, "mine");
+        assert!(mine.uncertain);
         assert_eq!(store.faults_fired(), LEDGER_CAS_ROUNDS);
+        let waited = began.elapsed().as_millis();
+        assert!((32_000..62_800).contains(&waited), "{waited} ms");
     }
 
     #[tokio::test]
