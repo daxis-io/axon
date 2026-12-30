@@ -20,7 +20,7 @@ use futures::stream;
 
 use super::super::pure::Permit;
 use super::{
-    bump, error, sleep_until, Clock, Config, Counters, IoError, RangeFuture, RangeReader,
+    bump, error, sleep_until, traced, Clock, Config, Counters, IoError, RangeFuture, RangeReader,
     StopAuthority, WallClock, RELEASE_GRACE_MS,
 };
 use std::ops::Range;
@@ -154,7 +154,7 @@ pub(super) fn respond(
             }
         }
     };
-    let mut scan = Some(permit.hold(work, sleep_until(deadline)));
+    let mut scan = Some(permit.hold(traced(work), sleep_until(deadline)));
     let mut schema_frame = Some(schema_frame);
     let body = stream::poll_fn(move |cx| {
         if let Some(frame) = schema_frame.take() {

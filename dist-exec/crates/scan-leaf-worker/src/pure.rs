@@ -149,8 +149,8 @@ impl Rejection {
         format!("{{\"error\":\"{}\"}}", self.code)
     }
 
-    /// `Retry-After: 1` when the client should retry later: the admission gate is full
-    /// (`busy`), or the request's lease ran out before execution began (`lease_expired`).
+    /// `Retry-After: 1` when the client should retry later: every slot is taken (`busy`), or the
+    /// request's lease ran out (`lease_expired`), before execution began or while it ran.
     pub fn headers(&self) -> &'static [(&'static str, &'static str)] {
         match self.code {
             "busy" | "lease_expired" => &[("Retry-After", "1")],
@@ -314,6 +314,7 @@ impl Config {
 pub struct Gate {
     leases: RefCell<Vec<Lease>>,
     next_id: Cell<u64>,
+    reclaimed: Cell<u64>,
 }
 struct Lease {
     id: u64,
@@ -360,10 +361,17 @@ impl Gate {
         for (id, work) in expired {
             if work.stop() {
                 self.release(id);
+                self.reclaimed.set(self.reclaimed.get() + 1);
             }
         }
     }
 
+    /// How many expired slots `acquire` has taken back from abandoned work.
+    pub fn reclaimed(&self) -> u64 {
+        self.reclaimed.get()
+    }
+
+    /// Idempotent: IDs are never reused, so a reclaimed scan's late release changes nothing.
     fn release(&self, id: u64) {
         self.leases.borrow_mut().retain(|lease| lease.id != id);
     }
@@ -382,7 +390,8 @@ impl Permit {
         true
     }
 
-    /// Binds `work` to this slot. `timer` should finish when the work's time is up.
+    /// Binds `work` to this slot. `timer` finishes when the work's time is up; it is polled first,
+    /// so work is never resumed after that.
     pub fn hold<F, T>(self, work: F, timer: T) -> Scan<F, T>
     where
         F: Future + 'static,
@@ -410,8 +419,28 @@ impl Drop for Permit {
     }
 }
 
+/// Finishes once `now` reaches `at_ms`. Every poll reads the clock, so a late or early `sleep`
+/// (milliseconds) cannot move the deadline.
+pub fn deadline<S: Future<Output = ()>>(
+    at_ms: u64,
+    now: impl Fn() -> u64,
+    sleep: impl Fn(i32) -> S,
+) -> impl Future<Output = ()> {
+    let mut sleeping = None;
+    std::future::poll_fn(move |cx| loop {
+        let left = at_ms.saturating_sub(now());
+        if left == 0 {
+            return Poll::Ready(());
+        }
+        // `setTimeout` takes a signed 32-bit delay, so a longer wait sleeps again.
+        let nap = || Box::pin(sleep(i32::try_from(left).unwrap_or(i32::MAX)));
+        std::task::ready!(sleeping.get_or_insert_with(nap).as_mut().poll(cx));
+        sleeping = None;
+    })
+}
+
 trait Stop {
-    /// Drops the work. False if it is being polled right now, and so is still running.
+    /// Drops the work. False if it is being polled or dropped right now, and so still exists.
     fn stop(&self) -> bool;
 }
 struct Work<F>(RefCell<Option<Pin<Box<F>>>>);
@@ -420,9 +449,8 @@ impl<F: Future> Stop for Work<F> {
         let Ok(mut work) = self.0.try_borrow_mut() else {
             return false;
         };
-        let stopped = work.take();
-        drop(work);
-        drop(stopped);
+        // Borrowed until the destructors return: one that re-enters the gate sees running work.
+        *work = None;
         true
     }
 }
@@ -441,6 +469,11 @@ impl<F: Future, T: Future<Output = ()>> Future for Scan<F, T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
+        if this.timer.as_mut().poll(cx).is_ready() {
+            this.work.stop();
+            this.permit = None;
+            return Poll::Ready(None);
+        }
         let output = match this.work.0.borrow_mut().as_mut() {
             Some(work) => work.as_mut().poll(cx),
             None => return Poll::Ready(None),
@@ -451,11 +484,6 @@ impl<F: Future, T: Future<Output = ()>> Future for Scan<F, T> {
                 permit.bind(None);
                 (output, permit)
             }));
-        }
-        if this.timer.as_mut().poll(cx).is_ready() {
-            this.work.stop();
-            this.permit = None;
-            return Poll::Ready(None);
         }
         Poll::Pending
     }
@@ -556,13 +584,21 @@ mod review_tests {
         }
     }
     type Input = futures::channel::oneshot::Sender<Result<u8, ()>>;
+    type Freed = Rc<Cell<Option<bool>>>;
     type Held<T> = Scan<Pin<Box<dyn Future<Output = Result<u8, ()>>>>, T>;
 
+    fn scan_of(gate: &Rc<Gate>, max: usize) -> (Held<std::future::Pending<()>>, Input, Freed) {
+        scan_in(gate, max, std::future::pending())
+    }
     /// A scan that owns buffers and waits for one input, in the only slot until t = 200.
-    fn scan<T: Future<Output = ()>>(
+    fn scan<T: Future<Output = ()>>(gate: &Rc<Gate>, timer: T) -> (Held<T>, Input, Freed) {
+        scan_in(gate, 1, timer)
+    }
+    fn scan_in<T: Future<Output = ()>>(
         gate: &Rc<Gate>,
+        max: usize,
         timer: T,
-    ) -> (Held<T>, Input, Rc<Cell<Option<bool>>>) {
+    ) -> (Held<T>, Input, Freed) {
         let (input, wait) = futures::channel::oneshot::channel();
         let freed = Rc::new(Cell::new(None));
         let buffers = Buffers {
@@ -573,7 +609,7 @@ mod review_tests {
             let _buffers = buffers;
             wait.await.unwrap()
         });
-        let permit = gate.acquire(1, 100, 100).unwrap();
+        let permit = gate.acquire(max, 100, 100).unwrap();
         (permit.hold(work, timer), input, freed)
     }
     fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
@@ -625,6 +661,7 @@ mod review_tests {
         expire.send(()).unwrap();
         assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
         assert_eq!(freed.get(), Some(true));
+        assert_eq!(gate.reclaimed(), 0);
         // Released already, though `scan` is alive and its lease has time left.
         assert!(gate.acquire(1, 199, 100).is_some());
     }
@@ -639,12 +676,108 @@ mod review_tests {
         assert_eq!(freed.get(), None);
         let replacement = gate.acquire(1, 200, 100).unwrap();
         assert_eq!(freed.get(), Some(true));
+        assert_eq!(gate.reclaimed(), 1);
         // If the runtime does come back, the old scan cannot run or free the new slot.
         assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
         drop(scan);
         assert!(gate.acquire(1, 201, 100).is_none());
         drop(replacement);
         assert!(gate.acquire(1, 201, 100).is_some());
+    }
+
+    /// Tries to take a slot from inside a destructor, as if a new request arrived there.
+    struct Reenter {
+        gate: Rc<Gate>,
+        max: usize,
+        entered: Rc<Cell<Option<bool>>>,
+    }
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            self.entered
+                .set(Some(self.gate.acquire(self.max, 1_000, 100).is_some()));
+        }
+    }
+
+    #[test]
+    fn a_slot_is_not_free_while_its_works_destructors_run() {
+        for (max, ending) in [1, 2]
+            .into_iter()
+            .flat_map(|max| ["reclaim", "timer", "drop", "finish"].map(|ending| (max, ending)))
+        {
+            let gate = Rc::new(Gate::default());
+            // With two slots, the other one is taken for the whole test.
+            let other = (max == 2).then(|| gate.acquire(max, 100, u64::MAX).unwrap());
+            let (entered, freed) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(None)));
+            let buffers = Buffers {
+                gate: gate.clone(),
+                freed: freed.clone(),
+            };
+            let reenter = Reenter {
+                gate: gate.clone(),
+                max,
+                entered: entered.clone(),
+            };
+            let (input, wait) = futures::channel::oneshot::channel::<()>();
+            let (expire, timer) = futures::channel::oneshot::channel::<()>();
+            // Locals drop in reverse: `_reenter` runs while `_buffers` is still alive.
+            let work = async move {
+                let _buffers = buffers;
+                let _reenter = reenter;
+                let _ = wait.await;
+            };
+            let mut scan = gate.acquire(max, 100, 100).unwrap().hold(work, async {
+                timer.await.unwrap();
+            });
+            assert!(poll_once(&mut scan).is_pending());
+            let mut reused = None;
+            let mut waiting = None;
+            match ending {
+                "reclaim" => reused = gate.acquire(max, 1_000, 100),
+                "timer" => {
+                    expire.send(()).unwrap();
+                    assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
+                }
+                "drop" => drop(scan),
+                _ => {
+                    input.send(()).unwrap();
+                    let Poll::Ready(Some(((), permit))) = poll_once(&mut scan) else {
+                        panic!("the work finished");
+                    };
+                    waiting = Some(permit);
+                }
+            }
+            assert_eq!(freed.get(), Some(true), "{ending} {max}");
+            assert_eq!(entered.get(), Some(false), "{ending} {max}");
+            drop(waiting);
+            let reused = reused.or_else(|| gate.acquire(max, 1_000, 100));
+            assert!(reused.is_some(), "{ending} {max}");
+            assert!(gate.acquire(max, 1_000, 100).is_none(), "{ending} {max}");
+            drop((reused, other));
+            assert!(gate.leases.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn expired_work_is_not_polled_again_even_if_its_input_is_ready() {
+        let gate = Rc::new(Gate::default());
+        let polls = Rc::new(Cell::new(0));
+        let counted = polls.clone();
+        let (input, mut wait) = futures::channel::oneshot::channel::<()>();
+        let work = std::future::poll_fn(move |cx| {
+            counted.set(counted.get() + 1);
+            wait.poll_unpin(cx)
+        });
+        let (expire, timer) = futures::channel::oneshot::channel::<()>();
+        let mut scan = gate.acquire(1, 100, 100).unwrap().hold(work, async {
+            timer.await.unwrap();
+        });
+        assert!(poll_once(&mut scan).is_pending());
+        assert_eq!(polls.get(), 1);
+        input.send(()).unwrap();
+        expire.send(()).unwrap();
+        assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
+        assert_eq!(polls.get(), 1);
+        assert!(gate.acquire(1, 101, 100).is_some());
     }
 
     #[test]
@@ -656,6 +789,70 @@ mod review_tests {
             std::future::pending(),
         );
         assert!(matches!(poll_once(&mut scan), Poll::Ready(Some((true, _)))));
+    }
+
+    #[test]
+    fn one_scan_changes_the_capacity_once_however_often_it_is_released() {
+        for reclaimed in [false, true] {
+            let gate = Rc::new(Gate::default());
+            let occupied = || gate.leases.borrow().len();
+            let other = gate.acquire(3, 0, u64::MAX).unwrap();
+            let (mut scan, _input, _freed) = scan_of(&gate, 3);
+            assert!(poll_once(&mut scan).is_pending());
+            assert_eq!(occupied(), 2);
+            if reclaimed {
+                gate.reclaim(200);
+                assert_eq!(occupied(), 1);
+                gate.reclaim(200);
+                assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
+                assert_eq!(occupied(), 1);
+            }
+            drop(scan);
+            assert_eq!(occupied(), 1);
+            drop(other);
+            assert_eq!(occupied(), 0);
+        }
+    }
+
+    #[test]
+    fn a_deadline_follows_the_clock_however_long_or_short_its_sleeps_are() {
+        let max = i32::MAX as u64;
+        // (deadline, clock at each poll, sleeps started): each sleep has ended by the next poll.
+        for (at_ms, clock, sleeps) in [
+            (100, vec![100], vec![]),
+            (100, vec![40, 99, 100], vec![60, 1]),
+            (100, vec![40, 5_000], vec![60]),
+            (
+                2 * max + 5,
+                vec![0, max, 2 * max, 2 * max + 5],
+                vec![i32::MAX, i32::MAX, 5],
+            ),
+        ] {
+            let now = Rc::new(Cell::new(0));
+            let started = Rc::new(RefCell::new(Vec::new()));
+            let (time, starts) = (now.clone(), started.clone());
+            let mut timer = Box::pin(deadline(
+                at_ms,
+                move || time.get(),
+                move |ms| {
+                    starts.borrow_mut().push(ms);
+                    let mut polled = false;
+                    std::future::poll_fn(move |_| {
+                        let ended = std::mem::replace(&mut polled, true);
+                        if ended {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                },
+            ));
+            for at in &clock {
+                now.set(*at);
+                assert_eq!(poll_once(&mut timer).is_ready(), *at >= at_ms, "{at}");
+            }
+            assert_eq!(*started.borrow(), sleeps);
+        }
     }
 
     #[test]

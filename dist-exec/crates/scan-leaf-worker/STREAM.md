@@ -79,7 +79,9 @@ dropped, or the scan deadline passes. In each case the scan is dropped
 before the permit is released. At the deadline, a pending body read gets
 the failure frame even if a STOP check or R2 read is stalled. If nothing
 is reading the body, the next request to reach admission at least 250 ms
-after the deadline drops the scan and takes its permit. A stopped scan
+after the deadline drops the scan and releases its permit. Until then the
+scan counts against `MAX_CONCURRENT_SCANS`; other requests get `busy` only
+while every permit is taken. A stopped scan
 starts no more reads. Reads already issued to R2 may settle after
 disconnect or expiry.
 

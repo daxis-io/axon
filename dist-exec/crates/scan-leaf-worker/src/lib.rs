@@ -7,9 +7,11 @@ mod small_parquet;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     mod stream;
+    #[cfg(feature = "local-trace")]
+    mod trace;
 
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, read_header,
+        body_chunk_ok, body_length_ok, clamp, deadline, lease_remaining, metrics_json, read_header,
         secret_eq, stop_source, Config, Gate, Permit, Prefix, Rejection, StopSource, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
@@ -27,7 +29,7 @@ mod worker_impl {
     use axon_scan_task::AggFuncV2;
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::Arc;
     use std::{ops::Range, rc::Rc};
     use worker::*;
@@ -71,7 +73,22 @@ mod worker_impl {
     // Diagnostic patch for one admitted task per local isolate only.
     #[cfg(feature = "local-stop")]
     thread_local! { static RANGES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    /// The stream readers one request has opened. Dropping a reader cancels it, and workerd refuses
+    /// that from any other request. So the request's own handler keeps them, outside its
+    /// reclaimable work, which only shares them. Pending promises need no such care: dropping one
+    /// makes no call.
+    #[derive(Clone, Default)]
+    struct RequestStreams(Rc<RefCell<Vec<Rc<RefCell<ByteStream>>>>>);
+    impl RequestStreams {
+        fn keep(&self, stream: ByteStream) -> impl futures::Stream<Item = Result<Vec<u8>>> + Unpin {
+            let stream = Rc::new(RefCell::new(stream));
+            self.0.borrow_mut().push(stream.clone());
+            futures::stream::poll_fn(move |cx| stream.borrow_mut().poll_next_unpin(cx))
+        }
+    }
+
     struct R2Reader {
+        streams: RequestStreams,
         bucket: Bucket,
         verified: synthetic::VerifiedObjects,
         prefix: Prefix,
@@ -138,11 +155,12 @@ mod worker_impl {
             if object.size() > limit as u64 {
                 return Err("synthetic object too large".into());
             }
-            let mut stream = object
+            let stream = object
                 .body()
                 .ok_or("missing synthetic body")?
                 .stream()
                 .map_err(|e| e.to_string())?;
+            let mut stream = self.streams.keep(stream);
             let mut bytes = Vec::with_capacity(limit);
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| e.to_string())?;
@@ -240,13 +258,18 @@ mod worker_impl {
             js_sys::Date::now() as u64
         }
     }
-    /// Finishes at `at_ms`, timed from its first poll.
-    async fn sleep_until(at_ms: u64) {
-        // `setTimeout` takes a signed 32-bit delay and fires at once beyond it.
-        let delay = at_ms
-            .saturating_sub(WallClock.now_ms())
-            .min(i32::MAX as u64);
-        Delay::from(std::time::Duration::from_millis(delay)).await
+    #[cfg(feature = "local-trace")]
+    use trace::traced;
+    #[cfg(not(feature = "local-trace"))]
+    fn traced<F>(work: F) -> F {
+        work
+    }
+    fn sleep_until(at_ms: u64) -> impl std::future::Future<Output = ()> {
+        deadline(
+            at_ms,
+            || WallClock.now_ms(),
+            |ms| Delay::from(std::time::Duration::from_millis(ms as u64)),
+        )
     }
     /// What an admitted request leaves behind once its handler work is done.
     enum Admitted {
@@ -330,6 +353,7 @@ mod worker_impl {
                     ("refused_busy", counters.refused_busy.get()),
                     ("refused_stopped", counters.refused_stopped.get()),
                     ("refused_unauthorized", counters.refused_unauthorized.get()),
+                    ("slots_reclaimed", GATE.with(|gate| gate.reclaimed())),
                     ("table_get", table.get),
                     ("table_bytes_read", table.bytes_read),
                     ("output_get", output.get),
@@ -404,9 +428,11 @@ mod worker_impl {
             }
         };
         bump(&counters.admitted);
-        // Everything the request does from here on belongs to the slot.
+        // Everything the request does from here on belongs to the slot, except closing its streams.
+        let request_streams = RequestStreams::default();
+        let streams = request_streams.clone();
         let work = async move {
-            let body = match read_body(&mut req, stop.as_ref(), &counters).await {
+            let body = match read_body(&mut req, stop.as_ref(), &counters, &streams).await {
                 Ok(body) => body,
                 Err(refused) => return Admitted::Reply(reject(refused)),
             };
@@ -420,7 +446,7 @@ mod worker_impl {
             }
             if !v3 {
                 return Admitted::Reply(
-                    scan_task(&body, &env, config, expires_at, &counters).await,
+                    scan_task(&body, &env, config, expires_at, &counters, &streams).await,
                 );
             }
             #[cfg(feature = "local-stop")]
@@ -433,13 +459,16 @@ mod worker_impl {
                 &counters,
                 stop.as_ref(),
                 count_reservation.as_deref(),
+                &streams,
             )
             .await;
             #[cfg(feature = "local-stop")]
             let reply = reply.and_then(|response| local_timings(response, entered));
             Admitted::Reply(reply)
         };
-        match permit.hold(work, sleep_until(stop_at)).await {
+        let ended = permit.hold(traced(work), sleep_until(stop_at)).await;
+        drop(request_streams);
+        match ended {
             Some((Admitted::Reply(reply), _permit)) => reply,
             Some((Admitted::Stream(respond), permit)) => respond(permit),
             None if stream_started.is_some() => error(408, "deadline_exceeded"),
@@ -461,6 +490,7 @@ mod worker_impl {
         req: &mut Request,
         stop: Option<&StopAuthority>,
         counters: &Counters,
+        streams: &RequestStreams,
     ) -> std::result::Result<String, Rejection> {
         // Admitted: a STOP set while this request waited still refuses it.
         if let Some(stop) = stop {
@@ -474,7 +504,7 @@ mod worker_impl {
         if !body_length_ok(length.as_deref(), MAX_BODY) {
             return Err(too_large);
         }
-        let mut stream = req.stream().map_err(|_| invalid)?;
+        let mut stream = streams.keep(req.stream().map_err(|_| invalid)?);
         let mut body = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| invalid)?;
@@ -493,6 +523,7 @@ mod worker_impl {
         config: Config,
         expires_at: u64,
         counters: &Counters,
+        streams: &RequestStreams,
     ) -> Result<Response> {
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
@@ -516,6 +547,7 @@ mod worker_impl {
             Err(_) => return error(503, "invalid_config"),
         };
         let reader = R2Reader {
+            streams: streams.clone(),
             bucket,
             verified: Default::default(),
             prefix: config.prefix,
@@ -682,6 +714,7 @@ mod worker_impl {
     }
 
     /// V3 tasks write only under the task's authorized sink through OUTPUT.
+    #[allow(clippy::too_many_arguments)]
     async fn v3_task(
         json: &str,
         env: &Env,
@@ -690,6 +723,7 @@ mod worker_impl {
         counters: &Counters,
         stop: Option<&StopAuthority>,
         count_reservation: Option<&str>,
+        streams: &RequestStreams,
     ) -> Result<Response> {
         let mut task = match TaskEnvelopeV3::from_json(json) {
             Ok(task) => task,
@@ -793,6 +827,7 @@ mod worker_impl {
             }
         }
         let reader = R2Reader {
+            streams: streams.clone(),
             bucket: tables,
             verified: Default::default(),
             prefix: config.prefix,

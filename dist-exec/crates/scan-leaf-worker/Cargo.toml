@@ -10,6 +10,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Loopback Wrangler harnesses only. The hosted build has no direct STOP-store path.
 local-stop = []
+# Loopback workerd tests only: reports admitted work to a JavaScript `axonTrace` global.
+local-trace = []
 
 [dependencies]
 subtle = "2.6"
