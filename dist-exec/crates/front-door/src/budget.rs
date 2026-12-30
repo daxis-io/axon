@@ -11,6 +11,8 @@
 //! **Rates are inputs, not truths.** [`PricingV1`] is read from an editable JSON file
 //! (`crates/front-door/config/pricing.json`); the estimate model's throughput constants live in
 //! the same file. The scorecard prices measured usage with the same file.
+pub(crate) mod ledger_store;
+
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
@@ -741,11 +743,11 @@ impl Ledger {
     /// A client retry can turn a successful write into a 412. Resolve it by operation ID.
     async fn update<R>(
         &self,
-        now_ms: u64,
+        roll_at: Option<u64>,
         change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
     ) -> Result<R, LedgerError> {
         let _writer = self.writer.lock().await;
-        for round in 0..LEDGER_CAS_ROUNDS {
+        for round in 0..=LEDGER_CAS_ROUNDS {
             // A later failure cannot disprove an earlier PUT that may still land.
             let failure = if round == 0 {
                 LedgerError::Unavailable
@@ -753,11 +755,20 @@ impl Ledger {
                 LedgerError::Ambiguous
             };
             let (etag, state) = self.read().await.map_err(failure)?;
-            let mut next = self.rolled(state, now_ms);
+            // Only a reservation advances the window. A refund must inspect the stored entry
+            // even if this coordinator's clock has already crossed the boundary.
+            let mut next = match roll_at {
+                Some(now) => self.rolled(state, now),
+                None => state,
+            };
             let before = next.clone();
             let out = change(&mut next).map_err(LedgerError::Refused)?;
             if next == before {
                 return Ok(out);
+            }
+            // Read back the last PUT without granting an extra write attempt.
+            if round == LEDGER_CAS_ROUNDS {
+                break;
             }
             let body = Bytes::from(serde_json::to_vec(&next).map_err(|e| failure(e.to_string()))?);
             let written = match &etag {
@@ -800,7 +811,7 @@ impl Ledger {
             .try_acquire()
             .map_err(|_| LedgerError::Unavailable("ledger reservation queue full".into()))?;
         let caps = &self.caps;
-        self.update(now_ms, |state| {
+        self.update(Some(now_ms), |state| {
             if let Some(open) = state.open.get(op_id) {
                 return Ok(Reservation {
                     op_id: op_id.into(),
@@ -867,13 +878,13 @@ impl Ledger {
     pub async fn refund(
         &self,
         reservation: &Reservation,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Refund, LedgerError> {
         let _capacity = self
             .finalizations
             .try_acquire()
             .map_err(|_| LedgerError::Unavailable("ledger finalization queue full".into()))?;
-        self.update(now_ms, |state| {
+        self.update(None, |state| {
             if reservation.is_open_in(state) {
                 state.open.remove(&reservation.op_id);
                 state.usd = (state.usd - reservation.usd).max(0.0);
@@ -1681,6 +1692,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refund_and_late_start_cannot_both_win() {
+        for start_first in [true, false] {
+            let store = Arc::new(RetriedPut {
+                inner: memory(),
+                late: Some(Default::default()),
+            });
+            let owner = ledger(stress_caps(), store.clone());
+            let mine = owner
+                .reserve("mine", &EstimateV1::default(), 10)
+                .await
+                .unwrap();
+            let result = owner
+                .consume_start(
+                    &mine,
+                    1000,
+                    Instant::now() + Duration::from_secs(1),
+                    &ManualClock::new(11),
+                )
+                .await;
+            assert!(matches!(result, Err(StartError::Ambiguous(_))));
+            let (bytes, etag) = store.late.as_ref().unwrap().lock().unwrap().take().unwrap();
+            let late = store.inner.put_if_match(owner.key(), bytes, &etag);
+            let peer = ledger(stress_caps(), store.inner.clone());
+            if start_first {
+                assert!(matches!(late.await.unwrap(), PutIfMatch::Updated(_)));
+                assert_eq!(peer.refund(&mine, 12).await.unwrap(), Refund::NotOpen);
+            } else {
+                assert_eq!(peer.refund(&mine, 12).await.unwrap(), Refund::Released);
+                assert_eq!(late.await.unwrap(), PutIfMatch::PreconditionFailed);
+            }
+            let state = peer.state(13).await.unwrap();
+            assert_eq!(state.executions, u64::from(start_first));
+            assert!(state.open.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn last_reservation_write_gets_a_readback_without_an_extra_put() {
+        let store = Arc::new(
+            FaultyStore::new(memory())
+                .with_rule(
+                    FaultRule::new(Op::PutIfAbsent, LEDGER_RECORD, Fault::FailBefore)
+                        .times(LEDGER_CAS_ROUNDS as u32 - 1),
+                )
+                .with_rule(FaultRule::new(
+                    Op::PutIfAbsent,
+                    LEDGER_RECORD,
+                    Fault::FailAfter,
+                )),
+        );
+        let owner = ledger(stress_caps(), store.clone());
+        let mine = owner
+            .reserve("mine", &EstimateV1::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(mine.op_id, "mine");
+        assert_eq!(store.faults_fired(), LEDGER_CAS_ROUNDS);
+    }
+
+    #[tokio::test]
     async fn start_412_cannot_authorize_another_charge() {
         let e = estimate(&shape(), &pricing(), 0, 60.0);
         for (after, deadline, fail_read) in [
@@ -1947,3 +2018,6 @@ mod tests {
         assert_eq!(a.state(11).await.unwrap().executions, 2);
     }
 }
+
+#[cfg(test)]
+mod ledger_s3_tests;
