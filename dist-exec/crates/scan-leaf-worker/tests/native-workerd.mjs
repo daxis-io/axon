@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import workerd from "workerd";
 
-const SECRET = "reclaim-test-secret";
+export const SECRET = "reclaim-test-secret";
 
 export async function until(what, predicate, ms = 5000) {
     for (const end = Date.now() + ms; Date.now() < end; await sleep(10)) {
@@ -42,7 +42,10 @@ function origin(answer) {
             held = plan;
             if (--plan.count === 0) plan = undefined;
             held.open++;
-            res.on("close", () => { held.open--; });
+            res.on("close", () => {
+                held.open--;
+                held.closed = Date.now();
+            });
         }
         await answer(req, res, async (at) => {
             if (held?.at !== at) return;
@@ -147,13 +150,15 @@ const leaf :Workerd.Worker = (
 
         // One connection per request. `received()` is the body so far; `reply` settles with the
         // status and whole body, or an error.
-        function send(path, body, { whole = true } = {}) {
+        // `missing` declares that many more body bytes than are ever sent.
+        function send(path, body, { whole = true, missing = 0, headers = {} } = {}) {
             const payload = body === undefined ? undefined : JSON.stringify(body);
             const req = http.request({
                 port, host: "127.0.0.1", path, method: payload ? "POST" : "GET", agent: false,
                 headers: {
                     "x-leaf-shared-secret": SECRET,
-                    ...(payload && { "content-length": Buffer.byteLength(payload) }),
+                    ...(payload && { "content-length": Buffer.byteLength(payload) + missing }),
+                    ...headers,
                 },
             });
             const chunks = [];
@@ -168,7 +173,8 @@ const leaf :Workerd.Worker = (
                     }
                 });
             });
-            if (whole) req.end(payload);
+            if (missing) req.write(payload);
+            else if (whole) req.end(payload);
             else req.write(payload.slice(0, 1));
             return {
                 req, reply, received: () => Buffer.concat(chunks), finish: () => req.end(payload.slice(1)),
@@ -179,7 +185,7 @@ const leaf :Workerd.Worker = (
             assert.equal(status, 200, `${path}: ${error}\n${log}`);
             return body.length ? JSON.parse(body) : undefined;
         };
-        await test({ r2, stop, send, get, log: () => log });
+        await test({ r2, stop, send, get, port });
         assert.doesNotMatch(log,
             /different request|cannot perform i\/o|panicked|unreachable|uncaught|after being dropped/i);
         assert.equal(runtime.exitCode, null);

@@ -4,8 +4,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { until, within, withWorker } from "./native-workerd.mjs";
+import { SECRET, until, within, withWorker } from "./native-workerd.mjs";
 
 const [build = "build", only] = process.argv.slice(2);
 const STREAM = "/v1/scan-stream";
@@ -121,6 +122,7 @@ const suites = {
                 for (const connected of [true, false]) {
                     const name = `${kind} ${connected ? "connected" : "disconnected"}`;
                     await get(`/_test/late?deadline=800&stop=${spec.stopLate ?? 3_600_000}`);
+                    const earlier = (await events()).length;
                     const held = spec.service && worker[spec.service].hold(spec.hold);
                     const began = Date.now();
                     const a = start(send);
@@ -165,12 +167,16 @@ const suites = {
                     }
                     let timer = "";
                     if (spec.stopLate) {
-                        // The STOP timer starts within 100 ms of `began`; pass its scheduled time.
-                        await sleep(began + 1000 + spec.stopLate + 400 - Date.now());
-                        const list = await events();
-                        assert(count(list, "late_timer_set", "stop") > 0);
-                        const fired = count(list, "timer_fired", "stop");
-                        timer = `; STOP timers that fired after their future was dropped: ${fired}`;
+                        const set = (await events()).slice(earlier).filter(({ event, detail }) =>
+                            event === "late_timer_set" && detail.kind === "stop").map(({ detail }) => detail);
+                        // A's two STOP checks: the first was answered, and the second was held.
+                        assert.equal(set.length, 2, `${name}: A's STOP timers`);
+                        assert(set[1].due > began + LEASE_MS + GRACE_MS + 100, `${name}: due before B arrived`);
+                        await sleep(set[1].due + 400 - Date.now());
+                        const fired = (await events()).filter(({ event, detail }) =>
+                            event === "timer_fired" && set.some(({ id }) => id === detail.id));
+                        assert.deepEqual(fired, [], `${name}: a timer outlived its future`);
+                        timer = "; A's STOP timer had not fired 400 ms after it was due";
                     } else {
                         await sleep(50);
                     }
@@ -235,6 +241,98 @@ const suites = {
         });
     },
 
+    // A whole valid task arrives, then the read of its body fails: it must not run.
+    async aborted_upload() {
+        const vars = { MAX_CONCURRENT_SCANS: "1" };
+        await withWorker({ build, objects, vars }, async (worker) => {
+            const { r2, send } = worker;
+            const { events, metrics, count, scanned, settled } = client(worker);
+            await scanned(send("/scan", small.task).reply);
+            const reads = r2.requests();
+            const headers = { "x-test-abort-body": "1" };
+            for (const [path, body] of [["/scan", small.task], [STREAM, stream(small.task)]]) {
+                const { status, body: answer } = await within(path, send(path, body, { headers }).reply);
+                assert.deepEqual([status, String(answer)], [400, '{"error":"invalid_task_json"}'], path);
+            }
+            // The same through a native body, whose client leaves before its last byte.
+            const a = send("/scan", small.task, { missing: 1 });
+            await until("the native upload is admitted", async () => (await metrics()).admitted === 4);
+            await sleep(100);
+            a.req.destroy();
+            await until("its handler ends", async () => {
+                const list = await events();
+                return count(list, "opened", "handler") === 4 && count(list, "closed", "handler") === 4;
+            });
+            assert.equal(r2.requests(), reads, "an aborted task read its table");
+            await scanned(send("/scan", small.task).reply);
+            await settled("aborted_upload");
+            console.log("aborted_upload: 3 whole tasks with failed reads, none executed");
+        });
+    },
+
+    // The client stays connected but its upload, or the R2 body the scan waits for, never ends.
+    // It gets its answer, and the slot is free. What becomes of the connection is only reported.
+    async unfinished() {
+        const LEASE_MS = 1000;
+        const WATCH_MS = 3000;
+        const vars = { MAX_CONCURRENT_SCANS: "1", MAX_SCAN_LEASE_MS: LEASE_MS };
+        await withWorker({ build, objects, vars }, async (worker) => {
+            const { r2, send, port } = worker;
+            const { scanned, settled } = client(worker);
+            const onTime = (began, what) => {
+                const took = Date.now() - began;
+                assert(took >= LEASE_MS + GRACE_MS - 50 && took < LEASE_MS + GRACE_MS + 1000, `${what}: ${took} ms`);
+                return took;
+            };
+            // `closed()` is when the connection ended, if it has.
+            const watch = async (answered, closed) => {
+                while (!closed() && Date.now() < answered + WATCH_MS) await sleep(20);
+                return closed() ? `closed ${Math.max(0, closed() - answered)} ms after the answer`
+                    : `still open ${WATCH_MS} ms after the answer`;
+            };
+            for (const [path, task, status, code] of [
+                ["/scan", small.task, 503, "lease_expired"],
+                [STREAM, stream(small.task), 408, "deadline_exceeded"],
+            ]) {
+                // A raw socket: Node's HTTP client would close the connection itself.
+                const payload = JSON.stringify(task);
+                const socket = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+                let answer = "";
+                let ended;
+                socket.on("data", (data) => { answer += data; });
+                for (const event of ["end", "close", "error"]) socket.on(event, () => { ended ??= Date.now(); });
+                const began = Date.now();
+                socket.write(`POST ${path} HTTP/1.1\r\nHost: leaf\r\nx-leaf-shared-secret: ${SECRET}\r\n`
+                    + `Content-Length: ${payload.length}\r\n\r\n${payload.slice(0, -1)}`);
+                await until(`${path}: the timeout answer`, () => answer.includes(`{"error":"${code}"}`));
+                const answered = Date.now();
+                const took = onTime(began, path);
+                assert(answer.startsWith(`HTTP/1.1 ${status} `), answer);
+                await scanned(send("/scan", small.task).reply);
+                const connection = await watch(answered, () => ended);
+                console.log(`unfinished upload ${path}: ${status} after ${took} ms, a replacement scan succeeded; `
+                    + `upload connection ${connection}`);
+                socket.destroy();
+            }
+            for (const [name, task, after] of [["R2 body", small.task, 0], ["streamed R2 body", synthetic, 1]]) {
+                const held = r2.hold({ after, at: "body" });
+                const began = Date.now();
+                const a = send("/scan", task);
+                await within(`${name}: starts`, held.pending);
+                const { status, body } = await within(`${name}: the timeout answer`, a.reply);
+                const answered = Date.now();
+                const took = onTime(began, name);
+                assert.deepEqual([status, String(body)], [503, '{"error":"lease_expired"}'], name);
+                await scanned(send("/scan", small.task).reply);
+                const connection = await watch(answered, () => held.closed);
+                console.log(`unfinished ${name}: ${status} after ${took} ms, a replacement scan succeeded; `
+                    + `origin connection ${connection}`);
+                held.release();
+            }
+            await settled("unfinished");
+        });
+    },
+
     // Clients keep vanishing while 1 MiB bodies are half read. Local workerd goes on running
     // them, so their own timers free the slots.
     abandon: () => abandon(false),
@@ -287,7 +385,8 @@ async function abandon(unresumed) {
         assert.equal(alive("reader"), 0, "stream readers outlived their work");
         // Memory grows in steps of over 1 MiB. Keeping these bodies would take 128 MiB.
         assert(grown <= 4 << 20, `WASM memory grew ${grown} bytes over ${total - 2 * SLOTS} abandoned requests`);
-        if (!unresumed) assert.equal(alive("handler"), 0);
+        // With their timers withheld, all of them stay. This is a known limit: see the README.
+        assert.equal(alive("handler"), unresumed ? total : 0, "handlers never resumed");
     });
 }
 

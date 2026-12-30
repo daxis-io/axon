@@ -9,14 +9,17 @@ addEventListener("unhandledrejection", ({ reason }) => note("unhandled_rejection
 
 // Timers are real, but those started while `late` is set fire late, so that another request can
 // stop the work first: the STOP timeout (the only 1000 ms timer) and the work's own deadline.
+// Each has an ID, so a test can follow one timer.
 let late;
+let timers = 0;
 const { setTimeout, clearTimeout } = globalThis;
 globalThis.setTimeout = (callback, ms) => {
     const kind = ms === 1000 ? "stop" : "deadline";
     const delay = ms + (late?.[kind] ?? 0);
-    if (late) note("late_timer_set", kind);
+    const id = ++timers;
+    if (late) note("late_timer_set", { kind, id, due: Date.now() + delay });
     return setTimeout(() => {
-        note("timer_fired", kind);
+        note("timer_fired", { kind, id });
         try {
             callback();
         } catch (error) {
@@ -60,7 +63,21 @@ export default {
         }
         case "/_test/on-time": late = undefined; return new Response();
         case "/_test/events": return Response.json(events);
-        default: return new leaf(ctx, env).fetch(req);
+        default:
+            if (req.headers.has("x-test-abort-body")) {
+                // Every byte arrives, then the read fails with the message worker's `ByteStream`
+                // takes for the end of the body.
+                const bytes = new Uint8Array(await req.arrayBuffer());
+                let sent = false;
+                req = new Request(req, { body: new ReadableStream({
+                    pull(controller) {
+                        if (sent) controller.error(new Error("aborted"));
+                        else controller.enqueue(bytes);
+                        sent = true;
+                    },
+                }) });
+            }
+            return new leaf(ctx, env).fetch(req);
         }
     },
 };
