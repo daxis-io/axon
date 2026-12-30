@@ -164,3 +164,16 @@ test("staged envelopes still require a fresh disclosure check", async () => {
   }), /disclosure denied/);
   assert(verified);
 });
+
+test("binary staging returns the exact verified bodies and still requires log integrity", async () => {
+  const { options, gets } = fixture();
+  options.binary = true;
+  await assert.rejects(stagePinnedParquet(options), /log length/);
+  const log = options.logs[0];
+  log.body = new Uint8Array(Buffer.from(log.body, "base64"));
+  const result = await stagePinnedParquet(options);
+  assert.deepEqual(result.map(x => x.body), [new Uint8Array(4).fill(1), new Uint8Array(7).fill(2)]);
+  log.body[0] ^= 1;
+  await assert.rejects(stagePinnedParquet(options), /log digest/);
+  assert.equal(gets.length, 2);
+});

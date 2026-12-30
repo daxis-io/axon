@@ -1,6 +1,6 @@
 // Private service bindings only. The host supplies authenticated scope, a deadline
 // signal and pin-specific validation. No grant, stub or bytes survive this call.
-const MAX_ENVELOPE = 256 * 1024;
+import { encodePinnedPayload, MAX_ENVELOPE, PINNED_BINARY } from "./pinned-payload.js";
 
 async function collect(response) {
   if (response.status !== 200 || !response.body) {
@@ -31,9 +31,9 @@ async function collect(response) {
 // Run once per admitted query. The body is delayed so that executor startup
 // can overlap snapshot verification and authorized, bounded input staging.
 export async function dispatchPinnedRead({
-  catalog, catalogName, executor, signal, begin, prepare, verify, finish,
+  catalog, catalogName, executor, signal, begin, prepare, verify, finish, binary = false,
 }) {
-  if (!signal || typeof catalogName !== "string" || !catalogName) {
+  if (typeof binary !== "boolean" || !signal || typeof catalogName !== "string" || !catalogName) {
     throw new TypeError("missing pinned dispatch scope or cancellation signal");
   }
   signal.throwIfAborted();
@@ -55,7 +55,7 @@ export async function dispatchPinnedRead({
     const body = new ReadableStream({ start(stream) { sink = stream; } });
     const result = executor.fetch("https://axon.internal/pipeline", {
       method: "POST", redirect: "manual", signal: stop, body,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": binary ? PINNED_BINARY : "application/json" },
     }).then(response => {
       if (sink) {
         response.body?.cancel().catch(() => {});
@@ -66,7 +66,7 @@ export async function dispatchPinnedRead({
     const deliver = async () => {
       const payload = await prepare(grant, stop);
       stop.throwIfAborted();
-      const bytes = new TextEncoder().encode(JSON.stringify(payload));
+      const bytes = binary ? encodePinnedPayload(payload) : new TextEncoder().encode(JSON.stringify(payload));
       if (!bytes.length || bytes.length > MAX_ENVELOPE) throw new Error("invalid pinned envelope");
       sink.enqueue(bytes);
       sink.close();
