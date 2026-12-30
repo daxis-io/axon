@@ -313,6 +313,12 @@ def await_condition(predicate, failure, timeout=3):
     raise AssertionError(failure)
 
 
+def took(started, at_least, less_than, what):
+    # 50 ms of slack: the client and workerd read different clocks.
+    elapsed = time.monotonic() - started
+    assert at_least - 0.05 <= elapsed < less_than, f"{what} after {elapsed:.3f} s"
+
+
 def lease_recovery(worker, tasks, large, suite):
     small = tasks["v2"]
 
@@ -354,7 +360,8 @@ def lease_recovery(worker, tasks, large, suite):
                 with closing(http.client.HTTPResponse(conn, method="POST")) as response:
                     response.begin()
                     assert (response.status, json.load(response)["error"]) == refusal
-                assert time.monotonic() - started < 4, "the held upload settled first"
+                # The 1 s lease plus 250 ms, and before the held upload settles at 5 s.
+                took(started, 1.25, 4, "stalled upload answered")
                 scan_recovers(f"connected_stalled_upload {path}")
 
     if suite in {"leases", "lease-first-read"}:
@@ -374,16 +381,18 @@ def lease_recovery(worker, tasks, large, suite):
         with closing(conn), response:
             _, _, _, metrics = decode(response, expected_error="deadline_exceeded")
             assert metrics["table_gets"] == 0, metrics
-            assert time.monotonic() - started < 4, "the held STOP check settled first"
+            took(started, 1, 4, "stalled stream failed")
             scan_recovers("connected_stalled_stream")
 
     if suite == "lease-unread":
         # The normal lease is 120 seconds, so this must use the scan deadline.
+        started = time.monotonic()
         conn, response = worker.submit(request(large, remaining_ms=1500))
         with closing(conn), response:
             assert response.status == 200, response.status
             worker.refuses(request(small), 503, "busy")
             scan_recovers("connected_unread_stream")
+            took(started, 1.75, 5, "unread stream's slot was reused")
             settled = worker.metrics()["table_get"]
             decode(response, expected_error="deadline_exceeded")
             assert worker.metrics()["table_get"] == settled
