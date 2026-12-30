@@ -881,7 +881,11 @@ impl Ledger {
                 state.executions = state.executions.saturating_sub(1);
                 return Ok(Refund::Released);
             }
-            if state.window_start_ms > reservation.window_start_ms {
+            if state.window_start_ms
+                >= reservation
+                    .window_start_ms
+                    .saturating_add(self.caps.window_ms)
+            {
                 return Ok(Refund::WindowExpired);
             }
             Ok(Refund::NotOpen)
@@ -1494,7 +1498,10 @@ mod tests {
             ..fresh.clone()
         };
         let before = ledger.state(1_010).await.unwrap();
-        for reservation in [&stale, &wrong_amount] {
+        for (reservation, outcome) in [
+            (&stale, Refund::WindowExpired),
+            (&wrong_amount, Refund::NotOpen),
+        ] {
             assert!(matches!(
                 ledger
                     .consume_start(
@@ -1506,9 +1513,12 @@ mod tests {
                     .await,
                 Err(StartError::Window | StartError::Unavailable(_))
             ));
-            ledger.refund(reservation, 1_010).await.unwrap();
+            assert_eq!(ledger.refund(reservation, 1_010).await.unwrap(), outcome);
             assert_eq!(ledger.state(1_010).await.unwrap(), before);
         }
+        // A missing ledger initializes its window to now, even inside the original window.
+        ledger.store.delete(ledger.key()).await.unwrap();
+        assert_eq!(ledger.refund(&fresh, 1_011).await.unwrap(), Refund::NotOpen);
     }
 
     #[tokio::test]
