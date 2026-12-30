@@ -322,6 +322,7 @@ async fn saturation_queues_a_bounded_number_then_answers_busy_with_retry_after()
         "{body}"
     );
     assert_eq!(retry.as_deref(), Some("3"));
+    assert_eq!(body["detail"]["retryable"], true);
     assert_eq!(first.await.unwrap().0, 200);
     assert_eq!(second.await.unwrap().0, 200);
     let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
@@ -419,6 +420,7 @@ async fn stop_refuses_new_queries_cancels_running_ones_and_executors_drain() {
         (503, Some("stopped")),
         "{body}"
     );
+    assert_ne!(body["detail"]["retryable"], true);
     assert!(retry.is_none() || retry.as_deref() == Some("5"));
     assert_eq!(
         stack.execution_state("stopped-1").await.as_deref(),
@@ -433,6 +435,7 @@ async fn stop_refuses_new_queries_cancels_running_ones_and_executors_drain() {
     .await;
     assert_eq!((status, body["error"].as_str()), (503, Some("stopped")));
     assert_eq!(body["detail"]["stopped_by"], "ops-oncall");
+    assert_eq!(body["detail"]["retryable"], true);
     assert_eq!(retry.as_deref(), Some("5"));
     assert_eq!(stack.execution_state("stopped-2").await, None);
     // The executor refuses new tasks and drains what it had in flight.
@@ -1109,6 +1112,15 @@ async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
     for (faults, code) in [
         (vec![read()], "ledger_unavailable"),
         (vec![marker()], "control_unavailable"),
+        // The slot was claimed before the owner-specific marker write failed.
+        (
+            vec![FaultRule::new(
+                Op::PutIfAbsent,
+                "_ops/running/retry~",
+                Fault::FailBefore,
+            )],
+            "control_unavailable",
+        ),
         // Reservation applied, acknowledgement lost, then the reconciliation read fails.
         (
             vec![
@@ -1140,7 +1152,7 @@ async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
         );
         let uncertain = code == "ledger_charge_uncertain";
         assert_eq!(retry.as_deref(), (!uncertain).then_some("3"));
-        if code == "ledger_unavailable" {
+        if !uncertain {
             assert_eq!(body["detail"]["retryable"], true);
         }
         let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
@@ -1196,6 +1208,12 @@ async fn an_ambiguous_start_never_invokes_the_driver_and_releases_its_admission(
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
         assert_eq!(m["started"], 0);
         assert_eq!(m["ledger"]["executions"], 1);
+        let other = export_query("another", 60_000);
+        let (status, _, body) = post_query(&url, Some(COORDINATOR_SECRET), &other).await;
+        assert_eq!(
+            status, 200,
+            "the only admission slot should be free: {body}"
+        );
     }
 }
 

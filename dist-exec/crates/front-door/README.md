@@ -390,16 +390,23 @@ host-selected invocation, snapshot, dates and status after checking the two inpu
 Local, hosted and private Workers use the same replay rules for `POST /v1/queries`.
 A retry means the caller can resend the **same bytes and execution ID** after the
 cause clears, respecting `Retry-After` when present. The Worker keeps the owner
-and request binding and never sends a second POST on its own.
+and request binding and never sends a second POST on its own. Changing the table
+prefix, catalog, output prefix, control bucket or synthetic profile changes the
+binding. An otherwise identical retry then gets `409 execution_conflict`.
+
+Roll out the Worker first, then replace the coordinators, then enable client retries.
+During the transition the Worker treats unmarked coordinator responses below as
+final even with `Retry-After` or `detail.stopped_by`. Previously stored answers and
+claims keep their original disposition. Reconcile any outstanding legacy retry
+permissions before resending requests that might have retained a charge.
 
 | Response | Same-ID action |
 | --- | --- |
 | 429 `tenant_busy`, `global_budget_exhausted` | Retry after capacity returns. |
-| 503 `busy`, `tenant_admission_unavailable`, `control_unavailable`, `stop_unknown` | Retry after admission, control or STOP checks recover. |
-| 503 `stopped` | The outer STOP gate refuses before claiming an ID. A coordinator refusal requires `Retry-After` plus `detail.stopped_by` or, for interrupted planning or admission, `detail.retryable: true`. A settled STOP cancellation stays final. |
-| 503 `ledger_unavailable` | Retry only with JSON boolean `detail.retryable: true`. Older responses without the field may represent a charge, even with `Retry-After`. |
+| 503 `tenant_admission_unavailable` | Retry after tenant admission recovers. |
+| 503 `busy`, `control_unavailable`, `stop_unknown`, `stopped`, `ledger_unavailable` from the coordinator | Retry only with JSON boolean `detail.retryable: true`. A settled STOP cancellation stays final. |
 | 503 `ledger_charge_uncertain` | No engine handoff. The charge may remain. Preserve the ID for reconciliation. No retry or replacement ID. |
-| 503 before forwarding to the coordinator | Retry after correcting the mode, authorization, pool, container, readiness, intercept or private export failure listed below. |
+| 503 before forwarding to the coordinator | Retry after correcting the mode, authorization, pool, container, readiness or intercept failure listed below. |
 | Other 503 | No new dispatch. Treat as final unless reconciled. |
 
 The pre-forward errors are `not_a_local_deployment`, `hosted_settings_in_local_entry`,
@@ -407,7 +414,10 @@ The pre-forward errors are `not_a_local_deployment`, `hosted_settings_in_local_e
 `private_configuration_invalid`, `invalid_coordinator_pool`, `coordinator_unavailable`,
 `coordinator_drain_required`, `container_in_local_entry`, `container_unavailable`,
 `container_not_ready`, `container_config_stale`, `start_record_unavailable`,
-`private_intercept_unavailable`, `private_intercept_failed` and `private_export_unavailable`.
+`private_intercept_unavailable` and `private_intercept_failed`.
+The outer Worker STOP check can return `stopped` or `stop_unknown` before claiming
+an ID. It leaves the stored disposition unchanged. Bounded private export goes
+directly to the coordinator and bypasses Execution DO replay entirely.
 The advisory `hints_busy` reply is internal to placement and never settles a query.
 
 Previously cached answers stay final across upgrades. The durable claim and answer
@@ -491,24 +501,27 @@ them) — **USD is checked at its worst case** (every retry used) — and then r
 global ledger (USD, scan bytes, executions per window). The ledger is **durable**: one record,
 `<authorized root>_ops/ledger.json` (in the control bucket), updated by compare-and-swap like
 the commit protocol's records, so a restarted (or second) coordinator continues the same window;
-an invalid or unreadable record refuses everything (`503 ledger_unavailable`). Before queuing,
-each attempt reserves under a random operation id in the record's `open` map. Reserve and refund
-retry confirmed conflicts and ambiguous writes by rereading that id. A refund only releases the
-exact reservation if it is still open in its own window.
+an unreadable record before any reservation write gives `503 ledger_unavailable`
+with `detail.retryable: true` and `Retry-After`. Each attempt reserves under a random
+operation ID in the record's `open` map before queuing.
 
-After taking a running slot, claiming its marker and rechecking STOP, the coordinator must get
-a positive compare-and-swap acknowledgement that it consumed the open reservation in the current
-fixed window. Consumption removes the entry but keeps the estimated USD, scan bytes and execution
-charge. The ledger read and write share the earlier of the original start cutoff and the fixed
-window end. Confirmed conflicts may retry without extending that cutoff, and the coordinator
-rechecks time before handing off to the driver. A stale, missing or ambiguous reservation does
-not start or carry into the next window. A confirmed refusal before reservation or
-after release returns `503 ledger_unavailable` with `detail.retryable: true` and
-`Retry-After` for ledger failures. An unresolved reservation write, unconfirmed refund,
-ambiguous start write or late successful start acknowledgement returns
-`503 ledger_charge_uncertain` without `Retry-After`. A potentially consumed charge
-is never refunded. On refusal the local slots are released before owner-scoped marker cleanup, which remains
-best effort if storage is unavailable. Retire older coordinators before relying on this gate.
+A conditional PUT can succeed, lose its acknowledgement and return 412 when the
+storage client repeats it. Reserve and refund reconcile against the exact operation
+ID. A later write failure cannot rule out a timed-out PUT landing late. A refund
+releases only the matching open reservation. A missing entry in the same window
+does not prove a refund. A reservation from an expired window cannot carry forward.
+
+After taking a running slot, claiming its marker and rechecking STOP, the coordinator
+must receive a positive acknowledgement that it consumed its reservation before
+both the start cutoff and the window end. Consumption removes the open entry but
+keeps the estimated USD, scan bytes and execution charge. After a 412, another
+start CAS requires a fresh read showing the exact reservation still open within
+the original cutoff. An unresolved write, failed reconciliation, unconfirmed refund
+or late start acknowledgement returns `503 ledger_charge_uncertain` without
+`Retry-After`. The driver never runs on this path. A confirmed non-start with
+no remaining charge retains the specific refusal code, such as `busy` or
+`control_unavailable`. The coordinator releases local slots before attempting
+owner-scoped marker cleanup, including after a partial marker claim.
 
 The USD estimate prices the native executors' work, the
 coordinator container awake for the run (until the deadline in the worst case) and each woken

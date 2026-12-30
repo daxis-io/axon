@@ -196,6 +196,10 @@ fn body(
     .unwrap_or_default()
 }
 
+fn retryable_body(code: &str, message: Option<String>) -> serde_json::Value {
+    body(code, message, Some(serde_json::json!({"retryable": true})))
+}
+
 fn reply(status: StatusCode, value: serde_json::Value, retry_after: Option<u64>) -> Response {
     let mut response = (status, Json(value)).into_response();
     if let Some(seconds) = retry_after {
@@ -424,7 +428,9 @@ impl FrontDoor {
                     body(
                         "stopped",
                         Some(record.describe()),
-                        Some(serde_json::json!({"stopped_by": record.stopped_by})),
+                        Some(
+                            serde_json::json!({"stopped_by": record.stopped_by, "retryable": true}),
+                        ),
                     ),
                     retry,
                 ))
@@ -435,10 +441,9 @@ impl FrontDoor {
                     .fetch_add(1, Ordering::Relaxed);
                 Some(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    body(
+                    retryable_body(
                         "stop_unknown",
                         Some("the STOP record cannot be read".into()),
-                        None,
                     ),
                     retry,
                 ))
@@ -610,7 +615,7 @@ impl FrontDoor {
         self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
         reply(
             StatusCode::SERVICE_UNAVAILABLE,
-            body("busy", Some("table workload limit reached".into()), None),
+            retryable_body("busy", Some("table workload limit reached".into())),
             Some(self.config.retry_after_secs),
         )
     }
@@ -790,14 +795,13 @@ impl FrontDoor {
             self.forget(&id);
             return reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body(
+                retryable_body(
                     "busy",
                     Some(format!(
                         "{} requests outstanding (the bound is {})",
                         self.admission.outstanding(),
                         self.admission.max_outstanding()
                     )),
-                    None,
                 ),
                 Some(self.config.retry_after_secs),
             );
@@ -929,7 +933,7 @@ impl FrontDoor {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
             return refuse(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body("busy", Some("planning capacity is full".into()), None),
+                retryable_body("busy", Some("planning capacity is full".into())),
                 Some(self.config.retry_after_secs),
             ));
         };
@@ -1059,11 +1063,7 @@ impl FrontDoor {
         let ledger_unavailable = |message| {
             reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body(
-                    "ledger_unavailable",
-                    Some(message),
-                    Some(serde_json::json!({"retryable": true})),
-                ),
+                retryable_body("ledger_unavailable", Some(message)),
                 Some(self.config.retry_after_secs),
             )
         };
@@ -1118,14 +1118,13 @@ impl FrontDoor {
                 }
                 return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    body(
+                    retryable_body(
                         "busy",
                         Some(format!(
                             "{} executions running, {} queued",
                             self.admission.running(),
                             self.admission.queued()
                         )),
-                        None,
                     ),
                     Some(self.config.retry_after_secs),
                 ));
@@ -1179,7 +1178,7 @@ impl FrontDoor {
                 }
                 return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    body("control_unavailable", Some(e.to_string()), None),
+                    retryable_body("control_unavailable", Some(e.to_string())),
                     Some(self.config.retry_after_secs),
                 ));
             }
@@ -1214,6 +1213,16 @@ impl FrontDoor {
         {
             drop(permit);
             drop(ticket);
+            // The owner slot can be claimed before the marker write fails.
+            if matches!(e, axon_object_commit::MarkerError::Store(_)) {
+                let _ = axon_object_commit::unmark_running(
+                    self.config.run.output.as_ref(),
+                    &self.config.run.authorized,
+                    &id,
+                    &owner,
+                )
+                .await;
+            }
             if let Some(response) = self.refund_unused(&id, &reservation).await {
                 return response;
             }
@@ -1226,10 +1235,9 @@ impl FrontDoor {
             }
             return refuse(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body(
+                retryable_body(
                     "control_unavailable",
                     Some(format!("the running marker cannot be written: {e}")),
-                    None,
                 ),
                 Some(self.config.retry_after_secs),
             ));
@@ -1474,7 +1482,7 @@ impl FrontDoor {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
             return reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body("busy", None, None),
+                retryable_body("busy", None),
                 Some(self.config.retry_after_secs),
             );
         };

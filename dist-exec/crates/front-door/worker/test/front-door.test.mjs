@@ -496,7 +496,7 @@ function submission(overrides = {}) {
 }
 
 test("the execution Durable Object checks the secret, forwards, records and replays", async () => {
-  const answers = [Response.json({ error: "busy" }, { status: 503, headers: { "retry-after": "2" } }), Response.json(published)];
+  const answers = [Response.json({ error: "busy", detail: { retryable: true } }, { status: 503, headers: { "retry-after": "2" } }), Response.json(published)];
   const e = env({ COORDINATOR: namespace(() => answers.shift()) });
   const ctx = { storage: storage() };
   const execution = new Execution(ctx, e);
@@ -923,7 +923,7 @@ test("placement precedes dispatch and survives refusal, restart, growth, status,
     assert.equal(await ctx.storage.get("execution_id"), "q-2");
     assert.equal(await ctx.storage.get("coordinator_index"), 1);
     calls.push([name, new URL(req.url).pathname]);
-    return Response.json({ error: "busy" }, { status: 503 });
+    return Response.json({ error: "busy", detail: { retryable: true } }, { status: 503 });
   });
   assert.equal((await new Execution(ctx, first).fetch(query("q-2"))).status, 503);
   const grown = { ...pool(4), COORDINATOR: first.COORDINATOR };
@@ -1242,7 +1242,7 @@ test("hint failures are advisory and cannot transfer ownership after a refusal",
     const ctx = { storage: storage() };
     const { e } = adaptivePool();
     e.PLACEMENT_HINTS = failure;
-    e.COORDINATOR = namespace(() => Response.json({ error: "busy" }, { status: 503 }));
+    e.COORDINATOR = namespace(() => Response.json({ error: "busy", detail: { retryable: true } }, { status: 503 }));
     assert.equal((await new Execution(ctx, e).fetch(query())).status, 503);
     assert.deepEqual(await ctx.storage.get("placement_decision"),
       { primary: 2, secondary: 1, choice: 2, primary_load: null, secondary_load: null });
@@ -1308,7 +1308,7 @@ test("legacy owners, singleton, default hash and unauthorized submissions do not
   const { e } = adaptivePool();
   const ctx = { storage: storage() };
   // Simulate a bound, retryable singleton created before coordinator_index existed.
-  const singleton = env({ COORDINATOR: namespace(() => Response.json({ error: "busy" }, { status: 503 })) });
+  const singleton = env({ COORDINATOR: namespace(() => Response.json({ error: "busy", detail: { retryable: true } }, { status: 503 })) });
   assert.equal((await new Execution(ctx, singleton).fetch(query())).status, 503);
   ctx.storage.map.delete("coordinator_index");
   assert.equal((await new Execution(ctx, e).fetch(query())).status, 200);
@@ -1664,13 +1664,13 @@ test("a hosted pool checks tenant capacity against one coordinator and one scan 
 });
 
 for (const refusal of [
-  { error: "busy" }, { error: "stop_unknown" }, { error: "stopped", detail: { stopped_by: "operator" } },
+  { error: "busy", detail: { retryable: true } }, { error: "stop_unknown", detail: { retryable: true } }, { error: "stopped", detail: { stopped_by: "operator", retryable: true } },
   { error: "stopped", detail: { retryable: true } },
   { error: "ledger_unavailable", detail: { retryable: true } },
-  { error: "control_unavailable" }, { error: "tenant_admission_unavailable" },
+  { error: "control_unavailable", detail: { retryable: true } }, { error: "tenant_admission_unavailable" },
   ...["coordinator_unavailable", "coordinator_drain_required", "container_unavailable",
     "container_in_local_entry", "container_not_ready", "start_record_unavailable", "container_config_stale",
-    "private_intercept_failed", "private_intercept_unavailable", "private_export_unavailable",
+    "private_intercept_failed", "private_intercept_unavailable",
     "private_not_enabled", "private_binding_missing", "private_configuration_invalid", "hosted_not_authorized",
     "invalid_coordinator_pool", "not_a_local_deployment", "hosted_settings_in_local_entry"].map(error => ({ error })),
 ]) {
@@ -1694,6 +1694,8 @@ for (const refusal of [
 
 for (const refusal of [
   { error: "ledger_unavailable" }, { error: "ledger_unavailable", detail: { retryable: "true" } },
+  { error: "control_unavailable" }, { error: "busy" }, { error: "stop_unknown" },
+  { error: "stopped", detail: { stopped_by: "operator" } }, { error: "private_export_unavailable" },
   { error: "ledger_charge_uncertain" }, { error: "stopped" }, { error: "unknown", detail: { retryable: true } },
 ]) {
   test(`terminal or legacy 503 ${JSON.stringify(refusal)} survives restart`, async () => {

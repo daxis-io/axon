@@ -49,7 +49,7 @@ async function verifyAlternate(width, primary, alternate) {
           entered.resolve();
           await released.promise;
         } else if (++attempts === 1) {
-          return Response.json({ error: "busy" }, { status: 503 });
+          return Response.json({ error: "busy", detail: { retryable: true } }, { status: 503 });
         }
         return Response.json({ state: "published", execution_id, port });
       },
