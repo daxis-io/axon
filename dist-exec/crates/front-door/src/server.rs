@@ -1248,7 +1248,7 @@ impl FrontDoor {
             Err(reason) => Some(cancelled(reason)),
         };
         let refusal = match stop {
-            Some(response) => Some((response, true)),
+            Some(response) => Some(Ok(response)),
             None => match self
                 .ledger
                 .consume_start(
@@ -1260,19 +1260,15 @@ impl FrontDoor {
                 .await
             {
                 Ok(()) => None,
-                Err(StartError::Deadline) => Some((deadline_response(), true)),
-                Err(StartError::Window) => Some((
-                    ledger_unavailable("the spend reservation is outside its ledger window".into()),
-                    true,
-                )),
-                Err(StartError::Unavailable(message)) => Some((ledger_unavailable(message), true)),
-                Err(StartError::Ambiguous(message)) => Some((
-                    self.charge_uncertain(&id, format!("{message}; the write may have committed")),
-                    false,
-                )),
+                Err(StartError::Deadline) => Some(Ok(deadline_response())),
+                Err(StartError::Window) => Some(Ok(ledger_unavailable(
+                    "the spend reservation is outside its ledger window".into(),
+                ))),
+                Err(StartError::Unavailable(message)) => Some(Ok(ledger_unavailable(message))),
+                Err(StartError::Ambiguous(message)) => Some(Err(message)),
             },
         };
-        if let Some((response, refund)) = refusal {
+        if let Some(refusal) = refusal {
             // The driver has not been called, even if the ledger start was ambiguous.
             drop(permit);
             drop(ticket);
@@ -1288,13 +1284,19 @@ impl FrontDoor {
                     "start refused for {id}; running marker release unconfirmed: {unmarked:?}"
                 );
             }
-            if !refund {
-                return response;
-            }
-            if let Some(response) = self.refund_unused(&id, &reservation).await {
-                return response;
-            }
-            return refuse(response);
+            return match refusal {
+                Ok(response) => self
+                    .refund_unused(&id, &reservation)
+                    .await
+                    .unwrap_or_else(|| refuse(response)),
+                // Start and refund both remove the exact open entry by CAS. Only an
+                // acknowledged release proves a late start PUT cannot take the charge.
+                Err(message) => match self.ledger.refund(&reservation, now_ms()).await {
+                    Ok(Refund::Released) => refuse(ledger_unavailable(message)),
+                    _ => self
+                        .charge_uncertain(&id, format!("{message}; the write may have committed")),
+                },
+            };
         }
         // The publication gate: STOP re-read durably immediately before the publication CAS.
         let gate_door = self.clone();

@@ -394,11 +394,14 @@ and request binding and never sends a second POST on its own. Changing the table
 prefix, catalog, output prefix, control bucket or synthetic profile changes the
 binding. An otherwise identical retry then gets `409 execution_conflict`.
 
-Roll out the Worker first, then replace the coordinators, then enable client retries.
-During the transition the Worker treats unmarked coordinator responses below as
-final even with `Retry-After` or `detail.stopped_by`. Previously stored answers and
-claims keep their original disposition. Reconcile any outstanding legacy retry
-permissions before resending requests that might have retained a charge.
+Keep client retries off while replacing **all coordinators first**, then deploy
+the Worker, then enable client retries. An older Worker can cache a safe refusal
+as final during rollout, but it also caches the new `ledger_charge_uncertain`
+code as final. A Worker cannot tell if an older coordinator hid a committed PUT
+behind a retryable error. Drain in-flight submissions and reconcile legacy retry
+permissions before resending any request that could have retained a charge.
+For rollback, disable client retries first and keep them off throughout rollback
+and until the complete fixed stack is restored.
 
 | Response | Same-ID action |
 | --- | --- |
@@ -432,7 +435,7 @@ answer. No second query POST is sent for an ambiguous claim. A missing entry, mi
 incompatible reply or unconfirmed publication yields `500 outcome_unknown`. Preserve the ID for
 operator reconciliation. Issuing another ID can incur new work and charges.
 
-Deploy the native coordinator first. Its binding lasts for the lifetime of the process entry
+The native coordinator binding lasts for the lifetime of the process entry
 (up to 1,024 finished entries). The DO's claim outlives that cache. A crash before dispatch
 can leave a claim with no native execution. A native restart or eviction can make an unrecorded
 answer unrecoverable. Legacy DO records without a binding reject POST replay with
@@ -505,23 +508,39 @@ an unreadable record before any reservation write gives `503 ledger_unavailable`
 with `detail.retryable: true` and `Retry-After`. Each attempt reserves under a random
 operation ID in the record's `open` map before queuing.
 
-A conditional PUT can succeed, lose its acknowledgement and return 412 when the
-storage client repeats it. Reserve and refund reconcile against the exact operation
-ID. A later write failure cannot rule out a timed-out PUT landing late. A refund
-releases only the matching open reservation. A missing entry in the same window
-does not prove a refund. A reservation from an expired window cannot carry forward.
+S3 ledger writes use a dedicated client with transport retries disabled. The
+bounded private export transport already disables retries. Ledger reads and
+unrelated output operations keep their existing policies. A definite first
+reservation denial permits retry. After an ambiguous PUT or a 412, the ledger
+rereads the exact operation before issuing another conditional write. A later
+permission error cannot clear an earlier uncertain write. Reserve and refund
+allow at most 32 writes and one final readback.
+
+Only reserve advances the stored window. Refund checks the durable record even
+after local expiry, so a slower coordinator cannot see a charge that this one
+mistakenly considered expired. It releases only the matching open reservation.
 
 After taking a running slot, claiming its marker and rechecking STOP, the coordinator
-must receive a positive acknowledgement that it consumed its reservation before
-both the start cutoff and the window end. Consumption removes the open entry but
-keeps the estimated USD, scan bytes and execution charge. After a 412, another
-start CAS requires a fresh read showing the exact reservation still open within
-the original cutoff. An unresolved write, failed reconciliation, unconfirmed refund
-or late start acknowledgement returns `503 ledger_charge_uncertain` without
-`Retry-After`. The driver never runs on this path. A confirmed non-start with
-no remaining charge retains the specific refusal code, such as `busy` or
-`control_unavailable`. The coordinator releases local slots before attempting
-owner-scoped marker cleanup, including after a partial marker claim.
+must receive a positive acknowledgement of consumption before both the start
+cutoff and the window end. Consumption removes the open entry and keeps its
+estimated USD, scan bytes and execution charge. After a 412 a new start CAS
+requires a fresh read showing the exact reservation still open within the
+original cutoff.
+
+If the start write is uncertain, the driver is never called. The coordinator
+attempts a conditional refund. Both mutations remove the same unique open entry
+and require its ledger version. If refund wins, a delayed start PUT fails its
+precondition. Only an acknowledged release permits `503 ledger_unavailable`
+with `detail.retryable: true` and `Retry-After` on this path. If start wins,
+refund cannot release the consumed entry. A missing entry, rolled window or
+lost refund acknowledgement cannot prove which write won. These cases and
+unresolved reservation writes return `503 ledger_charge_uncertain` without
+`Retry-After`, even if the charge was actually released.
+
+For a refusal before a start PUT, a confirmed release or durable window rollover
+preserves the original refusal, such as `busy` or `control_unavailable`. The
+coordinator releases local slots before attempting owner-scoped marker cleanup,
+including after a partial marker claim.
 
 The USD estimate prices the native executors' work, the
 coordinator container awake for the run (until the deadline in the worst case) and each woken
