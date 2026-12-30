@@ -1,291 +1,299 @@
-// Real workerd, one isolate, native bindings: request B reclaims the slot of request A while A's
-// own I/O is pending. The R2 and STOP services are local servers that can hold their answers.
-// Usage: node tests/reclaim-io.mjs TASK.json FILE.parquet [BUILD_DIR [CASE]], from the crate directory.
+// What happens to a scan's own pending I/O when its slot is taken back or its time runs out, in
+// real workerd. Usage: node tests/reclaim-io.mjs [BUILD_DIR [SUITE]], from the crate directory.
 // The build needs `--features local-trace`, without `local-stop`.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import http from "node:http";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import workerd from "workerd";
+import { until, within, withWorker } from "./native-workerd.mjs";
 
-const [taskPath, parquetPath, build = "build", only] = process.argv.slice(2);
-const task = JSON.parse(await readFile(taskPath));
-const parquet = await readFile(parquetPath);
-const SECRET = "reclaim-test-secret";
-const LEASE_MS = 2000;
-const RECLAIM_MS = LEASE_MS + 250;
+const [build = "build", only] = process.argv.slice(2);
 const STREAM = "/v1/scan-stream";
+const GRACE_MS = 250;
+const REFUSED = ["cancel_refused", "timer_clear_refused", "timer_threw", "unhandled_rejection"];
+const BUSY = [503, '{"error":"busy"}'];
 
-async function until(what, predicate, ms = 5000) {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(10)) {
-        const value = await predicate();
-        if (value) return value;
-    }
-    throw new Error(`timed out: ${what}`);
+// A version 1 task over one Parquet file of a checked-in Delta table.
+async function table(directory, file, groups, aggregate) {
+    const log = await readFile(`${directory}/_delta_log/00000000000000000000.json`, "utf8");
+    const { metaData } = log.trim().split("\n").map((line) => JSON.parse(line)).find((a) => a.metaData);
+    const schema = JSON.parse(metaData.schemaString);
+    const bytes = await readFile(`${directory}/${file}`);
+    let first = 0;
+    const row_groups = groups.map((num_rows, index) => {
+        first += num_rows;
+        return { index, first_row_index: first - num_rows, num_rows };
+    });
+    return { bytes, task: {
+        contract_version: 1, query_id: "reclaim", task_id: file, attempt: 0,
+        table: { root_uri: "s3://tables/plain/", snapshot_version: 0, column_mapping_mode: "None", reader_features: [] },
+        physical_schema: schema, logical_schema: schema, physical_predicate: null,
+        files: [{ path: file, size: bytes.length, modification_time: 0, num_records: first, partition_values: {},
+            deletion_vector: null, transform: null, row_groups }],
+        projection: schema.fields.map(({ name }) => name), residual_filter: null,
+        aggregate: aggregate ? { group_by: [], aggs: [{ func: "CountStar", column: null, alias: "count" }] } : null,
+        limits: { max_buffered_bytes: 16 << 20, max_groups: 100, max_output_bytes: 1 << 20, deadline_ms: 60_000 },
+    } };
 }
+const small = await table("../scan-leaf/tests/data/table-without-dv-small",
+    "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet", [10], true);
+const grouped = await table("../scan-coordinator/tests/data/multi-rg-dv",
+    "part-00000-multi-rg.snappy.parquet", [25, 25, 25, 25], false);
 
-// An origin whose next request matching `hold(...)` waits for `release()`.
-function origin(answer) {
-    let next;
-    const server = http.createServer(async (req, res) => {
-        const plan = next && --next.after < 0 ? next : undefined;
-        if (plan) {
-            next = undefined;
-            plan.open = true;
-            res.on("close", () => { plan.open = false; });
-        }
-        await answer(req, res, plan);
-    });
-    return {
-        server,
-        hold({ after = 0, at = "head" } = {}) {
-            const plan = { after, at };
-            plan.released = new Promise((done) => { plan.release = done; });
-            plan.pending = new Promise((done) => { plan.arrived = done; });
-            next = plan;
-            return plan;
-        },
-    };
-}
-async function pause(plan, at) {
-    if (plan?.at !== at) return;
-    plan.arrived(true);
-    await plan.released;
-}
-const r2 = origin(async (req, res, plan) => {
-    const { method, object, range } = JSON.parse(req.headers["cf-r2-request"]);
-    assert.equal(method, "get");
-    await pause(plan, "head");
-    const offset = Number(range.offset);
-    const bytes = parquet.subarray(offset, offset + Number(range.length));
-    const metadata = Buffer.from(JSON.stringify({
-        name: object, version: "1", size: parquet.length, etag: "0".repeat(32), uploaded: 0,
-        httpFields: {}, customFields: [], checksums: {},
-        range: { offset, length: bytes.length },
-    }));
-    res.writeHead(200, {
-        "cf-r2-metadata-size": metadata.length, "content-length": metadata.length + bytes.length,
-    });
-    res.write(Buffer.concat([metadata, bytes.subarray(0, 1)]));
-    await pause(plan, "body");
-    res.end(bytes.subarray(1));
-});
-const stop = origin(async (_req, res, plan) => {
-    await pause(plan, "head");
-    res.writeHead(204, { "x-axon-stop-root-v1": "s3://output/control/" }).end();
+// A synthetic table, whose objects the Worker reads as streams. Its file is not real Parquet.
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const big = Buffer.alloc(1 << 20, 7);
+const manifest = Buffer.from(JSON.stringify([
+    { byte_size: big.length, path: "orders.parquet", sha256: sha256(big) },
+]));
+const root = `synthetic-orders-v1/${sha256(manifest)}/${"a".repeat(64)}/`;
+const synthetic = structuredClone(small.task);
+synthetic.table.root_uri = `s3://tables/${root}`;
+Object.assign(synthetic.files[0], { path: "orders.parquet", size: big.length });
+
+const contents = new Map([
+    [`plain/${small.task.files[0].path}`, small.bytes],
+    [`plain/${grouped.task.files[0].path}`, grouped.bytes],
+    [`${root}_fixture.json`, manifest], [`${root}orders.parquet`, big],
+]);
+const objects = (key) => contents.get(key) ?? assert.fail(`no object ${key}`);
+const stream = (task) => ({
+    identity: { job: "reclaim", stage: 0, stage_attempt: 0, task: 0, task_attempt: 0, scan: 0, slice: 0 },
+    remaining_ms: 60_000, task: { ...task, aggregate: null },
 });
 
-const scratch = await mkdtemp(join(tmpdir(), "axon-reclaim-"));
-let runtime;
-let log = "";
-try {
-    for (const { server } of [r2, stop]) {
-        server.listen(0, "127.0.0.1");
-        await once(server, "listening");
-    }
-    for (const file of ["index.js", "index_bg.wasm"]) {
-        await copyFile(resolve(build, file), join(scratch, file));
-    }
-    await copyFile(new URL("./reclaim-bindings.mjs", import.meta.url), join(scratch, "main.mjs"));
-    const text = Object.entries({
-        TABLE_URI_PREFIX: "s3://tables/", OUTPUT_URI_PREFIX: "s3://output/control/",
-        LEAF_SHARED_SECRET: SECRET, MAX_CONCURRENT_SCANS: "1", ENABLE_SCAN_STREAM: "1",
-        MAX_SCAN_LEASE_MS: String(LEASE_MS),
-    }).map(([name, value]) => `(name = "${name}", text = "${value}"),`).join("\n");
-    await writeFile(join(scratch, "config.capnp"), `
-using Workerd = import "/workerd/workerd.capnp";
-const config :Workerd.Config = (
-  services = [
-    (name = "leaf", worker = .leaf),
-    (name = "r2", external = (address = "127.0.0.1:${r2.server.address().port}", http = ())),
-    (name = "stop", external = (address = "127.0.0.1:${stop.server.address().port}", http = ())),
-  ],
-  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "leaf")],
-);
-const leaf :Workerd.Worker = (
-  compatibilityDate = "2026-11-01",
-  modules = [
-    (name = "main.mjs", esModule = embed "main.mjs"),
-    (name = "index.js", esModule = embed "index.js"),
-    (name = "index_bg.wasm", wasm = embed "index_bg.wasm"),
-  ],
-  bindings = [
-    ${text}
-    (name = "TABLES", r2Bucket = "r2"), (name = "OUTPUT", r2Bucket = "r2"),
-    (name = "STOP_STATUS", service = "stop"),
-  ],
-);
-`);
-    runtime = spawn(workerd.default ?? workerd,
-        ["serve", "--verbose", "--control-fd=3", join(scratch, "config.capnp")],
-        { stdio: ["ignore", "pipe", "pipe", "pipe"] });
-    for (const output of [runtime.stdout, runtime.stderr]) output.on("data", (data) => { log += data; });
-    let control = "";
-    runtime.stdio[3].on("data", (data) => { control += data; });
-    const port = await until("workerd listens", () => {
-        assert.equal(runtime.exitCode, null, log);
-        return control.split("\n").filter(Boolean).map((line) => JSON.parse(line))
-            .find(({ event }) => event === "listen")?.port;
-    }, 20_000);
-
-    // One connection per request; `reply` settles with the status and body, or an error.
-    function send(path, body, { whole = true } = {}) {
-        const payload = typeof body === "string" ? body : JSON.stringify(body);
-        const req = http.request({
-            port, host: "127.0.0.1", path, method: body === undefined ? "GET" : "POST", agent: false,
-            headers: {
-                "x-leaf-shared-secret": SECRET,
-                ...(body !== undefined && { "content-length": Buffer.byteLength(payload) }),
-            },
-        });
-        const reply = new Promise((done) => {
-            req.on("error", (error) => done({ error: String(error) }));
-            req.on("response", async (res) => {
-                const chunks = [];
-                try {
-                    for await (const chunk of res) chunks.push(chunk);
-                    done({ status: res.statusCode, body: Buffer.concat(chunks) });
-                } catch (error) {
-                    done({ error: String(error) });
-                }
-            });
-        });
-        if (whole) req.end(payload);
-        else req.write(payload.slice(0, 1));
-        return { req, reply, finish: () => req.end(payload.slice(1)) };
-    }
-    const get = async (path) => {
-        const { status, body } = await send(path).reply;
-        assert.equal(status, 200, path);
-        return body.length ? JSON.parse(body) : undefined;
-    };
-    const metrics = () => get("/v1/metrics");
+function client({ send, get }) {
     const events = () => get("/_test/events");
-    const busy = async (when) => {
-        const { status, body } = await send("/scan", task).reply;
-        assert.deepEqual([status, String(body)], [503, '{"error":"busy"}'], when);
-    };
-    const scanned = async (reply) => {
-        const { status, body } = await reply;
-        assert.equal(status, 200);
-        const { outcome } = JSON.parse(body);
-        assert(outcome.Ok, String(body));
-        assert.match(JSON.stringify(outcome.Ok), /10/);
-    };
-
-    await scanned(send("/scan", task).reply);
-    let admitted = 1;
-    let reclaimed = 0;
-
-    const digest = "a".repeat(64);
-    const synthetic = structuredClone(task);
-    synthetic.table.root_uri = `s3://tables/synthetic-orders-v1/${digest}/${digest}/`;
-    const rows = { ...task, aggregate: null };
-    const identity = { job: "reclaim", stage: 0, stage_attempt: 0, task: 0, task_attempt: 0, scan: 0, slice: 0 };
-    const kinds = {
-        request_body: { start: () => send("/scan", task, { whole: false }) },
-        // The second STOP call is the first one made while holding the slot.
-        stop_fetch: { service: stop, hold: { after: 1 } },
-        r2_get: { service: r2 },
-        r2_body: { service: r2, hold: { at: "body" } },
-        r2_body_stream: { service: r2, hold: { at: "body" }, start: () => send("/scan", synthetic) },
-        stream_r2_get: {
-            service: r2,
-            answer: /deadline_exceeded/, start: () => send(STREAM, { identity, remaining_ms: 60_000, task: rows }),
+    const metrics = () => get("/v1/metrics");
+    const count = (list, event, detail) =>
+        list.filter((e) => e.event === event && (detail === undefined || e.detail === detail)).length;
+    return {
+        events, metrics, count,
+        busy: async (when) => {
+            const { status, body } = await within(when, send("/scan", small.task).reply);
+            assert.deepEqual([status, String(body)], BUSY, when);
+        },
+        scanned: async (reply) => {
+            const { status, body, error } = await within("a scan", reply);
+            assert.equal(status, 200, error ?? String(body));
+            assert.match(JSON.stringify(JSON.parse(body).outcome.Ok ?? String(body)), /[^\d]10[^\d]/);
+        },
+        // Every reader cancelled so far has settled, and workerd has refused nothing, ever.
+        settled: async (what) => {
+            await until(`${what}: cancellations settle`, async () => {
+                const list = await events();
+                return count(list, "cancel_called") === count(list, "cancel_settled") + count(list, "cancel_refused");
+            });
+            const refused = (await events()).filter(({ event }) => REFUSED.includes(event));
+            assert.deepEqual(refused, [], `${what}: workerd refused a call`);
         },
     };
+}
 
-    for (const [kind, {
-        service, hold, start = () => send("/scan", task), answer = /^{"error":"lease_expired"}$/,
-    }] of Object.entries(kinds)) {
-        if (only && kind !== only) continue;
-        for (const client of ["connected", "disconnected"]) {
-            const name = `${kind} ${client}`;
-            await get("/_test/clear");
-            await get("/_test/freeze");
-            const held = service?.hold(hold);
-            const began = Date.now();
-            const a = start();
-            admitted++;
-            await until(`${name}: A admitted`, async () => (await metrics()).admitted === admitted);
-            if (held) await held.pending;
-            else await sleep(50);
-            await get("/_test/thaw");
-            const own = (await events()).filter(({ event }) => event === "polled").at(-1).detail;
-            await busy(`${name}: before expiry`);
-            if (client === "disconnected") a.req.destroy();
-            await sleep(began + RECLAIM_MS + 100 - Date.now());
-            const before = await events();
-            // After a disconnect the runtime may already have dropped A's I/O by itself.
-            const open = held ? held.open : client === "connected";
-            if (client === "connected") assert(open, `${name}: A's I/O ended before B arrived`);
-            const self = before.some(({ event, detail }) => event === "dropped" && detail === own);
+const suites = {
+    // Request B takes A's slot while A's own I/O is pending.
+    async reclaim() {
+        const LEASE_MS = 2000;
+        const kinds = {
+            request_body: { start: (send) => send("/scan", small.task, { whole: false }) },
+            // The second STOP call is the first one made while holding the slot.
+            stop_fetch: { service: "stop", hold: { after: 1 } },
+            // The STOP timeout falls due after B has dropped its future, and before the case ends.
+            stop_timer: { service: "stop", hold: { after: 1 }, stopLate: 1700 },
+            r2_get: { service: "r2" },
+            r2_body: { service: "r2", hold: { at: "body" } },
+            r2_body_stream: {
+                service: "r2", hold: { after: 1, at: "body" }, start: (send) => send("/scan", synthetic),
+            },
+            stream_r2_get: {
+                service: "r2", start: (send) => send(STREAM, stream(small.task)), answer: /deadline_exceeded/,
+            },
+        };
+        const vars = { MAX_CONCURRENT_SCANS: "1", MAX_SCAN_LEASE_MS: LEASE_MS };
+        await withWorker({ build, objects, vars }, async (worker) => {
+            const { send, get, r2 } = worker;
+            const { events, metrics, count, busy, scanned, settled } = client(worker);
+            await scanned(send("/scan", small.task).reply);
+            let admitted = 1;
+            let reclaimed = 0;
+            for (const [kind, spec] of Object.entries(kinds)) {
+                const start = spec.start ?? ((send) => send("/scan", small.task));
+                for (const connected of [true, false]) {
+                    const name = `${kind} ${connected ? "connected" : "disconnected"}`;
+                    await get(`/_test/late?deadline=800&stop=${spec.stopLate ?? 3_600_000}`);
+                    const held = spec.service && worker[spec.service].hold(spec.hold);
+                    const began = Date.now();
+                    const a = start(send);
+                    admitted++;
+                    await until(`${name}: A admitted`, async () => (await metrics()).admitted === admitted);
+                    if (held) await within(`${name}: A's I/O starts`, held.pending);
+                    else await sleep(50);
+                    await get("/_test/on-time");
+                    const own = (await events()).filter(({ event }) => event === "polled").at(-1).detail;
+                    await busy(`${name}: before expiry`);
+                    if (!connected) a.req.destroy();
+                    await sleep(began + LEASE_MS + GRACE_MS + 100 - Date.now());
+                    // After a disconnect the runtime may already have dropped A's I/O by itself.
+                    const open = held ? held.open > 0 : connected;
+                    const self = count(await events(), "dropped", own) > 0;
+                    if (connected) assert(open && !self, `${name}: A ended before B arrived`);
 
-            // B takes the slot and waits on R2, so its slot stays observable.
-            const forB = r2.hold();
-            const b = send("/scan", task);
-            admitted++;
-            await Promise.race([forB.pending, b.reply.then(({ status, body, error }) => {
-                throw new Error(`${name}: B answered early: ${status} ${body} ${error}\n${log}`);
-            })]);
-            const during = await events();
-            const at = (event, id) => during.findIndex((e) => e.event === event && e.detail === id);
-            assert(at("dropped", own) >= 0, `${name}: A was not dropped`);
-            assert(at("dropped", own) < at("polled", own + 1), `${name}: B began before A was dropped`);
-            const now = await metrics();
-            const byB = now.slots_reclaimed - reclaimed;
-            reclaimed = now.slots_reclaimed;
-            assert.equal(byB, self ? 0 : 1, `${name}: freed by ${self ? "A" : "B"}`);
-            if (client === "connected") assert(!self, `${name}: A ended before B arrived`);
-            await busy(`${name}: B holds the slot`);
+                    // B takes the slot and waits on R2, so its slot stays observable.
+                    const forB = r2.hold();
+                    const b = send("/scan", small.task);
+                    admitted++;
+                    await within(`${name}: B reads R2`, Promise.race([
+                        forB.pending, b.reply.then(({ status, body, error }) => {
+                            throw new Error(`${name}: B answered early: ${status} ${body} ${error}`);
+                        }),
+                    ]));
+                    const during = await events();
+                    const at = (event, id) => during.findIndex((e) => e.event === event && e.detail === id);
+                    assert(at("dropped", own) >= 0, `${name}: A was not dropped`);
+                    assert(at("dropped", own) < at("polled", own + 1), `${name}: B began before A was dropped`);
+                    const now = (await metrics()).slots_reclaimed;
+                    assert.equal(now - reclaimed, self ? 0 : 1, `${name}: freed by ${self ? "A" : "B"}`);
+                    reclaimed = now;
+                    await busy(`${name}: B holds the slot`);
 
-            // A's I/O settles late, while B is still running. A still answers its own client.
-            if (held) held.release();
-            else if (client === "connected") a.finish();
-            if (client === "connected") {
-                const late = await Promise.race([a.reply, sleep(1500, {})]);
-                assert.match(String(late.body), answer, `${name}: A's answer`);
+                    // A's I/O settles late, while B is still running. A still answers its client.
+                    if (held) held.release();
+                    else if (connected) a.finish();
+                    if (connected) {
+                        const { body } = await within(`${name}: A's answer`, a.reply, 1500);
+                        assert.match(String(body), spec.answer ?? /^{"error":"lease_expired"}$/, name);
+                    }
+                    let timer = "";
+                    if (spec.stopLate) {
+                        // The STOP timer starts within 100 ms of `began`; pass its scheduled time.
+                        await sleep(began + 1000 + spec.stopLate + 400 - Date.now());
+                        const list = await events();
+                        assert(count(list, "late_timer_set", "stop") > 0);
+                        const fired = count(list, "timer_fired", "stop");
+                        timer = `; STOP timers that fired after their future was dropped: ${fired}`;
+                    } else {
+                        await sleep(50);
+                    }
+                    await busy(`${name}: B still holds the slot after A settles`);
+                    const after = await events();
+                    assert(!after.slice(at("dropped", own) + 1)
+                        .some(({ event, detail }) => event === "polled" && detail === own), `${name}: A ran again`);
+                    forB.release();
+                    await scanned(b.reply);
+                    await scanned(send("/scan", small.task).reply);
+                    admitted++;
+                    // The counters live in the WASM instance: a reset would restart them.
+                    assert.equal((await metrics()).admitted, admitted, `${name}: the isolate was reset`);
+                    await settled(name);
+                    console.log(`${name}: slot freed by ${self ? "A itself" : "B (reclaim)"}; `
+                        + `A's I/O when B arrived: ${open ? "pending" : "closed by the runtime"}${timer}`);
+                    a.req.destroy();
+                }
             }
-            await sleep(50);
-            await busy(`${name}: B still holds the slot after A settles`);
-            const after = await events();
-            assert(!after.slice(at("dropped", own) + 1).some(({ detail }) => detail === own),
-                `${name}: A ran again`);
-            assert(!after.some(({ event }) => event === "unhandledrejection"), JSON.stringify(after));
-            forB.release();
-            await scanned(b.reply);
-            await scanned(send("/scan", task).reply);
-            admitted++;
-            // The counters live in the WASM instance: a reset would restart them.
-            assert.equal((await metrics()).admitted, admitted, `${name}: the isolate was reset`);
-            const calls = (await events()).filter(({ event }) => event === "cancel" || event === "clearTimeout");
-            const refused = calls.filter(({ detail }) => /error/i.test(detail));
-            assert.deepEqual(refused, [], `${name}: workerd refused a call`);
-            const cancels = calls.filter(({ event }) => event === "cancel").map((e) => e.detail);
-            console.log(`${name}: slot freed by ${self ? "A itself" : "B (reclaim)"}; `
-                + `A's I/O when B arrived: ${open ? "pending" : "closed by the runtime"}; `
-                + `reader cancel: ${cancels.join(", ") || "none"}`);
-            a.req.destroy();
+            await sleep(300);
+            await settled("late events");
+        });
+    },
+
+    // A stream delivers batches, then a later R2 read stalls. No other request arrives.
+    async later_pull() {
+        const LEASE_MS = 2000;
+        const vars = { MAX_CONCURRENT_SCANS: "1", MAX_SCAN_LEASE_MS: LEASE_MS };
+        await withWorker({ build, objects, vars }, async ({ r2, send }) => {
+            const frames = (bytes) => {
+                const tags = [];
+                let at = 0;
+                while (at + 5 <= bytes.length && at + 5 + bytes.readUInt32LE(at + 1) <= bytes.length) {
+                    tags.push(bytes[at]);
+                    at += 5 + bytes.readUInt32LE(at + 1);
+                }
+                return { tags, rest: bytes.length - at };
+            };
+            const whole = await within("an unheld stream", send(STREAM, stream(grouped.task)).reply);
+            const complete = frames(whole.body);
+            assert.deepEqual([complete.tags.at(0), complete.tags.at(-1), complete.rest], [1, 3, 0]);
+            assert(complete.tags.filter((tag) => tag === 2).length > 1, `batches: ${complete.tags}`);
+
+            const held = r2.hold({ after: r2.requests() - 1 });
+            const began = Date.now();
+            const a = send(STREAM, stream(grouped.task));
+            await within("the last read starts", held.pending);
+            await until("a batch before the stall", () => frames(a.received()).tags.includes(2));
+            const { body } = await within("the deadline frame, with the read still held", a.reply, 4000);
+            const took = Date.now() - began;
+            assert.equal(held.arrived, 1);
+            const { tags, rest } = frames(body);
+            assert.equal(rest, 0);
+            assert.equal(tags.at(0), 1);
+            assert(tags.slice(1, -1).length > 0 && tags.slice(1, -1).every((tag) => tag === 2), `${tags}`);
+            assert.equal(tags.at(-1), 4);
+            assert.equal(JSON.parse(body.subarray(body.lastIndexOf('{"identity"'))).code, "deadline_exceeded");
+            assert(took >= LEASE_MS - 50 && took < LEASE_MS + 1000, `after ${took} ms`);
+            held.release();
+            console.log(`later_pull: ${tags.length - 2} batch(es), then one deadline_exceeded frame and EOF `
+                + `after ${took} ms, before the held read was released`);
+        });
+    },
+
+    // Clients keep vanishing while 1 MiB bodies are half read. Local workerd goes on running
+    // them, so their own timers free the slots.
+    abandon: () => abandon(false),
+    // The same, but their timers never fire: a runtime that never resumes them.
+    abandon_unresumed: () => abandon(true),
+};
+
+async function abandon(unresumed) {
+    const [LEASE_MS, SLOTS, ROUNDS] = [1000, 16, 10];
+    const vars = { MAX_CONCURRENT_SCANS: SLOTS, MAX_SCAN_LEASE_MS: LEASE_MS };
+    await withWorker({ build, objects, vars }, async (worker) => {
+        const { r2, send, get } = worker;
+        const { events, metrics, count, scanned, settled } = client(worker);
+        if (unresumed) await get("/_test/late?stop=3600000&deadline=3600000");
+        const memory = [];
+        let previous;
+        for (let round = 0; round < ROUNDS; round++) {
+            // Each request reads its manifest, then its object.
+            const manifests = r2.hold({ count: SLOTS });
+            const requests = Array.from({ length: SLOTS }, () => send("/scan", synthetic));
+            await within("manifest reads", manifests.pending);
+            const held = r2.hold({ count: SLOTS, at: "body" });
+            manifests.release();
+            await within("object reads", held.pending);
+            // The last round's work is gone; now its other 512 KiB halves arrive.
+            previous?.release();
+            previous = held;
+            for (const { req } of requests) req.destroy();
+            await sleep(LEASE_MS + GRACE_MS + 100);
+            memory.push((await metrics()).wasm_memory_bytes);
         }
-    }
-    assert.doesNotMatch(log, /different request|cannot perform i\/o|panicked|unreachable|uncaught/i);
-    assert.equal(runtime.exitCode, null);
-    console.log("reclaim_io: passed in one isolate");
-} catch (error) {
-    console.error(log);
-    throw error;
-} finally {
-    if (runtime?.exitCode === null) {
-        runtime.kill("SIGKILL");
-        await once(runtime, "exit");
-    }
-    for (const { server } of [r2, stop]) {
-        server.closeAllConnections();
-        server.close();
-    }
-    await rm(scratch, { recursive: true, force: true });
+        await get("/_test/on-time");
+        await Promise.all(Array.from({ length: SLOTS }, () => scanned(send("/scan", small.task).reply)));
+        // The last round's late halves arrive too, and the isolate still serves.
+        previous.release();
+        await sleep(200);
+        await scanned(send("/scan", small.task).reply);
+        const total = SLOTS * ROUNDS;
+        const now = await metrics();
+        assert.equal(now.admitted, total + SLOTS + 1, "the isolate was reset");
+        assert.equal(now.slots_reclaimed, unresumed ? total : 0);
+        const name = unresumed ? "abandon_unresumed" : "abandon";
+        await settled(name);
+        const list = await events();
+        const alive = (kind) => count(list, "opened", kind) - count(list, "closed", kind);
+        const grown = memory.at(-1) - memory[1];
+        console.log(`${name}: ${total} abandoned; readers alive: ${alive("reader")} of `
+            + `${count(list, "opened", "reader")}; handlers never resumed: ${alive("handler")}; `
+            + `WASM memory by round: ${memory.map((bytes) => (bytes / 1048576).toFixed(1)).join(" ")} MiB`);
+        assert.equal(alive("reader"), 0, "stream readers outlived their work");
+        // Memory grows in steps of over 1 MiB. Keeping these bodies would take 128 MiB.
+        assert(grown <= 4 << 20, `WASM memory grew ${grown} bytes over ${total - 2 * SLOTS} abandoned requests`);
+        if (!unresumed) assert.equal(alive("handler"), 0);
+    });
+}
+
+assert(!only || suites[only], `no suite ${only}`);
+for (const [name, run] of Object.entries(suites)) {
+    if (only && name !== only) continue;
+    await run();
+    console.log(`${name}: passed in one isolate`);
 }

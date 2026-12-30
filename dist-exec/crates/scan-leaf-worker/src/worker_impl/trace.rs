@@ -1,5 +1,6 @@
 //! Loopback workerd tests only: calls the `axonTrace(event, id)` global when admitted work is
-//! polled, and again once it has been dropped. IDs count up from 1 in each isolate.
+//! polled, and again once it has been dropped. IDs count up from 1 in each isolate. `live` marks
+//! the other objects whose lifetime the tests count.
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
@@ -33,6 +34,18 @@ impl<F: Future> Future for Traced<F> {
     }
 }
 
+/// Reports that an object was opened, and later that it was dropped.
+pub(super) struct Live(&'static str);
+pub(super) fn live(kind: &'static str) -> Live {
+    report("opened", kind);
+    Live(kind)
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        report("closed", self.0);
+    }
+}
+
 struct Dropped(u32);
 impl Drop for Dropped {
     fn drop(&mut self) {
@@ -40,10 +53,10 @@ impl Drop for Dropped {
     }
 }
 
-fn report(event: &str, id: u32) {
+fn report(event: &str, detail: impl Into<JsValue>) {
     if let Ok(trace) = Reflect::get(&global(), &"axonTrace".into()) {
         if let Some(trace) = trace.dyn_ref::<Function>() {
-            let _ = trace.call2(&JsValue::NULL, &event.into(), &id.into());
+            let _ = trace.call2(&JsValue::NULL, &event.into(), &detail.into());
         }
     }
 }

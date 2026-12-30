@@ -77,13 +77,15 @@ in Rust. The permit uses the normal admission lease until the response
 is ready. The scan then holds it until the scan finishes, the body is
 dropped, or the scan deadline passes. In each case the scan is dropped
 before the permit is released. At the deadline, a pending body read gets
-the failure frame even if a STOP check or R2 read is stalled. If nothing
-is reading the body, the next request to reach admission at least 250 ms
-after the deadline drops the scan and releases its permit. Until then the
-scan counts against `MAX_CONCURRENT_SCANS`; other requests get `busy` only
-while every permit is taken. A stopped scan
-starts no more reads. Reads already issued to R2 may settle after
-disconnect or expiry.
+the failure frame and then EOF, even if a STOP check or R2 read is
+stalled, and however many batches came before. If nothing is reading the
+body, the next request to reach admission at least 250 ms after the
+deadline drops the scan and releases its permit. Until then the scan
+counts against `MAX_CONCURRENT_SCANS`; other requests get `busy` only
+while every permit is taken. A stopped scan starts no more reads. Reads
+already issued to R2 may settle after disconnect or expiry. The request
+handler and the response body object are not part of the scan, and the
+runtime disposes of them separately.
 
 Each ranged table GET also makes a STOP call. Both count toward the
 Worker subrequest limit, along with the admission and final STOP checks.

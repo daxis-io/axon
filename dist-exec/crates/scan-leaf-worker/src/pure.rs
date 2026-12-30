@@ -59,7 +59,7 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use axon_scan_task::location::{LocationError, TableRoot};
 use axon_scan_task::v3::OutputRootV3;
@@ -359,8 +359,8 @@ impl Gate {
             .collect();
         // Dropping work runs its destructors: no borrow of `leases` may be live here.
         for (id, work) in expired {
-            if work.stop() {
-                self.release(id);
+            // A destructor may already have reclaimed a later one through a nested `acquire`.
+            if work.stop() && self.release(id) {
                 self.reclaimed.set(self.reclaimed.get() + 1);
             }
         }
@@ -372,8 +372,12 @@ impl Gate {
     }
 
     /// Idempotent: IDs are never reused, so a reclaimed scan's late release changes nothing.
-    fn release(&self, id: u64) {
-        self.leases.borrow_mut().retain(|lease| lease.id != id);
+    /// True if this call freed the slot.
+    fn release(&self, id: u64) -> bool {
+        let mut leases = self.leases.borrow_mut();
+        let before = leases.len();
+        leases.retain(|lease| lease.id != id);
+        leases.len() < before
     }
 }
 impl Permit {
@@ -420,21 +424,26 @@ impl Drop for Permit {
 }
 
 /// Finishes once `now` reaches `at_ms`. Every poll reads the clock, so a late or early `sleep`
-/// (milliseconds) cannot move the deadline.
+/// (milliseconds) cannot move the deadline. worker's `Delay` wakes only the task that polled it
+/// first, and each pull of a response body is a new task, so a new task starts a new sleep.
 pub fn deadline<S: Future<Output = ()>>(
     at_ms: u64,
     now: impl Fn() -> u64,
     sleep: impl Fn(i32) -> S,
 ) -> impl Future<Output = ()> {
-    let mut sleeping = None;
+    let mut sleeping: Option<(Waker, Pin<Box<S>>)> = None;
     std::future::poll_fn(move |cx| loop {
         let left = at_ms.saturating_sub(now());
         if left == 0 {
             return Poll::Ready(());
         }
         // `setTimeout` takes a signed 32-bit delay, so a longer wait sleeps again.
-        let nap = || Box::pin(sleep(i32::try_from(left).unwrap_or(i32::MAX)));
-        std::task::ready!(sleeping.get_or_insert_with(nap).as_mut().poll(cx));
+        let ms = i32::try_from(left).unwrap_or(i32::MAX);
+        sleeping = sleeping
+            .take()
+            .filter(|(task, _)| task.will_wake(cx.waker()));
+        let (_, nap) = sleeping.get_or_insert_with(|| (cx.waker().clone(), Box::pin(sleep(ms))));
+        std::task::ready!(nap.as_mut().poll(cx));
         sleeping = None;
     })
 }
@@ -853,6 +862,101 @@ mod review_tests {
             }
             assert_eq!(*started.borrow(), sleeps);
         }
+    }
+
+    #[test]
+    fn a_deadline_wakes_the_task_that_polled_last() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::Arc;
+        use std::task::Wake;
+        #[derive(Default)]
+        struct Task(AtomicBool);
+        impl Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        // As worker's `Delay`: it wakes only the task that polled it first.
+        struct Sleep(Rc<RefCell<Vec<Option<Waker>>>>, Option<usize>);
+        impl Future for Sleep {
+            type Output = ();
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                if self.1.is_none() {
+                    let index = self.0.borrow().len();
+                    self.0.borrow_mut().push(Some(cx.waker().clone()));
+                    self.1 = Some(index);
+                }
+                Poll::Pending
+            }
+        }
+        impl Drop for Sleep {
+            fn drop(&mut self) {
+                if let Some(index) = self.1 {
+                    self.0.borrow_mut()[index] = None;
+                }
+            }
+        }
+
+        let gate = Rc::new(Gate::default());
+        let now = Rc::new(Cell::new(100));
+        let armed = Rc::new(RefCell::new(Vec::new()));
+        let (time, sleeps) = (now.clone(), armed.clone());
+        let timer = deadline(
+            200,
+            move || time.get(),
+            move |_| Sleep(sleeps.clone(), None),
+        );
+        let mut scan = gate
+            .acquire(1, 100, 100)
+            .unwrap()
+            .hold(std::future::pending::<()>(), timer);
+        // Two body pulls: the first arms the timer, then finishes with a frame.
+        let (first, second) = (Arc::new(Task::default()), Arc::new(Task::default()));
+        for (at, pull) in [(100, &first), (150, &second), (160, &second)] {
+            now.set(at);
+            let waker = Waker::from(pull.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut scan).poll(&mut cx).is_pending());
+        }
+        assert_eq!(armed.borrow().iter().flatten().count(), 1);
+        now.set(200);
+        for waker in armed.borrow().iter().flatten() {
+            waker.wake_by_ref();
+        }
+        assert!(second.0.load(Relaxed), "the pending pull was not woken");
+        assert!(!first.0.load(Relaxed));
+        // One sleep per task, not one per poll.
+        assert_eq!(armed.borrow().len(), 2);
+        assert!(matches!(poll_once(&mut scan), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn a_nested_reclaim_counts_each_slot_once() {
+        let gate = Rc::new(Gate::default());
+        let entered = Rc::new(Cell::new(None));
+        let reenter = Reenter {
+            gate: gate.clone(),
+            max: 2,
+            entered: entered.clone(),
+        };
+        let first = gate.acquire(2, 100, 100).unwrap().hold(
+            async move {
+                let _reenter = reenter;
+                std::future::pending::<()>().await
+            },
+            std::future::pending(),
+        );
+        let second = gate
+            .acquire(2, 100, 100)
+            .unwrap()
+            .hold(std::future::pending::<()>(), std::future::pending());
+        // Dropping the first scan's work reclaims the second slot from inside its destructor.
+        let replacement = gate.acquire(2, 1_000, 100).unwrap();
+        assert_eq!(entered.get(), Some(true));
+        assert_eq!(gate.reclaimed(), 2);
+        assert_eq!(gate.leases.borrow().len(), 1);
+        drop((first, second, replacement));
+        assert!(gate.leases.borrow().is_empty());
     }
 
     #[test]
