@@ -47,7 +47,7 @@ use crate::api::{
     MAX_REQUEST_BYTES,
 };
 use crate::budget::{
-    check, estimate_with_native_resends, Ledger, PricingV1, SpendGuardV1, StartError,
+    check, estimate_with_native_resends, Ledger, PricingV1, Refund, SpendGuardV1, StartError,
 };
 use crate::ops::TableOps;
 use crate::plan::{plan, Catalog, PlanDefaults, PlanFailure, Planned};
@@ -626,16 +626,15 @@ impl FrontDoor {
         id: &str,
         reservation: &crate::budget::Reservation,
     ) -> Option<Response> {
-        self.ledger
-            .refund(reservation, now_ms())
-            .await
-            .err()
-            .map(|_| {
+        match self.ledger.refund(reservation, now_ms()).await {
+            Ok(Refund::Released | Refund::WindowExpired) => None,
+            Ok(Refund::NotOpen) | Err(_) => {
                 self.counters
                     .refund_unconfirmed
                     .fetch_add(1, Ordering::Relaxed);
-                self.charge_uncertain(id, "the reservation refund was not confirmed".into())
-            })
+                Some(self.charge_uncertain(id, "the reservation refund was not confirmed".into()))
+            }
+        }
     }
 
     /// `POST /v1/queries` (authenticated by the route).

@@ -637,6 +637,14 @@ pub enum LedgerError {
     Ambiguous(String),
 }
 
+/// Only a successful release proves the charge was removed from this window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refund {
+    Released,
+    NotOpen,
+    WindowExpired,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StartError {
     Deadline,
@@ -730,32 +738,28 @@ impl Ledger {
     }
 
     /// Applies `change` (idempotent by operation id) to the current window by compare-and-swap.
-    /// Retried only on a confirmed precondition conflict or an ambiguous write; nothing is
-    /// written when the change finds its operation already applied.
+    /// A client retry can turn a successful write into a 412. Resolve it by operation ID.
     async fn update<R>(
         &self,
         now_ms: u64,
         change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
     ) -> Result<R, LedgerError> {
         let _writer = self.writer.lock().await;
-        let mut ambiguous = false;
         for round in 0..LEDGER_CAS_ROUNDS {
-            let (etag, state) = self.read().await.map_err(|message| {
-                if ambiguous {
-                    LedgerError::Ambiguous(message)
-                } else {
-                    LedgerError::Unavailable(message)
-                }
-            })?;
+            // A later failure cannot disprove an earlier PUT that may still land.
+            let failure = if round == 0 {
+                LedgerError::Unavailable
+            } else {
+                LedgerError::Ambiguous
+            };
+            let (etag, state) = self.read().await.map_err(failure)?;
             let mut next = self.rolled(state, now_ms);
             let before = next.clone();
             let out = change(&mut next).map_err(LedgerError::Refused)?;
             if next == before {
                 return Ok(out);
             }
-            let body = Bytes::from(
-                serde_json::to_vec(&next).map_err(|e| LedgerError::Unavailable(e.to_string()))?,
-            );
+            let body = Bytes::from(serde_json::to_vec(&next).map_err(|e| failure(e.to_string()))?);
             let written = match &etag {
                 None => self
                     .store
@@ -770,23 +774,12 @@ impl Ledger {
             };
             match written {
                 Ok(true) => return Ok(out),
-                // A confirmed conflict: another writer changed the record; read it again.
-                Ok(false) => {
-                    ambiguous = false;
-                    conflict_delay(round).await;
-                }
-                // It may have been applied with its acknowledgement lost: read it again (the
-                // operation id makes re-applying it a no-op if it was).
-                Err(e) if e.is_ambiguous() => ambiguous = true,
-                Err(e) => return Err(LedgerError::Unavailable(format!("writing the ledger: {e}"))),
+                Ok(false) => conflict_delay(round).await,
+                Err(e) if e.is_ambiguous() => continue,
+                Err(e) => return Err(failure(format!("writing the ledger: {e}"))),
             }
         }
-        if ambiguous {
-            return Err(LedgerError::Ambiguous("ledger write unconfirmed".into()));
-        }
-        Err(LedgerError::Unavailable(
-            "the ledger record kept changing concurrently".into(),
-        ))
+        Err(LedgerError::Ambiguous("ledger write unconfirmed".into()))
     }
 
     /// The current window (read only).
@@ -871,7 +864,11 @@ impl Ledger {
     /// Refunds a reservation whose execution never started (refused at admission): releases its
     /// open entry, at most once. A refund of an id no longer open (already refunded or consumed,
     /// or from an older window) changes nothing.
-    pub async fn refund(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
+    pub async fn refund(
+        &self,
+        reservation: &Reservation,
+        now_ms: u64,
+    ) -> Result<Refund, LedgerError> {
         let _capacity = self
             .finalizations
             .try_acquire()
@@ -882,8 +879,12 @@ impl Ledger {
                 state.usd = (state.usd - reservation.usd).max(0.0);
                 state.scan_bytes = state.scan_bytes.saturating_sub(reservation.scan_bytes);
                 state.executions = state.executions.saturating_sub(1);
+                return Ok(Refund::Released);
             }
-            Ok(())
+            if state.window_start_ms > reservation.window_start_ms {
+                return Ok(Refund::WindowExpired);
+            }
+            Ok(Refund::NotOpen)
         })
         .await
     }
@@ -934,15 +935,22 @@ impl Ledger {
             .try_acquire()
             .map_err(|_| StartError::Unavailable("ledger finalization queue full".into()))?;
         let _writer = start_io(until, self.writer.lock()).await.ok_or(reason)?;
+        let unresolved =
+            || StartError::Ambiguous("ledger start PUT could not be reconciled".into());
         for round in 0..LEDGER_CAS_ROUNDS {
-            let (until, reason) = check_time()?;
-            let read = start_io(until, self.read()).await.ok_or(reason)?;
-            check_time()?;
-            let (etag, mut state) = read.map_err(StartError::Unavailable)?;
+            // After a 412, only seeing this exact reservation still open permits another CAS.
+            let classify = |reason| if round == 0 { reason } else { unresolved() };
+            let (until, reason) = check_time().map_err(classify)?;
+            let read = start_io(until, self.read())
+                .await
+                .ok_or_else(|| classify(reason))?;
+            check_time().map_err(classify)?;
+            let (etag, mut state) =
+                read.map_err(|message| classify(StartError::Unavailable(message)))?;
             let Some(etag) = etag.filter(|_| reservation.is_open_in(&state)) else {
-                return Err(StartError::Unavailable(
+                return Err(classify(StartError::Unavailable(
                     "the spend reservation is not open in the current ledger window".into(),
-                ));
+                )));
             };
             state.open.remove(&reservation.op_id);
             let body = Bytes::from(
@@ -954,36 +962,32 @@ impl Ledger {
             })
             .await
             .ok_or_else(|| StartError::Ambiguous("the ledger start write timed out".into()))?;
-            if let Err(e) = &written {
-                if e.is_ambiguous() {
+            match written {
+                Ok(PutIfMatch::Updated(_)) => {
+                    check_time().map_err(|_| {
+                        StartError::Ambiguous("ledger start acknowledged after cutoff".into())
+                    })?;
+                    return Ok(());
+                }
+                Ok(PutIfMatch::PreconditionFailed) => {
+                    let (until, _) = check_time().map_err(|_| unresolved())?;
+                    start_io(until, conflict_delay(round))
+                        .await
+                        .ok_or_else(unresolved)?;
+                }
+                Err(e) if e.is_ambiguous() => {
                     return Err(StartError::Ambiguous(format!(
                         "consuming the reservation: {e}"
                     )));
                 }
-            }
-            if let Err(reason) = check_time() {
-                return Err(if matches!(written, Ok(PutIfMatch::Updated(_))) {
-                    StartError::Ambiguous("ledger start acknowledged after cutoff".into())
-                } else {
-                    reason
-                });
-            }
-            match written {
-                Ok(PutIfMatch::Updated(_)) => return Ok(()),
-                Ok(PutIfMatch::PreconditionFailed) => {
-                    let (until, reason) = check_time()?;
-                    start_io(until, conflict_delay(round)).await.ok_or(reason)?;
-                }
                 Err(e) => {
                     return Err(StartError::Unavailable(format!(
                         "consuming the reservation: {e}"
-                    )))
+                    )));
                 }
             }
         }
-        Err(StartError::Unavailable(
-            "the ledger record kept changing concurrently".into(),
-        ))
+        Err(unresolved())
     }
 }
 
@@ -1310,7 +1314,7 @@ mod tests {
                 .await,
             Err(StartError::Unavailable(_))
         ));
-        restarted.refund(&mine, 12).await.unwrap();
+        assert_eq!(restarted.refund(&mine, 12).await.unwrap(), Refund::NotOpen);
         let state = restarted.state(13).await.unwrap();
         assert!(state.open.is_empty());
         assert_eq!(state.executions, 1);
@@ -1332,9 +1336,9 @@ mod tests {
         ledger.reserve("b", &e, 20).await.unwrap();
         let refusal = ledger.reserve("c", &e, 30).await.unwrap_err();
         assert!(matches!(&refusal, LedgerError::Refused(r) if r.dimension == "global_usd"));
-        ledger.refund(&first, 35).await.unwrap();
+        assert_eq!(ledger.refund(&first, 35).await.unwrap(), Refund::Released);
         // Refunding it again changes nothing.
-        ledger.refund(&first, 36).await.unwrap();
+        assert_eq!(ledger.refund(&first, 36).await.unwrap(), Refund::NotOpen);
         ledger.reserve("d", &e, 40).await.unwrap();
         assert_eq!(ledger.state(50).await.unwrap().executions, 2);
         // A new window starts empty.
@@ -1407,12 +1411,8 @@ mod tests {
                     ledger.refund(&mine, 12).await.unwrap();
                     2
                 }
-                5_000 => {
-                    assert_eq!(started, Err(StartError::Deadline));
-                    1
-                }
                 _ => {
-                    assert_eq!(started, Err(StartError::Window));
+                    assert!(matches!(started, Err(StartError::Ambiguous(_))));
                     1
                 }
             };
@@ -1555,6 +1555,173 @@ mod tests {
             a.reserve("e", &e, 50).await,
             Err(LedgerError::Unavailable(_))
         ));
+    }
+
+    // Model a store client retrying the same conditional PUT after losing a successful response.
+    struct RetriedPut {
+        inner: Arc<dyn CommitStore>,
+        late: Option<std::sync::Mutex<Option<(Bytes, ETag)>>>,
+    }
+
+    impl CommitStore for RetriedPut {
+        fn put_if_absent<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+        ) -> axon_object_commit::StoreFuture<'a, PutIfAbsent> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+            max: u64,
+        ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+            self.inner.get(key, max)
+        }
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+            etag: &'a ETag,
+        ) -> axon_object_commit::StoreFuture<'a, PutIfMatch> {
+            Box::pin(async move {
+                if let Some(late) = &self.late {
+                    let mut pending = late.lock().unwrap();
+                    if pending.is_none() {
+                        *pending = Some((bytes, etag.clone()));
+                        return Err(axon_object_commit::StoreError::Ambiguous {
+                            op: "put_if_match",
+                            key: key.into(),
+                            message: "timeout".into(),
+                        });
+                    }
+                    return Err(axon_object_commit::StoreError::Failed {
+                        op: "put_if_match",
+                        key: key.into(),
+                        message: "access denied".into(),
+                    });
+                }
+                self.inner.put_if_match(key, bytes.clone(), etag).await?;
+                self.inner.put_if_match(key, bytes, etag).await
+            })
+        }
+        fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+            self.inner.delete(key)
+        }
+        fn list<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+            self.inner.list(prefix)
+        }
+        fn backend(&self) -> String {
+            "retrying".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn reservation_412_requires_reconciliation_of_the_exact_operation() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        for fail_read in [false, true] {
+            let store = Arc::new(FaultyStore::new(Arc::new(RetriedPut {
+                inner: memory(),
+                late: None,
+            })));
+            let owner = ledger(stress_caps(), store.clone());
+            owner.reserve("other", &e, 10).await.unwrap();
+            if fail_read {
+                store.add_rule(FaultRule::new(Op::Get, LEDGER_RECORD, Fault::FailBefore).skip(1));
+            }
+            let result = owner.reserve("mine", &e, 11).await;
+            if fail_read {
+                assert!(
+                    matches!(result, Err(LedgerError::Ambiguous(_))),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.unwrap().op_id, "mine");
+            }
+            let state = owner.state(12).await.unwrap();
+            assert_eq!(state.executions, 2);
+            assert!(state.open.contains_key("mine"));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_reservation_can_land_after_a_definite_retry_failure() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let store = Arc::new(RetriedPut {
+            inner: memory(),
+            late: Some(Default::default()),
+        });
+        let owner = ledger(stress_caps(), store.clone());
+        owner.reserve("other", &e, 10).await.unwrap();
+        let result = owner.reserve("mine", &e, 11).await;
+        let (bytes, etag) = store.late.as_ref().unwrap().lock().unwrap().take().unwrap();
+        store
+            .inner
+            .put_if_match(owner.key(), bytes, &etag)
+            .await
+            .unwrap();
+        assert!(owner.state(12).await.unwrap().open.contains_key("mine"));
+        assert!(
+            matches!(result, Err(LedgerError::Ambiguous(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_412_cannot_authorize_another_charge() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        for (after, deadline, fail_read) in [
+            (11, 5000, false),
+            (11, 5000, true),
+            (5000, 5000, false),
+            (100_010, 200_000, false),
+        ] {
+            let clock = Arc::new(ManualClock::new(11));
+            let store = Arc::new(
+                FaultyStore::new(Arc::new(RetriedPut {
+                    inner: memory(),
+                    late: None,
+                }))
+                .with_injector(Box::new({
+                    let clock = clock.clone();
+                    move |op, _| {
+                        if op == Op::PutIfMatch {
+                            clock.set(after);
+                        }
+                        None
+                    }
+                })),
+            );
+            let owner = ledger(
+                GlobalCapsV1 {
+                    window_ms: 100_000,
+                    ..stress_caps()
+                },
+                store.clone(),
+            );
+            let mine = owner.reserve("mine", &e, 10).await.unwrap();
+            if fail_read {
+                store.add_rule(FaultRule::new(Op::Get, LEDGER_RECORD, Fault::FailBefore).skip(1));
+            }
+            let result = owner
+                .consume_start(
+                    &mine,
+                    deadline,
+                    Instant::now() + Duration::from_secs(5),
+                    clock.as_ref(),
+                )
+                .await;
+            let state = owner.state(12).await.unwrap();
+            assert_eq!(state.executions, 1);
+            assert!(state.open.is_empty());
+            assert!(
+                matches!(result, Err(StartError::Ambiguous(_))),
+                "{result:?}"
+            );
+        }
     }
 
     /// A store whose next write of the ledger is applied, then answered ambiguously (the
