@@ -510,11 +510,30 @@ operation ID in the record's `open` map before queuing.
 
 S3 ledger writes use a dedicated client with transport retries disabled. The
 bounded private export transport already disables retries. Ledger reads and
-unrelated output operations keep their existing policies. A definite first
-reservation denial permits retry. After an ambiguous PUT or a 412, the ledger
-rereads the exact operation before issuing another conditional write. A later
-permission error cannot clear an earlier uncertain write. Reserve and refund
-allow at most 32 writes and one final readback.
+unrelated output operations keep their existing policies. A definite refusal
+(403, 412 or 429) of the only reservation write permits retry. After any failed
+write that may be repeated, the ledger rereads the exact operation before issuing
+another conditional write. A later refusal cannot clear an earlier uncertain write.
+
+An uncertain write is one with a timeout, dropped connection or 5xx. It can still
+land later. ETags can derive from content, and a refund restores the earlier
+content, so the ETag that a late write expects can become valid again. The late
+write then brings the released charge back. The reservation therefore remembers any
+uncertain reserve or start write. Its refund still runs, but every outcome is
+`503 ledger_charge_uncertain`, even after a confirmed release.
+
+R2 documents one write per second to a key and answers 429 above that. Reserve,
+start and refund wait 1 s plus up to 250, 500, then 1000 ms of jitter after a 429
+or an uncertain write, for at most 32 writes each. Reserve and start give up when
+the next wait would pass the start cutoff, and refund when it would pass the
+deadline. A refund that begins at or after the deadline gets one attempt within
+1 s. The S3 client does not expose `Retry-After`.
+
+**Rate limit.** One ledger key covers the whole deployment: every coordinator,
+workspace and table under the same `OUTPUT_URI_PREFIX`. Each query writes it twice
+(reserve, then start or refund), so one write per second sustains at most one query
+every two seconds. An isolated query normally meets one 429 at start, which adds
+less than 1.25 s plus the extra requests. Concurrent queries queue for the key.
 
 Only reserve advances the stored window. Refund checks the durable record even
 after local expiry, so a slower coordinator cannot see a charge that this one
@@ -523,19 +542,22 @@ mistakenly considered expired. It releases only the matching open reservation.
 After taking a running slot, claiming its marker and rechecking STOP, the coordinator
 must receive a positive acknowledgement of consumption before both the start
 cutoff and the window end. Consumption removes the open entry and keeps its
-estimated USD, scan bytes and execution charge. After a 412 a new start CAS
-requires a fresh read showing the exact reservation still open within the
-original cutoff.
+estimated USD, scan bytes and execution charge. After a 412, a 429 or an uncertain
+write, a new start CAS requires a fresh read showing the exact reservation still
+open within the original cutoff. A read never replaces the acknowledgement.
 
-If the start write is uncertain, the driver is never called. The coordinator
-attempts a conditional refund. Both mutations remove the same unique open entry
-and require its ledger version. If refund wins, a delayed start PUT fails its
-precondition. Only an acknowledged release permits `503 ledger_unavailable`
-with `detail.retryable: true` and `Retry-After` on this path. If start wins,
-refund cannot release the consumed entry. A missing entry, rolled window or
-lost refund acknowledgement cannot prove which write won. These cases and
-unresolved reservation writes return `503 ledger_charge_uncertain` without
-`Retry-After`, even if the charge was actually released.
+If start gives up, the driver is never called and the coordinator attempts a
+conditional refund. Both mutations remove the same unique open entry and require its
+ledger version. A delayed start PUT fails after a winning refund only while ledger
+content cannot repeat, so an uncertain start is never retryable. If start met only
+definite refusals, an acknowledged release permits `503 ledger_unavailable` with
+`detail.retryable: true` and `Retry-After`. A missing entry, rolled window or lost
+refund acknowledgement cannot prove which write won. These cases and unresolved
+reservation writes return `503 ledger_charge_uncertain` without `Retry-After`, even
+if the charge was actually released.
+
+A start write that was applied but whose reply was lost stays final. This is
+intended: the charge is kept, the driver does not run and the ID is not retryable.
 
 For a refusal before a start PUT, a confirmed release or durable window rollover
 preserves the original refusal, such as `busy` or `control_unavailable`. The

@@ -23,7 +23,7 @@ use bytes::Bytes;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
-use tokio::time::{sleep_until, Instant};
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 /// Rates (USD) and the estimate model's throughput inputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -590,6 +590,12 @@ pub struct Reservation {
     pub window_start_ms: u64,
     pub usd: f64,
     pub scan_bytes: u64,
+    /// A reserve or start PUT for this reservation had an uncertain result, so it may still
+    /// land. A refund can restore the bytes, and so the ETag, that a late PUT expects. The
+    /// charge could then return after `Released`, so its refusal is never retryable.
+    pub(crate) uncertain: bool,
+    /// The query's deadline: when a refund stops retrying.
+    pub(crate) settle_by: Instant,
 }
 
 impl Reservation {
@@ -611,13 +617,30 @@ const LEDGER_CAS_ROUNDS: usize = 32;
 pub const MAX_OPEN_RESERVATIONS: usize = 1024;
 
 // Different coordinators still race on the ETag. Spread confirmed conflict retries
-// over 1..32ms, keeping both the retry count and cumulative delay bounded. An
-// ambiguous start is never retried, even if a subsequent read could see its result.
+// over 1..32ms, keeping both the retry count and cumulative delay bounded.
 async fn conflict_delay(round: usize) {
     if round + 1 < LEDGER_CAS_ROUNDS {
         let jitter = RandomState::new().hash_one(round) % (1 << round.min(5));
         tokio::time::sleep(Duration::from_millis(1 + jitter)).await;
     }
+}
+
+/// R2 documents one write per second to a key, and 429 above that.
+const WRITE_INTERVAL: Duration = Duration::from_secs(1);
+/// A refund whose query is at or past its deadline still gets this long for one attempt.
+const LATE_REFUND: Duration = Duration::from_secs(1);
+
+/// Waits before another write after a throttled or uncertain one: `WRITE_INTERVAL` plus jitter
+/// below 250, 500, then 1000 ms. Each wait outlasts the limit by itself. Returns false at once
+/// when the wait would not end before `until`.
+async fn write_delay(attempt: u32, until: Instant) -> bool {
+    let jitter = RandomState::new().hash_one(attempt) % (250 << attempt.min(2));
+    let at = Instant::now() + WRITE_INTERVAL + Duration::from_millis(jitter);
+    if at >= until {
+        return false;
+    }
+    sleep_until(at).await;
+    true
 }
 
 /// A new reservation's operation id: 128 random bits (never derived from an execution id, a
@@ -639,12 +662,24 @@ pub enum LedgerError {
     Ambiguous(String),
 }
 
+impl LedgerError {
+    fn unsettled(may_land: bool, message: String) -> Self {
+        if may_land {
+            Self::Ambiguous(message)
+        } else {
+            Self::Unavailable(message)
+        }
+    }
+}
+
 /// Only a successful release proves the charge was removed from this window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refund {
     Released,
     NotOpen,
     WindowExpired,
+    /// The refund ran, but an earlier uncertain PUT can still land. Never permits a retry.
+    Unresolved,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,9 +707,10 @@ async fn start_io<T>(until: Instant, io: impl std::future::Future<Output = T>) -
 /// are the worst-case estimate. The charge stays once its reservation is consumed, even if the
 /// acknowledgement was lost and the execution never starts. An invalid record fails closed.
 ///
-/// Reserve and refund retry confirmed conflicts and ambiguous writes by re-reading the operation
-/// id. A refund whose acknowledgement was lost cannot release another execution's spend. Start
-/// consumption requires positive acknowledgement and retries only confirmed conflicts.
+/// Reserve, start and refund write again only after re-reading the operation id. They back off
+/// after a throttled or uncertain write, within the query's deadline. A refund whose
+/// acknowledgement was lost cannot release another execution's spend. Start consumption requires
+/// positive acknowledgement: a read never stands in for one.
 pub struct Ledger {
     caps: GlobalCapsV1,
     store: Arc<dyn CommitStore>,
@@ -740,21 +776,30 @@ impl Ledger {
     }
 
     /// Applies `change` (idempotent by operation id) to the current window by compare-and-swap.
-    /// A client retry can turn a successful write into a 412. Resolve it by operation ID.
+    /// Reads, waits and new writes stop at `retry_by`. A write already sent may settle until
+    /// `settle_by`. Also returns whether any PUT had an uncertain result.
     async fn update<R>(
         &self,
         roll_at: Option<u64>,
+        retry_by: Instant,
+        settle_by: Instant,
         change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
-    ) -> Result<R, LedgerError> {
-        let _writer = self.writer.lock().await;
+    ) -> Result<(R, bool), LedgerError> {
+        let _writer = timeout_at(retry_by, self.writer.lock())
+            .await
+            .map_err(|_| LedgerError::Unavailable("no time left for a ledger write".into()))?;
+        let mut uncertain = false;
+        // A 412 whose reread is still outstanding.
+        let mut conflicted = false;
+        let mut delays = 0;
+        let mut last = String::new();
         for round in 0..=LEDGER_CAS_ROUNDS {
             // A later failure cannot disprove an earlier PUT that may still land.
-            let failure = if round == 0 {
-                LedgerError::Unavailable
-            } else {
-                LedgerError::Ambiguous
-            };
-            let (etag, state) = self.read().await.map_err(failure)?;
+            let failure = |message| LedgerError::unsettled(uncertain || conflicted, message);
+            let (etag, state) = start_io(retry_by, self.read())
+                .await
+                .unwrap_or_else(|| Err("no time left to read the ledger".into()))
+                .map_err(failure)?;
             // Only a reservation advances the window. A refund must inspect the stored entry
             // even if this coordinator's clock has already crossed the boundary.
             let mut next = match roll_at {
@@ -762,35 +807,68 @@ impl Ledger {
                 None => state,
             };
             let before = next.clone();
-            let out = change(&mut next).map_err(LedgerError::Refused)?;
+            let out = match change(&mut next) {
+                Ok(out) => out,
+                Err(refusal) if uncertain => {
+                    return Err(LedgerError::Ambiguous(format!(
+                        "{} is exhausted, but an earlier ledger write is unconfirmed",
+                        refusal.dimension
+                    )))
+                }
+                Err(refusal) => return Err(LedgerError::Refused(refusal)),
+            };
             if next == before {
-                return Ok(out);
+                return Ok((out, uncertain));
             }
+            conflicted = false;
             // Read back the last PUT without granting an extra write attempt.
             if round == LEDGER_CAS_ROUNDS {
                 break;
             }
-            let body = Bytes::from(serde_json::to_vec(&next).map_err(|e| failure(e.to_string()))?);
-            let written = match &etag {
-                None => self
-                    .store
-                    .put_if_absent(&self.key, body)
-                    .await
-                    .map(|r| matches!(r, PutIfAbsent::Created)),
-                Some(etag) => self
-                    .store
-                    .put_if_match(&self.key, body, etag)
-                    .await
-                    .map(|r| matches!(r, PutIfMatch::Updated(_))),
-            };
+            let body = serde_json::to_vec(&next)
+                .map_err(|e| LedgerError::unsettled(uncertain, e.to_string()))?;
+            let written = start_io(settle_by, async {
+                match &etag {
+                    None => self
+                        .store
+                        .put_if_absent(&self.key, body.into())
+                        .await
+                        .map(|r| matches!(r, PutIfAbsent::Created)),
+                    Some(etag) => self
+                        .store
+                        .put_if_match(&self.key, body.into(), etag)
+                        .await
+                        .map(|r| matches!(r, PutIfMatch::Updated(_))),
+                }
+            })
+            .await;
             match written {
-                Ok(true) => return Ok(out),
-                Ok(false) => conflict_delay(round).await,
-                Err(e) if e.is_ambiguous() => continue,
-                Err(e) => return Err(failure(format!("writing the ledger: {e}"))),
+                Some(Ok(true)) => return Ok((out, uncertain)),
+                Some(Ok(false)) => {
+                    conflicted = true;
+                    conflict_delay(round).await;
+                    continue;
+                }
+                None => {
+                    return Err(LedgerError::Ambiguous(
+                        "the ledger write timed out at the deadline".into(),
+                    ))
+                }
+                Some(Err(e)) => {
+                    last = format!("writing the ledger: {e}");
+                    uncertain |= e.is_ambiguous() && !e.is_throttled();
+                    // A permission or other definite failure does not pass with time.
+                    if !e.is_ambiguous() || !write_delay(delays, retry_by).await {
+                        break;
+                    }
+                    delays += 1;
+                }
             }
         }
-        Err(LedgerError::Ambiguous("ledger write unconfirmed".into()))
+        if last.is_empty() {
+            last = "ledger write unconfirmed".into();
+        }
+        Err(LedgerError::unsettled(uncertain, last))
     }
 
     /// The current window (read only).
@@ -800,24 +878,41 @@ impl Ledger {
 
     /// Reserves `estimate` (worst case) under operation id `op_id`, or refuses with the
     /// exhausted dimension. Re-reserving an id that is already open returns that reservation.
+    /// For callers without a query deadline: gives up after a minute.
     pub async fn reserve(
         &self,
         op_id: &str,
         estimate: &EstimateV1,
         now_ms: u64,
     ) -> Result<Reservation, LedgerError> {
+        let by = Instant::now() + Duration::from_secs(60);
+        self.reserve_by(op_id, estimate, now_ms, by, by).await
+    }
+
+    /// [`Self::reserve`] for a query that must start before `start_before` and be answered by
+    /// `settle_by`.
+    pub(crate) async fn reserve_by(
+        &self,
+        op_id: &str,
+        estimate: &EstimateV1,
+        now_ms: u64,
+        start_before: Instant,
+        settle_by: Instant,
+    ) -> Result<Reservation, LedgerError> {
         let _capacity = self
             .reservations
             .try_acquire()
             .map_err(|_| LedgerError::Unavailable("ledger reservation queue full".into()))?;
         let caps = &self.caps;
-        self.update(Some(now_ms), |state| {
+        let reserved = self.update(Some(now_ms), start_before, settle_by, |state| {
             if let Some(open) = state.open.get(op_id) {
                 return Ok(Reservation {
                     op_id: op_id.into(),
                     window_start_ms: state.window_start_ms,
                     usd: open.usd,
                     scan_bytes: open.scan_bytes,
+                    uncertain: false,
+                    settle_by,
                 });
             }
             let scan_bytes = checked_scan_total(
@@ -867,24 +962,29 @@ impl Ledger {
                 window_start_ms: state.window_start_ms,
                 usd: estimate.worst_case_usd,
                 scan_bytes: estimate.scan_bytes,
+                uncertain: false,
+                settle_by,
             })
+        });
+        let (reservation, uncertain) = reserved.await?;
+        Ok(Reservation {
+            uncertain,
+            ..reservation
         })
-        .await
     }
 
     /// Refunds a reservation whose execution never started (refused at admission): releases its
     /// open entry, at most once. A refund of an id no longer open (already refunded or consumed,
-    /// or from an older window) changes nothing.
-    pub async fn refund(
-        &self,
-        reservation: &Reservation,
-        _now_ms: u64,
-    ) -> Result<Refund, LedgerError> {
+    /// or from an older window) changes nothing. Its own uncertain PUTs do not matter once a
+    /// later one is acknowledged: they expect a record with this entry open, and only an
+    /// uncertain reserve PUT could bring that back.
+    pub async fn refund(&self, reservation: &Reservation) -> Result<Refund, LedgerError> {
         let _capacity = self
             .finalizations
             .try_acquire()
             .map_err(|_| LedgerError::Unavailable("ledger finalization queue full".into()))?;
-        self.update(None, |state| {
+        let until = reservation.settle_by.max(Instant::now() + LATE_REFUND);
+        let refunded = self.update(None, until, until, |state| {
             if reservation.is_open_in(state) {
                 state.open.remove(&reservation.op_id);
                 state.usd = (state.usd - reservation.usd).max(0.0);
@@ -900,14 +1000,21 @@ impl Ledger {
                 return Ok(Refund::WindowExpired);
             }
             Ok(Refund::NotOpen)
+        });
+        let (refund, _) = refunded.await?;
+        Ok(if reservation.uncertain {
+            Refund::Unresolved
+        } else {
+            refund
         })
-        .await
     }
 
     /// Consumes the exact open reservation before handoff. Only the open entry is removed.
+    /// A throttled or uncertain write is repeated only after a wait and a read that still shows
+    /// the entry open, before the cutoff. `Ok` always means an acknowledged write.
     pub(crate) async fn consume_start(
         &self,
-        reservation: &Reservation,
+        reservation: &mut Reservation,
         start_before_ms: u64,
         start_before: Instant,
         clock: &dyn Clock,
@@ -952,9 +1059,11 @@ impl Ledger {
         let _writer = start_io(until, self.writer.lock()).await.ok_or(reason)?;
         let unresolved =
             || StartError::Ambiguous("ledger start PUT could not be reconciled".into());
+        let mut delays = 0;
+        // What an earlier write leaves to report if this start cannot go on.
+        let mut blocked: Option<StartError> = None;
         for round in 0..LEDGER_CAS_ROUNDS {
-            // After a 412, only seeing this exact reservation still open permits another CAS.
-            let classify = |reason| if round == 0 { reason } else { unresolved() };
+            let classify = |reason| blocked.clone().unwrap_or(reason);
             let (until, reason) = check_time().map_err(classify)?;
             let read = start_io(until, self.read())
                 .await
@@ -969,40 +1078,51 @@ impl Ledger {
             };
             state.open.remove(&reservation.op_id);
             let body = Bytes::from(
-                serde_json::to_vec(&state).map_err(|e| StartError::Unavailable(e.to_string()))?,
+                serde_json::to_vec(&state)
+                    .map_err(|e| classify(StartError::Unavailable(e.to_string())))?,
             );
-            let (until, _) = check_time()?;
+            let (until, _) = check_time().map_err(classify)?;
             let written = start_io(until, async {
                 self.store.put_if_match(&self.key, body, &etag).await
             })
-            .await
-            .ok_or_else(|| StartError::Ambiguous("the ledger start write timed out".into()))?;
-            match written {
-                Ok(PutIfMatch::Updated(_)) => {
+            .await;
+            let error = match written {
+                Some(Ok(PutIfMatch::Updated(_))) => {
                     check_time().map_err(|_| {
                         StartError::Ambiguous("ledger start acknowledged after cutoff".into())
                     })?;
                     return Ok(());
                 }
-                Ok(PutIfMatch::PreconditionFailed) => {
+                Some(Ok(PutIfMatch::PreconditionFailed)) => {
+                    blocked = Some(unresolved());
                     let (until, _) = check_time().map_err(|_| unresolved())?;
                     start_io(until, conflict_delay(round))
                         .await
                         .ok_or_else(unresolved)?;
+                    continue;
                 }
-                Err(e) if e.is_ambiguous() => {
-                    return Err(StartError::Ambiguous(format!(
-                        "consuming the reservation: {e}"
-                    )));
+                None => {
+                    reservation.uncertain = true;
+                    return Err(StartError::Ambiguous(
+                        "the ledger start write timed out".into(),
+                    ));
                 }
-                Err(e) => {
-                    return Err(StartError::Unavailable(format!(
-                        "consuming the reservation: {e}"
-                    )));
-                }
+                Some(Err(e)) => e,
+            };
+            reservation.uncertain |= error.is_ambiguous() && !error.is_throttled();
+            let message = format!("consuming the reservation: {error}");
+            let stopped = if reservation.uncertain {
+                StartError::Ambiguous(message)
+            } else {
+                StartError::Unavailable(message)
+            };
+            if !error.is_ambiguous() || !write_delay(delays, until).await {
+                return Err(stopped);
             }
+            blocked = Some(stopped);
+            delays += 1;
         }
-        Err(unresolved())
+        Err(blocked.unwrap_or_else(unresolved))
     }
 }
 
@@ -1222,7 +1342,7 @@ mod tests {
             assert_eq!((state.executions, state.open.len()), (96, 96));
             assert_eq!(state.scan_bytes, 96 * e.scan_bytes);
             let clock = ManualClock::new(12);
-            join_all(admitted.iter().enumerate().map(|(n, open)| {
+            join_all(admitted.iter_mut().enumerate().map(|(n, open)| {
                 let owner = &writers[n % replicas];
                 let peer = &writers[(n + 1) % replicas];
                 let clock = &clock;
@@ -1239,8 +1359,8 @@ mod tests {
                             .unwrap();
                     }
                     // Refund twice, including after consumption and across coordinators.
-                    peer.refund(open, 13).await.unwrap();
-                    owner.refund(open, 14).await.unwrap();
+                    peer.refund(open).await.unwrap();
+                    owner.refund(open).await.unwrap();
                 }
             }))
             .await;
@@ -1258,7 +1378,7 @@ mod tests {
         let e = estimate(&shape(), &pricing(), 0, 60.0);
         let store = Arc::new(FaultyStore::new(memory()));
         let owner = ledger(stress_caps(), store.clone());
-        let mine = owner.reserve("mine", &e, 10).await.unwrap();
+        let mut mine = owner.reserve("mine", &e, 10).await.unwrap();
         let before = store.log();
         let writer = owner.writer.lock().await;
         let mut waiting = Box::pin(owner.reserve("cancelled", &e, 11));
@@ -1278,7 +1398,7 @@ mod tests {
         ));
         let result = owner
             .consume_start(
-                &mine,
+                &mut mine,
                 60_000,
                 Instant::now() + Duration::from_millis(10),
                 &ManualClock::new(11),
@@ -1291,7 +1411,7 @@ mod tests {
         );
         assert_eq!(store.log(), before);
         drop(writer);
-        owner.refund(&mine, 12).await.unwrap();
+        owner.refund(&mine).await.unwrap();
         assert_eq!(owner.state(13).await.unwrap().executions, 0);
         drop(saturated);
         owner.reserve("new", &e, 14).await.unwrap();
@@ -1299,7 +1419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguous_start_does_not_retry_or_allow_a_second_start_after_restart() {
+    async fn applied_start_with_a_lost_ack_does_not_run_or_allow_a_second_start_after_restart() {
         let e = estimate(&shape(), &pricing(), 0, 60.0);
         let store = Arc::new(FaultyStore::new(memory()).with_rule(FaultRule::new(
             Op::PutIfMatch,
@@ -1307,11 +1427,13 @@ mod tests {
             Fault::FailAfter,
         )));
         let owner = ledger(stress_caps(), store.clone());
-        let mine = owner.reserve("mine", &e, 10).await.unwrap();
+        let mut mine = owner.reserve("mine", &e, 10).await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let clock = ManualClock::new(11);
         assert!(matches!(
-            owner.consume_start(&mine, 60_000, deadline, &clock).await,
+            owner
+                .consume_start(&mut mine, 60_000, deadline, &clock)
+                .await,
             Err(StartError::Ambiguous(_))
         ));
         assert_eq!(
@@ -1325,11 +1447,11 @@ mod tests {
         let restarted = ledger(stress_caps(), store);
         assert!(matches!(
             restarted
-                .consume_start(&mine, 60_000, deadline, &clock)
+                .consume_start(&mut mine, 60_000, deadline, &clock)
                 .await,
             Err(StartError::Unavailable(_))
         ));
-        assert_eq!(restarted.refund(&mine, 12).await.unwrap(), Refund::NotOpen);
+        assert_eq!(restarted.refund(&mine).await.unwrap(), Refund::Unresolved);
         let state = restarted.state(13).await.unwrap();
         assert!(state.open.is_empty());
         assert_eq!(state.executions, 1);
@@ -1351,9 +1473,9 @@ mod tests {
         ledger.reserve("b", &e, 20).await.unwrap();
         let refusal = ledger.reserve("c", &e, 30).await.unwrap_err();
         assert!(matches!(&refusal, LedgerError::Refused(r) if r.dimension == "global_usd"));
-        assert_eq!(ledger.refund(&first, 35).await.unwrap(), Refund::Released);
+        assert_eq!(ledger.refund(&first).await.unwrap(), Refund::Released);
         // Refunding it again changes nothing.
-        assert_eq!(ledger.refund(&first, 36).await.unwrap(), Refund::NotOpen);
+        assert_eq!(ledger.refund(&first).await.unwrap(), Refund::NotOpen);
         ledger.reserve("d", &e, 40).await.unwrap();
         assert_eq!(ledger.state(50).await.unwrap().executions, 2);
         // A new window starts empty.
@@ -1374,11 +1496,11 @@ mod tests {
             },
             store.clone(),
         );
-        let mine = ledger.reserve("mine", &e, 10).await.unwrap();
+        let mut mine = ledger.reserve("mine", &e, 10).await.unwrap();
         let ops = store.log();
         assert_eq!(
             ledger
-                .consume_start(&mine, 1_000, Instant::now(), &ManualClock::new(11))
+                .consume_start(&mut mine, 1_000, Instant::now(), &ManualClock::new(11))
                 .await,
             Err(StartError::Deadline)
         );
@@ -1403,11 +1525,11 @@ mod tests {
                 Fault::Delay(1),
             )));
             let ledger = ledger(caps.clone(), store.clone());
-            let mine = ledger.reserve("mine", &e, 10).await.unwrap();
+            let mut mine = ledger.reserve("mine", &e, 10).await.unwrap();
             let clock = ManualClock::new(11);
             let monotonic = Instant::now() + Duration::from_secs(10);
             let (started, other) = futures::join!(
-                ledger.consume_start(&mine, start_before, monotonic, &clock),
+                ledger.consume_start(&mut mine, start_before, monotonic, &clock),
                 async {
                     let other = racing.reserve("other", &e, 11).await.unwrap();
                     clock.set(after_conflict);
@@ -1419,11 +1541,11 @@ mod tests {
                     assert_eq!(started, Ok(()));
                     assert!(matches!(
                         ledger
-                            .consume_start(&mine, start_before, monotonic, &clock)
+                            .consume_start(&mut mine, start_before, monotonic, &clock)
                             .await,
                         Err(StartError::Unavailable(_))
                     ));
-                    ledger.refund(&mine, 12).await.unwrap();
+                    ledger.refund(&mine).await.unwrap();
                     2
                 }
                 _ => {
@@ -1473,17 +1595,17 @@ mod tests {
                 }
             }));
             let ledger = ledger(caps.clone(), Arc::new(store));
-            let mine = ledger.reserve("mine", &e, 10).await.unwrap();
+            let mut mine = ledger.reserve("mine", &e, 10).await.unwrap();
             let start = ledger
                 .consume_start(
-                    &mine,
+                    &mut mine,
                     start_before,
                     Instant::now() + Duration::from_secs(10),
                     clock.as_ref(),
                 )
                 .await;
             assert!(matches!(start, Err(StartError::Ambiguous(_))));
-            ledger.refund(&mine, ack_at).await.unwrap();
+            ledger.refund(&mine).await.unwrap();
             let state = ledger.state(12).await.unwrap();
             assert_eq!(state.executions, 1);
             assert!(state.open.is_empty());
@@ -1502,16 +1624,16 @@ mod tests {
             },
             memory(),
         );
-        let stale = ledger.reserve("same-id", &e, 10).await.unwrap();
+        let mut stale = ledger.reserve("same-id", &e, 10).await.unwrap();
         let fresh = ledger.reserve("same-id", &e, 1_010).await.unwrap();
-        let wrong_amount = Reservation {
+        let mut wrong_amount = Reservation {
             scan_bytes: fresh.scan_bytes + 1,
             ..fresh.clone()
         };
         let before = ledger.state(1_010).await.unwrap();
         for (reservation, outcome) in [
-            (&stale, Refund::WindowExpired),
-            (&wrong_amount, Refund::NotOpen),
+            (&mut stale, Refund::WindowExpired),
+            (&mut wrong_amount, Refund::NotOpen),
         ] {
             assert!(matches!(
                 ledger
@@ -1524,12 +1646,12 @@ mod tests {
                     .await,
                 Err(StartError::Window | StartError::Unavailable(_))
             ));
-            assert_eq!(ledger.refund(reservation, 1_010).await.unwrap(), outcome);
+            assert_eq!(ledger.refund(reservation).await.unwrap(), outcome);
             assert_eq!(ledger.state(1_010).await.unwrap(), before);
         }
         // A missing ledger initializes its window to now, even inside the original window.
         ledger.store.delete(ledger.key()).await.unwrap();
-        assert_eq!(ledger.refund(&fresh, 1_011).await.unwrap(), Refund::NotOpen);
+        assert_eq!(ledger.refund(&fresh).await.unwrap(), Refund::NotOpen);
     }
 
     #[tokio::test]
@@ -1699,13 +1821,13 @@ mod tests {
                 late: Some(Default::default()),
             });
             let owner = ledger(stress_caps(), store.clone());
-            let mine = owner
+            let mut mine = owner
                 .reserve("mine", &EstimateV1::default(), 10)
                 .await
                 .unwrap();
             let result = owner
                 .consume_start(
-                    &mine,
+                    &mut mine,
                     1000,
                     Instant::now() + Duration::from_secs(1),
                     &ManualClock::new(11),
@@ -1715,11 +1837,13 @@ mod tests {
             let (bytes, etag) = store.late.as_ref().unwrap().lock().unwrap().take().unwrap();
             let late = store.inner.put_if_match(owner.key(), bytes, &etag);
             let peer = ledger(stress_caps(), store.inner.clone());
+            // This store never repeats an ETag, so the late PUT loses to a refund here. S3 can
+            // repeat one, so neither order permits a retry.
             if start_first {
                 assert!(matches!(late.await.unwrap(), PutIfMatch::Updated(_)));
-                assert_eq!(peer.refund(&mine, 12).await.unwrap(), Refund::NotOpen);
+                assert_eq!(peer.refund(&mine).await.unwrap(), Refund::Unresolved);
             } else {
-                assert_eq!(peer.refund(&mine, 12).await.unwrap(), Refund::Released);
+                assert_eq!(peer.refund(&mine).await.unwrap(), Refund::Unresolved);
                 assert_eq!(late.await.unwrap(), PutIfMatch::PreconditionFailed);
             }
             let state = peer.state(13).await.unwrap();
@@ -1728,7 +1852,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn last_reservation_write_gets_a_readback_without_an_extra_put() {
         let store = Arc::new(
             FaultyStore::new(memory())
@@ -1783,13 +1907,13 @@ mod tests {
                 },
                 store.clone(),
             );
-            let mine = owner.reserve("mine", &e, 10).await.unwrap();
+            let mut mine = owner.reserve("mine", &e, 10).await.unwrap();
             if fail_read {
                 store.add_rule(FaultRule::new(Op::Get, LEDGER_RECORD, Fault::FailBefore).skip(1));
             }
             let result = owner
                 .consume_start(
-                    &mine,
+                    &mut mine,
                     deadline,
                     Instant::now() + Duration::from_secs(5),
                     clock.as_ref(),
@@ -1885,7 +2009,7 @@ mod tests {
         let ours = ledger(caps.clone(), store.clone());
         let mine = ours.reserve("mine", &e, 10).await.unwrap();
         store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        ours.refund(&mine, 11).await.unwrap();
+        ours.refund(&mine).await.unwrap();
         let state = ours.state(20).await.unwrap();
         // Exactly the other execution's reservation remains: the refund applied once.
         assert_eq!(state.executions, 1, "{state:?}");
@@ -1900,21 +2024,23 @@ mod tests {
         let state = ours.state(20).await.unwrap();
         assert_eq!(state.executions, 2, "{state:?}");
         // Consuming keeps the spend and closes the entry; a refund after it changes nothing.
-        let again = Reservation {
+        let mut again = Reservation {
             op_id: "again".into(),
             window_start_ms: state.window_start_ms,
             usd: e.worst_case_usd,
             scan_bytes: e.scan_bytes,
+            uncertain: false,
+            settle_by: Instant::now() + Duration::from_secs(1),
         };
         ours.consume_start(
-            &again,
+            &mut again,
             1_000,
             Instant::now() + Duration::from_secs(1),
             &ManualClock::new(14),
         )
         .await
         .unwrap();
-        ours.refund(&again, 15).await.unwrap();
+        ours.refund(&again).await.unwrap();
         let state = ours.state(20).await.unwrap();
         assert_eq!(state.executions, 2);
         assert!(!state.open.contains_key("again"));

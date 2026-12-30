@@ -81,6 +81,15 @@ pub enum StoreError {
         key: String,
         message: String,
     },
+    /// The backend refused the request for its rate (HTTP 429). With one transport attempt per
+    /// call the request had no effect. [`StoreError::is_ambiguous`] still includes it, so callers
+    /// that do not tell the two apart keep retrying as before.
+    #[error("throttled {op} on {key}: {message}")]
+    Throttled {
+        op: &'static str,
+        key: String,
+        message: String,
+    },
     /// The backend cannot perform this conditional operation. The protocol fails closed.
     #[error("{op} is unsupported by {backend}: {message}")]
     Unsupported {
@@ -107,7 +116,14 @@ pub enum StoreError {
 
 impl StoreError {
     pub fn is_ambiguous(&self) -> bool {
-        matches!(self, StoreError::Ambiguous { .. })
+        matches!(
+            self,
+            StoreError::Ambiguous { .. } | StoreError::Throttled { .. }
+        )
+    }
+
+    pub fn is_throttled(&self) -> bool {
+        matches!(self, StoreError::Throttled { .. })
     }
 }
 

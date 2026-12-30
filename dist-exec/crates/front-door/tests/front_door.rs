@@ -1169,7 +1169,7 @@ async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_ambiguous_start_never_invokes_the_driver_and_releases_its_admission() {
+async fn a_lost_start_ack_stays_final_and_an_unapplied_start_is_written_again() {
     for fault in [Fault::FailBefore, Fault::FailAfter] {
         let mut stack = Stack::new(1).await;
         let store = Arc::new(
@@ -1187,24 +1187,22 @@ async fn an_ambiguous_start_never_invokes_the_driver_and_releases_its_admission(
             .await;
         let request = export_query("ambiguous", 60_000);
         let (status, retry, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
-        assert_eq!(status, 503);
         let applied = fault == Fault::FailAfter;
+        assert_eq!(retry, None);
         if applied {
+            assert_eq!(status, 503);
             assert_eq!(body["error"], "ledger_charge_uncertain");
-            assert_eq!(retry, None);
+            assert!(stack.execution_state("ambiguous").await.is_none());
         } else {
-            assert_eq!(body["error"], "ledger_unavailable");
-            assert_eq!(body["detail"]["retryable"], true);
-            assert_eq!(retry.as_deref(), Some("3"));
+            assert_eq!(status, 200, "{body}");
         }
         assert_eq!(store.faults_fired(), 1);
-        assert!(stack.execution_state("ambiguous").await.is_none());
         assert!(marker(&stack, "ambiguous").await.is_none());
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
-        assert_eq!(m["started"], 0);
+        assert_eq!(m["started"], usize::from(!applied));
         assert_eq!(m["running"], 0);
         assert_eq!(m["queued"], 0);
-        assert_eq!(m["ledger"]["executions"], usize::from(applied));
+        assert_eq!(m["ledger"]["executions"], 1);
         assert!(m["ledger"]["open"].as_object().unwrap().is_empty());
 
         let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
@@ -1321,10 +1319,10 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
         } else {
             assert_eq!(
                 (status, body["error"].as_str()),
-                (503, Some("ledger_unavailable"))
+                (503, Some("ledger_charge_uncertain"))
             );
-            assert_eq!(retry.as_deref(), Some("3"));
-            assert_eq!(body["detail"]["retryable"], true);
+            assert_eq!(retry, None);
+            assert_ne!(body["detail"]["retryable"], true);
         }
         assert!(marker(&stack, "stalled").await.is_none());
         assert!(stack.execution_state("stalled").await.is_none());

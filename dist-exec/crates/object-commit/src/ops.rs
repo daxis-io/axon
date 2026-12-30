@@ -403,7 +403,8 @@ pub async fn fence_running<S: CommitStore + ?Sized>(
                         continue;
                     }
                     // A concurrent start or a lost acknowledgement: classify the durable record.
-                    Ok(false) | Err(crate::CoordError::Store(StoreError::Ambiguous { .. })) => {
+                    Ok(false) => coordinator.execution(&id).await,
+                    Err(crate::CoordError::Store(e)) if e.is_ambiguous() => {
                         coordinator.execution(&id).await
                     }
                     Err(e) => Err(e),

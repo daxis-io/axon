@@ -631,9 +631,9 @@ impl FrontDoor {
         id: &str,
         reservation: &crate::budget::Reservation,
     ) -> Option<Response> {
-        match self.ledger.refund(reservation, now_ms()).await {
+        match self.ledger.refund(reservation).await {
             Ok(Refund::Released | Refund::WindowExpired) => None,
-            Ok(Refund::NotOpen) | Err(_) => {
+            Ok(Refund::NotOpen | Refund::Unresolved) | Err(_) => {
                 self.counters
                     .refund_unconfirmed
                     .fetch_add(1, Ordering::Relaxed);
@@ -1071,7 +1071,17 @@ impl FrontDoor {
             Ok(op_id) => op_id,
             Err(e) => return refuse(ledger_unavailable(e)),
         };
-        let reservation = match self.ledger.reserve(&op_id, &estimate, now_ms()).await {
+        let mut reservation = match self
+            .ledger
+            .reserve_by(
+                &op_id,
+                &estimate,
+                now_ms(),
+                start_before.into(),
+                (start_before + Duration::from_millis(start_margin_ms)).into(),
+            )
+            .await
+        {
             Ok(r) => r,
             Err(crate::budget::LedgerError::Unavailable(message)) => {
                 return refuse(ledger_unavailable(message));
@@ -1252,7 +1262,7 @@ impl FrontDoor {
             None => match self
                 .ledger
                 .consume_start(
-                    &reservation,
+                    &mut reservation,
                     start_before_ms,
                     start_before.into(),
                     &axon_object_commit::clock::SystemClock,
@@ -1289,9 +1299,9 @@ impl FrontDoor {
                     .refund_unused(&id, &reservation)
                     .await
                     .unwrap_or_else(|| refuse(response)),
-                // Start and refund both remove the exact open entry by CAS. Only an
-                // acknowledged release proves a late start PUT cannot take the charge.
-                Err(message) => match self.ledger.refund(&reservation, now_ms()).await {
+                // `Released` excludes a reservation with an uncertain PUT, which can land even
+                // after its refund. What is left here is a start that only met conflicts.
+                Err(message) => match self.ledger.refund(&reservation).await {
                     Ok(Refund::Released) => refuse(ledger_unavailable(message)),
                     _ => self
                         .charge_uncertain(&id, format!("{message}; the write may have committed")),
