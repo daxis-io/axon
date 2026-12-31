@@ -119,6 +119,11 @@ jobs:
           node tests/workerd-stream.mjs "$scratch" "$python" leases
           node tests/workerd-stream.mjs "$scratch" "$python" lease-unread
           echo "AXON_STREAM_TEST_SCRATCH=$scratch" >> "$GITHUB_ENV"
+      - name: Check pending I/O across reclaimed and expired scans in local workerd
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: |
+          worker-build --profile release-worker --no-opt -- --locked --features local-trace
+          node tests/reclaim-io.mjs
       - name: Measure base Worker WASM
         if: github.event_name == 'pull_request'
         run: |
@@ -147,6 +152,10 @@ jobs:
           test -s "$wasm"
           LC_ALL=C grep -a -q '__wbindgen_start' "$wasm"
           LC_ALL=C grep -a -q 'peak_buffered_bytes' "$wasm"
+          if LC_ALL=C grep -a -q 'axonTrace' "$wasm"; then
+            echo "::error::test tracing reachable in worker wasm"
+            exit 1
+          fi
           if LC_ALL=C grep -a -q 'time not implemented on this platform' "$wasm"; then
             echo "::error::std::time reachable in worker wasm"
             exit 1

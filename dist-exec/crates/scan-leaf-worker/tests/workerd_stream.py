@@ -313,6 +313,12 @@ def await_condition(predicate, failure, timeout=3):
     raise AssertionError(failure)
 
 
+def took(started, at_least, less_than, what):
+    # 50 ms of slack: the client and workerd read different clocks.
+    elapsed = time.monotonic() - started
+    assert at_least - 0.05 <= elapsed < less_than, f"{what} after {elapsed:.3f} s"
+
+
 def lease_recovery(worker, tasks, large, suite):
     small = tasks["v2"]
 
@@ -328,18 +334,35 @@ def lease_recovery(worker, tasks, large, suite):
         await_condition(can_scan, f"{case}: /scan stayed busy after stream expiry")
         print(f"{case}: /scan recovered", flush=True)
 
-    if suite in {"leases", "lease-upload"}:
+    def partial_upload(conn, path):
         admitted = worker.metrics()["admitted"]
-        with socket.create_connection(("127.0.0.1", worker.port), timeout=5) as conn:
-            conn.sendall((
-                f"POST {STREAM} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                f"x-leaf-shared-secret: {SECRET}\r\nx-test-hold: upload\r\n"
-                "Content-Length: 500\r\n\r\n{"
-            ).encode("ascii"))
-            await_condition(lambda: worker.metrics()["admitted"] == admitted + 1,
-                            "partial upload did not take a slot")
-            worker.refuses(request(small), 503, "busy")
-        scan_recovers("disconnect_during_upload")
+        conn.sendall((
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"x-leaf-shared-secret: {SECRET}\r\nx-test-hold: upload\r\n"
+            "Content-Length: 500\r\n\r\n{"
+        ).encode("ascii"))
+        await_condition(lambda: worker.metrics()["admitted"] == admitted + 1,
+                        "partial upload did not take a slot")
+        worker.refuses(request(small), 503, "busy")
+
+    if suite in {"leases", "lease-upload"}:
+        for path, refusal in [("/scan", (503, "lease_expired")),
+                              (STREAM, (408, "deadline_exceeded"))]:
+            with socket.create_connection(("127.0.0.1", worker.port), timeout=5) as conn:
+                partial_upload(conn, path)
+            scan_recovers(f"disconnect_during_upload {path}")
+
+            # Still connected, with no other request to reclaim the slot: the stalled request
+            # stops itself, well before its held upload settles after five seconds.
+            with socket.create_connection(("127.0.0.1", worker.port), timeout=5) as conn:
+                started = time.monotonic()
+                partial_upload(conn, path)
+                with closing(http.client.HTTPResponse(conn, method="POST")) as response:
+                    response.begin()
+                    assert (response.status, json.load(response)["error"]) == refusal
+                # The 1 s lease plus 250 ms, and before the held upload settles at 5 s.
+                took(started, 1.25, 4, "stalled upload answered")
+                scan_recovers(f"connected_stalled_upload {path}")
 
     if suite in {"leases", "lease-first-read"}:
         before = worker.metrics()
@@ -353,13 +376,23 @@ def lease_recovery(worker, tasks, large, suite):
             worker.refuses(request(small), 503, "busy")
         scan_recovers("disconnect_before_first_read")
 
+        started = time.monotonic()
+        conn, response = worker.submit(request(small), **{"x-test-hold": "before-read"})
+        with closing(conn), response:
+            _, _, _, metrics = decode(response, expected_error="deadline_exceeded")
+            assert metrics["table_gets"] == 0, metrics
+            took(started, 1, 4, "stalled stream failed")
+            scan_recovers("connected_stalled_stream")
+
     if suite == "lease-unread":
         # The normal lease is 120 seconds, so this must use the scan deadline.
+        started = time.monotonic()
         conn, response = worker.submit(request(large, remaining_ms=1500))
         with closing(conn), response:
             assert response.status == 200, response.status
             worker.refuses(request(small), 503, "busy")
             scan_recovers("connected_unread_stream")
+            took(started, 1.75, 5, "unread stream's slot was reused")
             settled = worker.metrics()["table_get"]
             decode(response, expected_error="deadline_exceeded")
             assert worker.metrics()["table_get"] == settled
