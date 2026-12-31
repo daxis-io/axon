@@ -187,6 +187,10 @@ pub enum MarkerError {
     /// Another run's marker holds the execution id.
     #[error("execution {0} is marked running by another run")]
     Conflict(String),
+    /// Failed before any owner-slot write was sent, so no claim can land later.
+    #[error(transparent)]
+    Unclaimed(StoreError),
+    /// Failed after an owner-slot write was sent: the slot may be claimed, now or later.
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -223,11 +227,12 @@ pub async fn mark_running<S: CommitStore + ?Sized>(
     marker: &RunningMarkerV1,
 ) -> Result<(), MarkerError> {
     let id = &marker.execution_id;
-    let key = checked_marker_key(root, id, &marker.owner)?;
+    let key = checked_marker_key(root, id, &marker.owner).map_err(MarkerError::Unclaimed)?;
     // A pre-upgrade live marker still owns the execution.
     if store
         .get(&running_marker_key(root, id), MAX_RUNNING_MARKER_BYTES)
-        .await?
+        .await
+        .map_err(MarkerError::Unclaimed)?
         .is_some()
     {
         return Err(MarkerError::Conflict(id.clone()));
@@ -403,7 +408,8 @@ pub async fn fence_running<S: CommitStore + ?Sized>(
                         continue;
                     }
                     // A concurrent start or a lost acknowledgement: classify the durable record.
-                    Ok(false) | Err(crate::CoordError::Store(StoreError::Ambiguous { .. })) => {
+                    Ok(false) => coordinator.execution(&id).await,
+                    Err(crate::CoordError::Store(e)) if e.is_ambiguous() => {
                         coordinator.execution(&id).await
                     }
                     Err(e) => Err(e),

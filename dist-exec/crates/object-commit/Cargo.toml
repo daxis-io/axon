@@ -8,8 +8,8 @@ description = "Exactly-once object commit protocol for contract version 3 over c
 [features]
 default = []
 # Native-only: an object_store-backed CommitStore, a wall clock and OS-random instance ids.
-# Never enable on wasm32.
-native = ["dep:object_store", "dep:getrandom"]
+# Never enable on wasm32. `cloud-base` exposes the HTTP status of a failure, without a client.
+native = ["dep:object_store", "object_store/cloud-base", "dep:getrandom"]
 # The backend-agnostic protocol scenario suite, shared by the in-memory, object_store and
 # local R2 tests.
 conformance = []

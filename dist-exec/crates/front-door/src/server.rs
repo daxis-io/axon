@@ -47,7 +47,7 @@ use crate::api::{
     MAX_REQUEST_BYTES,
 };
 use crate::budget::{
-    check, estimate_with_native_resends, Ledger, PricingV1, SpendGuardV1, StartError,
+    check, estimate_with_native_resends, Ledger, PricingV1, Refund, SpendGuardV1, StartError,
 };
 use crate::ops::TableOps;
 use crate::plan::{plan, Catalog, PlanDefaults, PlanFailure, Planned};
@@ -194,6 +194,10 @@ fn body(
         detail,
     })
     .unwrap_or_default()
+}
+
+fn retryable_body(code: &str, message: Option<String>) -> serde_json::Value {
+    body(code, message, Some(serde_json::json!({"retryable": true})))
 }
 
 fn reply(status: StatusCode, value: serde_json::Value, retry_after: Option<u64>) -> Response {
@@ -424,7 +428,9 @@ impl FrontDoor {
                     body(
                         "stopped",
                         Some(record.describe()),
-                        Some(serde_json::json!({"stopped_by": record.stopped_by})),
+                        Some(
+                            serde_json::json!({"stopped_by": record.stopped_by, "retryable": true}),
+                        ),
                     ),
                     retry,
                 ))
@@ -435,10 +441,9 @@ impl FrontDoor {
                     .fetch_add(1, Ordering::Relaxed);
                 Some(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    body(
+                    retryable_body(
                         "stop_unknown",
                         Some("the STOP record cannot be read".into()),
-                        None,
                     ),
                     retry,
                 ))
@@ -610,19 +615,73 @@ impl FrontDoor {
         self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
         reply(
             StatusCode::SERVICE_UNAVAILABLE,
-            body("busy", Some("table workload limit reached".into()), None),
+            retryable_body("busy", Some("table workload limit reached".into())),
             Some(self.config.retry_after_secs),
         )
     }
 
-    /// A failed refund may leave an open charge until the ledger window rolls.
-    /// Keep that conservative accounting visible without changing the refusal.
-    async fn refund_unused(&self, reservation: &crate::budget::Reservation) {
-        if self.ledger.refund(reservation, now_ms()).await.is_err() {
-            self.counters
-                .refund_unconfirmed
-                .fetch_add(1, Ordering::Relaxed);
+    fn charge_uncertain(&self, id: &str, message: String) -> Response {
+        let value = body("ledger_charge_uncertain", Some(message), None);
+        self.finish(id, StatusCode::SERVICE_UNAVAILABLE, value.clone());
+        reply(StatusCode::SERVICE_UNAVAILABLE, value, None)
+    }
+
+    async fn refund_unused(
+        &self,
+        id: &str,
+        reservation: &crate::budget::Reservation,
+    ) -> Option<Response> {
+        self.refund_refusal(id, self.ledger.refund(reservation).await)
+    }
+
+    /// The final answer that replaces a refusal whose refund does not permit a retry.
+    fn refund_refusal(
+        &self,
+        id: &str,
+        refund: Result<Refund, crate::budget::LedgerError>,
+    ) -> Option<Response> {
+        match refund {
+            Ok(Refund::Released | Refund::WindowExpired) => None,
+            Ok(Refund::NotOpen | Refund::Unresolved) | Err(_) => {
+                self.counters
+                    .refund_unconfirmed
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(self.charge_uncertain(id, "the reservation refund was not confirmed".into()))
+            }
         }
+    }
+
+    /// Refunds and releases the marker side by side for a query whose driver never ran. True
+    /// only if the release was acknowledged by the deadline.
+    async fn refund_and_unmark(
+        &self,
+        id: &str,
+        owner: &str,
+        reservation: &crate::budget::Reservation,
+    ) -> (Result<Refund, crate::budget::LedgerError>, bool) {
+        let unmark = axon_object_commit::unmark_running(
+            self.config.run.output.as_ref(),
+            &self.config.run.authorized,
+            id,
+            owner,
+        );
+        let (refund, unmarked) = self.ledger.refund_with(reservation, unmark).await;
+        // `Ok(false)` only says the slot did not hold this token when read or released. An
+        // uncertain claim can still land after that. After an acknowledged claim nothing else
+        // should have changed the slot, so that is unexplained. Neither permits a retry.
+        let released = matches!(unmarked, Some(Ok(true)));
+        if !released {
+            eprintln!("refused {id}; running marker release unconfirmed: {unmarked:?}");
+        }
+        (refund, released)
+    }
+
+    /// Final and unmarked, so not retryable: the owner slot would refuse the same id.
+    fn marker_unconfirmed(&self, id: &str) -> Response {
+        let message = "the running marker release was not confirmed".into();
+        let value = body("control_unavailable", Some(message), None);
+        self.finish(id, StatusCode::SERVICE_UNAVAILABLE, value.clone());
+        reply(StatusCode::SERVICE_UNAVAILABLE, value, None)
     }
 
     /// `POST /v1/queries` (authenticated by the route).
@@ -778,14 +837,13 @@ impl FrontDoor {
             self.forget(&id);
             return reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body(
+                retryable_body(
                     "busy",
                     Some(format!(
                         "{} requests outstanding (the bound is {})",
                         self.admission.outstanding(),
                         self.admission.max_outstanding()
                     )),
-                    None,
                 ),
                 Some(self.config.retry_after_secs),
             );
@@ -894,7 +952,12 @@ impl FrontDoor {
             .wait_left(start_before_ms.saturating_sub(now_ms()))
             .min(start_before.saturating_duration_since(Instant::now()));
         let cancelled = |reason| {
-            let (status, value) = self.failure(RunError::Cancelled(reason));
+            let (status, mut value) = self.failure(RunError::Cancelled(reason));
+            // STOP can interrupt planning or admission before the driver ever runs.
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                value["detail"] = serde_json::json!({"retryable": true});
+                return reply(status, value, Some(self.config.retry_after_secs.max(5)));
+            }
             reply(status, value, None)
         };
         let planner_start = Instant::now();
@@ -912,7 +975,7 @@ impl FrontDoor {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
             return refuse(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body("busy", Some("planning capacity is full".into()), None),
+                retryable_body("busy", Some("planning capacity is full".into())),
                 Some(self.config.retry_after_secs),
             ));
         };
@@ -1039,24 +1102,34 @@ impl FrontDoor {
         // Every reservation attempt has its own random 128-bit operation id, kept across that
         // attempt's compare-and-swap retries (idempotent ledger changes); never derived from
         // the execution id or the clock, so two coordinators can never share a charge.
+        let ledger_unavailable = |message| {
+            reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                retryable_body("ledger_unavailable", Some(message)),
+                Some(self.config.retry_after_secs),
+            )
+        };
         let op_id = match crate::budget::new_reservation_id() {
             Ok(op_id) => op_id,
-            Err(e) => {
-                return refuse(reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    body("ledger_unavailable", Some(e), None),
-                    Some(self.config.retry_after_secs),
-                ))
-            }
+            Err(e) => return refuse(ledger_unavailable(e)),
         };
-        let reservation = match self.ledger.reserve(&op_id, &estimate, now_ms()).await {
+        let mut reservation = match self
+            .ledger
+            .reserve_by(
+                &op_id,
+                &estimate,
+                now_ms(),
+                start_before.into(),
+                (start_before + Duration::from_millis(start_margin_ms)).into(),
+            )
+            .await
+        {
             Ok(r) => r,
             Err(crate::budget::LedgerError::Unavailable(message)) => {
-                return refuse(reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    body("ledger_unavailable", Some(message), None),
-                    Some(self.config.retry_after_secs),
-                ));
+                return refuse(ledger_unavailable(message));
+            }
+            Err(crate::budget::LedgerError::Ambiguous(message)) => {
+                return self.charge_uncertain(&id, message);
             }
             Err(crate::budget::LedgerError::Refused(refusal)) => {
                 self.counters
@@ -1086,7 +1159,9 @@ impl FrontDoor {
             Ok(Ok(permit)) => permit,
             refusal => {
                 drop(ticket);
-                self.refund_unused(&reservation).await;
+                if let Some(response) = self.refund_unused(&id, &reservation).await {
+                    return response;
+                }
                 if let Err(reason) = refusal {
                     return refuse(cancelled(reason));
                 }
@@ -1095,14 +1170,13 @@ impl FrontDoor {
                 }
                 return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    body(
+                    retryable_body(
                         "busy",
                         Some(format!(
                             "{} executions running, {} queued",
                             self.admission.running(),
                             self.admission.queued()
                         )),
-                        None,
                     ),
                     Some(self.config.retry_after_secs),
                 ));
@@ -1123,14 +1197,18 @@ impl FrontDoor {
         if let Some(response) = refusal {
             drop(permit);
             drop(ticket);
-            self.refund_unused(&reservation).await;
+            if let Some(response) = self.refund_unused(&id, &reservation).await {
+                return response;
+            }
             return refuse(response);
         }
         // The wait, reservation or STOP check may have consumed the remaining time.
         if past_cutoff() {
             drop(permit);
             drop(ticket);
-            self.refund_unused(&reservation).await;
+            if let Some(response) = self.refund_unused(&id, &reservation).await {
+                return response;
+            }
             return refuse(deadline_response());
         };
         // The running marker, durable before the execution record exists: a STOP's fence then
@@ -1147,10 +1225,12 @@ impl FrontDoor {
             Err(e) => {
                 drop(permit);
                 drop(ticket);
-                self.refund_unused(&reservation).await;
+                if let Some(response) = self.refund_unused(&id, &reservation).await {
+                    return response;
+                }
                 return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    body("control_unavailable", Some(e.to_string()), None),
+                    retryable_body("control_unavailable", Some(e.to_string())),
                     Some(self.config.retry_after_secs),
                 ));
             }
@@ -1163,7 +1243,9 @@ impl FrontDoor {
                 Err(e) => {
                     drop(permit);
                     drop(ticket);
-                    self.refund_unused(&reservation).await;
+                    if let Some(response) = self.refund_unused(&id, &reservation).await {
+                        return response;
+                    }
                     return refuse(error(
                         StatusCode::BAD_REQUEST,
                         "invalid_execution_id",
@@ -1183,7 +1265,18 @@ impl FrontDoor {
         {
             drop(permit);
             drop(ticket);
-            self.refund_unused(&reservation).await;
+            // `Store` means a claim was sent and may land. `Unclaimed` has nothing to release.
+            let (refund, unmarked) = if matches!(e, axon_object_commit::MarkerError::Store(_)) {
+                self.refund_and_unmark(&id, &owner, &reservation).await
+            } else {
+                (self.ledger.refund(&reservation).await, true)
+            };
+            if let Some(response) = self.refund_refusal(&id, refund) {
+                return response;
+            }
+            if !unmarked {
+                return self.marker_unconfirmed(&id);
+            }
             if let axon_object_commit::MarkerError::Conflict(_) = e {
                 return refuse(error(
                     StatusCode::CONFLICT,
@@ -1193,32 +1286,24 @@ impl FrontDoor {
             }
             return refuse(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body(
+                retryable_body(
                     "control_unavailable",
                     Some(format!("the running marker cannot be written: {e}")),
-                    None,
                 ),
                 Some(self.config.retry_after_secs),
             ));
         }
         // Recheck STOP once the owned marker is listable, before consuming the reservation.
-        let ledger_unavailable = |message| {
-            reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                body("ledger_unavailable", Some(message), None),
-                Some(self.config.retry_after_secs),
-            )
-        };
         let stop = match pending.wait(self.stop_state()).await {
             Ok(state) => self.stopped_response(state),
             Err(reason) => Some(cancelled(reason)),
         };
         let refusal = match stop {
-            Some(response) => Some((response, true)),
+            Some(response) => Some(Ok(response)),
             None => match self
                 .ledger
                 .consume_start(
-                    &reservation,
+                    &mut reservation,
                     start_before_ms,
                     start_before.into(),
                     &axon_object_commit::clock::SystemClock,
@@ -1226,38 +1311,36 @@ impl FrontDoor {
                 .await
             {
                 Ok(()) => None,
-                Err(StartError::Deadline) => Some((deadline_response(), true)),
-                Err(StartError::Window) => Some((
-                    ledger_unavailable("the spend reservation is outside its ledger window".into()),
-                    true,
-                )),
-                Err(StartError::Unavailable(message)) => Some((ledger_unavailable(message), true)),
-                Err(StartError::Ambiguous(message)) => Some((
-                    ledger_unavailable(format!(
-                        "{message}; the write may have committed and the charge was not refunded"
-                    )),
-                    false,
-                )),
+                Err(StartError::Deadline) => Some(Ok(deadline_response())),
+                Err(StartError::Window) => Some(Ok(ledger_unavailable(
+                    "the spend reservation is outside its ledger window".into(),
+                ))),
+                Err(StartError::Unavailable(message)) => Some(Ok(ledger_unavailable(message))),
+                Err(StartError::Ambiguous(message)) => Some(Err(message)),
             },
         };
-        if let Some((response, refund)) = refusal {
+        if let Some(refusal) = refusal {
             // The driver has not been called, even if the ledger start was ambiguous.
             drop(permit);
             drop(ticket);
-            let unmarked = axon_object_commit::unmark_running(
-                self.config.run.output.as_ref(),
-                &self.config.run.authorized,
-                &id,
-                &owner,
-            )
-            .await;
-            if !matches!(unmarked, Ok(true)) {
-                eprintln!(
-                    "start refused for {id}; running marker release unconfirmed: {unmarked:?}"
-                );
-            }
-            if refund {
-                self.refund_unused(&reservation).await;
+            let (refund, unmarked) = self.refund_and_unmark(&id, &owner, &reservation).await;
+            let response = match refusal {
+                Ok(response) => {
+                    if let Some(response) = self.refund_refusal(&id, refund) {
+                        return response;
+                    }
+                    response
+                }
+                // `Released` excludes a reservation with an uncertain PUT, which can land even
+                // after its refund. What is left here is a start that only met conflicts.
+                Err(message) if refund == Ok(Refund::Released) => ledger_unavailable(message),
+                Err(message) => {
+                    return self
+                        .charge_uncertain(&id, format!("{message}; the write may have committed"))
+                }
+            };
+            if !unmarked {
+                return self.marker_unconfirmed(&id);
             }
             return refuse(response);
         }
@@ -1447,7 +1530,7 @@ impl FrontDoor {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
             return reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                body("busy", None, None),
+                retryable_body("busy", None),
                 Some(self.config.retry_after_secs),
             );
         };

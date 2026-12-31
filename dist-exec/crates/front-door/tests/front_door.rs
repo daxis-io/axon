@@ -322,6 +322,7 @@ async fn saturation_queues_a_bounded_number_then_answers_busy_with_retry_after()
         "{body}"
     );
     assert_eq!(retry.as_deref(), Some("3"));
+    assert_eq!(body["detail"]["retryable"], true);
     assert_eq!(first.await.unwrap().0, 200);
     assert_eq!(second.await.unwrap().0, 200);
     let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
@@ -419,6 +420,7 @@ async fn stop_refuses_new_queries_cancels_running_ones_and_executors_drain() {
         (503, Some("stopped")),
         "{body}"
     );
+    assert_ne!(body["detail"]["retryable"], true);
     assert!(retry.is_none() || retry.as_deref() == Some("5"));
     assert_eq!(
         stack.execution_state("stopped-1").await.as_deref(),
@@ -433,6 +435,7 @@ async fn stop_refuses_new_queries_cancels_running_ones_and_executors_drain() {
     .await;
     assert_eq!((status, body["error"].as_str()), (503, Some("stopped")));
     assert_eq!(body["detail"]["stopped_by"], "ops-oncall");
+    assert_eq!(body["detail"]["retryable"], true);
     assert_eq!(retry.as_deref(), Some("5"));
     assert_eq!(stack.execution_state("stopped-2").await, None);
     // The executor refuses new tasks and drains what it had in flight.
@@ -1089,6 +1092,7 @@ async fn a_queued_reservation_cannot_start_after_the_durable_window_rolls() {
         (503, Some("ledger_unavailable"))
     );
     assert_eq!(retry.as_deref(), Some("3"));
+    assert_eq!(body["detail"]["retryable"], true);
     assert_ne!(holder.await.unwrap().0, 200);
     assert!(stack.execution_state("rollover").await.is_none());
     assert!(marker(&stack, "rollover").await.is_none());
@@ -1102,8 +1106,93 @@ async fn a_queued_reservation_cannot_start_after_the_durable_window_rolls() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_ambiguous_start_never_invokes_the_driver_and_releases_its_admission() {
-    for (fault, open) in [(Fault::FailBefore, 1), (Fault::FailAfter, 0)] {
+async fn pre_start_refusals_reuse_the_id_only_without_a_charge() {
+    let read = || FaultRule::new(Op::Get, LEDGER_RECORD, Fault::FailBefore);
+    let marker = || FaultRule::new(Op::Get, "_ops/running/retry", Fault::FailBefore);
+    // Each case: the faults, the code, whether it is final and the charge its refusal leaves.
+    for (faults, code, is_final, charges) in [
+        (vec![read()], "ledger_unavailable", false, 0),
+        // The legacy marker read fails before any claim is sent.
+        (vec![marker()], "control_unavailable", false, 0),
+        // The slot claim may be in flight, and the release then finds no slot.
+        (
+            vec![
+                FaultRule::new(Op::PutIfAbsent, "_ops/owners/retry", Fault::FailBefore),
+                FaultRule::new(Op::Get, "_ops/owners/retry", Fault::FailBefore),
+            ],
+            "control_unavailable",
+            true,
+            0,
+        ),
+        // The slot was claimed before the owner-specific marker write failed.
+        (
+            vec![FaultRule::new(
+                Op::PutIfAbsent,
+                "_ops/running/retry~",
+                Fault::FailBefore,
+            )],
+            "control_unavailable",
+            false,
+            0,
+        ),
+        // Reservation applied, acknowledgement lost, then the reconciliation read fails.
+        (
+            vec![
+                FaultRule::new(Op::PutIfAbsent, LEDGER_RECORD, Fault::FailAfter),
+                read().skip(1),
+            ],
+            "ledger_charge_uncertain",
+            true,
+            1,
+        ),
+        // The marker read fails, and the refund cannot read the reservation.
+        (
+            vec![marker(), read().skip(1)],
+            "ledger_charge_uncertain",
+            true,
+            1,
+        ),
+    ] {
+        let mut stack = Stack::new(1).await;
+        let store = Arc::new(faults.into_iter().fold(
+            FaultyStore::new(stack.output.clone()),
+            FaultyStore::with_rule,
+        ));
+        let pool = stack.executor_url.clone();
+        let (url, _) = stack
+            .front_door_with(&pool, LEAF_SECRET, 1, 0, None, |config| {
+                config.run.output = store.clone();
+            })
+            .await;
+        let request = export_query("retry", 60_000);
+        let (status, retry, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (503, Some(code)),
+            "{body}"
+        );
+        assert_eq!(retry.as_deref(), (!is_final).then_some("3"));
+        assert_eq!(body["detail"]["retryable"] == true, !is_final);
+        let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        if is_final {
+            assert_eq!(status, 503);
+            assert_eq!(replay, body);
+        } else {
+            assert_eq!(status, 200, "{replay}");
+        }
+        let (_, metrics) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
+        assert_eq!(metrics["started"], usize::from(!is_final));
+        // A retried ID ran and left its own charge.
+        assert_eq!(
+            metrics["ledger"]["executions"],
+            if is_final { charges } else { 1 }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_start_ack_stays_final_and_an_unapplied_start_is_written_again() {
+    for fault in [Fault::FailBefore, Fault::FailAfter] {
         let mut stack = Stack::new(1).await;
         let store = Arc::new(
             FaultyStore::new(stack.output.clone()).with_rule(FaultRule::new(
@@ -1120,32 +1209,45 @@ async fn an_ambiguous_start_never_invokes_the_driver_and_releases_its_admission(
             .await;
         let request = export_query("ambiguous", 60_000);
         let (status, retry, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
-        assert_eq!(
-            (status, body["error"].as_str()),
-            (503, Some("ledger_unavailable"))
-        );
-        assert_eq!(retry.as_deref(), Some("3"));
+        let applied = fault == Fault::FailAfter;
+        assert_eq!(retry, None);
+        if applied {
+            assert_eq!(status, 503);
+            assert_eq!(body["error"], "ledger_charge_uncertain");
+            assert!(stack.execution_state("ambiguous").await.is_none());
+        } else {
+            assert_eq!(status, 200, "{body}");
+        }
         assert_eq!(store.faults_fired(), 1);
-        assert!(stack.execution_state("ambiguous").await.is_none());
         assert!(marker(&stack, "ambiguous").await.is_none());
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
-        assert_eq!(m["started"], 0);
+        assert_eq!(m["started"], usize::from(!applied));
         assert_eq!(m["running"], 0);
         assert_eq!(m["queued"], 0);
         assert_eq!(m["ledger"]["executions"], 1);
-        assert_eq!(m["ledger"]["open"].as_object().unwrap().len(), open);
+        assert!(m["ledger"]["open"].as_object().unwrap().is_empty());
 
-        // With one outstanding slot and the same id, this also needs the ticket and owner.
-        let (status, _, body) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
-        assert_eq!(status, 200, "{body}");
+        let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        if applied {
+            assert_eq!(status, 503);
+            assert_eq!(replay, body);
+        } else {
+            assert_eq!(status, 200, "{replay}");
+        }
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
-        assert_eq!(m["started"], 1);
-        assert_eq!(m["ledger"]["executions"], 2);
+        assert_eq!(m["started"], usize::from(!applied));
+        assert_eq!(m["ledger"]["executions"], 1);
+        let other = export_query("another", 60_000);
+        let (status, _, body) = post_query(&url, Some(COORDINATOR_SECRET), &other).await;
+        assert_eq!(
+            status, 200,
+            "the only admission slot should be free: {body}"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup() {
+async fn a_stalled_start_and_marker_cleanup_are_answered_by_the_deadline() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::sync::{watch, Notify};
     use tokio::time::timeout;
@@ -1156,7 +1258,7 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
         let cleaning = Arc::new(Notify::new());
         // Dropping the senders also releases both gates if an assertion fails.
         let (_keep_stalled, stalled) = watch::channel(false);
-        let (release_cleanup, cleanup_gate) = watch::channel(false);
+        let (_keep_cleaning, cleanup_gate) = watch::channel(false);
         let store = Arc::new(HookStore {
             inner: stack.output.clone(),
             authorized: stack.authorized.clone(),
@@ -1194,30 +1296,40 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
             })
             .await;
         let request_timeout = Duration::from_secs(10);
+        let deadline = axon_dist_harness::control::commit_skew_ms() + 250 + 1_500;
+        let request = export_query("stalled", deadline);
+        let sent = std::time::Instant::now();
         let first = tokio::spawn({
-            let url = url.clone();
-            async move {
-                let deadline = axon_dist_harness::control::commit_skew_ms() + 250 + 1_500;
-                post_query(
-                    &url,
-                    Some(COORDINATOR_SECRET),
-                    &export_query("stalled", deadline),
-                )
-                .await
-            }
+            let (url, request) = (url.clone(), request.clone());
+            async move { post_query(&url, Some(COORDINATOR_SECRET), &request).await }
         });
         timeout(request_timeout, entered.notified()).await.unwrap();
         timeout(request_timeout, cleaning.notified()).await.unwrap();
+        // The cleanup gate stays closed. The refund and the reply do not wait for it.
+        let (status, retry, body) = timeout(request_timeout, first).await.unwrap().unwrap();
+        let elapsed = sent.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(deadline + 750),
+            "{elapsed:?} for a deadline of {deadline} ms"
+        );
+        let code = if stall_on == Op::Get {
+            "control_unavailable"
+        } else {
+            "ledger_charge_uncertain"
+        };
+        assert_eq!((status, body["error"].as_str()), (503, Some(code)));
+        assert_eq!(retry, None);
+        assert_ne!(body["detail"]["retryable"], true);
         assert!(marker(&stack, "stalled").await.is_some());
-        assert!(stack.execution_state("stalled").await.is_none());
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
         assert_eq!(m["started"], 0);
         assert_eq!(m["running"], 0);
         assert_eq!(m["queued"], 0);
-        assert_eq!(m["ledger"]["executions"], 1);
-        assert_eq!(m["ledger"]["open"].as_object().unwrap().len(), 1);
-        assert!(!first.is_finished(), "owner cleanup is still blocked");
+        assert_eq!(m["ledger"]["executions"], 0);
 
+        // The same ID stays final. The admission slot is free for another.
+        let (status, _, replay) = post_query(&url, Some(COORDINATOR_SECRET), &request).await;
+        assert_eq!((status, replay), (503, body));
         let (status, _, body) = timeout(
             request_timeout,
             post_query(
@@ -1229,31 +1341,11 @@ async fn a_stalled_start_read_or_write_releases_capacity_before_marker_cleanup()
         .await
         .unwrap();
         assert_eq!(status, 200, "both in-memory permits were released: {body}");
-        release_cleanup.send(true).unwrap();
-        let (status, retry, body) = timeout(request_timeout, first).await.unwrap().unwrap();
-        if stall_on == Op::Get {
-            assert_eq!(
-                (status, body["error"].as_str()),
-                (504, Some("deadline_exceeded"))
-            );
-        } else {
-            assert_eq!(
-                (status, body["error"].as_str()),
-                (503, Some("ledger_unavailable"))
-            );
-            assert_eq!(retry.as_deref(), Some("3"));
-            assert!(body["message"]
-                .as_str()
-                .unwrap()
-                .contains("may have committed"));
-        }
-        assert!(marker(&stack, "stalled").await.is_none());
         assert!(stack.execution_state("stalled").await.is_none());
         let (_, m) = get_json(&url, "/v1/metrics", Some(COORDINATOR_SECRET)).await;
         assert_eq!(m["started"], 1, "only the second query started");
-        let kept = usize::from(stall_on == Op::PutIfMatch);
-        assert_eq!(m["ledger"]["executions"], kept + 1);
-        assert_eq!(m["ledger"]["open"].as_object().unwrap().len(), kept);
+        assert_eq!(m["ledger"]["executions"], 1);
+        assert!(m["ledger"]["open"].as_object().unwrap().is_empty());
     }
 }
 

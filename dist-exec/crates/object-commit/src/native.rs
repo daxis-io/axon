@@ -26,6 +26,19 @@ use crate::store::{
     CommitStore, ETag, ListedObject, PutIfAbsent, PutIfMatch, StoreError, StoreFuture, StoredObject,
 };
 
+/// The final response was HTTP 429. `object_store` exposes its status and body but no headers, so
+/// a `Retry-After` is not available here.
+fn throttled(error: &OsError) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = source {
+        if let Some(retry) = e.downcast_ref::<object_store::RetryError>() {
+            return retry.status().is_some_and(|status| status.as_u16() == 429);
+        }
+        source = e.source();
+    }
+    false
+}
+
 /// A [`CommitStore`] backed by any `object_store` implementation. Object keys map to
 /// `Path::parse(key)`, the same mapping the scan leaf's `ObjectStoreRangeReader` uses.
 pub struct ObjectStoreCommitStore {
@@ -62,6 +75,11 @@ impl ObjectStoreCommitStore {
                 op,
                 key: key.into(),
                 message: e.to_string(),
+            },
+            other if throttled(&other) => StoreError::Throttled {
+                op,
+                key: key.into(),
+                message: other.to_string(),
             },
             // Anything else may or may not have reached the backend.
             other => StoreError::Ambiguous {

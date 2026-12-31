@@ -614,10 +614,22 @@ export function makeFrontDoor(mode) {
 
   // Only explicit pre-dispatch refusals allow a fresh send. For instance, 503 stopped
   // can also be a settled cancellation, and a transport failure proves nothing.
-  function beforeStart(status, answer, retryAfter) {
+  function beforeStart(status, answer) {
     if (status === 429 && ["global_budget_exhausted", "tenant_busy"].includes(answer?.error)) return true;
-    return status === 503 && (answer?.error === "busy" || answer?.error === "stop_unknown" ||
-      (answer?.error === "stopped" && retryAfter && answer?.detail?.stopped_by));
+    if (status !== 503) return false;
+    // Older coordinators could return these codes with Retry-After even if a charge remained.
+    if (["ledger_unavailable", "control_unavailable", "busy", "stop_unknown", "stopped"].includes(answer.error)) {
+      return answer.detail?.retryable === true;
+    }
+    return [
+      "tenant_admission_unavailable",
+      // Container and mode gates refuse before forwarding the coordinator POST.
+      "coordinator_unavailable", "coordinator_drain_required", "container_unavailable",
+      "container_in_local_entry", "container_not_ready", "start_record_unavailable", "container_config_stale",
+      "private_intercept_failed", "private_intercept_unavailable",
+      "private_not_enabled", "private_binding_missing", "private_configuration_invalid", "hosted_not_authorized",
+      "invalid_coordinator_pool", "not_a_local_deployment", "hosted_settings_in_local_entry",
+    ].includes(answer.error);
   }
 
   // One Durable Object per execution. The claim and alarm must commit before the first
@@ -696,7 +708,7 @@ export function makeFrontDoor(mode) {
         await this.ctx.storage.transaction(async tx => {
           const current = await tx.get("request_v1");
           if (current?.attempt !== claim.attempt || current.retryable || await tx.get("answer")) return;
-          if (beforeStart(status, answer, retryAfter)) {
+          if (beforeStart(status, answer)) {
             await tx.put("request_v1", { ...claim, retryable: true });
             await tx.deleteAlarm();
           } else {

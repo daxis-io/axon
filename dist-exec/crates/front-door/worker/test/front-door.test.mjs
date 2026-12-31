@@ -496,7 +496,7 @@ function submission(overrides = {}) {
 }
 
 test("the execution Durable Object checks the secret, forwards, records and replays", async () => {
-  const answers = [Response.json({ error: "busy" }, { status: 503, headers: { "retry-after": "2" } }), Response.json(published)];
+  const answers = [Response.json({ error: "busy", detail: { retryable: true } }, { status: 503, headers: { "retry-after": "2" } }), Response.json(published)];
   const e = env({ COORDINATOR: namespace(() => answers.shift()) });
   const ctx = { storage: storage() };
   const execution = new Execution(ctx, e);
@@ -923,7 +923,7 @@ test("placement precedes dispatch and survives refusal, restart, growth, status,
     assert.equal(await ctx.storage.get("execution_id"), "q-2");
     assert.equal(await ctx.storage.get("coordinator_index"), 1);
     calls.push([name, new URL(req.url).pathname]);
-    return Response.json({ error: "busy" }, { status: 503 });
+    return Response.json({ error: "busy", detail: { retryable: true } }, { status: 503 });
   });
   assert.equal((await new Execution(ctx, first).fetch(query("q-2"))).status, 503);
   const grown = { ...pool(4), COORDINATOR: first.COORDINATOR };
@@ -1242,7 +1242,7 @@ test("hint failures are advisory and cannot transfer ownership after a refusal",
     const ctx = { storage: storage() };
     const { e } = adaptivePool();
     e.PLACEMENT_HINTS = failure;
-    e.COORDINATOR = namespace(() => Response.json({ error: "busy" }, { status: 503 }));
+    e.COORDINATOR = namespace(() => Response.json({ error: "busy", detail: { retryable: true } }, { status: 503 }));
     assert.equal((await new Execution(ctx, e).fetch(query())).status, 503);
     assert.deepEqual(await ctx.storage.get("placement_decision"),
       { primary: 2, secondary: 1, choice: 2, primary_load: null, secondary_load: null });
@@ -1308,7 +1308,7 @@ test("legacy owners, singleton, default hash and unauthorized submissions do not
   const { e } = adaptivePool();
   const ctx = { storage: storage() };
   // Simulate a bound, retryable singleton created before coordinator_index existed.
-  const singleton = env({ COORDINATOR: namespace(() => Response.json({ error: "busy" }, { status: 503 })) });
+  const singleton = env({ COORDINATOR: namespace(() => Response.json({ error: "busy", detail: { retryable: true } }, { status: 503 })) });
   assert.equal((await new Execution(ctx, singleton).fetch(query())).status, 503);
   ctx.storage.map.delete("coordinator_index");
   assert.equal((await new Execution(ctx, e).fetch(query())).status, 200);
@@ -1661,4 +1661,65 @@ test("a hosted pool checks tenant capacity against one coordinator and one scan 
   e.AXON_TENANTS = JSON.stringify([{ ...alpha, max_cpu_slots: 1 }]);
   assert.equal((await hostedWorker.fetch(query("alpha_a", alpha.secret), e)).status, 200);
   assert.equal(e.EXECUTION.calls[0].id, "tenant:alpha_a");
+});
+
+for (const refusal of [
+  { error: "busy", detail: { retryable: true } }, { error: "stop_unknown", detail: { retryable: true } }, { error: "stopped", detail: { stopped_by: "operator", retryable: true } },
+  { error: "stopped", detail: { retryable: true } },
+  { error: "ledger_unavailable", detail: { retryable: true } },
+  { error: "control_unavailable", detail: { retryable: true } }, { error: "tenant_admission_unavailable" },
+  ...["coordinator_unavailable", "coordinator_drain_required", "container_unavailable",
+    "container_in_local_entry", "container_not_ready", "start_record_unavailable", "container_config_stale",
+    "private_intercept_failed", "private_intercept_unavailable",
+    "private_not_enabled", "private_binding_missing", "private_configuration_invalid", "hosted_not_authorized",
+    "invalid_coordinator_pool", "not_a_local_deployment", "hosted_settings_in_local_entry"].map(error => ({ error })),
+]) {
+  test(`pre-start 503 ${refusal.error}${refusal.detail?.stopped_by ? " by operator" : ""} allows one same-ID retry after restart`, async () => {
+    const ctx = { storage: storage() };
+    const responses = [Response.json(refusal, { status: 503, headers: { "retry-after": "3" } }), Response.json(published)];
+    const e = env({ COORDINATOR: namespace(() => responses.shift()) });
+    const first = await new Execution(ctx, e).fetch(query());
+    assert.equal(first.status, 503);
+    assert.equal(first.headers.get("retry-after"), "3");
+    assert.equal(await ctx.storage.get("alarm"), undefined);
+    const restarted = new Execution(ctx, e);
+    assert.equal((await restarted.fetch(submission({ deadline_ms: 2000 }))).status, 409);
+    const copies = await Promise.all([restarted.fetch(query()), restarted.fetch(query())]);
+    assert.ok(copies.some(r => r.status === 200));
+    assert.ok(copies.every(r => [200, 409].includes(r.status)));
+    assert.deepEqual(await (await new Execution(ctx, e).fetch(query())).json(), published);
+    assert.deepEqual(e.COORDINATOR.calls.map(c => c.method), ["POST", "POST"]);
+  });
+}
+
+for (const refusal of [
+  { error: "ledger_unavailable" }, { error: "ledger_unavailable", detail: { retryable: "true" } },
+  { error: "control_unavailable" }, { error: "busy" }, { error: "stop_unknown" },
+  { error: "stopped", detail: { stopped_by: "operator" } }, { error: "private_export_unavailable" },
+  { error: "ledger_charge_uncertain" }, { error: "stopped" }, { error: "unknown", detail: { retryable: true } },
+]) {
+  test(`terminal or legacy 503 ${JSON.stringify(refusal)} survives restart`, async () => {
+    const ctx = { storage: storage() };
+    const e = env({ COORDINATOR: namespace(() => Response.json(refusal, { status: 503, headers: { "retry-after": "3" } })) });
+    for (let i = 0; i < 2; i++) {
+      const response = await new Execution(ctx, e).fetch(query());
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), refusal);
+    }
+    assert.equal(e.COORDINATOR.calls.length, 1);
+  });
+}
+
+test("hosted and private executions distinguish a refused reservation from a possible charge", async () => {
+  const { privateDoor } = await import("../src/private.js");
+  for (const Door of [HostedExecution, privateDoor.Execution]) {
+    const ctx = { storage: storage() };
+    const answers = [{ error: "ledger_unavailable", detail: { retryable: true } }, { error: "ledger_charge_uncertain" }];
+    const e = hosted({ PRIVATE_M3: "1", LEAF: { fetch() {} },
+      COORDINATOR: namespace(() => Response.json(answers.shift(), { status: 503 })) });
+    for (const error of ["ledger_unavailable", "ledger_charge_uncertain", "ledger_charge_uncertain"]) {
+      assert.equal((await (await new Door(ctx, e).fetch(query())).json()).error, error);
+    }
+    assert.deepEqual(e.COORDINATOR.calls.map(c => c.method), ["POST", "POST"]);
+  }
 });

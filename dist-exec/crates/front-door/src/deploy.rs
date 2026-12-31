@@ -347,6 +347,8 @@ fn output_store(
     transport: Option<&Transport>,
 ) -> Result<Arc<dyn CommitStore>, String> {
     let uri = root.url();
+    let control_bucket = var(env, "CONTROL_BUCKET");
+    let mut ledger_builder = None;
     let store: Arc<dyn ObjectStore> = if uri.starts_with("file:///") && transport.is_none() {
         Arc::new(object_store::local::LocalFileSystem::new())
     } else {
@@ -361,40 +363,47 @@ fn output_store(
                     .map_err(|e| e.to_string())?,
             )
         } else {
-            S3Settings::resolve(env, &bucket, &["OUTPUT"]).build_with("output", transport)?
+            let settings = S3Settings::resolve(env, &bucket, &["OUTPUT"]);
+            if transport.is_none() && control_bucket.is_none() {
+                ledger_builder = Some(settings.builder.clone());
+            }
+            settings.build_with("output", transport)?
         }
     };
-    with_control(env, Arc::new(ObjectStoreCommitStore::new(store)), transport)
-}
-
-/// `CONTROL_BUCKET`: control records (`_control/`, `_ops/`) in their own bucket, under the same
-/// keys (`CONTROL_AWS_*`, each falling back to `OUTPUT_AWS_*`; `CONTROL_LOCAL_STORE_ROOT` in
-/// test mode). Without it, control records share the output store.
-fn with_control(
-    env: Lookup<'_>,
-    data: Arc<dyn CommitStore>,
-    transport: Option<&Transport>,
-) -> Result<Arc<dyn CommitStore>, String> {
-    let Some(bucket) = var(env, "CONTROL_BUCKET") else {
-        return Ok(data);
+    let data: Arc<dyn CommitStore> = Arc::new(ObjectStoreCommitStore::new(store));
+    // Control records use the same keys in CONTROL_BUCKET. CONTROL_AWS_* falls
+    // back to OUTPUT_AWS_*. Without a separate bucket they share the data store.
+    let output = if let Some(bucket) = control_bucket {
+        let control: Arc<dyn ObjectStore> =
+            match test_local(env, "CONTROL_LOCAL_STORE_ROOT").filter(|_| transport.is_none()) {
+                Some(dir) => {
+                    let dir = std::path::Path::new(&dir).join(&bucket);
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    Arc::new(
+                        object_store::local::LocalFileSystem::new_with_prefix(dir)
+                            .map_err(|e| e.to_string())?,
+                    )
+                }
+                None => {
+                    let settings = S3Settings::resolve(env, &bucket, &["OUTPUT", "CONTROL"]);
+                    if transport.is_none() {
+                        ledger_builder = Some(settings.builder.clone());
+                    }
+                    settings.build_with("control", transport)?
+                }
+            };
+        Arc::new(axon_object_commit::SplitStore::new(
+            data,
+            Arc::new(ObjectStoreCommitStore::new(control)) as Arc<dyn CommitStore>,
+        )) as Arc<dyn CommitStore>
+    } else {
+        data
     };
-    let control: Arc<dyn ObjectStore> =
-        match test_local(env, "CONTROL_LOCAL_STORE_ROOT").filter(|_| transport.is_none()) {
-            Some(dir) => {
-                let dir = std::path::Path::new(&dir).join(&bucket);
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                Arc::new(
-                    object_store::local::LocalFileSystem::new_with_prefix(dir)
-                        .map_err(|e| e.to_string())?,
-                )
-            }
-            None => S3Settings::resolve(env, &bucket, &["OUTPUT", "CONTROL"])
-                .build_with("control", transport)?,
-        };
-    Ok(Arc::new(axon_object_commit::SplitStore::new(
-        data,
-        Arc::new(ObjectStoreCommitStore::new(control)) as Arc<dyn CommitStore>,
-    )))
+    match ledger_builder {
+        Some(builder) => crate::budget::ledger_store::with_ledger_writer(output, root, builder),
+        // Private export's bounded transport already disables retries. Never bypass it.
+        None => Ok(output),
+    }
 }
 
 /// The output store alone (for `stop`, `resume`, `status`), counted.
