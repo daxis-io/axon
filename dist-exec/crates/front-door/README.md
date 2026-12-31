@@ -575,8 +575,9 @@ For a refusal before a start PUT, a confirmed release or durable window rollover
 preserves the original refusal, such as `busy` or `control_unavailable`. The
 coordinator releases local slots first. It then runs the refund and the owner-scoped
 marker cleanup side by side, including after a partial marker claim, and answers after
-both. Cleanup stops at the deadline, so it cannot delay the answer past it or skip the
-refund. If a slot claim may have been sent, only an acknowledged release confirms the
+both. Cleanup stops at the deadline, to within the timer's 1 ms resolution, so it cannot
+hold the answer or skip the refund. In that last millisecond it can still start one more
+storage call; its result does not permit a retry. If a slot claim may have been sent, only an acknowledged release confirms the
 cleanup. Otherwise the owner slot may still be held, now or later. The answer is
 then a final `503 control_unavailable` without `detail.retryable`, or
 `ledger_charge_uncertain` if the charge is also in doubt.
