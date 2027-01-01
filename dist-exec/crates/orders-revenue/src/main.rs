@@ -1,4 +1,5 @@
 //! Private single-request local process. The caller supplies a verified, immutable Delta directory.
+mod fixture_expiry;
 mod handoff;
 mod hosted_worker;
 mod local_worker;
@@ -617,6 +618,12 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--fixture-expire") {
+        let [_, file, sha, id] = args.as_slice() else {
+            return Err("expected fixture catalog, SHA-256 and execution ID".into());
+        };
+        return fixture_expiry::run(file, sha, id).await;
+    }
     if let [mode, file, sha] = args.as_slice() {
         if mode == "--authorized-handoff" {
             return handoff::serve(file, sha).await;
