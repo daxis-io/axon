@@ -338,6 +338,11 @@ fn lower_query_passthrough_bindings(
             "CTE and derived queries must remain pure passthrough projections in browser execution plans",
         )
     })?;
+    if select.selection.is_some() {
+        return Err(execution_plan_error(
+            "WHERE inside a CTE or derived table is not supported in browser execution plans",
+        ));
+    }
     if select.having.is_some()
         || matches!(select.group_by, GroupByExpr::All(_))
         || matches!(&select.group_by, GroupByExpr::Expressions(expressions, _) if !expressions.is_empty())
