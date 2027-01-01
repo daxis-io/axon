@@ -1422,9 +1422,10 @@ impl BootstrappedBrowserSnapshot {
         {
             return 0;
         }
-        let Some(constraint) =
-            lower_file_stats_pruning_constraint(selection, &BTreeSet::from([name.clone()]))
-        else {
+        let Some(constraint) = lower_file_stats_pruning_constraint(
+            selection,
+            PruningColumns::Exact(&BTreeSet::from([name.clone()])),
+        ) else {
             return 0;
         };
         let matches = |file: &BootstrappedBrowserFile| {
@@ -1722,7 +1723,7 @@ impl BrowserRuntimeSession {
             analyzed.query.as_ref(),
             &bootstrapped_snapshot,
             &planned,
-            bootstrap_selection.applied_partition_constraints.as_ref(),
+            bootstrap_selection.applied_partition_constraints,
         )?;
 
         Ok(PreparedBrowserExecution {
@@ -1804,9 +1805,9 @@ impl BrowserRuntimeSession {
         }
         let pruning_constraints = extract_browser_pruning_constraints(
             analyzed.query.as_ref(),
-            &prunable_partitions,
+            PruningColumns::FullSchema(&prunable_partitions),
             snapshot.partition_column_types(),
-            &stats_columns,
+            PruningColumns::FullSchema(&stats_columns),
         );
         let mut candidate_files = snapshot.active_files().iter().collect::<Vec<_>>();
         let partition_constraints = pruning_constraints
@@ -2908,9 +2909,9 @@ fn select_materialized_files_for_bootstrap<'a>(
     );
     let pruning_constraints = extract_browser_pruning_constraints(
         analyzed.query.as_ref(),
-        &prunable_partitions,
+        PruningColumns::Exact(&prunable_partitions),
         snapshot.partition_column_types(),
-        &delta_stats_columns,
+        PruningColumns::Exact(&delta_stats_columns),
     );
 
     let mut candidate_files = all_files.clone();
@@ -4221,6 +4222,10 @@ fn unambiguous_pruning_columns(
     partitions: &[String],
     mut fields: BTreeSet<String>,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
+    // An identically named file field represents the partition, not a second spelling.
+    for partition in partitions {
+        fields.remove(partition);
+    }
     let mut seen = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
     for name in partitions.iter().chain(&fields) {
@@ -4238,13 +4243,20 @@ fn unambiguous_pruning_columns(
     (partitions, fields)
 }
 
+#[derive(Clone, Copy)]
+enum PruningColumns<'a> {
+    // Descriptor stats may omit a case peer. Only the full schema proves uniqueness.
+    Exact(&'a BTreeSet<String>),
+    FullSchema(&'a BTreeSet<String>),
+}
+
 fn extract_browser_pruning_constraints(
     query: &SqlQuery,
-    partition_columns: &BTreeSet<String>,
+    partition_columns: PruningColumns<'_>,
     partition_column_types: &BTreeMap<String, PartitionColumnType>,
-    file_stats_columns: &BTreeSet<String>,
+    file_stats_columns: PruningColumns<'_>,
 ) -> Option<BrowserPruningConstraints> {
-    if query.with.is_some() || (partition_columns.is_empty() && file_stats_columns.is_empty()) {
+    if query.with.is_some() {
         return None;
     }
 
@@ -4271,9 +4283,9 @@ fn extract_browser_pruning_constraints(
 
 fn lower_browser_pruning_constraints(
     expr: &SqlExpr,
-    partition_columns: &BTreeSet<String>,
+    partition_columns: PruningColumns<'_>,
     partition_column_types: &BTreeMap<String, PartitionColumnType>,
-    file_stats_columns: &BTreeSet<String>,
+    file_stats_columns: PruningColumns<'_>,
 ) -> Option<BrowserPruningConstraints> {
     match expr {
         SqlExpr::Nested(expr) => lower_browser_pruning_constraints(
@@ -4349,7 +4361,7 @@ fn merge_browser_pruning_constraints(
 
 fn lower_partition_pruning_constraint(
     expr: &SqlExpr,
-    partition_columns: &BTreeSet<String>,
+    partition_columns: PruningColumns<'_>,
     partition_column_types: &BTreeMap<String, PartitionColumnType>,
 ) -> Option<PartitionPruningConstraints> {
     match expr {
@@ -4441,7 +4453,7 @@ fn merge_partition_value_constraint(
 
 fn lower_file_stats_pruning_constraint(
     expr: &SqlExpr,
-    file_stats_columns: &BTreeSet<String>,
+    file_stats_columns: PruningColumns<'_>,
 ) -> Option<FileStatsPruningConstraint> {
     let SqlExpr::BinaryOp { left, op, right } = expr else {
         return None;
@@ -4457,7 +4469,7 @@ fn stats_column_integer_predicate(
     column_expr: &SqlExpr,
     op: &SqlBinaryOperator,
     literal_expr: &SqlExpr,
-    file_stats_columns: &BTreeSet<String>,
+    file_stats_columns: PruningColumns<'_>,
 ) -> Option<FileStatsPruningConstraint> {
     let column = pruning_column(column_expr, file_stats_columns)?;
     let literal = expr_i64_literal(literal_expr)?;
@@ -4487,7 +4499,7 @@ fn reverse_binary_operator(op: &SqlBinaryOperator) -> Option<SqlBinaryOperator> 
 fn partition_column_literal_pair(
     left: &SqlExpr,
     right: &SqlExpr,
-    partition_columns: &BTreeSet<String>,
+    partition_columns: PruningColumns<'_>,
     partition_column_types: &BTreeMap<String, PartitionColumnType>,
 ) -> Option<(String, Option<String>)> {
     if let Some(column) = pruning_column(left, partition_columns) {
@@ -4509,10 +4521,17 @@ fn column_identifier(expr: &SqlExpr) -> Option<&Ident> {
     }
 }
 
-fn pruning_column(expr: &SqlExpr, columns: &BTreeSet<String>) -> Option<String> {
+fn pruning_column(expr: &SqlExpr, columns: PruningColumns<'_>) -> Option<String> {
     let ident = column_identifier(expr)?;
-    let name = identifier_name(ident);
-    columns.contains(&name).then_some(name)
+    match columns {
+        PruningColumns::FullSchema(names) if ident.quote_style.is_none() => names
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(&ident.value))
+            .cloned(),
+        PruningColumns::Exact(names) | PruningColumns::FullSchema(names) => {
+            names.get(&identifier_name(ident)).cloned()
+        }
+    }
 }
 
 fn expr_named_column(expr: &SqlExpr, supported_columns: &BTreeSet<String>) -> Option<String> {

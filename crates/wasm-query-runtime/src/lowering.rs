@@ -30,31 +30,31 @@ impl BrowserSourceBindings<'_> {
         match self {
             Self::BaseTable(schema) => {
                 let ident = crate::column_identifier(expr)?;
-                let key = normalize_name(&ident.value);
-                let matches = schema
-                    .fields
-                    .iter()
-                    .map(|field| &field.name)
-                    .chain(&schema.partition_columns)
-                    .filter(|name| name.eq_ignore_ascii_case(&key));
-                let exact = if ident.quote_style.is_some() {
-                    &ident.value
-                } else {
-                    &key
-                };
-                let mut peers = matches.clone();
-                let first = peers.next()?;
-                if peers.next().is_some() {
-                    return matches.into_iter().find(|name| *name == exact).cloned();
-                }
-                // Keep normalized plan keys for unique columns.
-                (ident.quote_style.is_none() || first == exact).then_some(key)
+                base_column_key(schema, &ident.value, ident.quote_style.is_some())
             }
             Self::Named(bindings) => {
                 passthrough_binding_name(expr).and_then(|name| bindings.get(&name).cloned())
             }
         }
     }
+}
+
+fn base_column_key(schema: &BrowserSnapshotSchema, name: &str, quoted: bool) -> Option<String> {
+    let key = normalize_name(name);
+    let mut matches = schema
+        .fields
+        .iter()
+        .map(|field| &field.name)
+        .chain(&schema.partition_columns)
+        .filter(|column| column.eq_ignore_ascii_case(name));
+    let mut peers = matches.clone();
+    let first = peers.next()?;
+    if peers.any(|other| other != first) {
+        let exact = if quoted { name } else { &key };
+        return matches.find(|column| column.as_str() == exact).cloned();
+    }
+    // Keep normalized plan keys for unique columns.
+    (!quoted || first == name).then_some(key)
 }
 
 pub(super) fn lower_browser_execution_plan(
@@ -69,7 +69,7 @@ pub(super) fn lower_browser_execution_plan_with_applied_partition_constraints(
     query: &SqlQuery,
     snapshot: &BootstrappedBrowserSnapshot,
     planned: &BrowserPlannedQuery,
-    applied_partition_constraints: Option<&PartitionPruningConstraints>,
+    applied_partition_constraints: Option<PartitionPruningConstraints>,
 ) -> Result<BrowserExecutionPlan, QueryError> {
     let select = query
         .body
@@ -105,9 +105,19 @@ pub(super) fn lower_browser_execution_plan_with_applied_partition_constraints(
         group_by_columns,
         measures,
     });
+    // Use the same plan keys as the residual filter, including any physical case peers.
+    let applied = applied_partition_constraints.map(|constraints| PartitionPruningConstraints {
+        by_column: constraints
+            .by_column
+            .into_iter()
+            .filter_map(|(name, constraint)| {
+                base_column_key(&summary.schema, &name, true).map(|key| (key, constraint))
+            })
+            .collect(),
+    });
     let filter = strip_applied_partition_filter(
         lower_execution_filter(select.selection.as_ref(), &source_bindings)?,
-        applied_partition_constraints,
+        applied.as_ref(),
     );
     let order_by = lower_order_by_keys(query, &outputs)?;
     let required_columns = lower_required_columns(filter.as_ref(), &outputs, aggregation.as_ref());

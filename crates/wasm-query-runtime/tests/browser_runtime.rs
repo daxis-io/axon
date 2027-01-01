@@ -2219,6 +2219,17 @@ fn quoted_partition_filter_is_removed_after_bootstrap_pruning() {
             BrowserObjectSource::from_url(server.url_for_path(&file.path))
         })
         .unwrap();
+    let unquoted = QueryRequest::new(
+        snapshot.table_uri(),
+        "SELECT id FROM axon_table WHERE Year = 2024",
+        ExecutionTarget::BrowserWasm,
+    );
+    let prepared = runtime()
+        .block_on(session.prepare_execution(&snapshot, &unquoted))
+        .unwrap();
+    assert_eq!(prepared.bootstrapped_snapshot().active_files().len(), 2);
+    assert_eq!(prepared.planned_query().pruning.files_pruned, 1);
+
     let request = QueryRequest::new(
         snapshot.table_uri(),
         r#"SELECT id FROM axon_table WHERE "Year" = 2024"#,
