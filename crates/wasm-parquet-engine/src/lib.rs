@@ -3677,11 +3677,11 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
             .iter()
             .any(|field| matches!(field.data_type(), ArrowDataType::Decimal128(..)))
     });
-    let projection = projection_mask_for_required_columns(
+    let (projection, projected_names) = projection_mask_for_required_columns(
         arrow_metadata.parquet_schema(),
         target,
         required_columns,
-    );
+    )?;
     let scan_schema = match expected_schema {
         Some(expected) => decimal_scan_schema(
             arrow_metadata.schema(),
@@ -3706,6 +3706,13 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
     let (row_group_predicate, row_group_plan) = {
         let compatible = |predicate: &&ParquetRowGroupPruningPredicate| {
             let name = &predicate.column;
+            if target
+                .partition_values
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(name))
+            {
+                return false;
+            }
             let Some((_, width)) = signed_integer_stats_column(builder.metadata(), name) else {
                 return false;
             };
@@ -3904,7 +3911,6 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
     }
     let target_for_stream = target.clone();
     let preserve_parquet_names = expected_schema.is_some();
-    let required_columns = required_columns.to_vec();
     let partition_column_types = partition_column_types.clone();
     let mut builder = builder
         .with_row_groups(row_group_plan.row_groups)
@@ -3975,7 +3981,7 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
                 batch,
                 &target_for_stream,
                 &partition_column_types,
-                &required_columns,
+                &projected_names,
                 preserve_parquet_names,
             )
         })
@@ -4820,48 +4826,43 @@ fn projection_mask_for_required_columns(
     schema: &parquet::schema::types::SchemaDescriptor,
     target: &ScanTarget,
     required_columns: &[String],
-) -> ProjectionMask {
+) -> Result<(ProjectionMask, BTreeMap<String, String>), QueryError> {
     if required_columns.is_empty() {
-        return ProjectionMask::none(schema.num_columns());
+        return Ok((ProjectionMask::none(schema.num_columns()), BTreeMap::new()));
     }
-
-    let required_columns = required_columns
-        .iter()
-        .map(|column| normalize_name(column))
-        .collect::<BTreeSet<_>>();
-    let partition_columns = target
+    let mut names = target
         .partition_values
         .keys()
-        .map(|column| normalize_name(column))
+        .cloned()
         .collect::<BTreeSet<_>>();
-    let projected_columns = schema
-        .columns()
-        .iter()
-        .map(|column| column.path().string())
-        .filter(|column| {
-            let normalized = normalize_name(column);
-            required_columns.contains(&normalized) && !partition_columns.contains(&normalized)
-        })
-        .collect::<Vec<_>>();
-
-    if projected_columns.is_empty() {
-        ProjectionMask::none(schema.num_columns())
-    } else {
-        ProjectionMask::columns(schema, projected_columns.iter().map(String::as_str))
+    names.extend(schema.columns().iter().map(|column| column.path().string()));
+    // Resolve against both namespaces before a partition can hide a physical field.
+    let mut projected = BTreeMap::new();
+    for required in required_columns {
+        if names.contains(required) {
+            projected.insert(required.clone(), required.clone());
+        } else {
+            let fields = names.iter().map(String::as_str).enumerate();
+            if let Some(index) = resolve_projected_field(required, fields)? {
+                let name = names.iter().nth(index).expect("resolved field index");
+                projected.insert(name.clone(), normalize_name(required));
+            }
+        }
     }
+    let columns = projected
+        .keys()
+        .filter(|name| !target.partition_values.contains_key(*name));
+    let mask = ProjectionMask::columns(schema, columns.map(String::as_str));
+    Ok((mask, projected))
 }
 
 fn merge_partition_columns_into_batch(
     batch: RecordBatch,
     target: &ScanTarget,
     partition_column_types: &BTreeMap<String, PartitionColumnType>,
-    required_columns: &[String],
+    projected_names: &BTreeMap<String, String>,
     preserve_parquet_names: bool,
 ) -> Result<RecordBatch, QueryError> {
-    let required_columns = required_columns
-        .iter()
-        .map(|column| normalize_name(column))
-        .collect::<BTreeSet<_>>();
     let mut fields = batch
         .schema()
         .fields()
@@ -4872,7 +4873,10 @@ fn merge_partition_columns_into_batch(
                 Arc::clone(field)
             } else {
                 Arc::new(ArrowField::new(
-                    normalize_name(field.name()),
+                    projected_names
+                        .get(field.name())
+                        .cloned()
+                        .unwrap_or_else(|| normalize_name(field.name())),
                     field.data_type().clone(),
                     field.is_nullable(),
                 ))
@@ -4882,10 +4886,9 @@ fn merge_partition_columns_into_batch(
     let mut columns = batch.columns().to_vec();
 
     for (column, value) in &target.partition_values {
-        let normalized_column = normalize_name(column);
-        if !required_columns.is_empty() && !required_columns.contains(&normalized_column) {
+        let Some(output_name) = projected_names.get(column) else {
             continue;
-        }
+        };
 
         let partition_type = partition_column_type_for_name(partition_column_types, column)
             .ok_or_else(|| missing_partition_column_type_error(column))?;
@@ -4896,7 +4899,7 @@ fn merge_partition_columns_into_batch(
             batch.num_rows(),
         )?);
         fields.push(Arc::new(ArrowField::new(
-            normalized_column,
+            output_name.clone(),
             columns
                 .last()
                 .expect("pushed partition array should exist")

@@ -1889,6 +1889,379 @@ fn runtime_fails_open_when_prebootstrap_delta_stats_pruning_finds_zero_candidate
     assert!(result.rows().is_empty());
 }
 
+fn with_shadowing_files(test: impl FnOnce(&BrowserRuntimeSession, &MaterializedBrowserSnapshot)) {
+    let schema = Arc::new(parse_message_type(
+        "message schema { REQUIRED INT64 id; REQUIRED INT64 Value; REQUIRED INT64 value; REQUIRED INT64 Region; }",
+    ).unwrap());
+    let mut objects = BTreeMap::new();
+    let mut active_files = Vec::new();
+    for (path, id, upper, lower) in [("a.parquet", 1_i64, 20, 1), ("b.parquet", 2, 30, 30)] {
+        let mut bytes = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut bytes, schema.clone(), Default::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        for value in [id, upper, lower, upper] {
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<Int64Type>()
+                .write_batch(&[value], None, None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let bounds = serde_json::json!({"Value": upper, "value": lower});
+        active_files.push(ResolvedFileDescriptor {
+            path: path.into(),
+            size_bytes: bytes.len() as u64,
+            partition_values: BTreeMap::from([("region".into(), Some(lower.to_string()))]),
+            stats: Some(
+                serde_json::json!({"numRecords": 1, "minValues": bounds, "maxValues": bounds})
+                    .to_string(),
+            ),
+        });
+        objects.insert(format!("/{path}"), bytes);
+    }
+    let server = RequestCapturingObjectServer::from_objects(objects);
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = session
+        .materialize_resolved_snapshot(
+            &ResolvedSnapshotDescriptor {
+                table_uri: "gs://axon-fixtures/shadowing".into(),
+                snapshot_version: 0,
+                partition_column_types: BTreeMap::from([(
+                    "region".into(),
+                    PartitionColumnType::Int64,
+                )]),
+                browser_compatibility: CapabilityReport::default(),
+                required_capabilities: CapabilityReport::default(),
+                active_files,
+            },
+            |file| BrowserObjectSource::from_url(server.url_for_path(&file.path)),
+        )
+        .unwrap();
+    test(&session, &snapshot);
+}
+
+#[test]
+fn quoted_file_column_does_not_use_case_colliding_delta_stats() {
+    with_shadowing_files(|session, snapshot| {
+        let candidates = runtime()
+            .block_on(session.bootstrap_datafusion_sql_candidates(
+                snapshot,
+                "events",
+                r#"SELECT id FROM events WHERE "Value" > 10"#,
+            ))
+            .unwrap();
+        assert_eq!(candidates.bootstrapped_snapshot.active_files().len(), 2);
+    });
+}
+
+#[test]
+fn quoted_file_column_does_not_use_lowercase_partition() {
+    with_shadowing_files(|session, snapshot| {
+        let candidates = runtime()
+            .block_on(session.bootstrap_datafusion_sql_candidates(
+                snapshot,
+                "events",
+                r#"SELECT id FROM events WHERE "Region" IN (20, 30)"#,
+            ))
+            .unwrap();
+        assert_eq!(candidates.bootstrapped_snapshot.active_files().len(), 2);
+    });
+}
+
+#[test]
+fn unquoted_column_does_not_prune_on_ambiguous_stats() {
+    with_shadowing_files(|session, snapshot| {
+        let candidates = runtime()
+            .block_on(session.bootstrap_datafusion_sql_candidates(
+                snapshot,
+                "events",
+                "SELECT id FROM events WHERE value > 10",
+            ))
+            .unwrap();
+        assert_eq!(candidates.bootstrapped_snapshot.active_files().len(), 2);
+    });
+}
+
+#[test]
+fn legacy_scan_does_not_read_the_lowercase_file_column() {
+    assert_shadowing_rows(r#"SELECT id FROM axon_table WHERE "Value" > 10 ORDER BY id"#);
+}
+
+#[test]
+fn legacy_scan_does_not_read_the_lowercase_partition() {
+    assert_shadowing_rows(r#"SELECT id FROM axon_table WHERE "Region" IN (20, 30) ORDER BY id"#);
+}
+
+fn assert_shadowing_rows(sql: &str) {
+    with_shadowing_files(|session, snapshot| {
+        let request = QueryRequest::new(snapshot.table_uri(), sql, ExecutionTarget::BrowserWasm);
+        let prepared = runtime()
+            .block_on(session.prepare_execution(snapshot, &request))
+            .unwrap();
+        let result = runtime()
+            .block_on(session.execute_plan(snapshot, prepared.execution_plan()))
+            .unwrap();
+        assert_eq!(
+            result
+                .rows()
+                .iter()
+                .map(|row| row.values()[0].clone())
+                .collect::<Vec<_>>(),
+            vec![BrowserScalarValue::Int64(1), BrowserScalarValue::Int64(2)],
+            "{sql}"
+        );
+    });
+}
+
+#[test]
+fn cte_named_axon_table_does_not_prune_on_base_id() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = stats_bootstrapped_snapshot();
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        "WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) \
+         SELECT id FROM axon_table WHERE id > 3",
+        ExecutionTarget::BrowserWasm,
+    );
+    let plan = session.plan_query(&snapshot, &request).unwrap();
+    assert_eq!(
+        plan.candidate_file_count,
+        snapshot.active_files().len() as u64
+    );
+}
+
+fn passthrough_rows(sql: &str) -> Result<Vec<BrowserScalarValue>, query_contract::QueryError> {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let fixture = TestTableFixture::create_partitioned();
+    let resolved = partitioned_fixture_descriptor(&fixture);
+    let server = RequestCapturingObjectServer::from_fixture_paths(
+        &fixture,
+        resolved.active_files.iter().map(|file| file.path.clone()),
+    );
+    let snapshot = session
+        .materialize_resolved_snapshot(&resolved, |file| {
+            BrowserObjectSource::from_url(server.url_for_path(&file.path))
+        })
+        .unwrap();
+    let request = QueryRequest::new(snapshot.table_uri(), sql, ExecutionTarget::BrowserWasm);
+    let prepared = runtime().block_on(session.prepare_execution(&snapshot, &request))?;
+    let result = runtime().block_on(session.execute_plan(&snapshot, prepared.execution_plan()))?;
+    Ok(result
+        .rows()
+        .iter()
+        .map(|row| row.values()[0].clone())
+        .collect())
+}
+
+#[test]
+fn cte_named_axon_table_filters_and_projects_swapped_columns() {
+    let rows = passthrough_rows(
+        "WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) \
+         SELECT id FROM axon_table WHERE value > 5",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![BrowserScalarValue::Int64(60)]);
+}
+
+fn assert_passthrough_refused(sql: &str, reason: &str) {
+    let error = passthrough_rows(sql).expect_err(sql);
+    assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+    assert!(error.message.contains(reason), "{sql} returned {error:?}");
+}
+
+#[test]
+fn cte_where_is_not_silently_dropped() {
+    assert_passthrough_refused(
+        "WITH t AS (SELECT id FROM axon_table WHERE id > 3) SELECT id FROM t",
+        "WHERE",
+    );
+}
+
+#[test]
+fn derived_where_is_not_silently_dropped() {
+    assert_passthrough_refused(
+        "SELECT id FROM (SELECT id FROM axon_table WHERE id > 3) t",
+        "WHERE",
+    );
+}
+
+#[test]
+fn nested_derived_where_is_not_silently_dropped() {
+    assert_passthrough_refused("WITH t AS (SELECT id FROM (SELECT id FROM axon_table WHERE id > 3) d) SELECT COUNT(*) AS total FROM t", "WHERE");
+}
+
+#[test]
+fn chained_cte_where_is_not_silently_dropped() {
+    assert_passthrough_refused("WITH t AS (SELECT id, value FROM axon_table WHERE value >= 20), u AS (SELECT id FROM t) SELECT SUM(id) AS total FROM u", "WHERE");
+}
+
+#[test]
+fn nested_with_in_derived_table_is_refused() {
+    assert_passthrough_refused("SELECT id FROM (WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) SELECT id FROM axon_table) t", "nested WITH");
+}
+
+#[test]
+fn nested_with_in_cte_is_refused() {
+    assert_passthrough_refused("WITH t AS (WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) SELECT id FROM axon_table) SELECT id FROM t", "nested WITH");
+}
+
+#[test]
+fn quoted_cte_only_shadows_an_exact_reference() {
+    let sql =
+        r#"WITH "AXON_TABLE" AS (SELECT id AS value, value AS id FROM axon_table) SELECT id FROM "#;
+    let base = passthrough_rows(&format!("{sql}axon_table ORDER BY id")).unwrap();
+    let swapped = passthrough_rows(&format!(r#"{sql}"AXON_TABLE" ORDER BY id"#)).unwrap();
+    assert_eq!(
+        swapped,
+        (1..=6)
+            .map(|id| BrowserScalarValue::Int64(id * 10))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        base,
+        (1..=6).map(BrowserScalarValue::Int64).collect::<Vec<_>>()
+    );
+}
+
+fn mixed_case_snapshot(store_partition: bool) -> BootstrappedBrowserSnapshot {
+    let files = [(2024, 10), (2025, 20)]
+        .into_iter()
+        .map(|(year, value)| {
+            let mut metadata = simple_partition_metadata(100, 1);
+            metadata
+                .fields
+                .push(required_field("Value", BrowserParquetPhysicalType::Int64));
+            if store_partition {
+                metadata
+                    .fields
+                    .push(required_field("Year", BrowserParquetPhysicalType::Int64));
+            }
+            metadata.field_stats.insert(
+                "Value".into(),
+                BrowserParquetFieldStats {
+                    min_i64: Some(value),
+                    max_i64: Some(value),
+                    null_count: Some(0),
+                },
+            );
+            bootstrapped_file(
+                &format!("{year}.parquet"),
+                100,
+                BTreeMap::from([("Year".into(), Some(year.to_string()))]),
+                metadata,
+            )
+        })
+        .collect();
+    BootstrappedBrowserSnapshot::new_with_partition_column_types(
+        "gs://axon-fixtures/mixed",
+        1,
+        files,
+        BTreeMap::from([("Year".into(), PartitionColumnType::Int64)]),
+    )
+    .unwrap()
+}
+
+fn assert_one_file_pruned(predicate: &str, store_partition: bool) {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = mixed_case_snapshot(store_partition);
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        format!("SELECT id FROM axon_table WHERE {predicate}"),
+        ExecutionTarget::BrowserWasm,
+    );
+    let plan = session.plan_query(&snapshot, &request).unwrap();
+    assert_eq!(plan.pruning.files_pruned, 1, "{predicate}");
+    assert_eq!(plan.candidate_paths, ["2024.parquet"]);
+}
+
+#[test]
+fn unquoted_year_prunes_unique_partition() {
+    assert_one_file_pruned("Year = 2024", false);
+}
+
+#[test]
+fn unquoted_value_prunes_unique_footer_stats() {
+    assert_one_file_pruned("Value < 15", false);
+}
+
+#[test]
+fn identical_file_and_partition_spelling_still_prunes() {
+    assert_one_file_pruned(r#""Year" = 2024"#, true);
+}
+
+#[test]
+fn quoted_partition_filter_is_removed_after_bootstrap_pruning() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let fixture = TestTableFixture::create_integer_partitioned_mixed_case();
+    let resolver = SnapshotResolver::new(
+        LocalFileStorageHandler::default(),
+        DefaultJsonHandler::default(),
+        DefaultParquetHandler::default(),
+    );
+    let resolved = runtime()
+        .block_on(session.resolve_delta_snapshot(
+            &resolver,
+            SnapshotResolutionRequest {
+                table_uri: fixture.raw_table_path(),
+                snapshot_version: None,
+            },
+        ))
+        .unwrap();
+    let server = RequestCapturingObjectServer::from_fixture_paths(
+        &fixture,
+        resolved.active_files.iter().map(|file| file.path.clone()),
+    );
+    let snapshot = session
+        .materialize_resolved_snapshot(&resolved, |file| {
+            BrowserObjectSource::from_url(server.url_for_path(&file.path))
+        })
+        .unwrap();
+    let unquoted = QueryRequest::new(
+        snapshot.table_uri(),
+        "SELECT id FROM axon_table WHERE Year = 2024",
+        ExecutionTarget::BrowserWasm,
+    );
+    let prepared = runtime()
+        .block_on(session.prepare_execution(&snapshot, &unquoted))
+        .unwrap();
+    assert_eq!(prepared.bootstrapped_snapshot().active_files().len(), 2);
+    assert_eq!(prepared.planned_query().pruning.files_pruned, 1);
+
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        r#"SELECT id FROM axon_table WHERE "Year" = 2024"#,
+        ExecutionTarget::BrowserWasm,
+    );
+    let prepared = runtime()
+        .block_on(session.prepare_execution(&snapshot, &request))
+        .unwrap();
+    assert_eq!(prepared.bootstrapped_snapshot().active_files().len(), 1);
+    assert_eq!(prepared.execution_plan().filter(), None);
+}
+
+#[test]
+fn quoted_base_column_error_requires_exact_spelling() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = mixed_case_snapshot(false);
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        r#"SELECT "value" FROM axon_table"#,
+        ExecutionTarget::BrowserWasm,
+    );
+    let error = session
+        .build_execution_plan(&snapshot, &request)
+        .unwrap_err();
+    assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+    assert!(
+        error.message.contains("exact spelling"),
+        "{}",
+        error.message
+    );
+}
+
 #[test]
 fn runtime_pushes_integer_filters_into_parquet_row_group_pruning() {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
