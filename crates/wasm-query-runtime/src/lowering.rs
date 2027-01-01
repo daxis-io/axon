@@ -20,15 +20,36 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
-enum BrowserSourceBindings {
-    BaseTable,
+enum BrowserSourceBindings<'a> {
+    BaseTable(&'a BrowserSnapshotSchema),
     Named(BTreeMap<String, String>),
 }
 
-impl BrowserSourceBindings {
+impl BrowserSourceBindings<'_> {
     fn resolve_passthrough_expr(&self, expr: &SqlExpr) -> Option<String> {
         match self {
-            Self::BaseTable => crate::physical_column_name(expr),
+            Self::BaseTable(schema) => {
+                let ident = crate::column_identifier(expr)?;
+                let key = normalize_name(&ident.value);
+                let matches = schema
+                    .fields
+                    .iter()
+                    .map(|field| &field.name)
+                    .chain(&schema.partition_columns)
+                    .filter(|name| name.eq_ignore_ascii_case(&key));
+                let exact = if ident.quote_style.is_some() {
+                    &ident.value
+                } else {
+                    &key
+                };
+                let mut peers = matches.clone();
+                let first = peers.next()?;
+                if peers.next().is_some() {
+                    return matches.into_iter().find(|name| *name == exact).cloned();
+                }
+                // Keep normalized plan keys for unique columns.
+                (ident.quote_style.is_none() || first == exact).then_some(key)
+            }
             Self::Named(bindings) => {
                 passthrough_binding_name(expr).and_then(|name| bindings.get(&name).cloned())
             }
@@ -54,7 +75,8 @@ pub(super) fn lower_browser_execution_plan_with_applied_partition_constraints(
         .body
         .as_select()
         .ok_or_else(|| execution_plan_error("browser execution plans require a SELECT query"))?;
-    let source_bindings = lower_query_source_bindings(query)?;
+    let summary = snapshot.summarize()?;
+    let source_bindings = lower_query_source_bindings(query, &summary.schema)?;
     let group_by_columns = lower_group_by_columns(select, &source_bindings)?;
     if select.having.is_some() {
         return Err(execution_plan_error(
@@ -62,7 +84,6 @@ pub(super) fn lower_browser_execution_plan_with_applied_partition_constraints(
         ));
     }
 
-    let summary = snapshot.summarize()?;
     let (outputs, measures) = lower_select_outputs(select, &source_bindings, &summary.schema)?;
     validate_unique_execution_output_names(&outputs)?;
     let grouped_query = !group_by_columns.is_empty();
@@ -205,7 +226,10 @@ fn browser_scalar_to_partition_literal(literal: &BrowserScalarValue) -> Option<S
     }
 }
 
-fn lower_query_source_bindings(query: &SqlQuery) -> Result<BrowserSourceBindings, QueryError> {
+fn lower_query_source_bindings<'a>(
+    query: &SqlQuery,
+    schema: &'a BrowserSnapshotSchema,
+) -> Result<BrowserSourceBindings<'a>, QueryError> {
     let mut cte_bindings = BTreeMap::new();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
@@ -215,7 +239,8 @@ fn lower_query_source_bindings(query: &SqlQuery) -> Result<BrowserSourceBindings
                 ));
             }
 
-            let bindings = lower_query_passthrough_bindings(cte.query.as_ref(), &cte_bindings)?;
+            let bindings =
+                lower_query_passthrough_bindings(schema, cte.query.as_ref(), &cte_bindings)?;
             cte_bindings.insert(normalize_name(&cte.alias.name.value), bindings);
         }
     }
@@ -233,13 +258,14 @@ fn lower_query_source_bindings(query: &SqlQuery) -> Result<BrowserSourceBindings
         ));
     }
 
-    lower_table_factor_bindings(&source.relation, &cte_bindings)
+    lower_table_factor_bindings(schema, &source.relation, &cte_bindings)
 }
 
-fn lower_table_factor_bindings(
+fn lower_table_factor_bindings<'a>(
+    schema: &'a BrowserSnapshotSchema,
     table_factor: &SqlTableFactor,
     cte_bindings: &BTreeMap<String, BTreeMap<String, String>>,
-) -> Result<BrowserSourceBindings, QueryError> {
+) -> Result<BrowserSourceBindings<'a>, QueryError> {
     match table_factor {
         SqlTableFactor::Table { name, alias, .. } => {
             if alias
@@ -256,7 +282,7 @@ fn lower_table_factor_bindings(
             if let Some(bindings) = cte_bindings.get(&relation_name) {
                 Ok(BrowserSourceBindings::Named(bindings.clone()))
             } else if relation_name == DEFAULT_TABLE_NAME {
-                Ok(BrowserSourceBindings::BaseTable)
+                Ok(BrowserSourceBindings::BaseTable(schema))
             } else {
                 Err(execution_plan_error("query must read only from axon_table"))
             }
@@ -274,7 +300,7 @@ fn lower_table_factor_bindings(
             }
 
             Ok(BrowserSourceBindings::Named(
-                lower_query_passthrough_bindings(subquery.as_ref(), cte_bindings)?,
+                lower_query_passthrough_bindings(schema, subquery.as_ref(), cte_bindings)?,
             ))
         }
         _ => Err(execution_plan_error("query must read only from axon_table")),
@@ -282,6 +308,7 @@ fn lower_table_factor_bindings(
 }
 
 fn lower_query_passthrough_bindings(
+    schema: &BrowserSnapshotSchema,
     query: &SqlQuery,
     cte_bindings: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<BTreeMap<String, String>, QueryError> {
@@ -316,7 +343,7 @@ fn lower_query_passthrough_bindings(
         ));
     }
 
-    let source_bindings = lower_table_factor_bindings(&source.relation, cte_bindings)?;
+    let source_bindings = lower_table_factor_bindings(schema, &source.relation, cte_bindings)?;
     let mut bindings = BTreeMap::new();
     for select_item in &select.projection {
         let (output_name, source_column) =
@@ -333,7 +360,7 @@ fn lower_query_passthrough_bindings(
 
 fn passthrough_output_binding(
     select_item: &SelectItem,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
 ) -> Result<(String, String), QueryError> {
     match select_item {
         SelectItem::ExprWithAlias { expr, alias } => {
@@ -365,7 +392,7 @@ fn passthrough_output_binding(
 
 fn lower_group_by_columns(
     select: &Select,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
 ) -> Result<Vec<String>, QueryError> {
     match &select.group_by {
         GroupByExpr::All(_) => Err(execution_plan_error(
@@ -388,7 +415,7 @@ fn lower_group_by_columns(
 
 fn lower_select_outputs(
     select: &Select,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
     schema: &BrowserSnapshotSchema,
 ) -> Result<(Vec<BrowserExecutionOutput>, Vec<BrowserAggregateMeasure>), QueryError> {
     let mut outputs = Vec::new();
@@ -414,7 +441,7 @@ fn lower_select_outputs(
 
 fn lower_aggregate_output(
     select_item: &SelectItem,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
     schema: &BrowserSnapshotSchema,
 ) -> Result<Option<(BrowserExecutionOutput, BrowserAggregateMeasure)>, QueryError> {
     let (expr, output_name) = match select_item {
@@ -498,7 +525,7 @@ fn lower_aggregate_output(
 
 fn lower_count_aggregate(
     function: &sqlparser::ast::Function,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
 ) -> Result<(BrowserAggregateFunction, Option<String>), QueryError> {
     validate_supported_aggregate_function(function)?;
     let args = single_function_argument(function)?;
@@ -520,7 +547,7 @@ fn lower_count_aggregate(
 
 fn lower_single_column_aggregate(
     function: &sqlparser::ast::Function,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
     aggregate_function: BrowserAggregateFunction,
 ) -> Result<(BrowserAggregateFunction, Option<String>), QueryError> {
     validate_supported_aggregate_function(function)?;
@@ -592,7 +619,7 @@ fn single_function_argument(
 
 fn lower_passthrough_output(
     select_item: &SelectItem,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
     schema: &BrowserSnapshotSchema,
 ) -> Result<BrowserExecutionOutput, QueryError> {
     let (output_name, source_column) = passthrough_output_binding(select_item, source_bindings)?;
@@ -749,7 +776,7 @@ fn lower_order_by_keys(
 
 fn lower_execution_filter(
     selection: Option<&SqlExpr>,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
 ) -> Result<Option<BrowserFilterExpr>, QueryError> {
     selection
         .map(|expr| lower_execution_filter_expr(expr, source_bindings))
@@ -758,7 +785,7 @@ fn lower_execution_filter(
 
 fn lower_execution_filter_expr(
     expr: &SqlExpr,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
 ) -> Result<BrowserFilterExpr, QueryError> {
     match expr {
         SqlExpr::Nested(expr) => lower_execution_filter_expr(expr, source_bindings),
@@ -819,7 +846,7 @@ fn lower_compare_filter(
     left: &SqlExpr,
     op: &SqlBinaryOperator,
     right: &SqlExpr,
-    source_bindings: &BrowserSourceBindings,
+    source_bindings: &BrowserSourceBindings<'_>,
 ) -> Option<BrowserFilterExpr> {
     if let Some(source_column) = source_bindings.resolve_passthrough_expr(left) {
         let literal = expr_non_null_scalar_value(right)?;

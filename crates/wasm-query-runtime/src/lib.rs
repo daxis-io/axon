@@ -4504,33 +4504,27 @@ fn partition_column_literal_pair(
     Some((column, expr_partition_literal_value(left, partition_type)?))
 }
 
-fn physical_column_name(expr: &SqlExpr) -> Option<String> {
-    let ident = match expr {
-        SqlExpr::Nested(expr) => return physical_column_name(expr),
-        SqlExpr::Identifier(ident) => ident,
-        SqlExpr::CompoundIdentifier(parts) => parts.last()?,
-        _ => return None,
-    };
-    Some(if ident.quote_style.is_some() {
-        ident.value.clone()
-    } else {
-        normalize_name(&ident.value)
-    })
+fn column_identifier(expr: &SqlExpr) -> Option<&Ident> {
+    match expr {
+        SqlExpr::Nested(expr) => column_identifier(expr),
+        SqlExpr::Identifier(ident) => Some(ident),
+        SqlExpr::CompoundIdentifier(parts) => parts.last(),
+        _ => None,
+    }
 }
 
 fn pruning_column(expr: &SqlExpr, columns: &BTreeSet<String>) -> Option<String> {
-    let name = physical_column_name(expr)?;
+    let ident = column_identifier(expr)?;
+    let name = if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        normalize_name(&ident.value)
+    };
     columns.contains(&name).then_some(name)
 }
 
 fn expr_named_column(expr: &SqlExpr, supported_columns: &BTreeSet<String>) -> Option<String> {
-    let column = match expr {
-        SqlExpr::Nested(expr) => return expr_named_column(expr, supported_columns),
-        SqlExpr::Identifier(ident) => normalize_name(&ident.value),
-        SqlExpr::CompoundIdentifier(parts) => normalize_name(&parts.last()?.value),
-        _ => return None,
-    };
-
+    let column = normalize_name(&column_identifier(expr)?.value);
     supported_columns.contains(&column).then_some(column)
 }
 
