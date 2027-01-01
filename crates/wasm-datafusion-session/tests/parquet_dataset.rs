@@ -1094,6 +1094,129 @@ fn open_delta_never_prunes_matching_files_from_descriptor_stats() {
     });
 }
 
+fn events_snapshot() -> (BrowserHttpSnapshotDescriptor, Vec<RequestCapturingServer>) {
+    let mut servers = Vec::new();
+    let mut active_files = Vec::new();
+    for (name, rows) in [("low", [(1, 5), (2, 7)]), ("high", [(3, 25), (4, 30)])] {
+        let bytes = parquet_bytes_with_i64_columns(&rows);
+        let size_bytes = bytes.len() as u64;
+        let etag = format!("\"{name}-v1\"");
+        let server = RequestCapturingServer::new_with_etag(bytes, Some(etag.clone()));
+        active_files.push(BrowserHttpFileDescriptor {
+            path: format!("{name}.parquet"),
+            url: server.url(),
+            size_bytes,
+            partition_values: BTreeMap::new(),
+            stats: None,
+            object_etag: Some(etag),
+        });
+        servers.push(server);
+    }
+    (
+        BrowserHttpSnapshotDescriptor {
+            table_uri: "https://example.invalid/events".into(),
+            snapshot_version: 2,
+            partition_column_types: BTreeMap::new(),
+            browser_compatibility: CapabilityReport::default(),
+            required_capabilities: CapabilityReport::default(),
+            active_files,
+        },
+        servers,
+    )
+}
+
+fn integers(bytes: &[u8]) -> Vec<i64> {
+    let mut values = Vec::new();
+    for batch in StreamReader::try_new(bytes, None).unwrap() {
+        let batch = batch.unwrap();
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        values.extend_from_slice(column.values());
+    }
+    values
+}
+
+#[test]
+fn footer_admission_requires_a_direct_physical_column() {
+    let guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let (snapshot, _servers) = events_snapshot();
+        let cap = snapshot.active_files[1].size_bytes;
+        let mut session =
+            BrowserDataFusionSession::new(browser_safe_http_config(), u64::MAX).unwrap();
+        let mut request = QueryRequest::new(
+            &snapshot.table_uri,
+            "SELECT id FROM (SELECT id, 11 AS value FROM events) AS t WHERE value > 10 ORDER BY id",
+            ExecutionTarget::BrowserWasm,
+        );
+        session.open_delta_table("events", snapshot).await.unwrap();
+        let full = session.sql("events", &request).await.unwrap();
+        assert_eq!(integers(&full.runtime_result.ipc_bytes), [1, 2, 3, 4]);
+        request.options.runtime_limits = Some(QueryRuntimeLimits {
+            max_scan_bytes: Some(cap),
+            ..Default::default()
+        });
+        let mut direct = request.clone();
+        direct.sql = "SELECT id FROM events AS e WHERE value > 10 ORDER BY id".into();
+        let result = session.sql("events", &direct).await.unwrap();
+        assert_eq!(integers(&result.runtime_result.ipc_bytes), [3, 4]);
+        let result = session.sql("events", &request).await;
+        drop(guard);
+        match result {
+            Ok(result) => panic!(
+                "derived predicate admitted under {cap} bytes with IDs {:?}",
+                integers(&result.runtime_result.ipc_bytes)
+            ),
+            Err(error) => assert_eq!(error.code, QueryErrorCode::FallbackRequired),
+        }
+    });
+}
+
+#[test]
+fn quoted_table_cannot_read_another_snapshot() {
+    let guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let (snapshot, _servers) = events_snapshot();
+        let mut session =
+            BrowserDataFusionSession::new(browser_safe_http_config(), u64::MAX).unwrap();
+        let mut request = QueryRequest::new(
+            &snapshot.table_uri,
+            "SELECT count(*) FROM events",
+            ExecutionTarget::BrowserWasm,
+        );
+        request.snapshot_version = Some(2);
+        let other = BrowserHttpSnapshotDescriptor {
+            table_uri: "https://example.invalid/other".into(),
+            snapshot_version: 99,
+            active_files: vec![],
+            ..snapshot.clone()
+        };
+        session.open_delta_table("events", snapshot).await.unwrap();
+        session.open_delta_table("\"EVENTS\"", other).await.unwrap();
+        let result = session.sql("events", &request).await.unwrap();
+        assert_eq!(integers(&result.runtime_result.ipc_bytes), [4]);
+        drop(guard);
+        for sql in [
+            "SELECT count(*) FROM \"EVENTS\"",
+            "SELECT (SELECT count(*) FROM \"EVENTS\") FROM events LIMIT 1",
+            "SELECT count(*) FROM events WHERE EXISTS (SELECT 1 FROM \"EVENTS\")",
+            "WITH t AS (SELECT * FROM \"EVENTS\") SELECT count(*) FROM t",
+        ] {
+            request.sql = sql.into();
+            match session.sql("events", &request).await {
+                Ok(result) => panic!(
+                    "{sql} returned {:?} for snapshot v2",
+                    integers(&result.runtime_result.ipc_bytes)
+                ),
+                Err(error) => assert_eq!(error.code, QueryErrorCode::InvalidRequest, "{sql}"),
+            }
+        }
+    });
+}
+
 #[test]
 fn open_delta_recovers_single_bound_admission_only_from_strong_footer_evidence() {
     let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
