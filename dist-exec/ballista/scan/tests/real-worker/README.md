@@ -12,6 +12,77 @@ Faults are at the proxy, workerd process or R2 binding. A 423 reply is produced
 by the real STOP service, not synthesized by the proxy. Its binding gets the
 test STOP marker only after a data frame is observed.
 
+## Paired local SQL measurements
+
+The functional suite prints one `local_sql_pairs` JSON line after adaptive parity passes.
+For each SQL query it runs native first, then repeats with Ballista first. Both use
+`multi-rg-dv` version 1, read both columns and collect all rows. Each native sample opens
+the Delta snapshot again, decodes it to a fresh in-memory table and runs DataFusion.
+Each Ballista sample starts a trusted query, uses one scan slot on the already running
+local Worker, and finishes the host. Timing excludes fixture provisioning, control calls
+and result comparison. The fixture and process caches have already seen other queries.
+
+The report requires identical typed schemas and row multisets across both paths and both
+orders. Every Worker request must have a matching receipt and the recorded GETs must match
+the Worker counter delta. A busy response, retry or reused job ID fails the trial.
+Use individual microsecond samples to inspect small-query overhead. Two pairs in a test
+build cannot estimate percentiles or decide production routing. Durable result publication,
+hosted startup, provider cost and the native Axon front door are outside this measurement.
+
+### File and scan-slot scaling
+
+The `functional` and `memory` commands each run `real_worker::paired::scaled` once
+against a fresh three-slot local Worker. The PR memory job reuses its optimized
+test executable in a separate process after checking the RSS caps. The new child
+does not inherit the RSS sampler or the per-case allocator override. Compare
+paths within each job. Separate runners and unverified cache state prevent
+attributing cross-job differences solely to compiler optimization. The manual
+`full` memory matrix keeps its existing scope.
+
+The generated v0 Delta tables have one row group per file and
+consecutive 64-bit IDs. The small tier has 8 files of 4,096 rows. The larger tier has
+32 files of 32,768 rows. Each query groups by ID modulo 256 or joins that key to a
+256-row dimension table and groups by region. The closed-form group counts and sums
+are checked independently in addition to exact schema and row parity.
+
+Each tier and query emits one `scaled_sql_pairs` JSON line. The four trials use host
+scan limits of 1, 3, 3, 1 in that order, alternating which path goes first. Native
+DataFusion uses three target partitions. The Ballista host has three virtual cores,
+one slice per task and adaptive planning disabled. The local proxy records one entry
+per request and checks the planned file URLs and row counts against the generated set.
+`proxy_peak` is the largest number of overlapping HTTP requests observed at the proxy.
+It does not establish simultaneous CPU use. `worker_bytes` sums the final receipts'
+fetched bytes. The Worker counter independently checks their total table GET count.
+The comparison excludes fixture creation, control calls and verification. The native
+path reads local files and the Worker uses local emulated R2. The two observations
+per slot count describe this fixture and test build only.
+
+### Direct DataFusion and Ballista on the same Worker
+
+Both PR jobs also run `real_worker::paired::matched` in a new child with its
+own three-slot Worker. Each trial compares two fresh query plans. Direct
+DataFusion binds the private HTTP runner to the admitted physical Delta
+scans inside the test process. A synthetic task identity distinguishes each
+query and scan slice. Ballista uses the existing trusted host, one slice per
+task, and its scheduler and executor. Both paths use three target partitions,
+the same snapshot planner over local metadata, identical SQL and one shared
+Worker and emulated R2 TABLES binding for Parquet. The local-file oracle runs
+separately for correctness and is outside these timings.
+
+Each `shared_worker_pairs` JSON line holds eight ordered pairs for one query
+and scale. Limits are 1, 3, 3, 1, 3, 1, 1, 3. Direct goes first on even
+zero-based pair indices. The report requires exact schemas and row multisets,
+closed-form group totals, the expected input files and row counts, complete
+attempt receipts, and equal positive scan counts, table GETs and fetched bytes
+within each pair. A query with a busy response or retry fails the run.
+
+Timing starts at query setup and ends after result collection and cleanup.
+Direct uses the test runtime. Ballista includes host startup, staging, result
+transfer and teardown. Time differences include all of these choices. Warm
+state is uncontrolled. Four observations per slot give a local crossover
+check only. Concurrent queries, hosted storage and durable publication costs
+require separate experiments. The benchmark adds no production routing.
+
 ## Bounds
 
 - A normal test query has 75 seconds. Local control and frame barriers have

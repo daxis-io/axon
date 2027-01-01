@@ -1,4 +1,5 @@
 //! The tests are started by the loopback workerd rig, one process per suite.
+mod paired;
 pub(crate) mod rss;
 use std::collections::HashSet;
 use std::fs;
@@ -110,6 +111,8 @@ pub(crate) fn received_failure(id: &Identity, code: FailureCode) {
 #[derive(Debug, Deserialize)]
 struct Request {
     identity: Identity,
+    #[serde(default)]
+    inputs: Vec<(String, u64)>,
     groups: usize,
     frames: usize,
     at_ms: u64,
@@ -900,6 +903,7 @@ async fn worker_adaptive_parity() {
     rig.command("resume").await;
     rig.reset("normal").await;
     parity(&rig).await;
+    paired::measure(&rig).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

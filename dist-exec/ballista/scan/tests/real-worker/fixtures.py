@@ -62,6 +62,29 @@ for index in range(130):
     files.append((name, 10))
 delta_table("many", [("id", "long"), ("value", "string")], files)
 
+# One row group per distinct data file. Keep keys unique across files for
+# the reference sum and use a many-to-one dimension join with known counts.
+for parts, per_file in [(8, 4096), (32, 32768)]:
+    name = f"paired-{parts}"
+    path = scratch / name
+    path.mkdir()
+    files = []
+    for index in range(parts):
+        filename = f"part-{index:03}.parquet"
+        ids = range(index * per_file, (index + 1) * per_file)
+        table = pa.table({"id": list(ids), "grp": [i % 256 for i in ids]})
+        pq.write_table(table, path / filename, row_group_size=per_file,
+                       compression="NONE", use_dictionary=False)
+        files.append((filename, per_file))
+    delta_table(name, [("id", "long"), ("grp", "long")], files)
+
+dimension = scratch / "paired-dim"
+dimension.mkdir()
+keys = list(range(256))
+pq.write_table(pa.table({"grp": keys, "region": [i % 16 for i in keys]}),
+               dimension / "dim.parquet", compression="NONE", use_dictionary=False)
+delta_table("paired-dim", [("grp", "long"), ("region", "long")], [("dim.parquet", 256)])
+
 rows, width = 1024, 3840
 rng = random.Random(0xA80)
 # Fresh full-byte entropy in every row keeps the Arrow shuffle incompressible.
