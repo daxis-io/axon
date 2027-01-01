@@ -108,6 +108,8 @@ pub struct ExportOptions {
 pub struct ExportMetrics {
     pub scan: Option<LeafMetricsV1>,
     pub parts: u64,
+    /// Parts emitted early to make room for the next row group's decode reservation.
+    pub decode_flushes: u64,
     pub rows: u64,
     pub bytes: u64,
     /// The encoder's byte budget, effective (advisory) part target and hard part ceiling.
@@ -132,6 +134,7 @@ impl ExportMetrics {
             ("peak_sink_bytes", self.encoder.peak_held_bytes),
             ("max_part_bytes", self.encoder.max_part_bytes),
             ("budget_flushes", self.encoder.budget_flushes),
+            ("decode_flushes", self.decode_flushes),
             (
                 "open_partition_flushes",
                 self.encoder.open_partition_flushes,
@@ -374,6 +377,12 @@ async fn run(
             )));
         }
     }
+    crate::exec::check_partition_literals(
+        &scan.files,
+        scan.limits
+            .max_buffered_bytes
+            .min(options.max_task_bytes.unwrap_or(u64::MAX)),
+    )?;
     let root = check_sink_root(sink, authorized, &scan.table.root_uri)?;
     // Part keys are fixed-width under the invocation's prefix, and the manifest is charged by
     // their planned bound: the key with the longest invocation id (an object key holds the id's

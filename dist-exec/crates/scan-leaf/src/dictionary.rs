@@ -1,4 +1,4 @@
-//! Admission of what an export's logical reconstruction allocates, before it allocates it.
+//! Admission of what a scan's logical reconstruction allocates, before it allocates it.
 //!
 //! Two things a decoded row group grows into are invisible in its physical size:
 //!
@@ -7,7 +7,7 @@
 //! - **literal columns** (Delta partition values, missing columns, row indices), which are
 //!   absent from the file and rebuilt once per row.
 //!
-//! For an export, byte-array leaves whose column chunk has a dictionary page are decoded as
+//! For every sink, byte-array leaves whose column chunk has a dictionary page are decoded as
 //! Arrow dictionaries ([`dictionary_hint`]), so the expansion happens here ([`expand`]) and its
 //! exact size ([`expanded_bytes`]) is known from the keys first. Literal widths are exact per row
 //! ([`reconstruction_row_bytes`]). The scan admits each row range of a decoded batch against
@@ -103,6 +103,63 @@ fn hint(
             other.clone()
         }
     }
+}
+
+/// Reserve the declared variable-width working set *before* Parquet can
+/// decompress a page. Without a page index a single value may occupy the
+/// entire chunk, regardless of the requested batch size. Charge the decoded
+/// page and Arrow values separately, plus offsets/keys and validity. Compact
+/// dictionaries stay compact here. Their expansion is admitted per range
+/// (or as a possible mixed-page spill) by the caller.
+pub(crate) fn decode_reserve(
+    group: &parquet::file::metadata::RowGroupMetaData,
+    mask: &parquet::arrow::ProjectionMask,
+    hinted: &[usize],
+) -> Result<u64> {
+    use parquet::basic::{Encoding, Type};
+    let mut bytes = 0u64;
+    for (leaf, chunk) in group.columns().iter().enumerate() {
+        if !mask.leaf_included(leaf)
+            || !matches!(
+                chunk.column_type(),
+                Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY
+            )
+        {
+            continue;
+        }
+        let overflow = || LeafError::limit("Parquet decode reservation overflow");
+        let page = u64::try_from(chunk.uncompressed_size())
+            .map_err(|_| LeafError::corrupt("negative Parquet column size"))?;
+        let count = u64::try_from(chunk.num_values())
+            .map_err(|_| LeafError::corrupt("negative Parquet value count"))?;
+        let values = if chunk.column_type() == Type::FIXED_LEN_BYTE_ARRAY {
+            let width = u64::try_from(chunk.column_descr().type_length())
+                .map_err(|_| LeafError::corrupt("invalid fixed byte array width"))?;
+            count.checked_mul(width).ok_or_else(overflow)?
+        } else if chunk.encodings().any(|e| e == Encoding::DELTA_BYTE_ARRAY)
+            || (!hinted.contains(&leaf)
+                && (chunk.dictionary_page_offset().is_some()
+                    || chunk.encodings().any(|e| {
+                        matches!(e, Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY)
+                    })))
+        {
+            // Prefix compression and implicit dictionary expansion can exceed
+            // the uncompressed page length. Older writers can omit this bound.
+            let size = chunk.unencoded_byte_array_data_bytes().ok_or_else(|| {
+                LeafError::unsupported("missing decoded size for encoded Parquet byte array")
+            })?;
+            u64::try_from(size).map_err(|_| LeafError::corrupt("negative decoded column size"))?
+        } else {
+            page
+        };
+        bytes = bytes
+            .checked_add(page)
+            .and_then(|n| n.checked_add(values))
+            .and_then(|n| n.checked_add(count.checked_mul(9)?))
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(overflow)?;
+    }
+    Ok(bytes)
 }
 
 /// True when `data_type` holds a dictionary anywhere.
