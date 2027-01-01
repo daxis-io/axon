@@ -28,7 +28,7 @@ enum BrowserSourceBindings {
 impl BrowserSourceBindings {
     fn resolve_passthrough_expr(&self, expr: &SqlExpr) -> Option<String> {
         match self {
-            Self::BaseTable => base_table_passthrough_column(expr),
+            Self::BaseTable => crate::physical_column_name(expr),
             Self::Named(bindings) => {
                 passthrough_binding_name(expr).and_then(|name| bindings.get(&name).cloned())
             }
@@ -253,10 +253,10 @@ fn lower_table_factor_bindings(
 
             let relation_name = object_name_to_relation_name(name)
                 .ok_or_else(|| execution_plan_error("query must read only from axon_table"))?;
-            if relation_name == DEFAULT_TABLE_NAME {
-                Ok(BrowserSourceBindings::BaseTable)
-            } else if let Some(bindings) = cte_bindings.get(&relation_name) {
+            if let Some(bindings) = cte_bindings.get(&relation_name) {
                 Ok(BrowserSourceBindings::Named(bindings.clone()))
+            } else if relation_name == DEFAULT_TABLE_NAME {
+                Ok(BrowserSourceBindings::BaseTable)
             } else {
                 Err(execution_plan_error("query must read only from axon_table"))
             }
@@ -628,11 +628,22 @@ fn execution_value_type_for_source_column(
     schema: &BrowserSnapshotSchema,
     source_column: &str,
 ) -> Option<BrowserExecutionValueType> {
-    let normalized_source = normalize_name(source_column);
+    let field = schema
+        .fields
+        .iter()
+        .find(|field| field.name == source_column);
+    if let Some(field) = field {
+        return execution_value_type_for_field(field);
+    }
     if let Some(partition_type) = schema
         .partition_column_types
-        .iter()
-        .find_map(|(name, ty)| (normalize_name(name) == normalized_source).then_some(*ty))
+        .get(source_column)
+        .or_else(|| {
+            schema
+                .partition_column_types
+                .iter()
+                .find_map(|(name, ty)| name.eq_ignore_ascii_case(source_column).then_some(ty))
+        })
     {
         return match partition_type {
             query_contract::PartitionColumnType::String => Some(BrowserExecutionValueType::String),
@@ -647,7 +658,7 @@ fn execution_value_type_for_source_column(
     schema
         .fields
         .iter()
-        .find(|field| normalize_name(&field.name) == normalized_source)
+        .find(|field| field.name.eq_ignore_ascii_case(source_column))
         .and_then(execution_value_type_for_field)
 }
 
@@ -693,10 +704,6 @@ fn passthrough_output_name(expr: &SqlExpr) -> Option<String> {
 }
 
 fn passthrough_binding_name(expr: &SqlExpr) -> Option<String> {
-    passthrough_output_name(expr)
-}
-
-fn base_table_passthrough_column(expr: &SqlExpr) -> Option<String> {
     passthrough_output_name(expr)
 }
 
