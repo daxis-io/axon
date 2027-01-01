@@ -2033,8 +2033,7 @@ fn cte_named_axon_table_does_not_prune_on_base_id() {
     );
 }
 
-#[test]
-fn cte_named_axon_table_filters_and_projects_swapped_columns() {
+fn passthrough_rows(sql: &str) -> Result<Vec<BrowserScalarValue>, query_contract::QueryError> {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
     let fixture = TestTableFixture::create_partitioned();
     let resolved = partitioned_fixture_descriptor(&fixture);
@@ -2047,25 +2046,182 @@ fn cte_named_axon_table_filters_and_projects_swapped_columns() {
             BrowserObjectSource::from_url(server.url_for_path(&file.path))
         })
         .unwrap();
-    let request = QueryRequest::new(
-        snapshot.table_uri(),
+    let request = QueryRequest::new(snapshot.table_uri(), sql, ExecutionTarget::BrowserWasm);
+    let prepared = runtime().block_on(session.prepare_execution(&snapshot, &request))?;
+    let result = runtime().block_on(session.execute_plan(&snapshot, prepared.execution_plan()))?;
+    Ok(result
+        .rows()
+        .iter()
+        .map(|row| row.values()[0].clone())
+        .collect())
+}
+
+#[test]
+fn cte_named_axon_table_filters_and_projects_swapped_columns() {
+    let rows = passthrough_rows(
         "WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) \
          SELECT id FROM axon_table WHERE value > 5",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![BrowserScalarValue::Int64(60)]);
+}
+
+fn assert_passthrough_refused(sql: &str, reason: &str) {
+    let error = passthrough_rows(sql).expect_err(sql);
+    assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+    assert!(error.message.contains(reason), "{sql} returned {error:?}");
+}
+
+#[test]
+fn nested_with_in_derived_table_is_refused() {
+    assert_passthrough_refused("SELECT id FROM (WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) SELECT id FROM axon_table) t", "nested WITH");
+}
+
+#[test]
+fn nested_with_in_cte_is_refused() {
+    assert_passthrough_refused("WITH t AS (WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) SELECT id FROM axon_table) SELECT id FROM t", "nested WITH");
+}
+
+#[test]
+fn quoted_cte_only_shadows_an_exact_reference() {
+    let sql =
+        r#"WITH "AXON_TABLE" AS (SELECT id AS value, value AS id FROM axon_table) SELECT id FROM "#;
+    let base = passthrough_rows(&format!("{sql}axon_table ORDER BY id")).unwrap();
+    let swapped = passthrough_rows(&format!(r#"{sql}"AXON_TABLE" ORDER BY id"#)).unwrap();
+    assert_eq!(
+        swapped,
+        (1..=6)
+            .map(|id| BrowserScalarValue::Int64(id * 10))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        base,
+        (1..=6).map(BrowserScalarValue::Int64).collect::<Vec<_>>()
+    );
+}
+
+fn mixed_case_snapshot(store_partition: bool) -> BootstrappedBrowserSnapshot {
+    let files = [(2024, 10), (2025, 20)]
+        .into_iter()
+        .map(|(year, value)| {
+            let mut metadata = simple_partition_metadata(100, 1);
+            metadata
+                .fields
+                .push(required_field("Value", BrowserParquetPhysicalType::Int64));
+            if store_partition {
+                metadata
+                    .fields
+                    .push(required_field("Year", BrowserParquetPhysicalType::Int64));
+            }
+            metadata.field_stats.insert(
+                "Value".into(),
+                BrowserParquetFieldStats {
+                    min_i64: Some(value),
+                    max_i64: Some(value),
+                    null_count: Some(0),
+                },
+            );
+            bootstrapped_file(
+                &format!("{year}.parquet"),
+                100,
+                BTreeMap::from([("Year".into(), Some(year.to_string()))]),
+                metadata,
+            )
+        })
+        .collect();
+    BootstrappedBrowserSnapshot::new_with_partition_column_types(
+        "gs://axon-fixtures/mixed",
+        1,
+        files,
+        BTreeMap::from([("Year".into(), PartitionColumnType::Int64)]),
+    )
+    .unwrap()
+}
+
+fn assert_one_file_pruned(predicate: &str, store_partition: bool) {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = mixed_case_snapshot(store_partition);
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        format!("SELECT id FROM axon_table WHERE {predicate}"),
+        ExecutionTarget::BrowserWasm,
+    );
+    let plan = session.plan_query(&snapshot, &request).unwrap();
+    assert_eq!(plan.pruning.files_pruned, 1, "{predicate}");
+    assert_eq!(plan.candidate_paths, ["2024.parquet"]);
+}
+
+#[test]
+fn unquoted_year_prunes_unique_partition() {
+    assert_one_file_pruned("Year = 2024", false);
+}
+
+#[test]
+fn unquoted_value_prunes_unique_footer_stats() {
+    assert_one_file_pruned("Value < 15", false);
+}
+
+#[test]
+fn identical_file_and_partition_spelling_still_prunes() {
+    assert_one_file_pruned(r#""Year" = 2024"#, true);
+}
+
+#[test]
+fn quoted_partition_filter_is_removed_after_bootstrap_pruning() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let fixture = TestTableFixture::create_integer_partitioned_mixed_case();
+    let resolver = SnapshotResolver::new(
+        LocalFileStorageHandler::default(),
+        DefaultJsonHandler::default(),
+        DefaultParquetHandler::default(),
+    );
+    let resolved = runtime()
+        .block_on(session.resolve_delta_snapshot(
+            &resolver,
+            SnapshotResolutionRequest {
+                table_uri: fixture.raw_table_path(),
+                snapshot_version: None,
+            },
+        ))
+        .unwrap();
+    let server = RequestCapturingObjectServer::from_fixture_paths(
+        &fixture,
+        resolved.active_files.iter().map(|file| file.path.clone()),
+    );
+    let snapshot = session
+        .materialize_resolved_snapshot(&resolved, |file| {
+            BrowserObjectSource::from_url(server.url_for_path(&file.path))
+        })
+        .unwrap();
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        r#"SELECT id FROM axon_table WHERE "Year" = 2024"#,
         ExecutionTarget::BrowserWasm,
     );
     let prepared = runtime()
         .block_on(session.prepare_execution(&snapshot, &request))
         .unwrap();
-    let result = runtime()
-        .block_on(session.execute_plan(&snapshot, prepared.execution_plan()))
-        .unwrap();
-    assert_eq!(
-        result
-            .rows()
-            .iter()
-            .map(|row| row.values()[0].clone())
-            .collect::<Vec<_>>(),
-        vec![BrowserScalarValue::Int64(60)]
+    assert_eq!(prepared.bootstrapped_snapshot().active_files().len(), 1);
+    assert_eq!(prepared.execution_plan().filter(), None);
+}
+
+#[test]
+fn quoted_base_column_error_requires_exact_spelling() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = mixed_case_snapshot(false);
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        r#"SELECT "value" FROM axon_table"#,
+        ExecutionTarget::BrowserWasm,
+    );
+    let error = session
+        .build_execution_plan(&snapshot, &request)
+        .unwrap_err();
+    assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+    assert!(
+        error.message.contains("exact spelling"),
+        "{}",
+        error.message
     );
 }
 
