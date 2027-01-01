@@ -1889,6 +1889,141 @@ fn runtime_fails_open_when_prebootstrap_delta_stats_pruning_finds_zero_candidate
     assert!(result.rows().is_empty());
 }
 
+fn with_shadowing_files(test: impl FnOnce(&BrowserRuntimeSession, &MaterializedBrowserSnapshot)) {
+    let schema = Arc::new(parse_message_type(
+        "message schema { REQUIRED INT64 id; REQUIRED INT64 Value; REQUIRED INT64 value; REQUIRED INT64 Region; }",
+    ).unwrap());
+    let mut objects = BTreeMap::new();
+    let mut active_files = Vec::new();
+    for (path, id, upper, lower) in [("a.parquet", 1_i64, 20, 1), ("b.parquet", 2, 30, 30)] {
+        let mut bytes = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut bytes, schema.clone(), Default::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        for value in [id, upper, lower, upper] {
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<Int64Type>()
+                .write_batch(&[value], None, None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let bounds = serde_json::json!({"Value": upper, "value": lower});
+        active_files.push(ResolvedFileDescriptor {
+            path: path.into(),
+            size_bytes: bytes.len() as u64,
+            partition_values: BTreeMap::from([("region".into(), Some(lower.to_string()))]),
+            stats: Some(
+                serde_json::json!({"numRecords": 1, "minValues": bounds, "maxValues": bounds})
+                    .to_string(),
+            ),
+        });
+        objects.insert(format!("/{path}"), bytes);
+    }
+    let server = RequestCapturingObjectServer::from_objects(objects);
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = session
+        .materialize_resolved_snapshot(
+            &ResolvedSnapshotDescriptor {
+                table_uri: "gs://axon-fixtures/shadowing".into(),
+                snapshot_version: 0,
+                partition_column_types: BTreeMap::from([(
+                    "region".into(),
+                    PartitionColumnType::Int64,
+                )]),
+                browser_compatibility: CapabilityReport::default(),
+                required_capabilities: CapabilityReport::default(),
+                active_files,
+            },
+            |file| BrowserObjectSource::from_url(server.url_for_path(&file.path)),
+        )
+        .unwrap();
+    test(&session, &snapshot);
+}
+
+#[test]
+fn quoted_file_column_does_not_use_case_colliding_delta_stats() {
+    with_shadowing_files(|session, snapshot| {
+        let candidates = runtime()
+            .block_on(session.bootstrap_datafusion_sql_candidates(
+                snapshot,
+                "events",
+                r#"SELECT id FROM events WHERE "Value" > 10"#,
+            ))
+            .unwrap();
+        assert_eq!(candidates.bootstrapped_snapshot.active_files().len(), 2);
+    });
+}
+
+#[test]
+fn quoted_file_column_does_not_use_lowercase_partition() {
+    with_shadowing_files(|session, snapshot| {
+        let candidates = runtime()
+            .block_on(session.bootstrap_datafusion_sql_candidates(
+                snapshot,
+                "events",
+                r#"SELECT id FROM events WHERE "Region" IN (20, 30)"#,
+            ))
+            .unwrap();
+        assert_eq!(candidates.bootstrapped_snapshot.active_files().len(), 2);
+    });
+}
+
+#[test]
+fn cte_named_axon_table_does_not_prune_on_base_id() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let snapshot = stats_bootstrapped_snapshot();
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        "WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) \
+         SELECT id FROM axon_table WHERE id > 3",
+        ExecutionTarget::BrowserWasm,
+    );
+    let plan = session.plan_query(&snapshot, &request).unwrap();
+    assert_eq!(
+        plan.candidate_file_count,
+        snapshot.active_files().len() as u64
+    );
+}
+
+#[test]
+fn cte_named_axon_table_filters_and_projects_swapped_columns() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
+    let fixture = TestTableFixture::create_partitioned();
+    let resolved = partitioned_fixture_descriptor(&fixture);
+    let server = RequestCapturingObjectServer::from_fixture_paths(
+        &fixture,
+        resolved.active_files.iter().map(|file| file.path.clone()),
+    );
+    let snapshot = session
+        .materialize_resolved_snapshot(&resolved, |file| {
+            BrowserObjectSource::from_url(server.url_for_path(&file.path))
+        })
+        .unwrap();
+    let request = QueryRequest::new(
+        snapshot.table_uri(),
+        "WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) \
+         SELECT id FROM axon_table WHERE value > 5",
+        ExecutionTarget::BrowserWasm,
+    );
+    let prepared = runtime()
+        .block_on(session.prepare_execution(&snapshot, &request))
+        .unwrap();
+    let result = runtime()
+        .block_on(session.execute_plan(&snapshot, prepared.execution_plan()))
+        .unwrap();
+    assert_eq!(
+        result
+            .rows()
+            .iter()
+            .map(|row| row.values()[0].clone())
+            .collect::<Vec<_>>(),
+        vec![BrowserScalarValue::Int64(60)]
+    );
+}
+
 #[test]
 fn runtime_pushes_integer_filters_into_parquet_row_group_pruning() {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())

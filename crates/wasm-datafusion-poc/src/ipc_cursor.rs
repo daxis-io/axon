@@ -1354,6 +1354,37 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
+    async fn scoped_cursor_rejects_a_different_registered_table() {
+        let engine = super::WasmDataFusionEngine::new();
+        for name in ["events", "other"] {
+            let batch = arrow_array::RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(arrow_array::Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            engine.ctx.register_batch(name, batch).unwrap();
+        }
+        let error = engine
+            .start_arrow_ipc_cursor_with_scope(
+                Some("events"),
+                "SELECT * FROM other",
+                &[],
+                Default::default(),
+                false,
+                Default::default(),
+            )
+            .await
+            .err()
+            .expect("cursor must enforce the requested table");
+        assert_eq!(error.code, query_contract::QueryErrorCode::InvalidRequest);
+        assert_eq!(
+            error.message,
+            "query must read only from the requested table"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
     async fn scan_scope_checks_subqueries_and_preserves_registered_views() {
         use datafusion::prelude::SessionContext;
         let ctx = SessionContext::new();
