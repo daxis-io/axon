@@ -201,10 +201,16 @@ impl BrowserDataFusionSession {
         }
     }
 
-    pub(crate) fn ensure_name_not_arrow_ipc_table(&self, name: &str) -> Result<(), QueryError> {
+    pub(crate) fn ensure_snapshot_name_available(&self, name: &str) -> Result<(), QueryError> {
         if self
             .arrow_ipc_tables
             .keys()
+            .chain(
+                self.tables
+                    .keys()
+                    .chain(self.canonical_tables.keys())
+                    .filter(|key| key.as_str() != name),
+            )
             .any(|registered| WasmDataFusionEngine::table_names_match(registered, name))
         {
             return Err(duplicate_table(name));
