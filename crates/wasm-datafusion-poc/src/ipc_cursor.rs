@@ -20,6 +20,7 @@ use bytes::{Bytes, BytesMut};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::ScalarValue;
 use datafusion::dataframe::DataFrame;
+use datafusion::datasource::source_as_provider;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan, SendableRecordBatchStream};
@@ -841,10 +842,23 @@ fn validate_scan_providers(
     plan: &LogicalPlan,
     expected: &Arc<dyn datafusion::catalog::TableProvider>,
 ) -> Result<(), QueryError> {
+    // DataFusion inlines a provider's logical plan when building a scan.
+    let mut inlined = Vec::new();
+    if let Some(view) = expected.get_logical_plan() {
+        view.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                inlined.push(source_as_provider(&scan.source)?);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .map_err(map_datafusion_error)?;
+    }
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
-            let provider = datafusion::datasource::source_as_provider(&scan.source)?;
-            if !Arc::ptr_eq(expected, &provider) {
+            let provider = source_as_provider(&scan.source)?;
+            if !Arc::ptr_eq(expected, &provider)
+                && !inlined.iter().any(|source| Arc::ptr_eq(source, &provider))
+            {
                 return Err(DataFusionError::Plan("unexpected table provider".into()));
             }
         }
@@ -989,7 +1003,7 @@ impl WasmDataFusionEngine {
         .await
     }
 
-    /// When a table is specified, check the bound scans before optimization can inline views.
+    /// When a table is specified, check the bound scans before physical planning.
     pub async fn start_arrow_ipc_cursor_with_scope(
         &self,
         table_name: Option<&str>,
@@ -1344,8 +1358,12 @@ mod tests {
         use datafusion::prelude::SessionContext;
         let ctx = SessionContext::new();
         for name in ["events", "other"] {
-            let view = ctx.sql("SELECT 1 AS id").await.unwrap().into_view();
-            ctx.register_table(name, view).unwrap();
+            let batch = arrow_array::RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(arrow_array::Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            ctx.register_batch(name, batch).unwrap();
         }
         let expected = ctx.table_provider("events").await.unwrap();
         let valid = ctx
@@ -1367,6 +1385,16 @@ mod tests {
                 "{sql}"
             );
         }
+        let view = ctx.sql("SELECT * FROM events").await.unwrap().into_view();
+        ctx.register_table("event_view", view.clone()).unwrap();
+        let expanded = ctx.sql("SELECT * FROM event_view").await.unwrap();
+        super::validate_scan_providers(expanded.logical_plan(), &view).unwrap();
+        let mixed = ctx
+            .sql("SELECT * FROM event_view WHERE EXISTS (SELECT 1 FROM other)")
+            .await
+            .unwrap();
+        assert!(super::validate_scan_providers(mixed.logical_plan(), &view).is_err());
+
         ctx.deregister_table("events").unwrap();
         let replacement = ctx.table_provider("other").await.unwrap();
         ctx.register_table("events", replacement.clone()).unwrap();
