@@ -2155,6 +2155,8 @@ table.grid tr:hover td.gutter-cell {
 
 /* Capability matrix */
 .cap-matrix {
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
   width: 420px;
   padding: 4px 0 8px;
 }

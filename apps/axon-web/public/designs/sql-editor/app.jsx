@@ -284,7 +284,7 @@ function App() {
         >
           <span className="dot" />
           <span className="label">Capabilities</span>
-          <span className="v">10</span>
+          <span className="v">{window.AXON_DATA.CAPABILITY_ORDER.length}</span>
           <IconChevDownTiny size={9} />
         </button>
 

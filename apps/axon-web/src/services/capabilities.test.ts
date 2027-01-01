@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -27,25 +29,72 @@ describe('browser external-memory capability reporting', () => {
 });
 
 describe('Delta capabilities in the popover', () => {
-  it('distinguishes unsupported column mapping from native-only Timestamp NTZ', () => {
-    const browserStates = Object.fromEntries(
-      defaultCapabilityMatrix().map((row) => [row.key, row.browser]),
-    );
-
-    expect(browserStates.column_mapping).toBe('unsupported');
-    expect(browserStates.timestamp_ntz).toBe('native_only');
+  it('shows effective engine support with and without server fallback', () => {
+    const expected = [
+      ['External Memory', 'unsupported', 'unsupported'],
+      ['HTTP Range Reads', 'supported', 'supported'],
+      ['Signed URL Access', 'supported', 'unsupported'],
+      ['Time Travel', 'supported', 'supported'],
+      ['Column Mapping', 'unsupported', 'unsupported'],
+      ['Timestamp NTZ', 'unsupported', 'unsupported'],
+      ['Multi-partition Scan', 'unsupported', 'supported'],
+      ['Change Data Feed', 'unsupported', 'unsupported'],
+      ['Deletion Vectors', 'unsupported', 'unsupported'],
+      ['Proxy Access', 'supported', 'unsupported'],
+      ['Unknown Protocol', 'unsupported', 'unsupported'],
+    ];
+    for (const serverFallbackEnabled of [true, false]) {
+      const markup = renderToStaticMarkup(
+        createElement(CapabilityPopover, {
+          matrix: defaultCapabilityMatrix(),
+          serverFallbackEnabled,
+          onClose: () => {},
+        }),
+      );
+      const rows = markup
+        .split('class="cap-row')
+        .slice(1)
+        .map((row) =>
+          Array.from(row.matchAll(/class="(?:name|state [^"]+)">([^<]+)/g), (match) => match[1]),
+        );
+      expect(rows).toEqual(expected.map((row) => (serverFallbackEnabled ? row : row.slice(0, 2))));
+      expect(markup).toContain('snapshot reads of CDF-enabled tables');
+      expect(markup).toContain('Private Delta reads support Name and Id modes');
+    }
   });
 
-  it('shows Timestamp NTZ as native only in the browser column', () => {
-    const markup = renderToStaticMarkup(
-      createElement(CapabilityPopover, {
-        matrix: defaultCapabilityMatrix(),
-        serverFallbackEnabled: false,
-        onClose: () => {},
-      }),
+  it('keeps the design matrix in sync', () => {
+    const source = readFileSync(
+      new URL('../../public/designs/sql-editor/data.js', import.meta.url),
+      'utf8',
     );
-    const row = markup.split('class="cap-row').find((chunk) => chunk.includes('>Timestamp NTZ<'));
-    expect(row).toContain('<span class="state state-native_only">native only</span>');
+    const { CAPABILITIES, CAPABILITY_ORDER } = runInNewContext(source, { window: {} });
+    expect(CAPABILITY_ORDER.map((key: string) => CAPABILITIES[key])).toEqual(
+      defaultCapabilityMatrix().map(({ browser, native, label, desc }) => ({
+        browser,
+        native,
+        label,
+        desc,
+      })),
+    );
+  });
+
+  it('leaves browser access intact after a native query', () => {
+    const matrix = overlayCapabilityReport(
+      defaultCapabilityMatrix(),
+      {
+        proxy_access: 'unsupported',
+        signed_url_access: 'unsupported',
+        range_reads: 'experimental',
+      },
+      'native',
+    );
+    expect(matrix.find((row) => row.key === 'proxy_access')?.browser).toBe('supported');
+    expect(matrix.find((row) => row.key === 'signed_url_access')?.browser).toBe('supported');
+    expect(matrix.find((row) => row.key === 'range_reads')).toMatchObject({
+      browser: 'supported',
+      native: 'experimental',
+    });
   });
 
   it.each([
@@ -67,8 +116,5 @@ describe('Delta capabilities in the popover', () => {
       (match) => match[1],
     );
     expect(states).toEqual(native ? [browser, native] : [browser]);
-    expect(row).toContain(
-      'Status applies to standard engines. Some private-table connections can read mapped tables.',
-    );
   });
 });
