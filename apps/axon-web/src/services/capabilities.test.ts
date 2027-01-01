@@ -44,14 +44,19 @@ describe('Delta capabilities in the popover', () => {
     expect(row).toContain('<span class="state state-native_only">native only</span>');
   });
 
-  it.each([undefined, 'native_only', 'supported'] as const)(
-    'limits column mapping to distributed execution with report state %s',
-    (state) => {
+  it.each([
+    ['browser_wasm', undefined, 'unsupported', 'unsupported'],
+    ['browser_wasm', 'supported', 'supported', 'unsupported'],
+    ['native', 'supported', 'unsupported', 'supported'],
+  ] as const)(
+    'shows column mapping for %s with report state %s',
+    (target, state, browser, native) => {
       const markup = renderToStaticMarkup(
         createElement(CapabilityPopover, {
           matrix: overlayCapabilityReport(
             defaultCapabilityMatrix(),
             state && { column_mapping: state },
+            target,
           ),
           serverFallbackEnabled: true,
           onClose: () => {},
@@ -61,10 +66,14 @@ describe('Delta capabilities in the popover', () => {
         .split('class="cap-row')
         .find((chunk) => chunk.includes('>Column Mapping<'));
       expect(row?.match(/<span class="state [^"]+">[^<]+<\/span>/g)).toEqual([
-        '<span class="state state-unsupported">unsupported</span>',
-        '<span class="state state-unsupported">unsupported</span>',
+        `<span class="state state-${browser}">${browser}</span>`,
+        `<span class="state state-${native}">${native}</span>`,
       ]);
-      expect(row).toContain('Name and ID modes require distributed execution');
+      expect(row).toContain(
+        state === 'supported'
+          ? 'Delta name and ID modes'
+          : 'Only supported by distributed execution, which is not available here.',
+      );
     },
   );
 });

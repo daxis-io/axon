@@ -582,7 +582,8 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
           plan: outcome.explain ? { tree: outcome.explain } : undefined,
           capabilities: overlayCapabilityReport(
             defaultCapabilityMatrix(),
-            outcome.capabilities.capabilities ?? {},
+            outcome.capabilities.capabilities,
+            outcome.executed_on,
           ),
         });
         await appendHistoryEntry(queryClient, {

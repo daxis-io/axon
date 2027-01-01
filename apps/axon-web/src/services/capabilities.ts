@@ -1,5 +1,14 @@
-import type { CapabilityKey, CapabilityMatrixRow, CapabilityState } from './types.ts';
+import type {
+  CapabilityKey,
+  CapabilityMatrixRow,
+  CapabilityState,
+  ExecutionTarget,
+} from './types.ts';
 
+// Defaults use the capability keys and states from crates/query-contract/src/lib.rs.
+// Successful queries overlay the active snapshot's capability report at runtime.
+// wasm-delta-snapshot marks timestamp_ntz as native_only, which the browser gate refuses.
+// Column mapping triggers the same fallback, but the native runtime also rejects mapped tables.
 const BROWSER: Partial<Record<CapabilityKey, CapabilityState>> = {
   browser_external_memory: 'unsupported',
   change_data_feed: 'native_only',
@@ -38,7 +47,7 @@ const META: Record<CapabilityKey, { label: string; desc: string }> = {
   time_travel: { label: 'Time Travel', desc: 'Pin snapshot_version or timestamp' },
   column_mapping: {
     label: 'Column Mapping',
-    desc: 'Name and ID modes require distributed execution',
+    desc: 'Only supported by distributed execution, which is not available here.',
   },
   timestamp_ntz: { label: 'Timestamp NTZ', desc: 'TIMESTAMP without time zone' },
   multi_partition_execution: {
@@ -78,17 +87,23 @@ export function defaultCapabilityMatrix(): CapabilityMatrixRow[] {
   }));
 }
 
-// When a query returns a CapabilityReport (snapshot-required capabilities), overlay
-// those states onto the browser column so the UI reflects what the active table needs.
 export function overlayCapabilityReport(
   base: CapabilityMatrixRow[],
   report: Partial<Record<CapabilityKey, CapabilityState>> | undefined,
+  target: ExecutionTarget = 'browser_wasm',
 ): CapabilityMatrixRow[] {
   if (!report) return base;
   return base.map((row) => {
-    // The browser's native_only fallback signal does not imply native column mapping support.
-    if (row.key === 'column_mapping') return row;
     const override = report[row.key];
-    return override ? { ...row, browser: override } : row;
+    if (!override) return row;
+    if (row.key === 'column_mapping') {
+      const column = target === 'native' ? 'native' : 'browser';
+      return {
+        ...row,
+        [column]: override,
+        desc: override === 'supported' ? 'Delta name and ID modes' : row.desc,
+      };
+    }
+    return { ...row, browser: override };
   });
 }

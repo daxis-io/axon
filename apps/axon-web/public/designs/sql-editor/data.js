@@ -14,7 +14,7 @@ const CAPABILITIES = {
     browser: 'unsupported',
     native: 'unsupported',
     label: 'Column Mapping',
-    desc: 'Name and ID modes require distributed execution',
+    desc: 'Only supported by distributed execution, which is not available here.',
   },
   DeletionVectors: {
     browser: 'native_only',
