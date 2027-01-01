@@ -1,16 +1,9 @@
 import type { CapabilityKey, CapabilityMatrixRow, CapabilityState } from './types.ts';
 
-// Static capability matrix sourced from the spec in crates/query-contract/src/lib.rs.
-// At runtime, a QueryResponse.capabilities map can override the browser column for
-// the currently-loaded snapshot — see overlayCapabilityReport().
-
-// The browser column must match what the browser Delta reader reports: wasm-delta-snapshot
-// marks column_mapping and timestamp_ntz as native_only, and the browser gate refuses
-// native_only and experimental alike, so neither is readable in the browser.
 const BROWSER: Partial<Record<CapabilityKey, CapabilityState>> = {
   browser_external_memory: 'unsupported',
   change_data_feed: 'native_only',
-  column_mapping: 'native_only',
+  column_mapping: 'unsupported',
   deletion_vectors: 'native_only',
   multi_partition_execution: 'experimental',
   proxy_access: 'supported',
@@ -24,7 +17,7 @@ const BROWSER: Partial<Record<CapabilityKey, CapabilityState>> = {
 const NATIVE: Partial<Record<CapabilityKey, CapabilityState>> = {
   browser_external_memory: 'unsupported',
   change_data_feed: 'supported',
-  column_mapping: 'supported',
+  column_mapping: 'unsupported',
   deletion_vectors: 'supported',
   multi_partition_execution: 'supported',
   proxy_access: 'supported',
@@ -43,7 +36,10 @@ const META: Record<CapabilityKey, { label: string; desc: string }> = {
   range_reads: { label: 'HTTP Range Reads', desc: 'Validated byte-range object reads' },
   signed_url_access: { label: 'Signed URL Access', desc: 'Read via pre-signed object URLs' },
   time_travel: { label: 'Time Travel', desc: 'Pin snapshot_version or timestamp' },
-  column_mapping: { label: 'Column Mapping', desc: 'Delta column-mapping id/name modes' },
+  column_mapping: {
+    label: 'Column Mapping',
+    desc: 'Name and ID modes require distributed execution',
+  },
   timestamp_ntz: { label: 'Timestamp NTZ', desc: 'TIMESTAMP without time zone' },
   multi_partition_execution: {
     label: 'Multi-partition Scan',
@@ -90,6 +86,8 @@ export function overlayCapabilityReport(
 ): CapabilityMatrixRow[] {
   if (!report) return base;
   return base.map((row) => {
+    // The browser's native_only fallback signal does not imply native column mapping support.
+    if (row.key === 'column_mapping') return row;
     const override = report[row.key];
     return override ? { ...row, browser: override } : row;
   });
