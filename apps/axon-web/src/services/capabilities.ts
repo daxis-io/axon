@@ -47,14 +47,17 @@ const META: Record<CapabilityKey, { label: string; desc: string }> = {
     label: 'Column Mapping',
     desc: 'Private Delta reads support Name and Id modes',
   },
-  timestamp_ntz: { label: 'Timestamp NTZ', desc: 'TIMESTAMP without time zone' },
+  timestamp_ntz: {
+    label: 'Timestamp NTZ',
+    desc: 'The private Delta engine reads NTZ. Cast to text for preview.',
+  },
   multi_partition_execution: {
     label: 'Multi-partition Scan',
     desc: 'Run scan partitions concurrently',
   },
   change_data_feed: {
     label: 'Change Data Feed',
-    desc: 'Standard engines reject even snapshot reads of CDF-enabled tables',
+    desc: 'Standard engines reject CDF-enabled tables. Private Delta reads support snapshots only, without change rows.',
   },
   deletion_vectors: { label: 'Deletion Vectors', desc: 'DV-encoded row deletions' },
   proxy_access: {

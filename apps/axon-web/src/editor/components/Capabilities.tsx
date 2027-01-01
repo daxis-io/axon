@@ -68,8 +68,8 @@ export function CapabilityPopover({
       </div>
 
       <div className="cap-foot">
-        Standard engine defaults reflect reports from the last successful query. Private Delta
-        queries update only Column Mapping and require an enabled connector or preview.
+        Values are standard engine defaults, updated by the last successful query for this source.
+        Private Delta reads require an enabled connector or preview.
       </div>
     </div>
   );

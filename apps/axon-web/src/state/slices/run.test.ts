@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { ExecutionTarget as ContractExecutionTarget } from '../../generated/contracts/protobuf/axon/exec/v1/exec_pb.ts';
 import { canonicalTableForSelection } from '../../services/browser-read-resolution.ts';
-import { defaultCapabilityMatrix } from '../../services/capabilities.ts';
+import { brokeredCanonicalTable } from '../../services/canonical-table-identity.ts';
+import { defaultCapabilityMatrix, overlayCapabilityReport } from '../../services/capabilities.ts';
 import { SAMPLE_QUERY_SOURCE, SAMPLE_QUERY_SOURCE_REF } from '../../services/query-source.ts';
 import {
   browserQueryRequest,
@@ -201,7 +202,9 @@ describe('run slice', () => {
     expect(selectRunMetrics(store.getState())).toBeUndefined();
     expect(selectRunEvents(store.getState())).toEqual([]);
     expect(selectRunPlan(store.getState())).toBeUndefined();
-    expect(selectRunCapabilities(store.getState())).toEqual(defaultCapabilityMatrix());
+    expect(
+      selectRunCapabilities(store.getState(), { kind: 'unavailable', reason: 'empty' }),
+    ).toEqual(defaultCapabilityMatrix());
     expect(selectRunIsRunning(store.getState())).toBe(false);
   });
 
@@ -269,7 +272,60 @@ describe('run slice', () => {
     expect(selectRunResultPageRun(store.getState())).toEqual(run);
     expect(selectRunMetrics(store.getState())).toEqual(summary);
     expect(selectRunPlan(store.getState())).toEqual({ tree: 'ProjectionExec' });
-    expect(selectRunCapabilities(store.getState())).toEqual(capabilities);
+    expect(selectRunCapabilities(store.getState(), run.selection)).toEqual(capabilities);
+  });
+
+  it('shows defaults when switching from a successful private read to a refused standard table', () => {
+    const store = createAxonClientStore({ storage: createMemoryClientStateStorage() });
+    const actions = selectRunActions(store.getState());
+    const standard = runFor('select * from events');
+    const source = {
+      ...SAMPLE_QUERY_SOURCE,
+      kind: 'brokered_delta',
+      fullName: 'private.default.events',
+      tableId: 'events',
+      tableUri: 's3://owner/events',
+      snapshot: 1,
+    } as const;
+    const ref = brokeredCanonicalTable(source);
+    const selection = { kind: 'resource', source, ref } as const;
+    const capabilities = overlayCapabilityReport(
+      defaultCapabilityMatrix(),
+      { column_mapping: 'supported' },
+      'browser_wasm',
+    );
+    actions.createRun('private', 'browser_wasm');
+    actions.startRun('private');
+    actions.finishRunSuccess({
+      runState: {
+        status: 'completed',
+        executionId: 'private',
+        target: 'browser_wasm',
+        ms: 10,
+        rows: 1,
+      },
+      resultData: result([[1, 'a']]),
+      resultPageRun: queryResultPageRun(ref, standard.query, selection, 1, 1),
+      metrics: metrics(),
+      plan: undefined,
+      capabilities,
+    });
+    expect(selectRunCapabilities(store.getState(), selection)).toEqual(capabilities);
+    expect(selectRunCapabilities(store.getState(), standard.selection)).toEqual(
+      defaultCapabilityMatrix(),
+    );
+    actions.createRun('standard', 'browser_wasm');
+    actions.startRun('standard');
+    actions.finishRunError({
+      status: 'failed',
+      executionId: 'standard',
+      target: 'browser_wasm',
+      ms: 5,
+      message: 'Unsupported column mapping',
+    });
+    expect(selectRunCapabilities(store.getState(), standard.selection)).toEqual(
+      defaultCapabilityMatrix(),
+    );
   });
 
   it('stores error, cancel, reset, and local-reselect clear transitions', () => {

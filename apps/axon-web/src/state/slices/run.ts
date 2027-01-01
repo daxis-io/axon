@@ -65,6 +65,7 @@ export type RunState = {
   metrics: QueryMetricsSummary | undefined;
   events: QueryEvent[];
   plan: PlanSummary | undefined;
+  capabilitySelection?: QueryResultPageRun['selection'];
   capabilities: CapabilityMatrixRow[];
 };
 
@@ -220,6 +221,7 @@ export function createRunSlice<TState extends RunSlice>(
             loadingMoreExecutionId: undefined,
             metrics: input.metrics,
             plan: input.plan,
+            capabilitySelection: input.resultPageRun.selection,
             capabilities: input.capabilities,
           };
         });

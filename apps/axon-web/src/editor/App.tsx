@@ -986,7 +986,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
   }, [uiActions]);
 
   const supportedCount = CAPABILITY_ORDER.length;
-  const capMatrix = selectRunCapabilities(axonClientStore.getState());
+  const capMatrix = selectRunCapabilities(axonClientStore.getState(), querySelection);
 
   return (
     <div

@@ -38,7 +38,7 @@ const CAPABILITIES = {
     browser: 'unsupported',
     native: 'unsupported',
     label: 'Timestamp NTZ',
-    desc: 'TIMESTAMP without time zone',
+    desc: 'The private Delta engine reads NTZ. Cast to text for preview.',
   },
   MultiPartitionExecution: {
     browser: 'unsupported',
@@ -50,7 +50,7 @@ const CAPABILITIES = {
     browser: 'unsupported',
     native: 'unsupported',
     label: 'Change Data Feed',
-    desc: 'Standard engines reject even snapshot reads of CDF-enabled tables',
+    desc: 'Standard engines reject CDF-enabled tables. Private Delta reads support snapshots only, without change rows.',
   },
   DeletionVectors: {
     browser: 'unsupported',

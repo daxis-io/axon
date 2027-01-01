@@ -58,7 +58,10 @@ describe('Delta capabilities in the popover', () => {
           Array.from(row.matchAll(/class="(?:name|state [^"]+)">([^<]+)/g), (match) => match[1]),
         );
       expect(rows).toEqual(expected.map((row) => (serverFallbackEnabled ? row : row.slice(0, 2))));
-      expect(markup).toContain('snapshot reads of CDF-enabled tables');
+      expect(markup).toContain('Standard engines reject CDF-enabled tables.');
+      expect(markup).toContain('Private Delta reads support snapshots only, without change rows.');
+      expect(markup).toContain('The private Delta engine reads NTZ. Cast to text for preview.');
+      expect(markup).toContain('updated by the last successful query for this source');
       expect(markup).toContain('Private Delta reads support Name and Id modes');
     }
   });
