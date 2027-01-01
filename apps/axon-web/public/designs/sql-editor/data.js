@@ -14,7 +14,7 @@ const CAPABILITIES = {
     browser: 'unsupported',
     native: 'unsupported',
     label: 'Column Mapping',
-    desc: 'Only supported by distributed execution, which is not available here.',
+    desc: 'Status applies to standard engines. Some private-table connections can read mapped tables.',
   },
   DeletionVectors: {
     browser: 'native_only',

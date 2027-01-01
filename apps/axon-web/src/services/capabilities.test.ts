@@ -14,9 +14,13 @@ describe('browser external-memory capability reporting', () => {
   });
 
   it('allows a probe-derived query report to advertise support', () => {
-    const externalMemory = overlayCapabilityReport(defaultCapabilityMatrix(), {
-      browser_external_memory: 'supported',
-    }).find((capability) => capability.key === 'browser_external_memory');
+    const externalMemory = overlayCapabilityReport(
+      defaultCapabilityMatrix(),
+      {
+        browser_external_memory: 'supported',
+      },
+      'browser_wasm',
+    ).find((capability) => capability.key === 'browser_external_memory');
 
     expect(externalMemory?.browser).toBe('supported');
   });
@@ -45,35 +49,26 @@ describe('Delta capabilities in the popover', () => {
   });
 
   it.each([
+    ['browser_wasm', {}, 'unsupported', undefined],
     ['browser_wasm', undefined, 'unsupported', 'unsupported'],
-    ['browser_wasm', 'supported', 'supported', 'unsupported'],
-    ['native', 'supported', 'unsupported', 'supported'],
-  ] as const)(
-    'shows column mapping for %s with report state %s',
-    (target, state, browser, native) => {
-      const markup = renderToStaticMarkup(
-        createElement(CapabilityPopover, {
-          matrix: overlayCapabilityReport(
-            defaultCapabilityMatrix(),
-            state && { column_mapping: state },
-            target,
-          ),
-          serverFallbackEnabled: true,
-          onClose: () => {},
-        }),
-      );
-      const row = markup
-        .split('class="cap-row')
-        .find((chunk) => chunk.includes('>Column Mapping<'));
-      expect(row?.match(/<span class="state [^"]+">[^<]+<\/span>/g)).toEqual([
-        `<span class="state state-${browser}">${browser}</span>`,
-        `<span class="state state-${native}">${native}</span>`,
-      ]);
-      expect(row).toContain(
-        state === 'supported'
-          ? 'Delta name and ID modes'
-          : 'Only supported by distributed execution, which is not available here.',
-      );
-    },
-  );
+    ['browser_wasm', { column_mapping: 'supported' }, 'supported', 'unsupported'],
+    ['native', { column_mapping: 'supported' }, 'unsupported', 'supported'],
+  ] as const)('shows column mapping for %s with report %j', (target, report, browser, native) => {
+    const markup = renderToStaticMarkup(
+      createElement(CapabilityPopover, {
+        matrix: overlayCapabilityReport(defaultCapabilityMatrix(), report, target),
+        serverFallbackEnabled: native !== undefined,
+        onClose: () => {},
+      }),
+    );
+    const row = markup.split('class="cap-row').find((chunk) => chunk.includes('>Column Mapping<'));
+    const states = Array.from(
+      row?.matchAll(/<span class="state [^"]+">([^<]+)<\/span>/g) ?? [],
+      (match) => match[1],
+    );
+    expect(states).toEqual(native ? [browser, native] : [browser]);
+    expect(row).toContain(
+      'Status applies to standard engines. Some private-table connections can read mapped tables.',
+    );
+  });
 });

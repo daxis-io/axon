@@ -8,7 +8,7 @@ import type {
 // Defaults use the capability keys and states from crates/query-contract/src/lib.rs.
 // Successful queries overlay the active snapshot's capability report at runtime.
 // wasm-delta-snapshot marks timestamp_ntz as native_only, which the browser gate refuses.
-// Column mapping triggers the same fallback, but the native runtime also rejects mapped tables.
+// Both standard engines reject mapped tables. The private Delta facade reports no capabilities.
 const BROWSER: Partial<Record<CapabilityKey, CapabilityState>> = {
   browser_external_memory: 'unsupported',
   change_data_feed: 'native_only',
@@ -47,7 +47,7 @@ const META: Record<CapabilityKey, { label: string; desc: string }> = {
   time_travel: { label: 'Time Travel', desc: 'Pin snapshot_version or timestamp' },
   column_mapping: {
     label: 'Column Mapping',
-    desc: 'Only supported by distributed execution, which is not available here.',
+    desc: 'Status applies to standard engines. Some private-table connections can read mapped tables.',
   },
   timestamp_ntz: { label: 'Timestamp NTZ', desc: 'TIMESTAMP without time zone' },
   multi_partition_execution: {
@@ -90,20 +90,14 @@ export function defaultCapabilityMatrix(): CapabilityMatrixRow[] {
 export function overlayCapabilityReport(
   base: CapabilityMatrixRow[],
   report: Partial<Record<CapabilityKey, CapabilityState>> | undefined,
-  target: ExecutionTarget = 'browser_wasm',
+  target: ExecutionTarget,
 ): CapabilityMatrixRow[] {
   if (!report) return base;
   return base.map((row) => {
     const override = report[row.key];
     if (!override) return row;
-    if (row.key === 'column_mapping') {
-      const column = target === 'native' ? 'native' : 'browser';
-      return {
-        ...row,
-        [column]: override,
-        desc: override === 'supported' ? 'Delta name and ID modes' : row.desc,
-      };
-    }
-    return { ...row, browser: override };
+    // Column mapping can vary by engine. Other rows retain the browser-only overlay.
+    const column = row.key === 'column_mapping' && target === 'native' ? 'native' : 'browser';
+    return { ...row, [column]: override };
   });
 }
