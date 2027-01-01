@@ -2090,12 +2090,12 @@ fn derived_where_is_not_silently_dropped() {
 
 #[test]
 fn nested_derived_where_is_not_silently_dropped() {
-    assert_passthrough_refused("WITH t AS (SELECT id FROM (SELECT id FROM axon_table WHERE id > 3) d) SELECT COUNT(*) FROM t", "WHERE");
+    assert_passthrough_refused("WITH t AS (SELECT id FROM (SELECT id FROM axon_table WHERE id > 3) d) SELECT COUNT(*) AS total FROM t", "WHERE");
 }
 
 #[test]
 fn chained_cte_where_is_not_silently_dropped() {
-    assert_passthrough_refused("WITH t AS (SELECT id, value FROM axon_table WHERE value >= 20), u AS (SELECT id FROM t) SELECT SUM(id) FROM u", "WHERE");
+    assert_passthrough_refused("WITH t AS (SELECT id, value FROM axon_table WHERE value >= 20), u AS (SELECT id FROM t) SELECT SUM(id) AS total FROM u", "WHERE");
 }
 
 #[test]
