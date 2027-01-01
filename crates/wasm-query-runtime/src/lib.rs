@@ -35,7 +35,6 @@ use sqlparser::ast::{
     ObjectNamePart, OrderByKind, Query as SqlQuery, Select, SelectItem, SetExpr as SqlSetExpr,
     Statement as SqlStatement, TableAlias, TableFactor as SqlTableFactor,
     TableWithJoins as SqlTableWithJoins, UnaryOperator as SqlUnaryOperator, Value as SqlValue,
-    Visit, Visitor,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -3404,33 +3403,22 @@ fn validate_datafusion_prebootstrap_scan_shape(query: &SqlQuery) -> Result<(), Q
         ));
     }
 
-    if query.visit(&mut TableAliasColumnListVisitor).is_break() {
+    let direct_scan = query.with.is_none()
+        && query.body.as_select().is_some_and(|select| {
+            let [source] = select.from.as_slice() else {
+                return false;
+            };
+            source.joins.is_empty()
+                && matches!(&source.relation, SqlTableFactor::Table { alias, args: None, .. }
+                    if alias.as_ref().is_none_or(|alias| alias.columns.is_empty()))
+        });
+    if !direct_scan {
         return Err(invalid_query_request(
-            "prebootstrap pruning does not apply to table alias column lists",
+            "prebootstrap pruning requires a direct scan with physical column names",
         ));
     }
 
     Ok(())
-}
-
-struct TableAliasColumnListVisitor;
-
-impl Visitor for TableAliasColumnListVisitor {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, table_factor: &SqlTableFactor) -> ControlFlow<()> {
-        let alias = match table_factor {
-            SqlTableFactor::Table { alias, .. } | SqlTableFactor::Derived { alias, .. } => {
-                alias.as_ref()
-            }
-            _ => None,
-        };
-        if alias.is_some_and(|alias| !alias.columns.is_empty()) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
 }
 
 fn rewrite_datafusion_query_table_references(
@@ -5457,15 +5445,19 @@ mod tests {
     }
 
     #[test]
-    fn datafusion_prebootstrap_analysis_rejects_table_alias_column_lists() {
+    fn datafusion_prebootstrap_analysis_rejects_indirect_or_renamed_columns() {
         for sql in [
+            "SELECT id FROM (SELECT id, 11 AS value FROM events) AS t WHERE value > 10",
+            "SELECT id FROM (SELECT value AS id, id AS value FROM events) AS t WHERE value > 10",
+            "WITH t AS (SELECT id, 11 AS value FROM events) SELECT id FROM t WHERE value > 10",
+            "SELECT a.id FROM events a JOIN events b ON a.id = b.id WHERE a.value > 10",
             "SELECT COUNT(*) AS c FROM events AS e(value, id, category) WHERE id > 8",
             "SELECT COUNT(*) AS c FROM events AS e(category, id, value) WHERE category = 'B'",
             "SELECT COUNT(*) AS c FROM (SELECT id, value FROM events) AS d(value, id) WHERE id > 8",
         ] {
             assert!(
                 analyze_datafusion_prebootstrap_query(sql, "events").is_err(),
-                "{sql} renames columns, so physical-name pruning must not apply"
+                "{sql} must not use physical-name pruning"
             );
         }
     }

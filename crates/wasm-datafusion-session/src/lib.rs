@@ -19,7 +19,7 @@ use query_contract::{
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     Distinct as SqlDistinct, Expr as SqlExpr, GroupByExpr, Ident, LimitClause as SqlLimitClause,
-    ObjectName, Offset as SqlOffset, OffsetRows as SqlOffsetRows, OrderByKind as SqlOrderByKind,
+    Offset as SqlOffset, OffsetRows as SqlOffsetRows, OrderByKind as SqlOrderByKind,
     Query as SqlQuery, Select, SelectFlavor, SelectItem, SetExpr as SqlSetExpr,
     Statement as SqlStatement, TableAlias, TableFactor as SqlTableFactor,
     TableWithJoins as SqlTableWithJoins, Value as SqlValue, Visit, Visitor,
@@ -165,7 +165,8 @@ struct BrowserDataFusionCursorCompletion {
     started_at: BrowserRuntimeInstant,
 }
 
-#[derive(Clone, Debug)]
+// Cloning would copy snapshot metadata while sharing DataFusion's mutable catalog.
+#[derive(Debug)]
 pub struct BrowserDataFusionSession {
     runtime: BrowserRuntimeSession,
     query_budget: BrowserDataFusionQueryBudget,
@@ -527,7 +528,7 @@ impl BrowserDataFusionSession {
         staged_json: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<u64, QueryError> {
-        self.ensure_name_not_arrow_ipc_table(&name)?;
+        self.ensure_snapshot_name_available(&name)?;
         if self
             .canonical_tables
             .keys()
@@ -580,7 +581,7 @@ impl BrowserDataFusionSession {
     ) -> Result<(), QueryError> {
         // Snapshot opens replace a same-named table by deregistering it. Refuse to do that to an
         // Arrow IPC table the caller still holds.
-        self.ensure_name_not_arrow_ipc_table(&name)?;
+        self.ensure_snapshot_name_available(&name)?;
         let carried_prepared = self
             .tables
             .get(&name)
@@ -772,10 +773,13 @@ impl BrowserDataFusionSession {
             self.datafusion.set_query_budget(query_budget.into());
             let result = self
                 .datafusion
-                .start_arrow_ipc_cursor(
+                .start_arrow_ipc_cursor_with_scope(
+                    Some(name),
                     paged_sql.sql.as_ref(),
+                    &[],
                     limits,
                     request.options.include_explain,
+                    query_budget.into(),
                 )
                 .await;
             self.datafusion.set_query_budget(self.query_budget.into());
@@ -819,7 +823,8 @@ impl BrowserDataFusionSession {
             );
             let cursor = self
                 .datafusion
-                .start_arrow_ipc_cursor_with_budget(
+                .start_arrow_ipc_cursor_with_scope(
+                    Some(name),
                     paged_sql.sql.as_ref(),
                     &request.parameters,
                     limits,
@@ -874,11 +879,13 @@ impl BrowserDataFusionSession {
 
         let cursor_result = self
             .datafusion
-            .start_arrow_ipc_cursor_with_parameters(
+            .start_arrow_ipc_cursor_with_scope(
+                Some(name),
                 paged_sql.sql.as_ref(),
                 &request.parameters,
                 limits,
                 request.options.include_explain,
+                query_budget.into(),
             )
             .await;
         let cursor = if has_request_budget {
@@ -2120,7 +2127,6 @@ fn validate_datafusion_table_with_joins(
 
     match &table_with_joins.relation {
         SqlTableFactor::Table {
-            name,
             args,
             with_hints,
             version,
@@ -2143,13 +2149,8 @@ fn validate_datafusion_table_with_joins(
                 return Err(wrong_datafusion_table_error(table_name));
             }
 
-            let relation_name = object_name_to_relation_name(name)
-                .ok_or_else(|| wrong_datafusion_table_error(table_name))?;
-            if relation_name == table_name.to_ascii_lowercase() {
-                Ok(())
-            } else {
-                Err(wrong_datafusion_table_error(table_name))
-            }
+            // The relation visitor checks names in this scan and all subqueries.
+            Ok(())
         }
         SqlTableFactor::Derived { subquery, .. } => {
             validate_datafusion_query_scope(table_name, subquery.as_ref())
@@ -2162,36 +2163,19 @@ fn validate_datafusion_query_relation_scope(
     table_name: &str,
     query: &SqlQuery,
 ) -> Result<(), QueryError> {
-    let mut visitor = DataFusionRelationScopeVisitor {
-        table_name: table_name.to_ascii_lowercase(),
-    };
-    match query.visit(&mut visitor) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(()) => Err(wrong_datafusion_table_error(table_name)),
-    }
-}
-
-struct DataFusionRelationScopeVisitor {
-    table_name: String,
-}
-
-impl Visitor for DataFusionRelationScopeVisitor {
-    type Break = ();
-
-    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        match object_name_to_relation_name(relation) {
-            Some(relation_name) if relation_name == self.table_name => ControlFlow::Continue(()),
-            _ => ControlFlow::Break(()),
+    let result = sqlparser::ast::visit_relations(query, |relation| {
+        if relation.0.len() == 1
+            && WasmDataFusionEngine::table_names_match(table_name, &relation.to_string())
+        {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
+    });
+    if result.is_break() {
+        return Err(wrong_datafusion_table_error(table_name));
     }
-}
-
-fn object_name_to_relation_name(name: &ObjectName) -> Option<String> {
-    let [part] = name.0.as_slice() else {
-        return None;
-    };
-
-    Some(part.as_ident()?.value.to_ascii_lowercase())
+    Ok(())
 }
 
 fn wrong_datafusion_table_error(table_name: &str) -> QueryError {

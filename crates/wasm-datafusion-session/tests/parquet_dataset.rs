@@ -1141,7 +1141,7 @@ fn integers(bytes: &[u8]) -> Vec<i64> {
 
 #[test]
 fn footer_admission_requires_a_direct_physical_column() {
-    let guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
     runtime().block_on(async {
         let (snapshot, _servers) = events_snapshot();
         let cap = snapshot.active_files[1].size_bytes;
@@ -1164,7 +1164,6 @@ fn footer_admission_requires_a_direct_physical_column() {
         let result = session.sql("events", &direct).await.unwrap();
         assert_eq!(integers(&result.runtime_result.ipc_bytes), [3, 4]);
         let result = session.sql("events", &request).await;
-        drop(guard);
         match result {
             Ok(result) => panic!(
                 "derived predicate admitted under {cap} bytes with IDs {:?}",
@@ -1177,7 +1176,7 @@ fn footer_admission_requires_a_direct_physical_column() {
 
 #[test]
 fn quoted_table_cannot_read_another_snapshot() {
-    let guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
     runtime().block_on(async {
         let (snapshot, _servers) = events_snapshot();
         let mut session =
@@ -1195,10 +1194,19 @@ fn quoted_table_cannot_read_another_snapshot() {
             ..snapshot.clone()
         };
         session.open_delta_table("events", snapshot).await.unwrap();
-        session.open_delta_table("\"EVENTS\"", other).await.unwrap();
+        for alias in ["EVENTS", "public.events", "\"events\""] {
+            let err = session
+                .open_delta_table(alias, other.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, QueryErrorCode::InvalidRequest, "{alias}");
+        }
+        session
+            .open_delta_table("\"EVENTS\"", other.clone())
+            .await
+            .unwrap();
         let result = session.sql("events", &request).await.unwrap();
         assert_eq!(integers(&result.runtime_result.ipc_bytes), [4]);
-        drop(guard);
         for sql in [
             "SELECT count(*) FROM \"EVENTS\"",
             "SELECT (SELECT count(*) FROM \"EVENTS\") FROM events LIMIT 1",
@@ -1214,6 +1222,28 @@ fn quoted_table_cannot_read_another_snapshot() {
                 Err(error) => assert_eq!(error.code, QueryErrorCode::InvalidRequest, "{sql}"),
             }
         }
+
+        request.sql = "SELECT count(*) FROM EVENTS".into();
+        session
+            .open_delta_table("events", other.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            session.sql("events", &request).await.unwrap_err().code,
+            QueryErrorCode::InvalidRequest
+        );
+        request.table_uri = other.table_uri;
+        request.snapshot_version = Some(99);
+        let result = session.sql("events", &request).await.unwrap();
+        assert_eq!(integers(&result.runtime_result.ipc_bytes), [0]);
+        assert!(session.dispose_table("events"));
+        assert_eq!(
+            session.sql("events", &request).await.unwrap_err().code,
+            QueryErrorCode::InvalidRequest
+        );
+        request.sql = "SELECT count(*) FROM \"EVENTS\"".into();
+        let result = session.sql("\"EVENTS\"", &request).await.unwrap();
+        assert_eq!(integers(&result.runtime_result.ipc_bytes), [0]);
     });
 }
 
