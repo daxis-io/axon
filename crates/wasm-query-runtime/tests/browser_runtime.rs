@@ -1972,6 +1972,51 @@ fn quoted_file_column_does_not_use_lowercase_partition() {
 }
 
 #[test]
+fn unquoted_column_does_not_prune_on_ambiguous_stats() {
+    with_shadowing_files(|session, snapshot| {
+        let candidates = runtime()
+            .block_on(session.bootstrap_datafusion_sql_candidates(
+                snapshot,
+                "events",
+                "SELECT id FROM events WHERE value > 10",
+            ))
+            .unwrap();
+        assert_eq!(candidates.bootstrapped_snapshot.active_files().len(), 2);
+    });
+}
+
+#[test]
+fn legacy_scan_does_not_read_the_lowercase_file_column() {
+    assert_shadowing_rows(r#"SELECT id FROM axon_table WHERE "Value" > 10 ORDER BY id"#);
+}
+
+#[test]
+fn legacy_scan_does_not_read_the_lowercase_partition() {
+    assert_shadowing_rows(r#"SELECT id FROM axon_table WHERE "Region" IN (20, 30) ORDER BY id"#);
+}
+
+fn assert_shadowing_rows(sql: &str) {
+    with_shadowing_files(|session, snapshot| {
+        let request = QueryRequest::new(snapshot.table_uri(), sql, ExecutionTarget::BrowserWasm);
+        let prepared = runtime()
+            .block_on(session.prepare_execution(snapshot, &request))
+            .unwrap();
+        let result = runtime()
+            .block_on(session.execute_plan(snapshot, prepared.execution_plan()))
+            .unwrap();
+        assert_eq!(
+            result
+                .rows()
+                .iter()
+                .map(|row| row.values()[0].clone())
+                .collect::<Vec<_>>(),
+            vec![BrowserScalarValue::Int64(1), BrowserScalarValue::Int64(2)],
+            "{sql}"
+        );
+    });
+}
+
+#[test]
 fn cte_named_axon_table_does_not_prune_on_base_id() {
     let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default()).unwrap();
     let snapshot = stats_bootstrapped_snapshot();
