@@ -14,27 +14,29 @@ describe('browser external-memory capability reporting', () => {
   });
 
   it('allows a probe-derived query report to advertise support', () => {
-    const externalMemory = overlayCapabilityReport(defaultCapabilityMatrix(), {
-      browser_external_memory: 'supported',
-    }).find((capability) => capability.key === 'browser_external_memory');
+    const externalMemory = overlayCapabilityReport(
+      defaultCapabilityMatrix(),
+      {
+        browser_external_memory: 'supported',
+      },
+      'browser_wasm',
+    ).find((capability) => capability.key === 'browser_external_memory');
 
     expect(externalMemory?.browser).toBe('supported');
   });
 });
 
-describe('browser Delta reader capability parity', () => {
-  // wasm-delta-snapshot reports column_mapping and timestamp_ntz as native_only, and the
-  // browser gate refuses that state. The browser column must not claim support for either.
-  it('marks column mapping and timestamp NTZ as native-only in the browser column', () => {
+describe('Delta capabilities in the popover', () => {
+  it('distinguishes unsupported column mapping from native-only Timestamp NTZ', () => {
     const browserStates = Object.fromEntries(
       defaultCapabilityMatrix().map((row) => [row.key, row.browser]),
     );
 
-    expect(browserStates.column_mapping).toBe('native_only');
+    expect(browserStates.column_mapping).toBe('unsupported');
     expect(browserStates.timestamp_ntz).toBe('native_only');
   });
 
-  it('shows native only, not supported, for those rows in the capability popover', () => {
+  it('shows Timestamp NTZ as native only in the browser column', () => {
     const markup = renderToStaticMarkup(
       createElement(CapabilityPopover, {
         matrix: defaultCapabilityMatrix(),
@@ -42,15 +44,31 @@ describe('browser Delta reader capability parity', () => {
         onClose: () => {},
       }),
     );
-    // The browser cell is the first state span in a row. With serverFallbackEnabled false it is
-    // the only one, so the check reads that cell and not any other text in the row.
-    const browserCellFor = (label: string) => {
-      const row = markup.split('class="cap-row').find((chunk) => chunk.includes(`>${label}<`));
-      const cell = row?.match(/<span class="state state-([a-z_]+)">([^<]*)<\/span>/);
-      return cell ? { state: cell[1], text: cell[2] } : undefined;
-    };
+    const row = markup.split('class="cap-row').find((chunk) => chunk.includes('>Timestamp NTZ<'));
+    expect(row).toContain('<span class="state state-native_only">native only</span>');
+  });
 
-    expect(browserCellFor('Column Mapping')).toEqual({ state: 'native_only', text: 'native only' });
-    expect(browserCellFor('Timestamp NTZ')).toEqual({ state: 'native_only', text: 'native only' });
+  it.each([
+    ['browser_wasm', {}, 'unsupported', undefined],
+    ['browser_wasm', undefined, 'unsupported', 'unsupported'],
+    ['browser_wasm', { column_mapping: 'supported' }, 'supported', 'unsupported'],
+    ['native', { column_mapping: 'supported' }, 'unsupported', 'supported'],
+  ] as const)('shows column mapping for %s with report %j', (target, report, browser, native) => {
+    const markup = renderToStaticMarkup(
+      createElement(CapabilityPopover, {
+        matrix: overlayCapabilityReport(defaultCapabilityMatrix(), report, target),
+        serverFallbackEnabled: native !== undefined,
+        onClose: () => {},
+      }),
+    );
+    const row = markup.split('class="cap-row').find((chunk) => chunk.includes('>Column Mapping<'));
+    const states = Array.from(
+      row?.matchAll(/<span class="state [^"]+">([^<]+)<\/span>/g) ?? [],
+      (match) => match[1],
+    );
+    expect(states).toEqual(native ? [browser, native] : [browser]);
+    expect(row).toContain(
+      'Status applies to standard engines. Some private-table connections can read mapped tables.',
+    );
   });
 });

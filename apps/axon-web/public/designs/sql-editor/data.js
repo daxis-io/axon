@@ -11,10 +11,10 @@ const CAPABILITIES = {
     desc: 'Read CDF version range',
   },
   ColumnMapping: {
-    browser: 'supported',
-    native: 'supported',
+    browser: 'unsupported',
+    native: 'unsupported',
     label: 'Column Mapping',
-    desc: 'Delta column-mapping id/name modes',
+    desc: 'Status applies to standard engines. Some private-table connections can read mapped tables.',
   },
   DeletionVectors: {
     browser: 'native_only',
