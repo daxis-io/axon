@@ -1,7 +1,7 @@
 //! Browser-side Parquet planning and scan primitives.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ use futures_util::{
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
 };
-use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::arrow::async_reader::{AsyncFileReader, MetadataFetch};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::basic::{
@@ -70,6 +70,8 @@ const MAX_COALESCED_GAP_AMPLIFICATION_NUMERATOR: u64 = 1;
 const MAX_COALESCED_GAP_AMPLIFICATION_DENOMINATOR: u64 = 4;
 const MAX_COALESCED_PHYSICAL_RANGE_BYTES: u64 = 512 * 1024;
 const DEFAULT_PARQUET_RANGE_CACHE_ENTRIES: usize = 128;
+const MAX_METADATA_CACHE_ENTRIES: usize = 128;
+const MAX_METADATA_CACHE_BYTES: usize = MAX_PARQUET_FOOTER_SIZE_BYTES as usize;
 // Reuse the published coalescing caps for speculative I/O: one request may add
 // at most the 64 KiB cumulative gap allowance, while a query may add at most
 // one 512 KiB physical request. The session byte cap preserves the existing
@@ -1707,9 +1709,17 @@ struct ParquetCachedMetadata {
     metadata: Option<Arc<ParquetMetaData>>,
 }
 
+#[derive(Debug)]
+struct MetadataCacheEntry {
+    key: ParquetMetadataCacheKey,
+    cached: ParquetCachedMetadata,
+    estimated_bytes: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ParquetMetadataCache {
-    entries: Arc<Mutex<BTreeMap<ParquetMetadataCacheKey, ParquetCachedMetadata>>>,
+    // Least recently used first. Bound retained payloads as well as entry count.
+    entries: Arc<Mutex<VecDeque<MetadataCacheEntry>>>,
     metrics: Arc<Mutex<ParquetMetadataCacheMetrics>>,
 }
 
@@ -1718,12 +1728,17 @@ impl ParquetMetadataCache {
         &self,
         key: &ParquetMetadataCacheKey,
     ) -> Result<Option<ParquetCachedMetadata>, QueryError> {
-        Ok(self
+        let mut entries = self
             .entries
             .lock()
-            .map_err(|_| execution_runtime_error("parquet metadata cache was poisoned"))?
-            .get(key)
-            .cloned())
+            .map_err(|_| execution_runtime_error("parquet metadata cache was poisoned"))?;
+        let Some(index) = entries.iter().position(|entry| &entry.key == key) else {
+            return Ok(None);
+        };
+        let entry = entries.remove(index).expect("entry was found under lock");
+        let cached = entry.cached.clone();
+        entries.push_back(entry);
+        Ok(Some(cached))
     }
 
     fn insert(
@@ -1731,10 +1746,42 @@ impl ParquetMetadataCache {
         key: ParquetMetadataCacheKey,
         cached: ParquetCachedMetadata,
     ) -> Result<(), QueryError> {
-        self.entries
+        // Arrow's estimate includes shared schema allocations, but excludes
+        // allocator overhead. Compute it once outside the session lock.
+        let estimated_bytes = std::mem::size_of::<MetadataCacheEntry>()
+            .saturating_add(key.resource.capacity())
+            .saturating_add(key.object_identity.object_etag.capacity())
+            .saturating_add(
+                cached
+                    .footer
+                    .object_etag
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )
+            .saturating_add(cached.footer.footer_bytes.len())
+            .saturating_add(cached.metadata.as_ref().map_or(0, |m| m.memory_size()));
+        if estimated_bytes > MAX_METADATA_CACHE_BYTES {
+            return Ok(());
+        }
+        let mut entries = self
+            .entries
             .lock()
-            .map_err(|_| execution_runtime_error("parquet metadata cache was poisoned"))?
-            .insert(key, cached);
+            .map_err(|_| execution_runtime_error("parquet metadata cache was poisoned"))?;
+        entries.retain(|entry| entry.key != key);
+        let mut retained: usize = entries.iter().map(|entry| entry.estimated_bytes).sum();
+        while entries.len() >= MAX_METADATA_CACHE_ENTRIES
+            || retained > MAX_METADATA_CACHE_BYTES - estimated_bytes
+        {
+            retained -= entries
+                .pop_front()
+                .expect("cache exceeds capacity")
+                .estimated_bytes;
+        }
+        entries.push_back(MetadataCacheEntry {
+            key,
+            cached,
+            estimated_bytes,
+        });
         Ok(())
     }
 
@@ -2347,7 +2394,14 @@ fn merged_union_spans(
     let mut spans: Vec<PlannedUnionSpan> = Vec::new();
     for logical in logical_ranges {
         if let Some(current) = spans.last_mut() {
-            if logical.range.start <= current.range.end {
+            // Keep overlaps in one union for gap accounting. A touching range
+            // can start a new group without splitting a caller's requested slice.
+            // Otherwise one long run falls back to all exact reads at finish().
+            if logical.range.start < current.range.end
+                || (logical.range.start == current.range.end
+                    && logical.range.end - current.range.start
+                        <= MAX_COALESCED_PHYSICAL_RANGE_BYTES)
+            {
                 current.range.end = current.range.end.max(logical.range.end);
                 current.logical_ranges.push(logical);
                 continue;
@@ -2553,6 +2607,43 @@ struct HttpRangeAsyncFileReader {
     metrics: SharedScanTargetMetricsHandle,
     count_metadata_fetches: bool,
     metadata_probe_round_trips: u64,
+}
+
+// Let Arrow parse and validate the trailer as usual. Retain only the exact
+// footer payload for callers that also need the serialized metadata.
+struct ScanFooterFetch<'a> {
+    reader: &'a mut HttpRangeAsyncFileReader,
+    payload: &'a mut Option<Bytes>,
+}
+
+impl MetadataFetch for ScanFooterFetch<'_> {
+    fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        if self
+            .reader
+            .target
+            .size_bytes
+            .checked_sub(PARQUET_TRAILER_SIZE_BYTES)
+            != Some(range.end)
+        {
+            return self.reader.get_bytes(range);
+        }
+        if range.end.saturating_sub(range.start) > MAX_PARQUET_FOOTER_SIZE_BYTES {
+            return async {
+                Err(parquet_error_from_query_error(parquet_protocol_error(
+                    "parquet scan footer exceeds the browser runtime cap",
+                )))
+            }
+            .boxed();
+        }
+        let fetch = self.reader.get_bytes(range);
+        let payload = &mut *self.payload;
+        async move {
+            let bytes = fetch.await?;
+            *payload = Some(bytes.clone());
+            Ok(bytes)
+        }
+        .boxed()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2773,6 +2864,7 @@ impl HttpRangeAsyncFileReader {
                     .begin_range_observation(Arc::clone(&context.network_elapsed_us))
             })
             .transpose()?;
+        let validated_footer = phase == ParquetRangeReadPhase::ScanFooter && validation.is_some();
         let read = reader
             .read_range_with_validation(
                 &target.object_source.url,
@@ -2790,7 +2882,8 @@ impl HttpRangeAsyncFileReader {
                     .map_err(|_| execution_runtime_error("scan byte totals overflowed u64"))?,
             )?;
         }
-        if origin == PhysicalRangeReadOrigin::Coalesced
+        if validated_footer
+            || origin == PhysicalRangeReadOrigin::Coalesced
             || identity_drift_detected
             || readahead.is_some()
         {
@@ -2996,11 +3089,58 @@ impl HttpRangeAsyncFileReader {
             .unwrap_or(ranges.len())
     }
 
+    async fn fetch_and_cache_scan_metadata(
+        &self,
+        cache: &ParquetMetadataCache,
+        key: ParquetMetadataCacheKey,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        // A range cache hit cannot authorize this URL. On a cold metadata
+        // miss require fresh If-Range responses for both trailer and payload.
+        let mut reader = self.clone();
+        reader.range_cache = None;
+        reader.count_metadata_fetches = true;
+        reader.metadata_probe_round_trips = 0;
+        let mut payload = None;
+        let fetch = ScanFooterFetch {
+            reader: &mut reader,
+            payload: &mut payload,
+        };
+        let metadata = Arc::new(
+            ParquetMetaDataReader::new()
+                .load_and_finish(fetch, self.target.size_bytes)
+                .await?,
+        );
+        self.metrics
+            .set_metadata_probe_round_trips(reader.metadata_probe_round_trips)
+            .map_err(parquet_error_from_query_error)?;
+        if let Some(footer_bytes) = payload {
+            let footer = ParquetFooter {
+                object_size_bytes: self.target.size_bytes,
+                object_etag: Some(key.object_identity.object_etag.clone()),
+                footer_length_bytes: u32::try_from(footer_bytes.len())
+                    .expect("footer size was capped"),
+                footer_bytes,
+            };
+            cache
+                .insert(
+                    key,
+                    ParquetCachedMetadata {
+                        footer,
+                        metadata: Some(Arc::clone(&metadata)),
+                    },
+                )
+                .map_err(parquet_error_from_query_error)?;
+        }
+        Ok(metadata)
+    }
+
     async fn load_metadata(
         &mut self,
         options: Option<&ArrowReaderOptions>,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
-        if let Some(cache) = &self.metadata_cache {
+        // Only the default decode is interchangeable with inspection metadata.
+        // Explicit options may request page indexes, limits or different stats.
+        if let Some(cache) = self.metadata_cache.as_ref().filter(|_| options.is_none()) {
             match cache_key_for_target_identity(&self.target) {
                 Some(key) => {
                     if let Some(cached) = cache.get(&key).map_err(parquet_error_from_query_error)? {
@@ -3051,6 +3191,7 @@ impl HttpRangeAsyncFileReader {
                     self.metrics
                         .record_footer_cache_miss()
                         .map_err(parquet_error_from_query_error)?;
+                    return self.fetch_and_cache_scan_metadata(cache, key).await;
                 }
                 None => {
                     cache
@@ -3667,10 +3808,10 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
             )
         })
     };
+    // Fetch the default footer before deciding whether to load page indexes.
+    let metadata = async_reader.get_metadata(None).await.map_err(open_error)?;
     let mut arrow_metadata =
-        ArrowReaderMetadata::load_async(&mut async_reader, reader_options.clone())
-            .await
-            .map_err(open_error)?;
+        ArrowReaderMetadata::try_new(metadata, reader_options.clone()).map_err(open_error)?;
     let expected_decimals = expected_schema.filter(|schema| {
         schema
             .fields()
@@ -6878,6 +7019,50 @@ mod tests {
     }
 
     #[test]
+    fn metadata_cache_bounds_estimated_bytes_and_evicts_least_recently_used_entries() {
+        use super::{
+            ParquetCachedMetadata, ParquetFooter, ParquetMetadataCache, ParquetMetadataCacheKey,
+            MAX_METADATA_CACHE_BYTES, MAX_METADATA_CACHE_ENTRIES,
+        };
+        let cache = ParquetMetadataCache::default();
+        let key = |i: usize| {
+            ParquetMetadataCacheKey::new(
+                format!("resource-{i}"),
+                ParquetObjectIdentity::new("\"v1\"", 42),
+            )
+        };
+        let entry = |size: usize| ParquetCachedMetadata {
+            footer: ParquetFooter {
+                object_size_bytes: 42,
+                object_etag: Some("\"v1\"".into()),
+                footer_length_bytes: size as u32,
+                footer_bytes: vec![0; size].into(),
+            },
+            metadata: None,
+        };
+        for index in 0..MAX_METADATA_CACHE_ENTRIES {
+            cache.insert(key(index), entry(1)).unwrap();
+        }
+        assert!(cache.get(&key(0)).unwrap().is_some());
+        cache
+            .insert(key(MAX_METADATA_CACHE_ENTRIES), entry(1))
+            .unwrap();
+        assert!(cache.get(&key(0)).unwrap().is_some());
+        assert!(cache.get(&key(1)).unwrap().is_none());
+
+        let large = entry(MAX_METADATA_CACHE_BYTES / 2);
+        cache.insert(key(0), large.clone()).unwrap();
+        cache.insert(key(1), large).unwrap();
+        assert!(cache.get(&key(0)).unwrap().is_none());
+        assert!(cache.get(&key(1)).unwrap().is_some());
+        cache
+            .insert(key(2), entry(MAX_METADATA_CACHE_BYTES))
+            .unwrap();
+        assert!(cache.get(&key(2)).unwrap().is_none());
+        assert!(cache.get(&key(1)).unwrap().is_some());
+    }
+
+    #[test]
     fn metadata_page_index_policies_preserve_independent_reader_options() {
         assert_eq!(
             page_index_policies(None),
@@ -7816,6 +8001,54 @@ mod tests {
         assert_eq!(readahead.range_readahead_requests, 0);
         assert_eq!(readahead.range_readahead_bytes_used, 0);
         assert_eq!(readahead.range_readahead_wasted_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cached_range_cannot_authorize_a_cold_scan_footer() {
+        let server = RangeCoalescingServer::new(test_body(64), Some("\"object-v1\"".into()));
+        let mut reader = test_async_reader_with_range_cache(
+            &server,
+            64,
+            Some("\"object-v1\""),
+            ParquetRangeCache::default(),
+        );
+        reader.get_bytes(56..64).await.unwrap();
+        server.set_etag(Some("\"object-v2\"".into()));
+        reader.metadata_cache = Some(super::ParquetMetadataCache::default());
+        let error = reader.get_metadata(None).await.unwrap_err();
+        assert!(error.to_string().contains("expected ETag"));
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].headers["range"], "bytes=56-63");
+        assert_eq!(requests[1].headers["if-range"], "\"object-v1\"");
+    }
+
+    #[tokio::test]
+    async fn adjacent_run_above_cap_keeps_bounded_reads_in_logical_order() {
+        let half = super::MAX_COALESCED_PHYSICAL_RANGE_BYTES / 2;
+        let body = test_body((4 * half) as usize);
+        let server = RangeCoalescingServer::new(body.clone(), Some("\"object-v1\"".to_string()));
+        let mut reader = test_async_reader(&server, body.len(), Some("\"object-v1\""));
+        let ranges = vec![
+            3 * half..4 * half,
+            0..half,
+            2 * half..3 * half,
+            half..2 * half,
+        ];
+        let chunks = reader.get_byte_ranges(ranges.clone()).await.unwrap();
+        assert_eq!(chunks, expected_chunks(&body, &ranges));
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].headers["range"], "bytes=0-524287");
+        assert_eq!(requests[1].headers["range"], "bytes=524288-1048575");
+        assert!(requests
+            .iter()
+            .all(|request| request.headers["if-range"] == "\"object-v1\""));
+        let metrics = reader.metrics.snapshot();
+        assert_eq!(metrics.range_read_metrics.scan_data_range_reads, 4);
+        assert_eq!(metrics.range_read_metrics.coalesced_range_reads, 2);
+        assert_eq!(metrics.range_read_metrics.coalesced_gap_bytes_fetched, 0);
+        assert_eq!(metrics.bytes_fetched, body.len() as u64);
     }
 
     #[tokio::test]

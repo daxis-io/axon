@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use futures_util::TryStreamExt;
 use parquet::basic::Compression;
 use parquet::data_type::Int64Type;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
@@ -14,8 +15,10 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use wasm_http_object_store::HttpRangeReader;
 use wasm_parquet_engine::{
-    inspect_parquet_target, read_parquet_metadata_for_target,
-    read_parquet_metadata_for_target_with_cache, ObjectSource, ParquetMetadataCache, ScanTarget,
+    inspect_parquet_target, read_parquet_footer_for_target_with_cache,
+    read_parquet_metadata_for_target, read_parquet_metadata_for_target_with_cache,
+    stream_scan_target_batches_with_row_group_pruning_and_caches, ObjectSource,
+    ParquetMetadataCache, ParquetRangeCache, ScanTarget,
 };
 
 #[tokio::test]
@@ -134,6 +137,132 @@ async fn inspect_parquet_target_returns_file_column_and_index_diagnostics() {
         .encodings
         .iter()
         .any(|encoding| encoding == "PLAIN"));
+}
+
+#[tokio::test]
+async fn direct_scans_populate_the_footer_cache_and_revalidate_each_signed_url() {
+    let object = parquet_bytes_with_single_i64_column(&[1, 2, 3]);
+    let size_bytes = object.len() as u64;
+    let (url, requests, server) = spawn_multi_request_server(6, move |request, index| {
+        // Cold trailer, footer and data. Then one probe per attempted reuse.
+        if index == 5 {
+            return TestResponse {
+                status_line: "403 Forbidden",
+                headers: vec![("Content-Length".into(), "0".into())],
+                body: vec![],
+            };
+        }
+        let etag = if index == 4 { "\"v2\"" } else { "\"v1\"" };
+        full_or_ranged_response_with_etag(request, &object, Some(etag))
+    });
+    let cache = ParquetMetadataCache::default();
+    let ranges = ParquetRangeCache::default();
+    let reader = HttpRangeReader::new();
+    let scan = |signature: &str| {
+        let target = ScanTarget {
+            object_source: ObjectSource::new(format!("{url}?signature={signature}")),
+            object_etag: Some("\"v1\"".into()),
+            path: "part.parquet".into(),
+            size_bytes,
+            partition_values: BTreeMap::new(),
+        };
+        let (reader, cache, ranges) = (&reader, &cache, &ranges);
+        async move {
+            stream_scan_target_batches_with_row_group_pruning_and_caches(
+                reader,
+                &target,
+                &["id".into()],
+                &BTreeMap::new(),
+                None,
+                None,
+                Some(cache),
+                Some(ranges),
+            )
+            .await
+        }
+    };
+    let cold = scan("first").await.unwrap();
+    let first = cold.batches.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(first[0].num_rows(), 3);
+    assert_eq!(cold.metrics.snapshot().metadata_probe_round_trips, 2);
+    assert_eq!(
+        cold.metrics
+            .snapshot()
+            .range_read_metrics
+            .scan_footer_range_reads,
+        2
+    );
+    let warm = scan("second").await.unwrap();
+    assert_eq!(warm.batches.try_collect::<Vec<_>>().await.unwrap(), first);
+    let metrics = warm.metrics.snapshot();
+    assert_eq!(metrics.metadata_probe_round_trips, 1);
+    assert_eq!(metrics.range_read_metrics.scan_footer_range_reads, 0);
+    assert_eq!(metrics.range_read_metrics.range_cache_hits, 1);
+    assert!(scan("changed").await.is_err());
+    assert!(scan("denied").await.is_err());
+    assert_eq!(cache.snapshot().footer_cache_misses, 1);
+    assert_eq!(cache.snapshot().footer_cache_hits, 1);
+    assert_eq!(cache.snapshot().footer_range_reads_avoided, 2);
+    let requests = finish_requests(server, requests, 6);
+    for request in &requests[..3] {
+        assert_eq!(request.headers["if-range"], "\"v1\"");
+    }
+    for (request, signature) in requests[3..].iter().zip(["second", "changed", "denied"]) {
+        assert_eq!(request.headers["range"], "bytes=0-0");
+        assert!(request
+            .request_line
+            .contains(&format!("signature={signature} ")));
+    }
+}
+
+#[tokio::test]
+async fn scan_does_not_cache_a_footer_that_changes_during_bootstrap() {
+    let object = parquet_bytes_with_single_i64_column(&[1, 2, 3]);
+    let size_bytes = object.len() as u64;
+    let end = object.len() - 8;
+    let expected = object[end - parquet_footer_length(&object) as usize..end].to_vec();
+    let (url, requests, server) = spawn_multi_request_server(5, move |request, index| {
+        let etag = if index == 1 { "\"v2\"" } else { "\"v1\"" };
+        full_or_ranged_response_with_etag(request, &object, Some(etag))
+    });
+    let cache = ParquetMetadataCache::default();
+    let target = ScanTarget {
+        object_source: ObjectSource::new(url),
+        object_etag: Some("\"v1\"".into()),
+        path: "part.parquet".into(),
+        size_bytes,
+        partition_values: BTreeMap::new(),
+    };
+    let reader = HttpRangeReader::new();
+    let columns = ["id".into()];
+    let partitions = BTreeMap::new();
+    let scan = || {
+        stream_scan_target_batches_with_row_group_pruning_and_caches(
+            &reader,
+            &target,
+            &columns,
+            &partitions,
+            None,
+            None,
+            Some(&cache),
+            None,
+        )
+    };
+    assert!(scan().await.is_err());
+    let retry = scan().await.unwrap();
+    assert_eq!(retry.metrics.snapshot().metadata_probe_round_trips, 2);
+    assert_eq!(cache.snapshot().footer_cache_misses, 2);
+    assert_eq!(cache.snapshot().footer_cache_hits, 0);
+    let footer =
+        read_parquet_footer_for_target_with_cache(&reader, &target, None, Some(&cache), None)
+            .await
+            .unwrap();
+    assert_eq!(footer.footer_bytes(), expected);
+    assert_eq!(cache.snapshot().footer_cache_hits, 1);
+    let requests = finish_requests(server, requests, 5);
+    assert_eq!(requests[0].headers["range"], requests[2].headers["range"]);
+    assert_eq!(requests[1].headers["range"], requests[3].headers["range"]);
+    assert_eq!(requests[4].headers["range"], "bytes=0-0");
 }
 
 #[tokio::test]
@@ -383,6 +512,7 @@ fn parquet_footer_length(object: &[u8]) -> u32 {
 
 #[derive(Debug)]
 struct CapturedRequest {
+    request_line: String,
     headers: BTreeMap<String, String>,
 }
 
@@ -444,7 +574,10 @@ fn read_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
         })
         .collect();
 
-    CapturedRequest { headers }
+    CapturedRequest {
+        request_line: request.lines().next().unwrap().to_owned(),
+        headers,
+    }
 }
 
 fn write_response(stream: &mut std::net::TcpStream, response: TestResponse) {
