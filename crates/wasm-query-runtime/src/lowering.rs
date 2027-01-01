@@ -241,7 +241,7 @@ fn lower_query_source_bindings<'a>(
 
             let bindings =
                 lower_query_passthrough_bindings(schema, cte.query.as_ref(), &cte_bindings)?;
-            cte_bindings.insert(normalize_name(&cte.alias.name.value), bindings);
+            cte_bindings.insert(crate::identifier_name(&cte.alias.name), bindings);
         }
     }
 
@@ -312,6 +312,11 @@ fn lower_query_passthrough_bindings(
     query: &SqlQuery,
     cte_bindings: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<BTreeMap<String, String>, QueryError> {
+    if query.with.is_some() {
+        return Err(execution_plan_error(
+            "nested WITH is not supported in CTEs or derived tables in browser execution plans",
+        ));
+    }
     if query.order_by.is_some() || query.limit_clause.is_some() {
         return Err(execution_plan_error(
             "CTE and derived queries must remain pure passthrough projections in browser execution plans",
@@ -362,21 +367,22 @@ fn passthrough_output_binding(
     select_item: &SelectItem,
     source_bindings: &BrowserSourceBindings<'_>,
 ) -> Result<(String, String), QueryError> {
+    let resolve = |expr: &SqlExpr| {
+        source_bindings.resolve_passthrough_expr(expr).ok_or_else(|| {
+            if crate::column_identifier(expr).is_some_and(|ident| ident.quote_style.is_some()) {
+                execution_plan_error("quoted projection columns require the exact spelling of a source column")
+            } else {
+                execution_plan_error("projection expressions must be unambiguous passthrough column references in browser execution plans")
+            }
+        })
+    };
     match select_item {
         SelectItem::ExprWithAlias { expr, alias } => {
-            let source_column = source_bindings.resolve_passthrough_expr(expr).ok_or_else(|| {
-                execution_plan_error(
-                    "projection expressions must be passthrough column references in browser execution plans",
-                )
-            })?;
+            let source_column = resolve(expr)?;
             Ok((normalize_name(&alias.value), source_column))
         }
         SelectItem::UnnamedExpr(expr) => {
-            let source_column = source_bindings.resolve_passthrough_expr(expr).ok_or_else(|| {
-                execution_plan_error(
-                    "projection expressions must be passthrough column references in browser execution plans",
-                )
-            })?;
+            let source_column = resolve(expr)?;
             let output_name = passthrough_output_name(expr).ok_or_else(|| {
                 execution_plan_error(
                     "projection expressions must be passthrough column references in browser execution plans",

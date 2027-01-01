@@ -1404,11 +1404,7 @@ impl BootstrappedBrowserSnapshot {
             (SqlExpr::Identifier(ident), _) | (_, SqlExpr::Identifier(ident)) => ident,
             _ => return 0,
         };
-        let name = if ident.quote_style.is_some() {
-            ident.value.clone()
-        } else {
-            normalize_name(&ident.value)
-        };
+        let name = identifier_name(ident);
         let Ok(schema) = self.validate_uniform_schema() else {
             return 0;
         };
@@ -3474,7 +3470,7 @@ fn rewrite_datafusion_table_factor(
             let relation_name = object_name_to_relation_name(name).ok_or_else(|| {
                 invalid_query_request(format!("query must read only from {DEFAULT_TABLE_NAME}"))
             })?;
-            if relation_name != normalize_name(table_name) {
+            if !relation_name.eq_ignore_ascii_case(table_name) {
                 return Err(invalid_query_request(format!(
                     "query must read only from {DEFAULT_TABLE_NAME}"
                 )));
@@ -3518,7 +3514,7 @@ fn validate_browser_query(
         }
 
         for cte in &with.cte_tables {
-            scope.insert(normalize_name(&cte.alias.name.value));
+            scope.insert(identifier_name(&cte.alias.name));
         }
 
         for cte in &with.cte_tables {
@@ -4096,7 +4092,7 @@ fn query_cte_output_columns(query: &SqlQuery) -> BTreeMap<String, BTreeSet<Strin
         } else {
             alias_columns
         };
-        cte_outputs.insert(normalize_name(&cte.alias.name.value), output_columns);
+        cte_outputs.insert(identifier_name(&cte.alias.name), output_columns);
     }
 
     cte_outputs
@@ -4515,11 +4511,7 @@ fn column_identifier(expr: &SqlExpr) -> Option<&Ident> {
 
 fn pruning_column(expr: &SqlExpr, columns: &BTreeSet<String>) -> Option<String> {
     let ident = column_identifier(expr)?;
-    let name = if ident.quote_style.is_some() {
-        ident.value.clone()
-    } else {
-        normalize_name(&ident.value)
-    };
+    let name = identifier_name(ident);
     columns.contains(&name).then_some(name)
 }
 
@@ -4825,7 +4817,15 @@ fn object_name_to_relation_name(name: &ObjectName) -> Option<String> {
         return None;
     };
 
-    Some(normalize_name(&part.as_ident()?.value))
+    Some(identifier_name(part.as_ident()?))
+}
+
+fn identifier_name(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        normalize_name(&ident.value)
+    }
 }
 
 fn normalize_name(name: &str) -> String {
