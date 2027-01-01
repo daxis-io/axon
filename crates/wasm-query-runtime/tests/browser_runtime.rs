@@ -2073,6 +2073,32 @@ fn assert_passthrough_refused(sql: &str, reason: &str) {
 }
 
 #[test]
+fn cte_where_is_not_silently_dropped() {
+    assert_passthrough_refused(
+        "WITH t AS (SELECT id FROM axon_table WHERE id > 3) SELECT id FROM t",
+        "WHERE",
+    );
+}
+
+#[test]
+fn derived_where_is_not_silently_dropped() {
+    assert_passthrough_refused(
+        "SELECT id FROM (SELECT id FROM axon_table WHERE id > 3) t",
+        "WHERE",
+    );
+}
+
+#[test]
+fn nested_derived_where_is_not_silently_dropped() {
+    assert_passthrough_refused("WITH t AS (SELECT id FROM (SELECT id FROM axon_table WHERE id > 3) d) SELECT COUNT(*) FROM t", "WHERE");
+}
+
+#[test]
+fn chained_cte_where_is_not_silently_dropped() {
+    assert_passthrough_refused("WITH t AS (SELECT id, value FROM axon_table WHERE value >= 20), u AS (SELECT id FROM t) SELECT SUM(id) FROM u", "WHERE");
+}
+
+#[test]
 fn nested_with_in_derived_table_is_refused() {
     assert_passthrough_refused("SELECT id FROM (WITH axon_table AS (SELECT id AS value, value AS id FROM axon_table) SELECT id FROM axon_table) t", "nested WITH");
 }
