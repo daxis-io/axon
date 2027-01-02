@@ -5,6 +5,8 @@ on:
     paths:
       - 'dist-exec/**'
       - '.github/workflows/dist-exec.yml'
+      - 'poc/roeap-browser/size/cloudflare.mjs'
+      - 'poc/roeap-browser/kernel-candidate/checksum-package.tar.gz'
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
       - '.cargo/**'
@@ -12,6 +14,8 @@ on:
     paths:
       - 'dist-exec/**'
       - '.github/workflows/dist-exec.yml'
+      - 'poc/roeap-browser/size/cloudflare.mjs'
+      - 'poc/roeap-browser/kernel-candidate/checksum-package.tar.gz'
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
       - '.cargo/**'
@@ -65,6 +69,22 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
+      - run: npm ci
+        working-directory: dist-exec/crates/front-door/worker/qualification/query-worker
+      - name: Reproduce the pinned compact engine for the query Worker
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output binaryen.tar.gz \
+            https://github.com/WebAssembly/binaryen/releases/download/version_129/binaryen-version_129-x86_64-linux.tar.gz
+          echo '50b9fa62b9abea752da92ec57e0c555fee578760cd237c40107957715d2976ba  binaryen.tar.gz' | sha256sum --check
+          tar -xzf binaryen.tar.gz binaryen-version_129/bin/wasm-opt
+          # This job's Node 22 has no import.meta.main, so call the builder directly.
+          node --input-type=module -e '
+            const { build } = await import(process.env.GITHUB_WORKSPACE + "/poc/roeap-browser/size/cloudflare.mjs");
+            console.log(build("binaryen-version_129/bin/wasm-opt", "query-engine"));
+          '
+          echo "AXON_QUERY_ENGINE_DIR=$RUNNER_TEMP/query-engine" >> "$GITHUB_ENV"
       - name: Test front-door Workers and native COUNT relays
         shell: bash
         run: |
