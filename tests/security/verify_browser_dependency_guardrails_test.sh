@@ -116,7 +116,8 @@ done
 mkdir "$tmpdir/bin"
 cat > "$tmpdir/bin/cargo" <<'SH'
 #!/bin/sh
-[ "$*" = "tree -p axon-web-wasm --target wasm32-unknown-unknown --locked --prefix none" ] || exit 64
+# CI sets CARGO_TERM_COLOR=always, so the scan must ask for plain output.
+[ "$*" = "tree -p axon-web-wasm --target wasm32-unknown-unknown --locked --prefix none --color never" ] || exit 64
 /bin/cat "$FAKE_TREE"
 exit "${FAKE_CARGO_STATUS:-0}"
 SH

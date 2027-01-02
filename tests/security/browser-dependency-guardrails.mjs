@@ -49,7 +49,7 @@ function scanGraph(packageName, treeFile) {
     ? readFileSync(treeFile, 'utf8')
     : execFileSync(
         'cargo',
-        ['tree', '-p', packageName, '--target', 'wasm32-unknown-unknown', '--locked', '--prefix', 'none'],
+        ['tree', '-p', packageName, '--target', 'wasm32-unknown-unknown', '--locked', '--prefix', 'none', '--color', 'never'],
         { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'] },
       );
   if (!tree.endsWith('\n')) fail('browser dependency guardrails failed: empty or truncated dependency graph');
