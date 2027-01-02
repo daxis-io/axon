@@ -716,9 +716,9 @@ expect(
     "rust_test_summary verification commands must include Rust formatting",
 )
 expect(
-    "cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker"
+    "cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker"
     in rust_test_summary.get("verificationCommands", []),
-    "rust_test_summary verification commands must include host tests for router, runtime, control-plane, browser crates, SDK, and worker",
+    "rust_test_summary verification commands must include host tests for runtime, control-plane, browser crates, SDK, and worker",
 )
 
 dependency_guardrail_result = item_by_id["dependency_guardrail_result"]

@@ -1,5 +1,0 @@
-[package]
-name = "udf-abi"
-edition.workspace = true
-license.workspace = true
-version.workspace = true

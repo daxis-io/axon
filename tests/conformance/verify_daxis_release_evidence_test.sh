@@ -6,7 +6,7 @@ output="$(bash tests/conformance/verify_daxis_release_evidence.sh --list)"
 
 daxis_browser_matrix_command='npm exec -- playwright test --config=playwright.config.ts --grep "Daxis descriptor-resolver|preserves cancellation errors|surfaces unsupported feature errors"'
 daxis_default_worker_guardrail_command='env AXON_BROWSER_DEPENDENCY_PACKAGE=axon-web-wasm bash tests/security/verify_browser_dependency_guardrails.sh target/wasm32-unknown-unknown/release/axon_web_wasm.wasm'
-daxis_host_runtime_command='cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker'
+daxis_host_runtime_command='cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker'
 public_gcs_live_command='npm run test:browser:public-gcs-live -- --reporter=line'
 
 for expected in \

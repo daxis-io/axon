@@ -71,10 +71,7 @@ non-default reports; those reports are report-only unless they also provide an
 explicit `AXON_DF_BROTLI_BUDGET_BYTES`.
 
 ```bash
-AXON_DF_SIZE_PACKAGE=wasm-datafusion-planner-poc \
-  bash tests/perf/report_datafusion_wasm_size.sh
-AXON_DF_SIZE_PACKAGE=wasm-datafusion-planner-poc \
-  AXON_DF_SIZE_CARGO_FLAGS="--features optimizer" \
+AXON_DF_SIZE_PACKAGE=wasm-datafusion-poc \
   bash tests/perf/report_datafusion_wasm_size.sh
 ```
 

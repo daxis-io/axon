@@ -19,7 +19,7 @@ commands=(
 	"bash tests/conformance/verify_daxis_query_corpus_coverage.sh"
 	"cargo test -p wasm-datafusion-session"
 	"cargo test -p axon-web-wasm"
-	"cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker"
+	"cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker"
 	"bash tests/conformance/verify_daxis_contract_artifacts_test.sh"
 	"bash tests/conformance/verify_daxis_contract_artifacts.sh"
 	"bash tests/conformance/verify_browser_worker_dependency_boundary.sh"
@@ -83,7 +83,7 @@ run_release_evidence() {
 	run_step bash tests/conformance/verify_daxis_query_corpus_coverage.sh
 	run_step cargo test -p wasm-datafusion-session
 	run_step cargo test -p axon-web-wasm
-	run_step cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
+	run_step cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
 	run_step bash tests/conformance/verify_daxis_contract_artifacts_test.sh
 	run_step bash tests/conformance/verify_daxis_contract_artifacts.sh
 	run_step bash tests/conformance/verify_browser_worker_dependency_boundary.sh

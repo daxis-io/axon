@@ -78,11 +78,8 @@ jobs:
       - name: Test native query runtime
         run: cargo test -p native-query-runtime --locked
 
-      - name: Test wasm query runtime and router
-        run: cargo test -p wasm-query-runtime -p query-router --locked
-
-      - name: Test DataFusion planner POC
-        run: cargo test -p wasm-datafusion-planner-poc --locked --tests
+      - name: Test wasm query runtime
+        run: cargo test -p wasm-query-runtime --locked
 
       - name: Test browser DataFusion engine POC
         run: cargo test -p wasm-datafusion-poc --locked --tests
@@ -112,13 +109,10 @@ jobs:
         run: cargo test -p browser-engine-worker --locked
 
       - name: Check wasm targets
-        run: cargo check -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p wasm-datafusion-planner-poc -p wasm-datafusion-poc -p wasm-datafusion-session -p wasm-query-runtime -p wasm-query-session -p browser-sdk -p browser-engine-worker -p axon-web-wasm --target wasm32-unknown-unknown --locked
+        run: cargo check -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p wasm-datafusion-poc -p wasm-datafusion-session -p wasm-query-runtime -p wasm-query-session -p browser-sdk -p browser-engine-worker -p axon-web-wasm --target wasm32-unknown-unknown --locked
 
       - name: Run wasm query runtime smoke
         run: cargo test -p wasm-query-runtime --target wasm32-unknown-unknown --locked --test wasm_smoke
-
-      - name: Run DataFusion planner wasm smoke
-        run: cargo test -p wasm-datafusion-planner-poc --target wasm32-unknown-unknown --locked --test wasm_smoke
 
       - name: Run browser DataFusion engine wasm smoke
         run: cargo test -p wasm-datafusion-poc --target wasm32-unknown-unknown --locked --test wasm_smoke
