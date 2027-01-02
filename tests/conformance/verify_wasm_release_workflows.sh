@@ -39,6 +39,8 @@ if rg -q '::notice::Qualified release artifact is unavailable' "$ci"; then
 fi
 require 'AXON_RUNTIME_BUILD_SOURCE_COMMIT: \$\{\{ github\.sha \}\}\n[[:space:]]+AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"\n[[:space:]]+run: \|\n[[:space:]]+vercel pull' "$ci" "the qualified build is not bound to a clean build of the exact commit"
 require 'browser-runtime-build\.ts verify[[:space:]\\]+\.vercel/output/static "\$GITHUB_SHA"' "$ci" "the qualified artifact's runtime manifest is not checked against the qualified commit"
+require 'pack\.mjs --ci-dist[[:space:][:print:]]*verify_browser_dependency_guardrails\.sh --shipped \\\n[[:space:]]+apps/axon-web/dist "\$RUNNER_TEMP"/sdk-preview/\*\.tgz[[:space:][:print:]]*Retain the tested CI preview tarball' "$ci" "the built web app and packed SDK WASM are not scanned before the tarball is published"
+require 'vercel build --prod[[:space:][:print:]]*verify_browser_dependency_guardrails\.sh --shipped \.vercel/output/static\n[[:space:][:print:]]*Upload qualified Vercel prebuilt artifact' "$ci" "the qualified production WASM is not scanned before it is published"
 
 if rg -q '^  push:' "$deploy"; then
   echo "WASM release workflow verification failed: deployment still runs directly on push" >&2

@@ -50,4 +50,12 @@ reset_workflows
 sed -i.bak '/PLAYWRIGHT_BASE_URL=.*npm run test:browser:production-bundle/d' "$tmpdir/repo/.github/workflows/deploy-axon-web.yml"
 expect_rejected "a promotion without a successful staged query"
 
+reset_workflows
+sed -i.bak '/apps\/axon-web\/dist "$RUNNER_TEMP"\/sdk-preview/d' "$tmpdir/repo/.github/workflows/ci.yml"
+expect_rejected "a CI preview tarball published without scanning its WASM"
+
+reset_workflows
+sed -i.bak '/--shipped \.vercel\/output\/static/d' "$tmpdir/repo/.github/workflows/ci.yml"
+expect_rejected "a qualified production build published without scanning its WASM"
+
 echo "WASM release workflow negative rebuild, release-state, and commit-identity coverage passed"

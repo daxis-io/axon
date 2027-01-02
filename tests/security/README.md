@@ -11,12 +11,18 @@ Current in-repo security coverage:
 - `crates/wasm-http-object-store/tests` verifies that cached extent reuse requires browser-visible object identity, fails closed when validation headers are unavailable, and keeps browser-local object access separate from signed-URL or proxy flows.
 - `crates/wasm-query-session/tests` verifies that the worker-owned session shell stays in-memory only and releases cached runtime state on eviction or dispose.
 - The Daxis-facing app worker is browser DataFusion-backed. The legacy narrow runtime plus streaming scan plus in-memory session shell remains compatibility-only, and OPFS / IndexedDB browser-cache backends are still deferred.
-- `tests/security/verify_browser_dependency_guardrails.sh` denies signing, cloud-credential, and service-account dependency classes from the browser worker dependency tree, checks browser package manifests for AWS/GCP/Azure SDKs, and inspects the built worker artifact for secret-like markers. Set `AXON_BROWSER_DEPENDENCY_PACKAGE` to target a specific browser package; the Daxis release evidence runner uses `axon-web-wasm` with the built `axon_web_wasm.wasm` artifact.
-- `tests/security/verify_browser_dependency_guardrails_test.sh` regression-checks the denylist parser against `cargo tree`-shaped dependency lines.
+- `tests/security/verify_browser_dependency_guardrails.sh` denies signing, cloud-credential, and service-account crates, AWS/GCP/Azure SDKs in the browser package manifests, and secret-like markers in built WASM. CI runs it on two engines:
+  - **The shipped engine, `axon-web-wasm`** (`--shipped`). It resolves the `wasm32-unknown-unknown` dependency graph with the default features that `npm run build:wasm` uses, then scans the final packaged WASM for denied crate names and secret-like markers. The browser artifact job scans the web app `dist` and the packed `packages/browser-engine` tarball after packing and before the tarball is installed or uploaded. The check proves both hold identical bytes and scans them once. The opt-in staging candidate and the qualified production build are scanned in the steps that build them.
+  - **The legacy `browser-engine-worker`** (no arguments). It scans that crate's graph and its release WASM until the engine is retired.
+- The scan fails on a missing artifact, on anything other than exactly one WASM file per target, on copies that differ, on a graph without the expected package, and on any tool error. It logs the path, size, and SHA-256 of each artifact.
+- Limits: the artifact scan looks for known names, not for secret values. A denied crate is visible in the bytes only if it left a panic location or module path there, so the graph scan is the primary dependency check. JavaScript in the bundle and the private Delta facade (`.wasm.br`) in the staging candidate are not scanned.
+- Set `AXON_BROWSER_DEPENDENCY_PACKAGE` to scan one WASM file for another package; the Daxis release evidence runner uses `axon-web-wasm` with the built `axon_web_wasm.wasm` artifact.
+- `tests/security/verify_browser_dependency_guardrails_test.sh` plants denied crates, secret-like markers, and missing, ambiguous, or corrupt artifacts, and checks that each fails and that a clean artifact passes.
 
 Useful local commands:
 
 - `bash tests/security/verify_browser_dependency_guardrails.sh`
+- `bash tests/security/verify_browser_dependency_guardrails.sh --shipped apps/axon-web/dist` (after `npm run build` in `apps/axon-web`)
 - `env AXON_BROWSER_DEPENDENCY_PACKAGE=axon-web-wasm bash tests/security/verify_browser_dependency_guardrails.sh target/wasm32-unknown-unknown/release/axon_web_wasm.wasm`
 - `bash tests/security/verify_browser_dependency_guardrails_test.sh`
 - `cargo test -p wasm-http-object-store --locked`
