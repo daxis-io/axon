@@ -155,6 +155,17 @@ grep -Fq '2 shipped target(s) hold identical WASM bytes' "$output"
 printf "${clean_tree}aws-sdk-s3 v1.0.0\n" > "$tree_file"
 expect_rejected 'denylisted dependency detected' scan_shipped "$dist" "$tarball"
 
+# Native dependencies: known names, and any -sys package that is not listed as pure Rust.
+for native in ring cmake zstd-sys brand-new-sys not-js-sys; do
+  printf "${clean_tree}$native v1.0.0\n" > "$tree_file"
+  expect_rejected "$native v1.0.0" scan_shipped "$dist"
+  grep -Fq 'native dependency detected' "$output"
+done
+printf "${clean_tree}cc v1.0.0\njs-sys v0.3.0\nlinux-raw-sys v0.12.0\nweb-sys v0.3.0\nstring v1.0.0\n" > "$tree_file"
+expect_passed scan_shipped "$dist"
+# The real graph, resolved by the real cargo.
+expect_passed env AXON_BROWSER_DEPENDENCY_PACKAGE=axon-web-wasm bash "$guardrails" "$built"
+
 # The graph must be complete, well formed, and rooted at the shipped package.
 printf "other v1.0.0\n$clean_tree" > "$tree_file"
 expect_rejected 'dependency graph root is other, not axon-web-wasm' scan_shipped "$dist"

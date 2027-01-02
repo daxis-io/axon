@@ -19,6 +19,11 @@ import { gunzipSync } from 'node:zlib';
 
 const DENIED_CRATES =
   'aws-config|aws-credential-types|aws-sdk-[\\w-]*|aws-smithy-[\\w-]*|azure_core|azure_identity|azure_storage|gcp_auth|google-cloud-[\\w-]*|jsonwebtoken|opendal|yup-oauth2';
+// Packages that need a native C compiler or library. Any -sys package counts unless it is listed here
+// as pure Rust: js-sys and web-sys bind browser APIs, and linux-raw-sys holds kernel constants for a
+// build tool on Linux hosts. `cc` is allowed: psm and stacker depend on it but compile nothing for wasm32.
+const NATIVE_CRATES =
+  '(?!(?:js|web|linux-raw)-sys$)[\\w-]+-sys|bindgen|cmake|native-tls|pkg-config|ring|vcpkg';
 const DENIED_BROWSER_PACKAGES =
   /@aws-sdk\/|aws-sdk|google-auth-library|@google-cloud\/storage|azure-identity|@azure\/storage-blob|opendal/;
 const SECRET_MARKERS =
@@ -49,6 +54,7 @@ function scanGraph(packageName, treeFile) {
     ? readFileSync(treeFile, 'utf8')
     : execFileSync(
         'cargo',
+        // The default edges include build dependencies, which cargo resolves for the host.
         ['tree', '-p', packageName, '--target', 'wasm32-unknown-unknown', '--locked', '--prefix', 'none', '--color', 'never'],
         { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'] },
       );
@@ -64,11 +70,14 @@ function scanGraph(packageName, treeFile) {
   if (packages[0].name !== packageName) {
     fail(`browser dependency guardrails failed: dependency graph root is ${packages[0].name}, not ${packageName}`);
   }
-  const denied = new RegExp(`^(?:${DENIED_CRATES})$`);
-  rejectMatches(
-    'browser dependency guardrails failed: denylisted dependency detected',
-    packages.filter(({ name }) => denied.test(name)).map(({ id }) => id),
-  );
+  const reject = (message, crates) => {
+    const denied = new RegExp(`^(?:${crates})$`);
+    rejectMatches(message, packages.filter(({ name }) => denied.test(name)).map(({ id }) => id));
+  };
+  reject('browser dependency guardrails failed: denylisted dependency detected', DENIED_CRATES);
+  if (packageName === SHIPPED_PACKAGE) {
+    reject('browser dependency guardrails failed: native dependency detected', NATIVE_CRATES);
+  }
   const count = new Set(packages.map(({ id }) => id)).size;
   console.log(`browser dependency guardrails: ${packageName} graph has ${count} packages, none denied`);
 }
