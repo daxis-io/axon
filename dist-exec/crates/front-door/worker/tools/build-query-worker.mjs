@@ -4,13 +4,13 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pins } from "../../../../../poc/roeap-browser/size/cloudflare.mjs";
 
-const toolchain = new URL("../../../scan-leaf-worker/package.json", import.meta.url);
-const require = createRequire(toolchain);
-const { build } = require("esbuild");
+const { build } = createRequire(new URL("../../../scan-leaf-worker/package.json", import.meta.url))("esbuild");
+// Separate from the shared toolchain, whose lockfile existing qualifications pin.
+const dependencies = new URL("../qualification/query-worker/", import.meta.url);
 const repository = new URL("../../../../../", import.meta.url);
 // Uncompressed, on every plan. There is no compressed limit.
 // https://developers.cloudflare.com/workers/platform/limits/#worker-size
@@ -38,7 +38,7 @@ export async function buildQueryWorker(engine) {
   const wasm = pinned(engine, "proof_bg.wasm", "compact");
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL("../src/query-worker.js", import.meta.url))],
-    nodePaths: [fileURLToPath(new URL("node_modules", toolchain))],
+    nodePaths: [fileURLToPath(new URL("node_modules", dependencies))],
     bundle: true, format: "esm", target: "es2022", minify: true, write: false,
     external: ["cloudflare:workers", "./engine.wasm"],
     plugins: [{ name: "axon-query-glue", setup(build) {
@@ -54,7 +54,7 @@ export async function buildQueryWorker(engine) {
     "LICENSE.axon": text(new URL("LICENSE", repository)),
     "LICENSE.delta_kernel": text(new URL("LICENSE", kernel)),
     "NOTICE.delta_kernel": text(new URL("NOTICE", kernel)),
-    "LICENSE.flechette": text(join(dirname(require.resolve("@uwdata/flechette/package.json")), "LICENSE")),
+    "LICENSE.flechette": text(new URL("node_modules/@uwdata/flechette/LICENSE", dependencies)),
   };
   return { script, wasm, notices, bytes: Buffer.byteLength(script) + wasm.length };
 }

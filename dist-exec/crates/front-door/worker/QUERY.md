@@ -92,6 +92,7 @@ needs its pinned Linux x86-64 Binaryen. Both commands check the engine's SHA-256
 
 ```sh
 npm ci --prefix ../../scan-leaf-worker
+npm ci --prefix qualification/query-worker
 node tools/build-query-worker.mjs "$ENGINE_DIR" "$NEW_OUTPUT_DIR"
 AXON_QUERY_ENGINE_DIR="$ENGINE_DIR" node --test test/query-worker.test.mjs
 ```

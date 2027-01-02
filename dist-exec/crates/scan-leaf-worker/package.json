@@ -1,7 +1,6 @@
 {
   "private": true,
   "devDependencies": {
-    "@uwdata/flechette": "2.2.4",
     "wrangler": "4.169.1"
   }
 }

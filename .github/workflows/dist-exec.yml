@@ -69,6 +69,8 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
+      - run: npm ci
+        working-directory: dist-exec/crates/front-door/worker/qualification/query-worker
       - name: Reproduce the pinned compact engine for the query Worker
         run: |
           set -euo pipefail
