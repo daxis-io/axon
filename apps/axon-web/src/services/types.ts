@@ -183,7 +183,6 @@ export type HistoryEntry = {
   rows: number;
   status: 'ok' | 'error';
   target: ExecutionTarget;
-  fallback?: string | null;
   sql: string;
 };
 
@@ -194,7 +193,6 @@ export type CapabilityMatrixRow = {
   label: string;
   desc: string;
   browser: CapabilityState;
-  native: CapabilityState;
 };
 
 // ─── Engine status ──────────────────────────────────────────────────────────

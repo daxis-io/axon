@@ -16,7 +16,7 @@ describe('settings model', () => {
         uiFont: 'IBM Plex Sans',
         monoFont: 'JetBrains Mono',
       },
-      execution: { defaultTarget: 'native' },
+      execution: { defaultTarget: 'browser_wasm' },
     };
 
     expect(JSON.parse(settingsToJson(settings))).toEqual(settings);
@@ -30,7 +30,6 @@ describe('settings model', () => {
           accent: '#7A3CD7',
         },
       }),
-      { serverFallbackEnabled: true },
     );
 
     expect(result).toEqual({
@@ -47,9 +46,7 @@ describe('settings model', () => {
   });
 
   it('rejects invalid raw JSON', () => {
-    const result = parseSettingsPatchJson('{not valid json', {
-      serverFallbackEnabled: true,
-    });
+    const result = parseSettingsPatchJson('{not valid json');
 
     expect(result).toEqual({
       ok: false,
@@ -74,7 +71,6 @@ describe('settings model', () => {
         },
         unsupported: true,
       }),
-      { serverFallbackEnabled: true },
     );
 
     expect(result).toEqual({
@@ -85,7 +81,7 @@ describe('settings model', () => {
           density: 'comfy',
           uiFont: 'Inter Tight',
         },
-        execution: { defaultTarget: 'native' },
+        execution: { defaultTarget: 'browser_wasm' },
       },
     });
     if (result.ok) {
@@ -93,11 +89,9 @@ describe('settings model', () => {
     }
   });
 
-  it('coerces auto and native execution targets to browser wasm without server fallback', () => {
+  it('coerces auto and native execution targets from older builds to browser wasm', () => {
     expect(
-      parseSettingsPatchJson(JSON.stringify({ execution: { defaultTarget: 'auto' } }), {
-        serverFallbackEnabled: false,
-      }),
+      parseSettingsPatchJson(JSON.stringify({ execution: { defaultTarget: 'auto' } })),
     ).toEqual({
       ok: true,
       settings: {
@@ -107,9 +101,7 @@ describe('settings model', () => {
     });
 
     expect(
-      parseSettingsPatchJson(JSON.stringify({ execution: { defaultTarget: 'native' } }), {
-        serverFallbackEnabled: false,
-      }),
+      parseSettingsPatchJson(JSON.stringify({ execution: { defaultTarget: 'native' } })),
     ).toEqual({
       ok: true,
       settings: {
@@ -130,7 +122,7 @@ describe('settings model', () => {
         uiFont: 'IBM Plex Sans',
         monoFont: 'Fira Code',
       },
-      execution: { defaultTarget: 'auto' },
+      execution: { defaultTarget: 'browser_wasm' },
     };
 
     applySettingsState({ updateAppearance, updateExecution }, settings);

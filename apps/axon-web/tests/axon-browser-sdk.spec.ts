@@ -224,6 +224,21 @@ test('default bundle manifest points baseline at the Daxis-facing DataFusion wor
   expect(String(selected.bundle.wasmUrl)).not.toContain('browser_engine_worker');
 });
 
+test('default bundle manifest lists only the shipped baseline bundle', () => {
+  const bundles = browserSdk.AXON_BROWSER_BUNDLE_MANIFEST.bundles;
+
+  expect(bundles.map((bundle) => bundle.id)).toEqual(['baseline']);
+  expect(
+    selectBundle(browserSdk.AXON_BROWSER_BUNDLE_MANIFEST, threadedSimdFeatures).bundle.id,
+  ).toBe('baseline');
+});
+
+test('selectBundle selects a host-supplied threaded bundle', () => {
+  const features = { ...threadedSimdFeatures, wasmSIMD: false };
+
+  expect(selectBundle(manifest, features).bundle.id).toBe('threaded');
+});
+
 test('selectBundle prefers a SIMD bundle without requiring cross-origin isolation', () => {
   const selected = selectBundle(manifest, simdOnlyFeatures);
 

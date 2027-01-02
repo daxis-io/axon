@@ -319,9 +319,6 @@
 .cc-source-row .glyph.violet {
   background: #7a3cd7;
 }
-.cc-source-row .glyph.teal {
-  background: #0891b2;
-}
 
 .cc-source-row .cc-row-body {
   display: flex;
@@ -578,65 +575,8 @@
 .cc-seg button .g.gcs {
   background: #1f4fe0;
 }
-.cc-seg button .g.abfss {
-  background: #0f9d74;
-}
 .cc-seg button .g.r2 {
   background: #b86e00;
-}
-
-/* radio cards for auth method */
-.cc-auth-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-.cc-auth-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--r);
-  background: var(--paper);
-  cursor: pointer;
-  position: relative;
-}
-.cc-auth-card:hover {
-  border-color: var(--line-strong);
-}
-.cc-auth-card.selected {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-.cc-auth-card .radio {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 1.5px solid var(--line-strong);
-  background: var(--paper);
-  margin-top: 2px;
-  flex-shrink: 0;
-  position: relative;
-}
-.cc-auth-card.selected .radio {
-  border-color: var(--accent);
-}
-.cc-auth-card.selected .radio::after {
-  content: '';
-  position: absolute;
-  inset: 2.5px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.cc-auth-card .n {
-  font: 500 12.5px var(--ui);
-  color: var(--ink);
-}
-.cc-auth-card .d {
-  font: 11.5px var(--ui);
-  color: var(--ink-4);
-  margin-top: 1px;
 }
 
 /* ─── Drop zone ───────────────────────────────── */
@@ -1113,17 +1053,11 @@
 .cc-cat-head .glyph.gcs {
   background: #1f4fe0;
 }
-.cc-cat-head .glyph.abfss {
-  background: #0f9d74;
-}
 .cc-cat-head .glyph.r2 {
   background: #b86e00;
 }
 .cc-cat-head .glyph.uc {
   background: #7a3cd7;
-}
-.cc-cat-head .glyph.ds {
-  background: #0891b2;
 }
 .cc-cat-head .alias-block {
   min-width: 0;
@@ -1318,17 +1252,11 @@
 .cc-manage-drawer .hdr .glyph.gcs {
   background: #1f4fe0;
 }
-.cc-manage-drawer .hdr .glyph.abfss {
-  background: #0f9d74;
-}
 .cc-manage-drawer .hdr .glyph.r2 {
   background: #b86e00;
 }
 .cc-manage-drawer .hdr .glyph.uc {
   background: #7a3cd7;
-}
-.cc-manage-drawer .hdr .glyph.ds {
-  background: #0891b2;
 }
 .cc-manage-drawer .hdr .cc-x {
   margin-left: auto;
@@ -1502,13 +1430,6 @@
 .cc-page-illu .chip.uc .g {
   background: #7a3cd7;
 }
-.cc-page-illu .chip.ds {
-  right: 32px;
-  top: 66px;
-}
-.cc-page-illu .chip.ds .g {
-  background: #0891b2;
-}
 .cc-page-illu .chip.flow {
   left: 50%;
   transform: translateX(-50%);
@@ -1645,17 +1566,11 @@
 .cc-page-card .glyph.gcs {
   background: #1f4fe0;
 }
-.cc-page-card .glyph.abfss {
-  background: #0f9d74;
-}
 .cc-page-card .glyph.r2 {
   background: #b86e00;
 }
 .cc-page-card .glyph.uc {
   background: #7a3cd7;
-}
-.cc-page-card .glyph.ds {
-  background: #0891b2;
 }
 .cc-page-card .meta {
   min-width: 0;

@@ -179,7 +179,6 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
     : undefined;
   const catalogAlias = displayCatalogAlias(alias) || DEFAULT_AXON_CATALOG_ALIAS;
   const storage = storageForResult(result);
-  const host = source === 'delta_share' ? form.ds_endpoint : undefined;
   const path = source === 'local' ? form.path : undefined;
   const endpoint =
     source === 'object_store' && form.provider === 'r2' ? form.endpoint.trim() : undefined;
@@ -234,7 +233,6 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
             provider:
               source === 'object_store' ? (form.provider as ObjectStoreProviderId) : undefined,
             storage,
-            host,
             path,
             region,
             ...(endpoint ? { endpoint } : {}),
@@ -243,7 +241,6 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
               provider:
                 source === 'object_store' ? (form.provider as ObjectStoreProviderId) : undefined,
               storage,
-              host,
               path,
               endpoint,
               schemaName,
@@ -263,7 +260,6 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
     kind: source,
     provider: source === 'object_store' ? (form.provider as ObjectStoreProviderId) : undefined,
     storage,
-    host,
     path,
     region,
     ...(endpoint ? { endpoint } : {}),
@@ -942,9 +938,6 @@ function storageForResult(result: ConnectResult): string {
   const { source, form } = result;
   if (source === 'local') return form.localDelta?.storageLabel ?? form.path;
   if (source === 'object_store') return form.uri;
-  if (source === 'delta_share') {
-    return form.ds_mode === 'profile' ? form.ds_profile_name : form.ds_endpoint;
-  }
   return form.brokeredDiscovery?.metadata.storageLocation ?? '';
 }
 
@@ -959,6 +952,5 @@ function regionForResult(result: ConnectResult): string {
     return region || 'auto';
   }
   if (source === 'unity_catalog' || source === 'turntable_preview') return 'brokered';
-  if (source === 'delta_share') return 'provider-vended';
   return 'browser-local';
 }

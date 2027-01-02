@@ -1,6 +1,6 @@
 import { resolveKernelSnapshot } from '../../kernel-snapshot.ts';
 // Connect-Catalog modal — 3-step workflow:
-//   1. Pick a source (Local · Object storage · Unity Catalog · Delta Sharing)
+//   1. Pick a source (Local · Object storage · Unity Catalog)
 //   2. Configure (varies by source) + Test connection
 //   3. Review & connect (alias + included schemas/tables)
 
@@ -17,7 +17,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react';
-import { IconChevR, IconClose, IconKey, IconTable } from '../components/icons.tsx';
+import { IconChevR, IconClose, IconTable } from '../components/icons.tsx';
 import {
   LOCAL_DISCOVERY,
   OBJECT_STORE_PROVIDERS,
@@ -45,16 +45,12 @@ import type {
   LocalDeltaRuntime,
   LocalFileSystemDirectoryHandle,
 } from '../../services/local-delta.ts';
-import type {
-  PublicObjectStorageDescriptorResolutionMetrics,
-  PublicObjectStorageProvider,
-} from '../../services/object-storage.ts';
+import type { PublicObjectStorageDescriptorResolutionMetrics } from '../../services/object-storage.ts';
 import { PUBLIC_R2_DEMO_PRESET } from '../../services/public-r2-demo.ts';
 
 type Props = {
   initialStep?: 1 | 2 | 3;
   initialSource?: SourceId | null;
-  serverFallbackEnabled: boolean;
   connectorFeatures: ConnectorFeatureFlags;
   onClose: () => void;
   onConnect: (result: ConnectResult) => void;
@@ -72,10 +68,6 @@ const DEFAULT_FORM: ConnectForm = {
   objectStorage: null,
   uc_full_name: '',
   uc_version: '',
-  ds_mode: 'profile',
-  ds_profile_name: '',
-  ds_endpoint: '',
-  ds_share: '',
 };
 
 let connectWasmReady: Promise<unknown> | undefined;
@@ -92,7 +84,6 @@ async function loadConnectWasm() {
 export function ConnectModal({
   initialStep = 1,
   initialSource = null,
-  serverFallbackEnabled,
   connectorFeatures,
   onClose,
   onConnect,
@@ -210,9 +201,6 @@ export function ConnectModal({
     }
     if (source === 'object_store') {
       try {
-        if (!isPublicObjectStorageProvider(form.provider)) {
-          throw new Error('Public object storage currently supports GCS, S3, and R2 table roots.');
-        }
         const publicProvider = form.provider;
         if (publicProvider === 'r2' && !form.endpoint.trim()) {
           throw new Error('Public R2 object storage requires a public HTTPS endpoint.');
@@ -350,11 +338,7 @@ export function ConnectModal({
             ? form.uri.length > 8 && (form.provider !== 'r2' || form.endpoint.trim().length > 0)
             : brokeredSource
               ? turntablePreview || (form.uc_full_name.length > 0 && /^\d+$/.test(form.uc_version))
-              : source === 'delta_share'
-                ? form.ds_mode === 'profile'
-                  ? !!form.ds_profile_name
-                  : form.ds_endpoint.length > 8
-                : false
+              : false
         : step === 3
           ? !!alias
           : true;
@@ -413,7 +397,6 @@ export function ConnectModal({
             <ConfigObjectStore
               form={form}
               setForm={setForm}
-              serverFallbackEnabled={serverFallbackEnabled}
               testState={testState}
               error={objectStorageError}
             />
@@ -445,9 +428,6 @@ export function ConnectModal({
               testState={testState}
               error={objectStorageError}
             />
-          )}
-          {step === 2 && source === 'delta_share' && (
-            <ConfigDeltaShare form={form} setForm={setForm} testState={testState} />
           )}
           {step === 3 && source && (
             <Discover
@@ -540,8 +520,9 @@ function SourcePicker({
   return (
     <>
       <p className="cc-intro">
-        Connect Delta Lake sources through browser-local snapshot reconstruction. Governed catalogs
-        can still use brokered contracts when needed.
+        Connect Delta Lake sources through browser-local snapshot reconstruction. Unity Catalog
+        reads need an authenticated Axon broker. Azure storage and Delta Sharing are not supported
+        here.
       </p>
 
       <div className="cc-source-list" role="radiogroup" aria-label="Choose a Delta source">
@@ -961,23 +942,15 @@ function publicObjectStorageErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isPublicObjectStorageProvider(
-  provider: ConnectForm['provider'],
-): provider is PublicObjectStorageProvider {
-  return provider === 'gcs' || provider === 's3' || provider === 'r2';
-}
-
 // ─── Object storage config ──────────────────────────────
 function ConfigObjectStore({
   form,
   setForm,
-  serverFallbackEnabled,
   testState,
   error,
 }: {
   form: ConnectForm;
   setForm: (f: ConnectForm) => void;
-  serverFallbackEnabled: boolean;
   testState: TestState;
   error: string | null;
 }) {
@@ -998,14 +971,7 @@ function ConfigObjectStore({
               <button
                 key={p.id}
                 className={form.provider === p.id ? 'active' : ''}
-                disabled={!isPublicObjectStorageProvider(p.id)}
-                title={
-                  isPublicObjectStorageProvider(p.id)
-                    ? undefined
-                    : 'Public object storage currently supports GCS, S3, and R2'
-                }
                 onClick={() => {
-                  if (!isPublicObjectStorageProvider(p.id)) return;
                   setForm({
                     ...form,
                     provider: p.id,
@@ -1176,10 +1142,8 @@ function ConfigObjectStore({
         <h5>How Axon reads {provider.label}</h5>
         <p>
           The browser reads the Delta log, reconstructs the active snapshot, and then range-reads
-          active Parquet files directly through the browser runtime.
-          {serverFallbackEnabled
-            ? ' Server query fallback can route unsupported table features to your configured query service.'
-            : ' If a table requires features this browser build cannot serve, the query stops with a structured browser error.'}
+          active Parquet files directly through the browser runtime. If a table needs a feature this
+          browser build does not support, the query stops with an error.
         </p>
         <hr />
         <h5>Required permissions</h5>
@@ -1195,7 +1159,7 @@ function ConfigObjectStore({
         <h5>Network</h5>
         <p>
           Browser egress is limited to the table objects needed to reconstruct the snapshot and run
-          the query. No query service is required for the default path.
+          the query. Queries run only in this browser.
         </p>
       </aside>
     </div>
@@ -1242,214 +1206,6 @@ function ConfigUnityCatalog({
         okDetail={form.uc_full_name}
         errDetail={error ?? 'Check the table name, version, and broker session.'}
       />
-    </div>
-  );
-}
-
-// ─── Delta Sharing config ───────────────────────────────
-function ConfigDeltaShare({
-  form,
-  setForm,
-  testState,
-}: {
-  form: ConnectForm;
-  setForm: (f: ConnectForm) => void;
-  testState: TestState;
-}) {
-  const [over, setOver] = useState(false);
-  const mode = form.ds_mode;
-
-  const handleProfilePick = () => {
-    setOver(false);
-    setForm({
-      ...form,
-      ds_profile_name: 'acme-partner-profile',
-    });
-  };
-
-  return (
-    <div className="cc-config-grid">
-      <div>
-        <div className="cc-field">
-          <label className="cc-label">Connect using</label>
-          <div className="cc-seg">
-            <button
-              className={mode === 'profile' ? 'active' : ''}
-              onClick={() => setForm({ ...form, ds_mode: 'profile' })}
-            >
-              <span className="g" style={{ background: '#0891B2' }}>
-                DS
-              </span>
-              Brokered profile
-            </button>
-            <button
-              className={mode === 'manual' ? 'active' : ''}
-              onClick={() => setForm({ ...form, ds_mode: 'manual' })}
-            >
-              <span className="g" style={{ background: 'var(--ink-2)' }}>
-                URL
-              </span>
-              Provider endpoint
-            </button>
-          </div>
-        </div>
-
-        {mode === 'profile' ? (
-          <>
-            <div
-              className={'cc-drop ' + (over ? 'over' : '')}
-              onDragOver={(e: DragEvent) => {
-                e.preventDefault();
-                setOver(true);
-              }}
-              onDragLeave={() => setOver(false)}
-              onDrop={(e: DragEvent) => {
-                e.preventDefault();
-                handleProfilePick();
-              }}
-              onClick={handleProfilePick}
-            >
-              <div className="glyph">
-                <IconKey size={18} />
-              </div>
-              <div className="ti">Select a brokered provider profile</div>
-              <div className="sub">
-                The trusted BFF owns provider credentials and returns browser-safe file actions or
-                descriptors.
-              </div>
-              <button className="browse">
-                <IconFolder size={11} /> Choose profile
-              </button>
-            </div>
-
-            {form.ds_profile_name && (
-              <div className="cc-detected" style={{ marginTop: 14 }}>
-                <div className="row">
-                  <span className="ico">
-                    <IconKey size={14} />
-                  </span>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="name">{form.ds_profile_name}</div>
-                    <div className="path">profile handle · sharing broker · protocol v1</div>
-                  </div>
-                  <span style={{ font: '11.5px var(--mono)', color: 'var(--success)' }}>
-                    selected
-                  </span>
-                </div>
-              </div>
-            )}
-
-            <div className="cc-field" style={{ marginTop: 14 }}>
-              <label className="cc-label">Profile handle</label>
-              <input
-                className="cc-input mono"
-                placeholder="partner-profile-id"
-                value={form.ds_profile_name}
-                onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                  setForm({ ...form, ds_profile_name: e.target.value })
-                }
-              />
-              <div className="cc-help">
-                The browser stores only this handle. Provider profile material remains with the
-                trusted sharing broker.
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="cc-field">
-              <label className="cc-label">Sharing server endpoint</label>
-              <input
-                className="cc-input mono"
-                placeholder="https://sharing.acme.io/delta-sharing"
-                value={form.ds_endpoint}
-                onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                  setForm({ ...form, ds_endpoint: e.target.value })
-                }
-              />
-              <div className="cc-help">
-                Endpoint context for the trusted sharing broker. Browser code does not authenticate
-                directly to the provider.
-              </div>
-            </div>
-            <div className="cc-field">
-              <label className="cc-label">Sharing broker endpoint</label>
-              <input
-                className="cc-input mono"
-                placeholder="/api/delta-sharing/resolve"
-                value={form.ds_profile_name}
-                onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                  setForm({ ...form, ds_profile_name: e.target.value })
-                }
-              />
-              <div className="cc-help">
-                Same-origin BFF route that exchanges the provider context for descriptor contracts.
-              </div>
-            </div>
-          </>
-        )}
-
-        <div className="cc-row-2">
-          <div className="cc-field">
-            <label className="cc-label">
-              Scope to share <span className="opt">· optional</span>
-            </label>
-            <input
-              className="cc-input mono"
-              placeholder="acme_partner"
-              value={form.ds_share}
-              onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                setForm({ ...form, ds_share: e.target.value })
-              }
-            />
-            <div className="cc-help">Limit discovery to a single share.</div>
-          </div>
-          <div className="cc-field">
-            <label className="cc-label">
-              Recipient identity <span className="opt">· read-only</span>
-            </label>
-            <input
-              className="cc-input mono"
-              disabled
-              value={form.ds_profile_name ? 'acme-analytics@axon' : '—'}
-              readOnly
-            />
-            <div className="cc-help">Resolved from the profile when present.</div>
-          </div>
-        </div>
-
-        <TestResult
-          state={testState}
-          okText="Sharing broker returned descriptors"
-          okDetail={
-            <>Trusted broker returned share metadata and descriptor URLs for allowed tables.</>
-          }
-        />
-      </div>
-
-      <aside className="cc-helper">
-        <h5>What is Delta Sharing?</h5>
-        <p>
-          An open protocol for sharing Delta tables across clouds and organisations. In this browser
-          build, provider authentication belongs to the trusted sharing broker.
-        </p>
-        <hr />
-        <h5>You&apos;ll get</h5>
-        <ul>
-          <li>One catalog per configured sharing broker endpoint</li>
-          <li>
-            <code>share/schema</code> mapped to Axon schemas
-          </li>
-          <li>Read-only access — Axon never writes back</li>
-          <li>Descriptor refresh is owned by the trusted broker</li>
-        </ul>
-        <hr />
-        <h5>Security</h5>
-        <p>
-          Repo-owned browser code stores only profile handles and endpoint context. It does not
-          persist provider authentication material.
-        </p>
-      </aside>
     </div>
   );
 }
@@ -1685,7 +1441,6 @@ function SchemaRow({
         <span className="name">{schema.name}</span>
         <span className="count">{schema.tables.length} tables</span>
         {schema.governed && <span className="pill">governed</span>}
-        {schema.shared && <span className="pill">shared</span>}
         <div className="right">
           {partial && <span style={{ color: 'var(--accent)' }}>partial</span>}
         </div>
@@ -1753,7 +1508,6 @@ function labelForSource(s: SourceId) {
     object_store: 'Object storage',
     unity_catalog: 'Unity Catalog (brokered)',
     turntable_preview: 'Turntable Preview',
-    delta_share: 'Delta Sharing',
   }[s];
 }
 function endpointFor(s: SourceId) {
@@ -1762,7 +1516,6 @@ function endpointFor(s: SourceId) {
     object_store: 'gs://acme-lake/silver',
     unity_catalog: 'acme-prod.cloud.databricks.com',
     turntable_preview: TURNTABLE_PREVIEW_TABLE.fullName,
-    delta_share: 'https://sharing.acme.io/delta-sharing',
   }[s];
 }
 function runtimeOwnersFor(source: SourceId) {
@@ -1776,7 +1529,6 @@ function titleForConfig(s: SourceId | null) {
     object_store: 'Connect to object storage',
     unity_catalog: 'Connect to Unity Catalog',
     turntable_preview: 'Connect to Turntable Preview',
-    delta_share: 'Connect a Delta Sharing provider',
   }[s];
 }
 function subtitleForConfig(s: SourceId | null) {
@@ -1786,7 +1538,6 @@ function subtitleForConfig(s: SourceId | null) {
     object_store: 'Bring up a public GCS or S3 Delta table root as a queryable catalog.',
     unity_catalog: 'Use a session-backed broker that returns ReadAccessPlan responses.',
     turntable_preview: 'Use your signed-in Turntable session to open the pinned Delta snapshot.',
-    delta_share: 'Read tables shared by another organisation through the open protocol.',
   }[s];
 }
 

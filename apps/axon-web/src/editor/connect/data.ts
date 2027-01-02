@@ -7,12 +7,7 @@ import {
 } from '../../services/connector-features.ts';
 import type { PublicObjectStorageDescriptorResolutionMetrics } from '../../services/object-storage.ts';
 
-export type SourceId =
-  | 'local'
-  | 'object_store'
-  | 'unity_catalog'
-  | 'delta_share'
-  | 'turntable_preview';
+export type SourceId = 'local' | 'object_store' | 'unity_catalog' | 'turntable_preview';
 
 export type SourceCard = {
   id: SourceId;
@@ -25,7 +20,7 @@ export type SourceCard = {
     query: string;
   };
   glyph: string;
-  glyphTone: 'neutral' | 'blue' | 'violet' | 'teal';
+  glyphTone: 'neutral' | 'blue' | 'violet';
   tags: string[];
   requiresBffAuthService?: boolean;
 };
@@ -63,7 +58,7 @@ export const SOURCES: SourceCard[] = [
     id: 'unity_catalog',
     title: 'Unity Catalog',
     blurb: 'Governed reads through an authenticated Axon broker.',
-    examples: 'ReadAccessPlan · object grants · SQL fallback',
+    examples: 'ReadAccessPlan · object grants',
     owners: {
       access: 'UC brokered',
       snapshot: 'Browser',
@@ -84,21 +79,6 @@ export const SOURCES: SourceCard[] = [
     glyphTone: 'violet',
     tags: ['read-only'],
   },
-  {
-    id: 'delta_share',
-    title: 'Delta Sharing',
-    blurb: 'Open-protocol shares through a trusted profile broker.',
-    examples: 'file actions · provider-vended URLs',
-    owners: {
-      access: 'Provider brokered',
-      snapshot: 'Browser materialized',
-      query: 'Browser',
-    },
-    glyph: 'DS',
-    glyphTone: 'teal',
-    tags: ['brokered', 'read-only'],
-    requiresBffAuthService: true,
-  },
 ];
 
 export type SourceAvailability = {
@@ -114,11 +94,16 @@ export function availabilityForSource(
   const card =
     typeof source === 'string' ? SOURCES.find((candidate) => candidate.id === source) : source;
 
-  if (card?.id === 'turntable_preview') {
+  // Stored catalogs can name a source this build no longer offers, such as 'delta_share'.
+  if (!card) {
+    return { enabled: false, reason: 'This source is not supported.' };
+  }
+
+  if (card.id === 'turntable_preview') {
     return { enabled: isTurntablePreviewOrigin(connectorFeatures) };
   }
 
-  if (card?.requiresBffAuthService && !connectorFeatures.bffAuthServiceConnectors) {
+  if (card.requiresBffAuthService && !connectorFeatures.bffAuthServiceConnectors) {
     return {
       enabled: false,
       label: 'Coming soon',
@@ -129,7 +114,7 @@ export function availabilityForSource(
   return { enabled: true };
 }
 
-export type ObjectStoreProviderId = 's3' | 'gcs' | 'abfss' | 'r2';
+export type ObjectStoreProviderId = 's3' | 'gcs' | 'r2';
 
 export type ObjectStoreProvider = {
   id: ObjectStoreProviderId;
@@ -155,13 +140,6 @@ export const OBJECT_STORE_PROVIDERS: ObjectStoreProvider[] = [
     regions: ['us-central1', 'us-east1', 'europe-west1', 'asia-northeast1'],
   },
   {
-    id: 'abfss',
-    label: 'Azure ADLS Gen2',
-    scheme: 'abfss://',
-    placeholder: 'abfss://lake@acme.dfs.core.windows.net/silver/orders',
-    regions: ['eastus', 'westus2', 'westeurope', 'southeastasia'],
-  },
-  {
     id: 'r2',
     label: 'Cloudflare R2',
     scheme: 'r2://',
@@ -182,7 +160,6 @@ export type DiscoveredTable = {
   manifestUrl?: string;
   descriptorResolutionMetrics?: PublicObjectStorageDescriptorResolutionMetrics;
   governed?: boolean;
-  shared?: boolean;
   perm?: string;
   expires?: string;
   columns?: { name: string; type: string; pk?: boolean; fk?: boolean; part?: boolean }[];
@@ -193,7 +170,6 @@ export type DiscoveredSchema = {
   tableCount: number;
   included: boolean;
   governed?: boolean;
-  shared?: boolean;
   tables: DiscoveredTable[];
 };
 

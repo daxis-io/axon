@@ -116,7 +116,6 @@ describe('local metadata query adapters', () => {
       rows: 3,
       status: 'ok',
       target: 'browser_wasm',
-      fallback: null,
       sql: 'select 3',
     });
 
@@ -151,7 +150,6 @@ describe('local metadata query adapters', () => {
       rows: 0,
       status: 'error',
       target: 'browser_wasm',
-      fallback: null,
       sql: 'select broken',
     });
     const saved = await saveSavedQuery(client, {

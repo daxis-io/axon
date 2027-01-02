@@ -21,20 +21,6 @@ const BROWSER: Partial<Record<CapabilityKey, CapabilityState>> = {
   unknown_protocol_features: 'unsupported',
 };
 
-const NATIVE: Partial<Record<CapabilityKey, CapabilityState>> = {
-  browser_external_memory: 'unsupported',
-  change_data_feed: 'unsupported',
-  column_mapping: 'unsupported',
-  deletion_vectors: 'unsupported',
-  multi_partition_execution: 'supported',
-  proxy_access: 'unsupported',
-  range_reads: 'supported',
-  signed_url_access: 'unsupported',
-  time_travel: 'supported',
-  timestamp_ntz: 'unsupported',
-  unknown_protocol_features: 'unsupported',
-};
-
 const META: Record<CapabilityKey, { label: string; desc: string }> = {
   browser_external_memory: {
     label: 'External Memory',
@@ -90,7 +76,6 @@ export function defaultCapabilityMatrix(): CapabilityMatrixRow[] {
     label: META[key].label,
     desc: META[key].desc,
     browser: BROWSER[key] ?? 'unsupported',
-    native: NATIVE[key] ?? 'unsupported',
   }));
 }
 
@@ -99,11 +84,10 @@ export function overlayCapabilityReport(
   report: Partial<Record<CapabilityKey, CapabilityState>> | undefined,
   target: ExecutionTarget,
 ): CapabilityMatrixRow[] {
-  if (!report) return base;
+  // A query the host ran elsewhere says nothing about this browser engine.
+  if (!report || target !== 'browser_wasm') return base;
   return base.map((row) => {
     const override = report[row.key];
-    if (!override) return row;
-    const column = target === 'native' ? 'native' : 'browser';
-    return { ...row, [column]: override };
+    return override ? { ...row, browser: override } : row;
   });
 }

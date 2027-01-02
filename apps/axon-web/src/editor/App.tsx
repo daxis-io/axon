@@ -46,7 +46,6 @@ import {
   type ActiveConnectedTableRef,
   type AvailableQuerySourceSelection,
 } from '../services/query-source.ts';
-import { SERVER_QUERY_FALLBACK_ENABLED } from '../services/server-fallback.ts';
 import type { QueryEvent } from '../services/types.ts';
 import {
   selectActiveConnectedTableRef,
@@ -73,7 +72,6 @@ import {
   useAxonClientStore,
 } from '../state/hooks.ts';
 import { axonClientStore } from '../state/store.ts';
-import { coerceDefaultTargetForAvailability } from '../state/slices/settings.ts';
 import type { EngineActions } from '../state/slices/engine.ts';
 import type { RunUiState } from '../state/slices/run.ts';
 import type { SqlTab } from '../state/slices/tabs.ts';
@@ -119,13 +117,7 @@ const ConnectModal = lazy(() =>
   import('./connect/ConnectModal.tsx').then((module) => ({ default: module.ConnectModal })),
 );
 
-const TARGET_OPTIONS = SERVER_QUERY_FALLBACK_ENABLED
-  ? [
-      { id: 'auto' as const, short: 'Auto', cls: 'auto' },
-      { id: 'browser_wasm' as const, short: 'Browser', cls: 'browser' },
-      { id: 'native' as const, short: 'Native', cls: 'native' },
-    ]
-  : [{ id: 'browser_wasm' as const, short: 'Browser', cls: 'browser' }];
+const TARGET_OPTIONS = [{ id: 'browser_wasm' as const, short: 'Browser', cls: 'browser' }];
 
 const EDITOR_EXECUTION_TIMEOUT_MS = 120_000;
 
@@ -140,25 +132,6 @@ export function clearOwnedRunTimer(
 
 export function sessionTableCountLabel(tableCount: number): string {
   return `${tableCount.toLocaleString()} ${tableCount === 1 ? 'table' : 'tables'}`;
-}
-
-function targetTitle(id: SqlTab['preferred']): string {
-  if (!SERVER_QUERY_FALLBACK_ENABLED) {
-    return 'Run in Browser (WASM)';
-  }
-  if (id === 'auto') {
-    return 'Router picks browser_wasm when possible, native otherwise';
-  }
-  if (id === 'browser_wasm') {
-    return 'Prefer browser (WASM) — falls back to native when needed';
-  }
-  return 'Run on native DataFusion runtime';
-}
-
-function contractExecutionTarget(target: SqlTab['preferred']): ContractExecutionTarget {
-  return target === 'native'
-    ? ContractExecutionTarget.NATIVE
-    : ContractExecutionTarget.BROWSER_WASM;
 }
 
 export function subscribeAppEngineStatus(
@@ -215,11 +188,7 @@ export function activeTableForEditorRender(
 export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {}) {
   const { sidebarW, resultsH } = useAxonClientStore(selectLayout);
   const layoutActions = useAxonClientStore(selectLayoutActions);
-  const configuredDefaultTarget = useAxonClientStore(selectDefaultTarget);
-  const defaultTarget = coerceDefaultTargetForAvailability(
-    configuredDefaultTarget,
-    SERVER_QUERY_FALLBACK_ENABLED,
-  );
+  const defaultTarget = useAxonClientStore(selectDefaultTarget);
   const availableConnectedCatalogs = useAxonClientStore(selectAvailableConnectedCatalogs);
   const storedActiveTableRef = useAxonClientStore(selectActiveConnectedTableRef);
   const activeTableRef = activeTableForEditorRender(routeTable, storedActiveTableRef);
@@ -303,13 +272,13 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
       resultPageRun.table,
       browserQueryRequest({
         sql: active.sql,
-        preferredTarget: contractExecutionTarget(active.preferred),
+        preferredTarget: ContractExecutionTarget.BROWSER_WASM,
       }),
       querySelection,
       snapshotPin ?? undefined,
       resultPageRun.readSnapshotVersion,
     );
-  }, [snapshotPin, active.preferred, active.sql, querySelection, resultPageRun]);
+  }, [snapshotPin, active.sql, querySelection, resultPageRun]);
   const activeResultPageRunRef = useRef<QueryResultPageRun | undefined>(undefined);
 
   useEffect(() => {
@@ -417,10 +386,10 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
     cancelActiveEditorExecution();
     const ctrl = new AbortController();
     const deadlineCtrl = new AbortController();
-    const target = tab.preferred === 'native' ? 'native' : 'browser_wasm';
+    const target = 'browser_wasm';
     const query = browserQueryRequest({
       sql: tab.sql,
-      preferredTarget: contractExecutionTarget(tab.preferred),
+      preferredTarget: ContractExecutionTarget.BROWSER_WASM,
     });
     const prepared = editorExecutionController.prepare({ timeoutMs: EDITOR_EXECUTION_TIMEOUT_MS });
     if (prepared.kind === 'rejected') {
@@ -453,7 +422,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
       }
       const event = delivery.payload as QueryEvent;
       if (!executionMayPublish(executionId)) return;
-      if (!SERVER_QUERY_FALLBACK_ENABLED && event.kind === 'fallback') return;
+      if (event.kind === 'fallback') return;
       runActions.appendRunEvent(executionId, event);
     });
 
@@ -557,16 +526,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
       if (outcome.status === 'done') {
         const terminal = editorExecutionController.complete(executionId, outcome);
         if (terminal.kind !== 'transitioned') return;
-        const fb = SERVER_QUERY_FALLBACK_ENABLED ? outcome.fallback_reason : undefined;
-        const fallbackPretty =
-          typeof fb === 'string'
-            ? { code: fb, detail: 'rerouted to native runtime' }
-            : fb && 'capability_gate' in fb
-              ? {
-                  code: 'capability_gate',
-                  detail: `${fb.capability_gate.capability} required (${fb.capability_gate.required_state})`,
-                }
-              : null;
         runActions.finishRunSuccess({
           runState: {
             status: 'completed',
@@ -574,7 +533,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
             target: outcome.executed_on,
             ms: outcome.elapsed_ms,
             rows: outcome.result.row_count,
-            fallback: fallbackPretty,
           },
           resultData: outcome.result,
           resultPageRun: pageRun,
@@ -591,13 +549,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
           rows: outcome.result.row_count,
           status: 'ok',
           target: outcome.executed_on,
-          fallback: SERVER_QUERY_FALLBACK_ENABLED
-            ? typeof fb === 'string'
-              ? fb
-              : fb
-                ? 'capability_gate'
-                : null
-            : null,
           sql: tab.sql,
         });
         if (!executionMayUpdateUi(selectRunState(axonClientStore.getState()), executionId)) return;
@@ -652,12 +603,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
         rows: 0,
         status: 'error',
         target: outcome.target ?? target,
-        fallback:
-          SERVER_QUERY_FALLBACK_ENABLED && outcome.fallback_reason
-            ? typeof outcome.fallback_reason === 'string'
-              ? outcome.fallback_reason
-              : 'capability_gate'
-            : null,
         sql: tab.sql,
       });
       if (!executionMayUpdateUi(selectRunState(axonClientStore.getState()), executionId)) return;
@@ -786,7 +731,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
       }
       const event = delivery.payload as QueryEvent;
       if (!executionMayPublish(executionId)) return;
-      if (!SERVER_QUERY_FALLBACK_ENABLED && event.kind === 'fallback') return;
+      if (event.kind === 'fallback') return;
       runActions.appendRunEvent(executionId, event);
     });
 
@@ -963,12 +908,13 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
   const onSaveConfirm = useCallback(
     (name: string) => {
       const tab = active;
-      const target = tab.preferred === 'native' ? 'native' : 'browser_wasm';
-      void saveSavedQuery(queryClient, { name, sql: tab.sql, target }).then((entry) => {
-        uiActions.closeSaveDialog();
-        tabActions.markActiveSaved(`${entry.name}.sql`, tab.id, entry.id);
-        showToast(`Saved · ${entry.name}`);
-      });
+      void saveSavedQuery(queryClient, { name, sql: tab.sql, target: 'browser_wasm' }).then(
+        (entry) => {
+          uiActions.closeSaveDialog();
+          tabActions.markActiveSaved(`${entry.name}.sql`, tab.id, entry.id);
+          showToast(`Saved · ${entry.name}`);
+        },
+      );
     },
     [active, queryClient, showToast, tabActions, uiActions],
   );
@@ -1042,7 +988,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
         <button
           className="btn ghost"
           onClick={() => uiActions.openConnectModal(1)}
-          title="Connect a Delta source (local file, object storage, Unity Catalog, or Delta Sharing)"
+          title="Connect a Delta source (local files, object storage, or Unity Catalog)"
         >
           <IconPlus size={11} /> Connect
         </button>
@@ -1067,7 +1013,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
               key={opt.id}
               className={(active.preferred === opt.id ? 'active ' : '') + opt.cls}
               onClick={() => setActivePreferred(opt.id)}
-              title={targetTitle(opt.id)}
+              title="Run in Browser (WASM)"
             >
               <span className="ico-dot" />
               {opt.short}
@@ -1134,7 +1080,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
         {capsOpen && (
           <CapabilityPopover
             matrix={capMatrix}
-            serverFallbackEnabled={SERVER_QUERY_FALLBACK_ENABLED}
             onClose={uiActions.closeCapabilityPopover}
             anchorRight={300}
             anchorTop={50}
@@ -1150,7 +1095,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
           activeTable={activeTableRef}
           saved={saved}
           history={history}
-          serverFallbackEnabled={SERVER_QUERY_FALLBACK_ENABLED}
           width={sidebarW}
           onInsert={insertAtCursor}
           onResize={startResizeSidebar}
@@ -1255,7 +1199,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
             <div className="split-resizer" onMouseDown={startResizeResults} />
             <RunResultsPanel
               history={history}
-              serverFallbackEnabled={SERVER_QUERY_FALLBACK_ENABLED}
               commits={commits}
               snapshotPin={snapshotPin}
               tableSnapshot={tableMeta?.snapshot}
@@ -1348,7 +1291,6 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
           <ConnectModal
             initialStep={connectInitialStep}
             initialSource={connectInitialSource}
-            serverFallbackEnabled={SERVER_QUERY_FALLBACK_ENABLED}
             connectorFeatures={CONNECTOR_FEATURES}
             onClose={uiActions.closeConnectModal}
             onConnect={handleConnected}

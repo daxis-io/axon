@@ -1259,39 +1259,6 @@ export const AXON_BROWSER_BUNDLE_MANIFEST: BrowserBundleManifest = {
       workerUrl: '/workers/axon-web-worker.js',
       wasmUrl: '/workers/axon_web_wasm_bg.wasm',
     },
-    {
-      id: 'simd',
-      tier: 'simd',
-      status: 'future',
-      workerUrl: '/workers/axon-web-worker.simd.js',
-      wasmUrl: '/workers/axon_web_wasm_bg.simd.wasm',
-      requiredFeatures: {
-        wasmSIMD: true,
-      },
-    },
-    {
-      id: 'threaded',
-      tier: 'threaded',
-      status: 'future',
-      workerUrl: '/workers/axon-web-worker.threaded.js',
-      wasmUrl: '/workers/axon_web_wasm_bg.threaded.wasm',
-      requiredFeatures: {
-        crossOriginIsolated: true,
-        wasmThreads: true,
-      },
-    },
-    {
-      id: 'simd-threaded',
-      tier: 'simd_threaded',
-      status: 'future',
-      workerUrl: '/workers/axon-web-worker.simd-threaded.js',
-      wasmUrl: '/workers/axon_web_wasm_bg.simd-threaded.wasm',
-      requiredFeatures: {
-        crossOriginIsolated: true,
-        wasmSIMD: true,
-        wasmThreads: true,
-      },
-    },
   ],
 };
 

@@ -38,7 +38,6 @@ export type RunUiState =
       target: ExecutionTarget;
       ms: number;
       rows: number;
-      fallback?: { code: string; detail: string } | null;
     }
   | {
       status: 'failed';
