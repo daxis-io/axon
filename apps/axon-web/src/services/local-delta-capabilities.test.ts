@@ -396,6 +396,15 @@ describe('local Delta folders admitted by Kernel alone', () => {
     expect(runtime.commits.map(({ v, current }) => [v, current])).toEqual([[0, true]]);
   });
 
+  // Skipped: Kernel's scan drops file statistics, so the catalog counts 0 rows. The resolver used
+  // before Kernel passed them on. Enable this once `numRecords` reaches the descriptor again.
+  it.skip('counts the rows that the log records', async () => {
+    const counted = addFile();
+    counted.add.stats = JSON.stringify({ numRecords: 3 });
+    const runtime = await open({ [commit(0)]: [plain, named('events'), counted] });
+    expect(runtime.catalogMetadata.rowCount).toBe(3n);
+  });
+
   it('opens a pinned version without reading later unsupported metadata', async () => {
     const files = {
       [commit(0)]: [commitInfo('CREATE TABLE'), plain, named('events'), plainAdd],

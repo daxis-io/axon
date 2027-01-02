@@ -790,16 +790,23 @@ fn brokered_log_listing_resolves_through_kernel_and_queries_datafusion() {
             .descriptor;
         // The literal content of `delta_log_commit_for_data_file`.
         assert_eq!(resolved_snapshot.snapshot_version, 0);
+        let [file] = resolved_snapshot.active_files.as_slice() else {
+            panic!("expected one file: {:?}", resolved_snapshot.active_files);
+        };
+        assert_eq!(file.path, "category=B/part-000.parquet");
+        assert_eq!(file.size_bytes, object_size);
         assert_eq!(
-            resolved_snapshot.active_files,
-            [ResolvedFileDescriptor {
-                path: "category=B/part-000.parquet".to_string(),
-                size_bytes: object_size,
-                partition_values: BTreeMap::from([("category".to_string(), Some("B".to_string()))]),
-                // Kernel's scan task is built with `StatsOptions::none()`.
-                stats: None,
-            }]
+            file.partition_values,
+            BTreeMap::from([("category".to_string(), Some("B".to_string()))])
         );
+        // Kernel's scan task currently drops statistics. If they return, they must be the logged
+        // ones.
+        if let Some(stats) = &file.stats {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(stats).expect("stats should be JSON"),
+                serde_json::json!({"numRecords": 3})
+            );
+        }
         let signed_urls = client
             .batch_sign(
                 &plan.grant_id,

@@ -354,6 +354,42 @@ fn file(path: &str, size_bytes: u64, category: Option<&str>) -> ResolvedFileDesc
     }
 }
 
+/// Compares files field by field. Statistics are optional, but any that are present must be the
+/// ones in `expected`, which holds what the log records.
+fn assert_files(
+    actual: &[ResolvedFileDescriptor],
+    expected: &[ResolvedFileDescriptor],
+    label: &str,
+) {
+    let paths = |files: &[ResolvedFileDescriptor]| {
+        files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(actual), paths(expected), "{label}: active files");
+    for (actual, expected) in actual.iter().zip(expected) {
+        let label = format!("{label}: {}", actual.path);
+        assert_eq!(actual.size_bytes, expected.size_bytes, "{label}: size");
+        assert_eq!(
+            actual.partition_values, expected.partition_values,
+            "{label}: partition values"
+        );
+        if actual.stats.is_some() {
+            let parse = |stats: &Option<String>| {
+                stats.as_deref().map(|stats| {
+                    serde_json::from_str::<Value>(stats).expect("stats should be JSON")
+                })
+            };
+            assert_eq!(
+                parse(&actual.stats),
+                parse(&expected.stats),
+                "{label}: stats"
+            );
+        }
+    }
+}
+
 fn paths(descriptor: &ResolvedSnapshotDescriptor) -> Vec<&str> {
     descriptor
         .active_files
@@ -389,8 +425,7 @@ async fn json_commits_replay_to_the_requested_version() {
     let [protocol, metadata] = partitioned_table();
     let mut log = DeltaLog::default();
     let mut first = add("category=A/a.parquet", 10, json!({"category": "A"}));
-    first["add"]["stats"] =
-        json!(r#"{"numRecords":3,"minValues":{"id":1},"maxValues":{"id":3},"nullCount":{"id":0}}"#);
+    first["add"]["stats"] = json!(r#"{"numRecords":3}"#);
     log.commit(0, &[protocol, metadata, first])
         .commit(
             1,
@@ -408,9 +443,10 @@ async fn json_commits_replay_to_the_requested_version() {
             ],
         );
 
-    // Logged statistics are optional. Kernel's scan task is built with `StatsOptions::none()`
-    // (kernel/src/tasks/plan_admission.rs), and the session ignores descriptor statistics anyway.
-    let first_file = file("category=A/a.parquet", 10, Some("A"));
+    // Kernel's scan task currently drops statistics (`StatsOptions::none()` in
+    // kernel/src/tasks/plan_admission.rs). This test accepts them if they return.
+    let mut first_file = file("category=A/a.parquet", 10, Some("A"));
+    first_file.stats = Some(r#"{"numRecords":3}"#.to_owned());
     let mut null_file = file("null.parquet", 5, None);
     null_file
         .partition_values
@@ -440,7 +476,7 @@ async fn json_commits_replay_to_the_requested_version() {
             .unwrap_or_else(|error| panic!("{requested:?}: {error:?}"));
         assert_eq!(snapshot.table_uri, TABLE_URI);
         assert_eq!(snapshot.snapshot_version, version, "{requested:?}");
-        assert_eq!(snapshot.active_files, expected, "{requested:?}");
+        assert_files(&snapshot.active_files, &expected, &format!("{requested:?}"));
         assert_eq!(
             snapshot.partition_column_types,
             BTreeMap::from([("category".to_owned(), PartitionColumnType::String)])
@@ -451,6 +487,52 @@ async fn json_commits_replay_to_the_requested_version() {
     log.resolve(Some(3))
         .await
         .expect_err("a version past the end of the log must not resolve to an older one");
+}
+
+/// A table with one JSON commit, no checkpoint and one plain file. Its protocol lists `features`,
+/// but no file or property uses them, so the file can be read like any other.
+async fn assert_json_only_table_opens(features: &[&str]) {
+    let protocol = json!({"protocol": {
+        "minReaderVersion": 3, "minWriterVersion": 7,
+        "readerFeatures": features, "writerFeatures": features,
+    }});
+    let snapshot = DeltaLog::default()
+        .commit(
+            0,
+            &[
+                protocol,
+                metadata(&["category"], json!({})),
+                add("category=A/a.parquet", 10, json!({"category": "A"})),
+            ],
+        )
+        .resolve(None)
+        .await
+        .unwrap_or_else(|error| panic!("{features:?}: {error:?}"));
+    assert_eq!(snapshot.snapshot_version, 0);
+    assert_files(
+        &snapshot.active_files,
+        &[file("category=A/a.parquet", 10, Some("A"))],
+        &format!("{features:?}"),
+    );
+    assert_eq!(snapshot.required_capabilities, CapabilityReport::default());
+}
+
+#[tokio::test]
+#[ignore = "regression: Kernel refuses reader 3/writer 7 without a checkpoint; the old resolver opened it"]
+async fn json_only_table_that_declares_unused_deletion_vectors_opens() {
+    assert_json_only_table_opens(&["deletionVectors"]).await;
+}
+
+#[tokio::test]
+#[ignore = "regression: Kernel refuses reader 3/writer 7 without a checkpoint; the old resolver opened it"]
+async fn json_only_table_that_declares_v2_checkpoints_but_has_none_opens() {
+    assert_json_only_table_opens(&["v2Checkpoint"]).await;
+}
+
+#[tokio::test]
+#[ignore = "regression: Kernel refuses reader 3/writer 7 without a checkpoint; the old resolver opened it"]
+async fn json_only_table_with_empty_feature_lists_opens() {
+    assert_json_only_table_opens(&[]).await;
 }
 
 #[tokio::test]
@@ -704,10 +786,25 @@ async fn commits_remove_checkpointed_deletion_vector_files_by_their_id() {
 }
 
 #[tokio::test]
-async fn two_live_files_for_one_path_are_refused() {
+async fn checkpoint_that_lists_one_path_twice_is_refused() {
+    // A checkpoint is already reconciled, so a path may appear in it once. Reading both entries
+    // would return the file's rows twice.
+    let [protocol, metadata] = partitioned_table();
+    let mut log = DeltaLog::default();
+    let duplicate = add("a.parquet", 10, json!({"category": "A"}));
+    log.classic_checkpoint(0, &[protocol, metadata, duplicate.clone(), duplicate]);
+    let error = log
+        .resolve(None)
+        .await
+        .expect_err("a path listed twice must not be read twice");
+    assert_eq!(error.code, QueryErrorCode::ExecutionFailed);
+    assert_eq!(error.message, "Kernel returned duplicate active data paths");
+}
+
+#[tokio::test]
+async fn second_live_file_with_a_deletion_vector_hits_the_deletion_vector_gate() {
     // The second add has a deletion vector and no matching remove, so the log leaves two logical
-    // files on one path. Reading either one alone would be a guess. Only deletion vectors can tell
-    // two such files apart, so the deletion-vector gate is what refuses them.
+    // files on one path. The gate refuses the deletion vector before the duplicate path matters.
     let [protocol, metadata] = deletion_vector_table();
     let mut log = DeltaLog::default();
     log.classic_checkpoint(0, &[protocol, metadata, add("p.parquet", 10, json!({}))])
@@ -719,28 +816,32 @@ async fn two_live_files_for_one_path_are_refused() {
 }
 
 #[tokio::test]
-async fn deletion_vector_without_a_storage_identity_is_refused() {
-    let [protocol, metadata] = deletion_vector_table();
-    let mut log = DeltaLog::default();
-    log.classic_checkpoint(
-        0,
-        &[
-            protocol,
-            metadata,
-            with_dv(add("p.parquet", 10, json!({})), &json!({"cardinality": 2})),
-        ],
-    );
-    let error = log
-        .resolve(None)
-        .await
-        .expect_err("storageType and pathOrInlineDv are required by the protocol");
-    assert!(
-        matches!(
+async fn checkpointed_deletion_vector_without_a_required_identity_field_is_refused() {
+    // Kernel refuses the incomplete value while it reads the checkpoint. That is before the
+    // capability gate, which the complete value reaches.
+    let resolve = |deletion_vector: Value| async move {
+        let [protocol, metadata] = deletion_vector_table();
+        let file = with_dv(add("p.parquet", 10, json!({})), &deletion_vector);
+        DeltaLog::default()
+            .classic_checkpoint(0, &[protocol, metadata, file])
+            .resolve(None)
+            .await
+    };
+    assert_deletion_vector_gate(resolve(stored_dv('A')).await, "complete");
+    for field in ["storageType", "pathOrInlineDv"] {
+        let mut deletion_vector = stored_dv('A');
+        deletion_vector
+            .as_object_mut()
+            .expect("deletion vector should be an object")
+            .remove(field)
+            .expect("field should have been present");
+        let error = resolve(deletion_vector).await.expect_err(field);
+        assert_eq!(
             error.code,
-            QueryErrorCode::ExecutionFailed | QueryErrorCode::UnsupportedFeature
-        ),
-        "{error:?}"
-    );
+            QueryErrorCode::ExecutionFailed,
+            "{field}: {error:?}"
+        );
+    }
 }
 
 #[tokio::test]
