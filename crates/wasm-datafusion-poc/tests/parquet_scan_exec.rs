@@ -22,14 +22,10 @@ use query_contract::{
     ObjectGrantHeadRequest, ObjectGrantListRequest, ObjectGrantListResponse, ObjectGrantObject,
     ObjectGrantRangeRequest, ObjectGrantSignedUrl, PartitionColumnType, PolicyAuthorityKind,
     QueryError, QueryErrorCode, ResolvedFileDescriptor, ResolvedSnapshotDescriptor,
-    SnapshotResolutionRequest,
 };
 use wasm_datafusion_poc::{
-    DeltaActiveFile, DeltaTableDescriptor, DeltaTableFieldDataType, DeltaTableSchema,
-    DeltaTableSchemaField, WasmDataFusionEngine,
-};
-use wasm_delta_snapshot::{
-    BrokeredDeltaLogStorageHandler, DefaultJsonHandler, DefaultParquetHandler, SnapshotResolver,
+    resolve_kernel_snapshot, DeltaActiveFile, DeltaTableDescriptor, DeltaTableFieldDataType,
+    DeltaTableSchema, DeltaTableSchemaField, ManifestLogObject, WasmDataFusionEngine,
 };
 use wasm_http_object_store::{BrokerFuture, BrokeredObjectStore, ObjectGrantBrokerClient};
 
@@ -724,7 +720,7 @@ fn brokered_delta_read_plan_opens_datafusion_table_and_returns_fixture_rows() {
 }
 
 #[test]
-fn brokered_delta_runtime_replays_log_signs_files_and_queries_datafusion() {
+fn brokered_log_listing_resolves_through_kernel_and_queries_datafusion() {
     let _guard = PARQUET_SCAN_TEST_LOCK
         .lock()
         .expect("Parquet scan tests should serialize local HTTP servers");
@@ -734,15 +730,19 @@ fn brokered_delta_runtime_replays_log_signs_files_and_queries_datafusion() {
         let server = RequestCapturingServer::new(object);
         let plan = brokered_delta_plan();
         let commit = delta_log_commit_for_data_file(object_size);
+        let log_server = RequestCapturingServer::new(commit.clone().into_bytes());
         let client = FakeBrokerClient::with_state(FakeBrokerState {
             objects: BTreeMap::from([(
                 "_delta_log/00000000000000000000.json".to_string(),
                 Bytes::from(commit),
             )]),
-            signed_urls: BTreeMap::from([(
-                "category=B/part-000.parquet".to_string(),
-                server.url(),
-            )]),
+            signed_urls: BTreeMap::from([
+                (
+                    "_delta_log/00000000000000000000.json".to_string(),
+                    log_server.url(),
+                ),
+                ("category=B/part-000.parquet".to_string(), server.url()),
+            ]),
             ..FakeBrokerState::default()
         });
         let object_store = BrokeredObjectStore::new(
@@ -757,19 +757,49 @@ fn brokered_delta_runtime_replays_log_signs_files_and_queries_datafusion() {
             },
             client.clone(),
         );
-        let resolver = SnapshotResolver::new(
-            BrokeredDeltaLogStorageHandler::new(plan.table_root.clone(), object_store),
-            DefaultJsonHandler::default(),
-            DefaultParquetHandler::default(),
-        );
-
-        let resolved_snapshot = resolver
-            .resolve_snapshot(SnapshotResolutionRequest {
-                table_uri: plan.table_root.clone(),
-                snapshot_version: None,
-            })
+        let listed = object_store
+            .list("_delta_log")
             .await
-            .expect("brokered object grant should reconstruct the Delta snapshot");
+            .expect("broker should list the Delta log");
+        let signed_log = client
+            .batch_sign(
+                &plan.grant_id,
+                ObjectGrantBatchSignRequest {
+                    paths: listed.iter().map(|object| object.path.clone()).collect(),
+                },
+            )
+            .await
+            .expect("broker should sign log objects")
+            .signed_urls;
+        let manifest = listed
+            .iter()
+            .zip(&signed_log)
+            .map(|(object, signed)| {
+                serde_json::from_value::<ManifestLogObject>(serde_json::json!({
+                    "relative_path": object.path,
+                    "url": signed.url,
+                    "size_bytes": object.size_bytes,
+                    "etag": object.etag,
+                }))
+                .expect("manifest object should deserialize")
+            })
+            .collect();
+        let resolved_snapshot = resolve_kernel_snapshot(plan.table_root.clone(), None, manifest)
+            .await
+            .expect("Kernel should resolve the brokered Delta log")
+            .descriptor;
+        // The literal content of `delta_log_commit_for_data_file`.
+        assert_eq!(resolved_snapshot.snapshot_version, 0);
+        assert_eq!(
+            resolved_snapshot.active_files,
+            [ResolvedFileDescriptor {
+                path: "category=B/part-000.parquet".to_string(),
+                size_bytes: object_size,
+                partition_values: BTreeMap::from([("category".to_string(), Some("B".to_string()))]),
+                // Kernel's scan task is built with `StatsOptions::none()`.
+                stats: None,
+            }]
+        );
         let signed_urls = client
             .batch_sign(
                 &plan.grant_id,
@@ -828,19 +858,21 @@ fn brokered_delta_runtime_replays_log_signs_files_and_queries_datafusion() {
             vec![("grant-456".to_string(), "_delta_log".to_string())]
         );
         assert!(
-            client
-                .state()
-                .proxy_range_calls
-                .iter()
-                .any(|(_, request)| request.path == "_delta_log/00000000000000000000.json"),
-            "snapshot replay should read Delta log bytes through the broker proxy"
+            !log_server.recorded_requests().is_empty(),
+            "snapshot replay should read the log through its signed URL"
         );
         assert_eq!(
             client.state().batch_sign_calls,
-            vec![(
-                "grant-456".to_string(),
-                vec!["category=B/part-000.parquet".to_string()]
-            )]
+            vec![
+                (
+                    "grant-456".to_string(),
+                    vec!["_delta_log/00000000000000000000.json".to_string()]
+                ),
+                (
+                    "grant-456".to_string(),
+                    vec!["category=B/part-000.parquet".to_string()]
+                ),
+            ]
         );
         assert!(
             server
@@ -1011,7 +1043,7 @@ fn delta_log_commit_for_data_file(size_bytes: u64) -> String {
          \"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":[{\\\"name\\\":\\\"id\\\",\\\"type\\\":\\\"long\\\",\\\"nullable\\\":false,\\\"metadata\\\":{}},{\\\"name\\\":\\\"value\\\",\\\"type\\\":\\\"long\\\",\\\"nullable\\\":false,\\\"metadata\\\":{}},{\\\"name\\\":\\\"category\\\",\\\"type\\\":\\\"string\\\",\\\"nullable\\\":true,\\\"metadata\\\":{}}]}\",\
          \"partitionColumns\":[\"category\"],\"configuration\":{}}}\n",
         format!(
-            "{{\"add\":{{\"path\":\"category=B/part-000.parquet\",\"size\":{size_bytes},\"partitionValues\":{{\"category\":\"B\"}},\"stats\":\"{{\\\"numRecords\\\":3}}\"}}}}\n"
+            "{{\"add\":{{\"path\":\"category=B/part-000.parquet\",\"size\":{size_bytes},\"partitionValues\":{{\"category\":\"B\"}},\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{{\\\"numRecords\\\":3}}\"}}}}\n"
         )
     )
 }

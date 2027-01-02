@@ -15,4 +15,5 @@ native-query-runtime = { path = "../native-query-runtime" }
 serde_json.workspace = true
 tempfile = "=3.27.0"
 tokio = { version = "=1.52.3", features = ["rt-multi-thread"] }
+wasm-datafusion-session = { path = "../wasm-datafusion-session" }
 wasm-query-runtime = { path = "../wasm-query-runtime" }

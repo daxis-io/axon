@@ -2,13 +2,9 @@
 
 //! Kernel-path regressions for multipart checkpoint selection and log-object identity.
 //!
-//! These cases replay scenarios that the legacy resolver covers in
-//! `wasm-delta-snapshot/tests/checkpoints.rs` and `tests/http_storage.rs`.
-//!
 //! * Selection runs through the staged `open_canonical_checkpoint_table` entry point. Expected rows
 //!   are derived from the committed checkpoint bytes (the active adds) and the committed data-file
-//!   bytes, and the committed `independent-oracle.json` is checked against that derivation. The
-//!   legacy resolver is a differential over the same bytes.
+//!   bytes, and the committed `independent-oracle.json` is checked against that derivation.
 //! * Log identity (ETag) runs through `resolve_kernel_snapshot`, the manifest entry point that the
 //!   browser's `resolve_delta_snapshot_from_manifest` calls, against loopback HTTP objects.
 //!
@@ -19,7 +15,7 @@
 //!
 //! The Kernel task path that the staged facade uses never reads `_last_checkpoint`. Hints are
 //! therefore inert on both entry points here. The hint cases prove only that a hint cannot change
-//! the selection; they do not exercise hint-driven selection, which the legacy reader has.
+//! the selection.
 //!
 //! The fixture's table enables deletion vectors, so the browser manifest path refuses it at the
 //! capability gate after loading. The identity cases assert that a changed ETag fails before that
@@ -36,15 +32,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use query_contract::{
     CapabilityKey, ExecutionTarget, QueryError, QueryErrorCode, ResolvedSnapshotDescriptor,
-    SnapshotResolutionRequest,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use wasm_datafusion_poc::{resolve_kernel_snapshot, ManifestLogObject, WasmDataFusionEngine};
-use wasm_delta_snapshot::{
-    BrowserDeltaLogManifest, BrowserDeltaLogObject, BrowserHttpDeltaLogStorageHandler,
-    DefaultJsonHandler, DefaultParquetHandler, SnapshotResolver,
-};
 
 #[allow(dead_code)]
 mod support;
@@ -158,15 +149,6 @@ fn manifest_data_names() -> BTreeSet<String> {
         .filter_map(|object| object["relative_path"].as_str())
         .filter(|path| !path.starts_with("_delta_log/"))
         .map(str::to_owned)
-        .collect()
-}
-
-/// The legacy reader's spelling of the active files: checkpoint adds store URL-encoded paths, so
-/// `%` appears as `%25`.
-fn expected_active_paths() -> BTreeSet<String> {
-    manifest_data_names()
-        .into_iter()
-        .map(|path| path.replace('%', "%25"))
         .collect()
 }
 
@@ -415,39 +397,6 @@ async fn kernel_manifest_descriptor(
         .map(|resolved| resolved.descriptor)
 }
 
-async fn legacy_manifest_descriptor(
-    manifest: &ServedManifest,
-) -> Result<ResolvedSnapshotDescriptor, QueryError> {
-    let objects = manifest
-        .rows
-        .iter()
-        .map(|(path, url, size, etag)| {
-            BrowserDeltaLogObject::new(path.clone(), url.clone())
-                .with_metadata(Some(*size), Some((*etag).to_owned()))
-        })
-        .collect();
-    let manifest =
-        BrowserDeltaLogManifest::new(TABLE_URI, objects).expect("legacy manifest should validate");
-    SnapshotResolver::new(
-        BrowserHttpDeltaLogStorageHandler::new(manifest),
-        DefaultJsonHandler,
-        DefaultParquetHandler,
-    )
-    .resolve_snapshot(SnapshotResolutionRequest {
-        table_uri: TABLE_URI.to_owned(),
-        snapshot_version: None,
-    })
-    .await
-}
-
-fn active_paths(descriptor: &ResolvedSnapshotDescriptor) -> BTreeSet<String> {
-    descriptor
-        .active_files
-        .iter()
-        .map(|file| file.path.clone())
-        .collect()
-}
-
 /// Two-part competitor at version 5: part 1 is the fixture's part 1 without its first add, and part
 /// 2 is the fixture's part 2 unchanged. Both parts exist, so the set is complete.
 fn competitor_two_part_set() -> Vec<LogObject> {
@@ -598,18 +547,6 @@ async fn kernel_selects_the_three_part_set_when_a_two_part_set_at_the_same_versi
 }
 
 #[tokio::test]
-async fn legacy_resolver_agrees_with_kernel_on_the_three_part_set_over_a_two_part_competitor() {
-    // The legacy reader's tie-break for two complete multi-part sets, over the same served bytes.
-    let mut both = complete_three_part_set();
-    both.extend(competitor_two_part_set());
-    let legacy = legacy_manifest_descriptor(&serve(&both))
-        .await
-        .expect("legacy should select a complete set");
-    assert_eq!(legacy.snapshot_version, CHECKPOINT_VERSION);
-    assert_eq!(active_paths(&legacy), expected_active_paths());
-}
-
-#[tokio::test]
 async fn kernel_ignores_leftover_parts_and_a_substituted_part_changes_the_rows() {
     // A failed checkpoint attempt can leave a larger, incomplete set beside the complete one. Its
     // parts are distinct valid bytes, so combining them with the target would change the rows.
@@ -725,42 +662,14 @@ async fn kernel_selects_the_multipart_set_over_a_classic_checkpoint_at_the_same_
 }
 
 #[tokio::test]
-#[ignore = "known legacy/Kernel selection mismatch; run with --ignored to reproduce"]
-async fn legacy_selection_matches_kernel_when_classic_and_multipart_compete() {
-    // Reproduces the mismatch that the Kernel test above does not cover. The legacy reader
-    // (`SnapshotResolver` over `BrowserHttpDeltaLogStorageHandler`) selects the classic file when
-    // it and a complete three-part set both claim version 5. It then reports the two active files
-    // of part 1, while Kernel reports the five files of the oracle. Remove the ignore when the
-    // selection contract is settled, and make both readers agree.
-    let objects = competing_classic_and_multipart();
-    let legacy = legacy_manifest_descriptor(&serve(&objects))
-        .await
-        .expect("legacy should select a complete set");
-    assert_eq!(active_paths(&legacy), expected_active_paths());
-}
-
-#[tokio::test]
 async fn kernel_log_identity_mismatch_fails_before_the_capability_gate() {
     // Manifest identity is strong ETag plus size. A checkpoint part answered with a different ETag,
     // or with none, is stale and must fail with a typed protocol error. The gate for this table's
     // deletion vectors runs only after the identity check passes, so it must not be reached.
-    // Each fixture accepts an explicit, identity-specific fragment per reader. Any other protocol
+    // Each fixture accepts an explicit, identity-specific fragment. Any other protocol
     // error (size, sequence, transport) fails the fragment check, so it is not accepted by accident.
     // The exact transport wording is owned by the transport task; these fragments are the contract.
-    for (label, served_etag, kernel_fragments, legacy_fragments) in [
-        (
-            "changed",
-            Some("\"v2\""),
-            &["identity"][..],
-            &["expected ETag"][..],
-        ),
-        (
-            "missing",
-            None,
-            &["identity"][..],
-            &["exposed ETag header"][..],
-        ),
-    ] {
+    for (label, served_etag) in [("changed", Some("\"v2\"")), ("missing", None)] {
         let mut objects = complete_three_part_set();
         objects[1].served_etag = served_etag;
         let manifest = serve(&objects);
@@ -768,12 +677,7 @@ async fn kernel_log_identity_mismatch_fails_before_the_capability_gate() {
         let kernel = kernel_manifest_descriptor(&manifest)
             .await
             .expect_err("a changed log identity must not produce a snapshot");
-        assert_identity_rejection(&kernel, kernel_fragments, &format!("kernel {label}"));
-
-        let legacy = legacy_manifest_descriptor(&manifest)
-            .await
-            .expect_err("legacy must reject the same changed identity");
-        assert_identity_rejection(&legacy, legacy_fragments, &format!("legacy {label}"));
+        assert_identity_rejection(&kernel, &["identity"], label);
     }
 }
 
@@ -793,9 +697,4 @@ async fn kernel_matching_log_identity_reaches_the_capability_gate() {
             ..
         })
     ));
-
-    let legacy = legacy_manifest_descriptor(&manifest)
-        .await
-        .expect("legacy reports the capability instead of refusing it");
-    assert_eq!(active_paths(&legacy), expected_active_paths());
 }
