@@ -1,7 +1,7 @@
 // Shared admission for every query: nothing reaches the engine until the whole
 // snapshot is inside a small supported profile and every byte is verified.
 // Anything else is refused. See SNAPSHOT.md for the profile.
-import { MAX_PAGE_VALUES, requireInt64File } from "./parquet-footer.js";
+import { MAX_PAGE_VALUES, requireColumns } from "./parquet-footer.js";
 import { requireQuery, QueryError, sha256 } from "./query-common.js";
 
 const MAX_OBJECTS = 512;
@@ -115,8 +115,7 @@ export async function loadSnapshot({ manifest, logs }, read, schema) {
   const data = [...active.keys()].map(path => manifest.get(path));
   await load(data, read, files);
   // The engine casts other physical types and fills absent columns with nulls.
-  requireQuery(schema.every(({ type }) => type === "long"), "schema_mismatch");
-  for (const { path } of data) requireInt64File(files.get(path), fields);
+  for (const { path } of data) requireColumns(files.get(path), fields);
   // A Parquet page has a limited value count and takes at least one byte. The files'
   // column chunks do not overlap, so no byte can supply more than one page.
   const dataBytes = data.reduce((sum, { byte_size }) => sum + byte_size, 0);

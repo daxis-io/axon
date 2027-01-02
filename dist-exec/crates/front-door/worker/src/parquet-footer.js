@@ -1,6 +1,7 @@
 // A minimal, bounded reader for one question: does this Parquet file hold exactly the
-// expected int64 columns, in column chunks that do not overlap? It keeps only the fields
-// named in the shapes below. Other fields are skipped after checking their encoding only.
+// expected columns, in column chunks that do not overlap and that the engine can
+// decompress? It keeps only the fields named in the shapes below. Other fields are skipped
+// after checking their encoding only.
 import { requireQuery } from "./query-common.js";
 
 const MAX_FOOTER_BYTES = 1024 * 1024;
@@ -15,12 +16,16 @@ export const MAX_PAGE_VALUES = 2n ** 31n - 1n;
 const TRUE = 1, FALSE = 2, I8 = 3, I16 = 4, I32 = 5, I64 = 6, DOUBLE = 7, BINARY = 8, LIST = 9, STRUCT = 12;
 // { field id: [wire type, shape of the struct or list element, exact list length] }
 const INTEGER = { 1: [I8], 2: [TRUE] };
-const ELEMENT = { 1: [I32], 3: [I32], 4: [BINARY], 5: [I32], 6: [I32], 10: [STRUCT, { 10: [STRUCT, INTEGER] }] };
-const METADATA = { 1: [I32], 3: [LIST, [BINARY], 1], 5: [I64], 7: [I64], 9: [I64], 11: [I64] };
+const ELEMENT = { 1: [I32], 3: [I32], 4: [BINARY], 5: [I32], 6: [I32], 10: [STRUCT, { 1: [STRUCT, {}], 6: [STRUCT, {}], 10: [STRUCT, INTEGER] }] };
+const METADATA = { 1: [I32], 3: [LIST, [BINARY], 1], 4: [I32], 5: [I64], 7: [I64], 9: [I64], 11: [I64] };
 const CHUNK = { 1: [BINARY], 3: [STRUCT, METADATA] };
 const SCHEMA = { 2: [LIST, [STRUCT, ELEMENT]] };
 const layout = columns => ({ 3: [I64], 4: [LIST, [STRUCT, { 1: [LIST, [STRUCT, CHUNK], columns], 3: [I64] }]] });
-const INT64 = 2, CONVERTED_INT64 = 10, REQUIRED = 0, OPTIONAL = 1;
+const REQUIRED = 0, OPTIONAL = 1;
+// Delta type: [physical type, converted type, member of the logical type union].
+const TYPES = { long: [2, 10, 10], date: [1, 6, 6], string: [6, 0, 1] };
+// None, Snappy, gzip and raw LZ4. The engine is built without Zstandard and Brotli.
+const CODECS = new Set([0, 1, 2, 7]);
 
 const wellFormed = ok => requireQuery(ok, "unsupported_file");
 
@@ -94,12 +99,15 @@ function parse(bytes, footerShape) {
   return footer;
 }
 
-function int64Name(leaf) {
-  const logical = leaf[10], integer = logical?.[10];
-  const plain = leaf[1] === INT64 && !(5 in leaf) &&
-    (!(6 in leaf) || leaf[6] === CONVERTED_INT64) &&
-    (!logical || !logical.other && integer?.[1] === 64 && integer[2] === true);
-  requireQuery(plain, "schema_mismatch");
+// Only int64 needs no annotation. Plain bytes and int32 are not text and dates.
+function hasType(leaf, type) {
+  const [physical, converted, member] = TYPES[type], logical = leaf[10];
+  return leaf[1] === physical && !(5 in leaf) && (!(6 in leaf) || leaf[6] === converted) &&
+    (!logical || Object.keys(logical).join() === String(member)) &&
+    (type === "long" ? !logical || logical[10][1] === 64 && logical[10][2] === true : 6 in leaf || !!logical);
+}
+
+function columnName(leaf) {
   try {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(leaf[4]);
   } catch {
@@ -120,8 +128,9 @@ function requireLayout({ 3: rows, 4: groups }, leaves, end) {
     total += count;
     for (const [i, { 1: otherFile, 3: metadata }] of chunks.entries()) {
       wellFormed(!otherFile && metadata);
-      const { 1: type, 3: path, 5: values, 7: size, 9: page, 11: dictionary } = metadata;
-      wellFormed(type === INT64 && path && sameBytes(path[0], leaves[i][4]) && [values, size, page].every(n => n !== undefined));
+      const { 1: type, 3: path, 4: codec, 5: values, 7: size, 9: page, 11: dictionary } = metadata;
+      wellFormed(type === leaves[i][1] && path && sameBytes(path[0], leaves[i][4]) && [values, size, page].every(n => n !== undefined));
+      requireQuery(codec === undefined || CODECS.has(codec), "unsupported_compression");
       const start = dictionary ?? page;
       // Some writers give an empty chunk a dictionary page and no data page, at offset 0.
       const paged = count === 0n && page === 0n || page >= start && page < start + size;
@@ -137,9 +146,9 @@ function requireLayout({ 3: rows, 4: groups }, leaves, end) {
   wellFormed(spans.every(([start], i) => i === 0 || start >= spans[i - 1][1]));
 }
 
-// `columns` are { name, nullable } from the Delta schema. Repetition must agree with it: a
+// `columns` are { name, type, nullable } from the Delta schema. Repetition must agree with it: a
 // reader that trusts a wrong REQUIRED takes the page's null markers for values.
-export function requireInt64File(bytes, columns) {
+export function requireColumns(bytes, columns) {
   const magic = offset => String.fromCharCode(...bytes.subarray(offset, offset + 4)) === "PAR1";
   wellFormed(bytes.length >= 12 && magic(0) && magic(bytes.length - 4));
   const end = bytes.length - 8;
@@ -150,10 +159,13 @@ export function requireInt64File(bytes, columns) {
   const [root, ...leaves] = parse(footer, SCHEMA)[2] ?? [];
   wellFormed(root && !(1 in root) && root[5] === leaves.length);
   requireQuery(leaves.length === columns.length, "schema_mismatch");
-  const names = leaves.map(int64Name);
-  for (const { name, nullable } of columns) {
+  const names = leaves.map(columnName);
+  for (const { name, type, nullable } of columns) {
     const [leaf, ...others] = leaves.filter((_, i) => names[i] === name);
-    requireQuery(leaf && !others.length && leaf[3] === (nullable ? OPTIONAL : REQUIRED), "schema_mismatch");
+    requireQuery(leaf && !others.length && hasType(leaf, type) && leaf[3] === (nullable ? OPTIONAL : REQUIRED), "schema_mismatch");
   }
   requireLayout(parse(footer, layout(leaves.length)), leaves, BigInt(end - length));
 }
+
+// For columns that are all int64.
+export const requireInt64File = (bytes, columns) => requireColumns(bytes, columns.map(column => ({ ...column, type: "long" })));

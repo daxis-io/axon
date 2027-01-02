@@ -8,7 +8,7 @@ experimental and nothing deployed uses it.
 * `loadSnapshot(snapshot, read, schema)` reads and verifies every file, including any an engine
   would skip. `read(path)` resolves to a `Uint8Array`, or `null` when access is denied. At most
   four reads run at once, and none starts after a failure. `schema` lists the expected columns
-  in order, as `{ name, type: "long" }`.
+  in order, as `{ name, type }`. The type is `long`, `date` or `string`.
 
 The caller must already have checked the descriptor against its pin. Every refusal is a
 `QueryError` with a `code`.
@@ -23,10 +23,11 @@ Anything outside this profile is refused:
 * Reader version 1 and writer version 1 or 2, with no table features, column mapping or partitions.
 * Active files that match the manifest exactly, with no extra or missing file.
 * A Delta schema with exactly the expected columns.
-* Parquet files that themselves hold exactly those columns as signed 64-bit integers. An engine may
-  otherwise cast values or fill missing columns with nulls.
+* Parquet files that themselves hold exactly those columns: signed 64-bit integers, 32-bit integers
+  annotated as dates, or byte arrays annotated as text. An engine may otherwise cast values or fill missing columns with nulls.
 * Parquet repetition that matches Delta nullability: optional for a nullable column and required
   for any other. A file that stores a nullable column as required is refused, although Delta allows it.
+* Uncompressed, Snappy, gzip or raw LZ4 column chunks.
 * A footer of at most 1 MiB, and column chunks that lie inside the file, do not overlap, name the
   schema column at their position and do not claim more rows than they could hold.
 
