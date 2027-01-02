@@ -36,7 +36,8 @@ use std::{
 use arrow_array::{new_null_array, Int32Array, RecordBatch, RecordBatchOptions, StringArray};
 use arrow_ipc::writer::StreamWriter;
 pub use arrow_schema::DataType as DeltaTableFieldDataType;
-use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, TableReference};
@@ -1944,10 +1945,13 @@ fn fill_snapshot_columns(
         return Ok(batch);
     }
     let schema = batch.schema();
-    if missing
-        .iter()
-        .any(|field| schema.field_with_name(field.name()).is_ok())
-    {
+    // The scan resolves names without regard to case if no exact match exists.
+    if missing.iter().any(|field| {
+        schema
+            .fields()
+            .iter()
+            .any(|present| present.name().eq_ignore_ascii_case(field.name()))
+    }) {
         return Err(QueryError::new(
             QueryErrorCode::ObjectStoreProtocol,
             "Parquet schema changed after Kernel scan admission",
@@ -2101,6 +2105,22 @@ fn delta_active_file_to_scan_target(active_file: &DeltaActiveFile) -> DataFusion
     })
 }
 
+/// Whether a column stored as `stored` can be returned as `declared` without changing a value.
+///
+/// Besides equal types, this admits the two encodings that Delta tables commonly use for a declared
+/// type: millisecond timestamps, and strings without the Parquet string annotation.
+pub fn parquet_type_reads_as(stored: &DataType, declared: &DataType) -> bool {
+    stored == declared
+        || match (stored, declared) {
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, stored_zone),
+                DataType::Timestamp(TimeUnit::Microsecond, declared_zone),
+            ) => stored_zone == declared_zone,
+            (DataType::Binary, DataType::Utf8) => true,
+            _ => false,
+        }
+}
+
 fn align_record_batch_to_schema(
     batch: RecordBatch,
     schema: SchemaRef,
@@ -2115,8 +2135,29 @@ fn align_record_batch_to_schema(
         .project(&projection)
         .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
 
+    let columns = projected
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() != field.data_type()
+                && parquet_type_reads_as(column.data_type(), field.data_type())
+            {
+                // A value that does not convert is an error, not a null.
+                let options = CastOptions {
+                    safe: false,
+                    ..CastOptions::default()
+                };
+                cast_with_options(column, field.data_type(), &options)
+            } else {
+                Ok(Arc::clone(column))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+
     let options = RecordBatchOptions::new().with_row_count(Some(projected.num_rows()));
-    RecordBatch::try_new_with_options(schema, projected.columns().to_vec(), &options)
+    RecordBatch::try_new_with_options(schema, columns, &options)
         .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
 }
 
@@ -3495,6 +3536,18 @@ mod tests {
         assert_eq!(filled.column(0).null_count(), 2);
         assert_eq!(
             fill_snapshot_columns(filled, &[field]).unwrap_err().code,
+            QueryErrorCode::ObjectStoreProtocol
+        );
+
+        // The scan also finds a column whose name differs only by case.
+        let appeared = RecordBatch::try_from_iter([(
+            "Added",
+            Arc::new(StringArray::from(vec!["value"])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let added = Arc::new(Field::new("added", DataType::Utf8, true));
+        assert_eq!(
+            fill_snapshot_columns(appeared, &[added]).unwrap_err().code,
             QueryErrorCode::ObjectStoreProtocol
         );
     }

@@ -30,6 +30,7 @@ import {
   generatedCapabilityReport,
   type ResolvedCapabilityReport,
 } from './delta-capability-report.ts';
+import { kernelSchemaFields, kernelSchemas } from './kernel-schemas.ts';
 import type { CommitEntry } from './types.ts';
 
 export type LocalFileSystemFileHandle = {
@@ -419,7 +420,9 @@ async function buildLocalDeltaRuntime(
     ),
   });
 
+  // This also refuses a snapshot without a valid Kernel schema.
   const catalogMetadata = catalogMetadataFromKernelSnapshot(descriptor, snapshot);
+  kernelSchemas.set(descriptor, snapshot.kernel_schema!);
   const commits = await readLocalCommitHistory(
     table.logEntries,
     snapshot.snapshot_version,
@@ -897,7 +900,7 @@ function catalogMetadataFromKernelSnapshot(
     throw new LocalDeltaError('invalid_delta_log', 'Resolved Delta row count was invalid.');
   }
 
-  const columns = catalogColumnsFromSchema(snapshot.kernel_schema);
+  const columns = kernelSchemaFields(snapshot.kernel_schema);
   if (columns === undefined) {
     throw new LocalDeltaError(
       'invalid_delta_log',
@@ -905,7 +908,7 @@ function catalogMetadataFromKernelSnapshot(
     );
   }
   return create(TableMetadataSchema, {
-    columns,
+    columns: columns.map((column) => create(ColumnNodeSchema, column)),
     partitionColumns: snapshot.partition_columns,
     rowCount: BigInt(rows),
     sizeBytes,
@@ -915,37 +918,6 @@ function catalogMetadataFromKernelSnapshot(
     minWriterVersion: snapshot.min_writer_version,
     storageLocation: descriptor.tableUri,
   });
-}
-
-function catalogColumnsFromSchema(schemaString: string | undefined) {
-  if (typeof schemaString !== 'string') return undefined;
-  try {
-    const schema = JSON.parse(schemaString) as unknown;
-    if (
-      !isRecord(schema) ||
-      schema.type !== 'struct' ||
-      !Array.isArray(schema.fields) ||
-      !schema.fields.every(
-        (field: unknown) =>
-          isRecord(field) &&
-          typeof field.name === 'string' &&
-          typeof field.nullable === 'boolean' &&
-          (typeof field.type === 'string' ||
-            (isRecord(field.type) && typeof field.type.type === 'string')),
-      )
-    ) {
-      return undefined;
-    }
-    return schema.fields.filter(isRecord).map((field) =>
-      create(ColumnNodeSchema, {
-        name: stringField(field, 'name') ?? 'column',
-        type: typeof field.type === 'string' ? field.type : 'unknown',
-        nullable: field.nullable !== false,
-      }),
-    );
-  } catch {
-    return undefined;
-  }
 }
 
 function rowsFromStats(stats: string | undefined): number | undefined {
@@ -1233,8 +1205,4 @@ function sanitizeSqlIdentifier(name: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function stringField(value: Record<string, unknown>, key: string): string | undefined {
-  return typeof value[key] === 'string' ? value[key] : undefined;
 }

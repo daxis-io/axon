@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { resolveObjectURL } from 'node:buffer';
 import { readFileSync } from 'node:fs';
+import { clone, create } from '@bufbuild/protobuf';
 import { timestampFromMs } from '@bufbuild/protobuf/wkt';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,6 +25,10 @@ vi.mock('../wasm/axon_web_wasm.js', async (importOriginal) => {
 });
 
 import type { BrowserHttpSnapshotDescriptor } from '../axon-browser-sdk.ts';
+import {
+  BrowserHttpSnapshotDescriptorSchema,
+  ResolvedBrowserReadSchema,
+} from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import { ExecutionTarget } from '../generated/contracts/protobuf/axon/exec/v1/exec_pb.ts';
 import { previewRows, runSqlStream } from '../wasm-query-session-test-harness.ts';
 import { SandboxQuerySession } from '../wasm/axon_web_wasm.js';
@@ -39,11 +44,27 @@ import { openLocalDeltaTableFromFileList, releaseLocalDeltaObjectUrls } from './
 import { clearPublicObjectStorageRuntimeCache } from './object-storage.ts';
 import { browserQueryRequest } from './query-pagination.ts';
 import type { QueryTableSource } from './query-source.ts';
-import { discardQuerySession, getSession, resolveBrowserExecuteInput } from './query.ts';
+import {
+  deriveCatalogTable,
+  discardQuerySession,
+  getCurrentSession,
+  getSession,
+  resolveBrowserExecuteInput,
+} from './query.ts';
 
 const ORIGIN = 'https://axon-fixture.s3.us-east-1.amazonaws.com/';
 const TABLE_URI = 's3://axon-fixture/table';
 const STRONG_ETAG = '"fixture"';
+const PUBLISHED_SOURCE = {
+  kind: 'object_store_table_root',
+  provider: 's3',
+  catalogName: 'public',
+  schemaName: 'default',
+  tableName: 't',
+  tableUri: TABLE_URI,
+  storage: TABLE_URI,
+  region: 'us-east-1',
+} as const;
 const MAPPED_REFUSAL = 'table protocol/features are outside JSON operation tasks';
 const NO_SCORE = /No field named score/;
 // The versions to open, and the expected.json entry that each must match.
@@ -114,10 +135,11 @@ describe('published Delta tables in the standard browser engine', () => {
     },
   );
 
-  it('DEFECT: show a physical column at version 0 that the table does not declare', async () => {
-    await expectShowsUndeclaredColumn(
-      await openTable(await publishedDescriptor('hidden-column', 0)),
-    );
+  it('hide a physical column at version 0 that the table does not declare', async () => {
+    for (const withStats of [false, true])
+      await expectHidesUndeclaredColumn(
+        await openTable(await publishedDescriptor('hidden-column', 0, withStats)),
+      );
   });
 
   // Delta resolves an unmapped column by name, so the values already in the old file are correct
@@ -189,8 +211,8 @@ describe('conditions for filling in an added column', () => {
       await expect(query(sql)).rejects.toThrow('contained a schema mismatch');
   });
 
-  // This describes the engine, not the app, which always sends the Kernel schema for published
-  // tables. Without it the engine can only take the columns from the Parquet files.
+  // This describes the engine, not the app, which refuses to open a table without the Kernel schema.
+  // Without it the engine can only take the columns from the Parquet files.
   it('uses only the columns of the old files if the caller omits the Kernel schema', async () => {
     const descriptor = await publishedDescriptor('added-column', 1);
     const query = await openTable({ ...descriptor, kernel_schema: undefined });
@@ -199,19 +221,36 @@ describe('conditions for filling in an added column', () => {
     await expect(query('SELECT score FROM t')).rejects.toThrow(NO_SCORE);
   });
 
-  // The browser SDK sends the Kernel schema for local files, unlike the web app. Blob URLs have no
-  // ETag, so it is refused.
-  it('refuses old local files even with the Kernel schema', async () => {
-    const { kernel_schema } = await publishedDescriptor('added-column', version);
+  it('is not left to the files if the app has no Kernel schema', async () => {
+    await publishedDescriptor('added-column', version);
+    const source = { ...PUBLISHED_SOURCE, snapshot: version };
+    const state = getCurrentSession(source)!;
+    const unregistered = clone(BrowserHttpSnapshotDescriptorSchema, state.contractDescriptor!);
+    const read = create(ResolvedBrowserReadSchema, {
+      descriptor: { descriptor: { case: 'snapshot', value: unregistered } },
+    });
+    await expect(getSession(source, read)).rejects.toThrow('omitted its Kernel schema');
+  });
+
+  // A blob URL names one immutable Blob, so a local file needs no ETag. The other conditions hold.
+  it('applies to local files, except for the ETag', async () => {
     const local = await localDescriptor('added-column', version);
-    const query = await openTable({ ...local, kernel_schema });
-    for (const [sql] of scoreQueries('t', []))
-      await expect(query(sql)).rejects.toThrow('requires a strong identity');
+    const schema = JSON.parse(local.kernel_schema!) as { fields: SchemaField[] };
+    const [id, name, score] = schema.fields;
+    for (const fields of [
+      [id, score, name],
+      [id, name, { ...score, nullable: false }],
+    ]) {
+      const query = await openTable({
+        ...local,
+        kernel_schema: JSON.stringify({ ...schema, fields }),
+      });
+      for (const [sql] of scoreQueries('t', []))
+        await expect(query(sql)).rejects.toThrow('does not match the selected Kernel schema');
+    }
   });
 });
 
-// The app resolves a local folder with Kernel but does not pass the Kernel schema to the worker,
-// so the engine takes the table's columns from the Parquet files.
 describe('local Delta folders in the standard browser engine', () => {
   it('read the version before the added column', async () => {
     const { schema, rows } = schemaChangeVersions('added-column')[0]!;
@@ -220,26 +259,17 @@ describe('local Delta folders in the standard browser engine', () => {
     await expect(query('SELECT score FROM t')).rejects.toThrow(NO_SCORE);
   });
 
-  it('DEFECT: silently omit the added column while only old files exist', async () => {
-    const descriptor = await localDescriptor('added-column', 1);
-    expect(descriptor.kernel_schema).toBeUndefined();
-    const query = await openTable(descriptor);
-    // Version 1 declares `score`, but SELECT * returns the version 0 columns.
-    const { schema, rows } = schemaChangeVersions('added-column')[0]!;
-    await expectAllRows(query, schema, rows);
-    await expect(query('SELECT score FROM t')).rejects.toThrow(NO_SCORE);
-  });
-
-  it('refuse every query once old and new files are mixed', async () => {
-    for (const version of [2, undefined]) {
+  it('fill an added column with nulls for old rows', async () => {
+    const versions = schemaChangeVersions('added-column');
+    for (const [version, expected] of ALL_VERSIONS.slice(1)) {
       const query = await openTable(await localDescriptor('added-column', version));
-      for (const [sql] of [...scoreQueries('t', []), ['SELECT id FROM t'] as const])
-        await expect(query(sql)).rejects.toThrow('contained a schema mismatch');
+      await expectAllRows(query, versions[expected]!.schema, versions[expected]!.rows);
+      await expectScoreQueries(query, versions[expected]!.rows);
     }
   });
 
-  it('DEFECT: show a physical column at version 0 that the table does not declare', async () => {
-    await expectShowsUndeclaredColumn(await openTable(await localDescriptor('hidden-column', 0)));
+  it('hide a physical column at version 0 that the table does not declare', async () => {
+    await expectHidesUndeclaredColumn(await openTable(await localDescriptor('hidden-column', 0)));
   });
 
   // Delta resolves an unmapped column by name, so the values already in the old file are correct
@@ -300,30 +330,17 @@ async function expectScoreQueries(query: Query, rows: (number | string | null)[]
     expect(comparableRows((await query(sql)).rows), sql).toEqual(comparableRows(expected));
 }
 
-async function expectShowsUndeclaredColumn(query: Query) {
-  const [undeclared, declared] = schemaChangeVersions('hidden-column');
-  const rows = undeclared!.rows_if_undeclared_column_shown!;
-  await expectAllRows(query, declared!.schema, rows);
-  await expectScoreQueries(query, rows);
+async function expectHidesUndeclaredColumn(query: Query) {
+  const { schema, rows } = schemaChangeVersions('hidden-column')[0]!;
+  await expectAllRows(query, schema, rows);
+  for (const [sql] of scoreQueries('t', []).slice(1))
+    await expect(query(sql), sql).rejects.toThrow(NO_SCORE);
 }
 
 async function publishedDescriptor(table: string, version?: number, withStats = false) {
   clearPublicObjectStorageRuntimeCache();
   published = schemaChangeFiles(table, withStats);
-  return appDescriptor(
-    {
-      kind: 'object_store_table_root',
-      provider: 's3',
-      catalogName: 'public',
-      schemaName: 'default',
-      tableName: 't',
-      tableUri: TABLE_URI,
-      storage: TABLE_URI,
-      region: 'us-east-1',
-      snapshot: version,
-    },
-    version,
-  );
+  return appDescriptor({ ...PUBLISHED_SOURCE, snapshot: version }, version);
 }
 
 async function localDescriptor(table: string, version?: number) {
@@ -368,8 +385,14 @@ async function appDescriptor(
     signal: new AbortController().signal,
   });
   if (request.binding.case !== 'browserRead') throw new Error('expected a browser read');
-  const { descriptor } = await getSession(source, request.binding.value);
+  const session = await getSession(source, request.binding.value);
+  const { descriptor } = session;
   expect(descriptor.snapshot_version).toBe(version ?? 2);
+  // The editor lists the declared columns, whatever the files or their statistics hold.
+  const { fields } = JSON.parse(descriptor.kernel_schema!) as { fields: SchemaField[] };
+  expect(deriveCatalogTable(session).columns.map(({ name }) => name)).toEqual(
+    fields.map(({ name }) => name),
+  );
   return descriptor;
 }
 

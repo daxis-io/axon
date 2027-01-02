@@ -113,10 +113,10 @@ import type {
   QueryRunError,
   QueryRunOutcome,
 } from './types.ts';
+import { kernelSchemaFields, kernelSchemas } from './kernel-schemas.ts';
 import { isCurrentLocalDeltaObjectUrl, localDeltaCommitHistory } from './local-delta.ts';
 import {
   lookupPublicObjectStorageRuntimeCache,
-  publicKernelSchemas,
   resolvePublicObjectStorageDescriptor,
   type PublicObjectStorageDescriptorResolutionMetrics,
 } from './object-storage.ts';
@@ -191,6 +191,7 @@ type FixtureManifest = {
 };
 
 type ResolvedSnapshot = {
+  kernel_schema?: string;
   table_uri: string;
   snapshot_version: number;
   partition_column_types?: Partial<Record<string, PartitionColumnType>>;
@@ -408,10 +409,16 @@ function sdkSnapshotDescriptor(
   if (descriptor.snapshotVersion === undefined) {
     throw new Error('resolved snapshot descriptor omitted snapshot_version');
   }
+  // Without it the engine would take the columns from the data files, which can omit a declared
+  // column or show an undeclared one.
+  const kernel_schema = kernelSchemas.get(descriptor);
+  if (kernel_schema === undefined) {
+    throw new Error('resolved snapshot descriptor omitted its Kernel schema');
+  }
   return {
     table_uri: descriptor.tableUri,
     snapshot_version: safeContractInteger(descriptor.snapshotVersion, 'snapshot_version'),
-    ...(publicKernelSchemas.has(descriptor) && { kernel_schema: publicKernelSchemas.get(descriptor) }),
+    kernel_schema,
     partition_column_types: Object.fromEntries(
       Object.entries(descriptor.partitionColumnTypes).map(([name, value]) => [
         name,
@@ -553,6 +560,7 @@ function snapshotFromBrowserDescriptor(
   descriptor: BrowserHttpSnapshotDescriptor,
 ): ResolvedSnapshot {
   return {
+    kernel_schema: descriptor.kernel_schema,
     table_uri: descriptor.table_uri,
     snapshot_version: descriptor.snapshot_version,
     partition_column_types: descriptor.partition_column_types,
@@ -791,7 +799,7 @@ function sameSessionResolution(
   return (
     candidate.contractDescriptor !== undefined &&
     contractDescriptor !== undefined &&
-    publicKernelSchemas.get(candidate.contractDescriptor) === publicKernelSchemas.get(contractDescriptor) &&
+    kernelSchemas.get(candidate.contractDescriptor) === kernelSchemas.get(contractDescriptor) &&
     equals(
       ContractBrowserHttpSnapshotDescriptorSchema,
       candidate.contractDescriptor,
@@ -1086,6 +1094,7 @@ async function loadSampleFixtureDescriptor(input: {
     snapshot_resolve_duration_ms: Math.round(performance.now() - snapshotResolveStartedAt),
   });
   sampleDescriptorManifests.set(descriptor, manifest);
+  if (snapshot.kernel_schema !== undefined) kernelSchemas.set(descriptor, snapshot.kernel_schema);
   return descriptor;
 }
 
@@ -2451,7 +2460,11 @@ export function deriveCatalogTable(state: SessionState): CatalogTable {
     partition_columns: partitionColumns,
     // TODO Phase 2: parse protocol action from Delta log
     protocol: { minReaderVersion: 2, minWriterVersion: 5, features: [] },
-    columns: inferColumnsFromSnapshot(snapshot, partitionTypes),
+    columns: (kernelSchemaFields(snapshot.kernel_schema) ?? []).map(({ name, type }) => ({
+      name,
+      type,
+      role: Object.hasOwn(partitionTypes, name) ? 'partition' : 'data',
+    })),
   };
 }
 
@@ -2462,30 +2475,4 @@ function catalogFromSession(state: SessionState): Catalog {
     storage: state.source.storage,
     tables: [deriveCatalogTable(state)],
   };
-}
-
-function inferColumnsFromSnapshot(
-  snapshot: ResolvedSnapshot,
-  partitionTypes: Partial<Record<string, PartitionColumnType>>,
-): CatalogTable['columns'] {
-  // Without a parsed Delta metadata action, derive a minimal column set from
-  // partition columns + stats keys. Phase 2 will parse the metaData action for
-  // canonical schemas.
-  const cols: CatalogTable['columns'] = [];
-  for (const [name, type] of Object.entries(partitionTypes)) {
-    cols.push({ name, type: type ?? 'string', role: 'partition' });
-  }
-  const stats = snapshot.active_files[0]?.stats;
-  if (stats) {
-    try {
-      const parsed = JSON.parse(stats) as { minValues?: Record<string, unknown> };
-      for (const key of Object.keys(parsed.minValues ?? {})) {
-        if (cols.some((c) => c.name === key)) continue;
-        cols.push({ name: key, type: 'unknown', role: 'data' });
-      }
-    } catch {
-      // stats may not be JSON for older protocols
-    }
-  }
-  return cols;
 }
