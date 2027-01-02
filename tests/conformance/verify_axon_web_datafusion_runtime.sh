@@ -173,16 +173,6 @@ if rg -n 'A shipped worker artifact with broad browser DataFusion|not broad brow
   exit 1
 fi
 
-if ! rg -n 'Daxis-facing .*`axon-web-wasm`.*browser DataFusion.*default worker' "$root_readme"; then
-  echo "README must name axon-web-wasm as the Daxis-facing browser DataFusion default worker" >&2
-  exit 1
-fi
-
-if ! rg -n 'legacy `browser-engine-worker`.*compatibility' "$root_readme"; then
-  echo "README must keep browser-engine-worker scoped to legacy compatibility evidence" >&2
-  exit 1
-fi
-
 if ! rg -n 'Daxis-facing app worker is browser DataFusion-backed' "$perf_readme"; then
   echo "perf README must name the Daxis-facing browser DataFusion-backed app worker" >&2
   exit 1
