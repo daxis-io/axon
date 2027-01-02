@@ -47,6 +47,7 @@ struct Answer {
     schema: Schema,
     explain: String,
     rows: Vec<Vec<Option<String>>>,
+    row_groups_skipped: u64,
 }
 
 impl Table {
@@ -185,6 +186,7 @@ impl Table {
         Ok(Answer {
             schema,
             explain: result.response.explain.unwrap(),
+            row_groups_skipped: result.response.metrics.row_groups_skipped,
             rows,
         })
     }
@@ -259,11 +261,19 @@ fn strings(values: &[Option<&str>]) -> ArrayRef {
 
 /// `embed` also stores the Arrow schema, as delta-rs, Polars and pyarrow do. The decoder follows it.
 fn parquet(batch: &RecordBatch, embed: bool) -> Vec<u8> {
+    row_groups(std::slice::from_ref(batch), embed)
+}
+
+/// A file with one row group for each batch.
+fn row_groups(batches: &[RecordBatch], embed: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     let options = ArrowWriterOptions::new().with_skip_arrow_metadata(!embed);
     let mut writer =
-        ArrowWriter::try_new_with_options(&mut bytes, batch.schema(), options).unwrap();
-    writer.write(batch).unwrap();
+        ArrowWriter::try_new_with_options(&mut bytes, batches[0].schema(), options).unwrap();
+    for batch in batches {
+        writer.write(batch).unwrap();
+        writer.flush().unwrap();
+    }
     writer.close().unwrap();
     bytes
 }
@@ -464,6 +474,58 @@ async fn a_file_with_another_logical_type_is_refused() {
             message.contains("does not match the selected Kernel schema"),
             "{declared}: {message}"
         );
+    }
+}
+
+#[tokio::test]
+async fn converted_values_are_exact_at_the_limits_and_an_error_beyond_them() {
+    let int = |value| Arc::new(Int32Array::from(vec![value])) as ArrayRef;
+    let millis = |value| {
+        Arc::new(TimestampMillisecondArray::from(vec![value]).with_timezone("UTC")) as ArrayRef
+    };
+    // The last milliseconds that a 64-bit count of microseconds can express.
+    let (first, last) = (i64::MIN / 1_000, i64::MAX / 1_000);
+    for (declared, stored, expected) in [
+        ("byte", int(-128), Some("-128".to_string())),
+        ("byte", int(127), Some("127".to_string())),
+        ("byte", int(-129), None),
+        ("byte", int(128), None),
+        ("byte", int(i32::MIN), None),
+        ("short", int(-32_768), Some("-32768".to_string())),
+        ("short", int(32_767), Some("32767".to_string())),
+        ("short", int(-32_769), None),
+        ("short", int(32_768), None),
+        ("long", int(i32::MIN), Some(i32::MIN.to_string())),
+        ("long", int(i32::MAX), Some(i32::MAX.to_string())),
+        (
+            "timestamp",
+            millis(first),
+            Some(format!("{} us", first * 1_000)),
+        ),
+        (
+            "timestamp",
+            millis(last),
+            Some(format!("{} us", last * 1_000)),
+        ),
+        ("timestamp", millis(first - 1), None),
+        ("timestamp", millis(last + 1), None),
+    ] {
+        let batch = file(&[("c", stored.clone())]);
+        let mut table = Table::open(&[("c", declared, true)], vec![batch], STRONG_ETAG).await;
+        match (table.query("SELECT c FROM t").await, expected) {
+            (Ok(answer), Some(expected)) => assert_eq!(answer.rows, [[Some(expected)]]),
+            (Err(error), None) => assert!(
+                error.message.contains("cast") || error.message.contains("verflow"),
+                "{declared} {stored:?}: {}",
+                error.message
+            ),
+            (outcome, expected) => panic!(
+                "{declared} {stored:?}: expected {expected:?}, got {:?}",
+                outcome
+                    .map(|answer| answer.rows)
+                    .map_err(|error| error.message)
+            ),
+        }
     }
 }
 
@@ -670,6 +732,214 @@ async fn hidden_statistics_change_neither_the_result_nor_the_error() {
     assert_eq!(actual, rows(&[&[Some("12")], &[Some("2")]]));
 }
 
+/// Every stored type that the engine read before it used the declared schema. Two files exceed the
+/// row budget and the filter matches only the second, so a query succeeds only if the footer
+/// statistics exclude the first. They bound plain integers only: dates, timestamps and decimals
+/// were never narrowed, so no comparison is made in another unit.
+#[tokio::test]
+async fn footer_statistics_narrow_integers_read_as_the_declared_type() {
+    fn pair<T>(low: T, high: T, array: impl Fn(Vec<T>) -> ArrayRef) -> [ArrayRef; 2]
+    where
+        T: Clone,
+    {
+        [low, high].map(|value| array(vec![value.clone(), value]))
+    }
+    let millis = |zone: &'static str| {
+        pair(5, 5_000, move |v| {
+            Arc::new(TimestampMillisecondArray::from(v).with_timezone(zone))
+        })
+    };
+    let micros = |zone: &'static str| {
+        pair(5_000, 5_000_000, move |v| {
+            Arc::new(TimestampMicrosecondArray::from(v).with_timezone(zone))
+        })
+    };
+    let decimal = |precision, scale| {
+        pair(5, 100_000_000, move |v| {
+            let values = Decimal128Array::from(v);
+            Arc::new(values.with_precision_and_scale(precision, scale).unwrap())
+        })
+    };
+    let decimal32 = pair(5, 100_000_000, |v| {
+        let values = Decimal32Array::from(v);
+        Arc::new(values.with_precision_and_scale(9, 3).unwrap())
+    });
+    let decimal64 = pair(5, 100_000_000, |v| {
+        let values = Decimal64Array::from(v);
+        Arc::new(values.with_precision_and_scale(18, 4).unwrap())
+    });
+    let int = || pair(5, 20, |v| Arc::new(Int32Array::from(v)));
+    let long = || pair(5, 20, |v| Arc::new(Int64Array::from(v)));
+    let after = "c > TIMESTAMP '1970-01-01T00:00:01Z'";
+    let cases: Vec<(&str, [ArrayRef; 2], &str, bool)> = vec![
+        ("integer", int(), "c > 10", true),
+        ("long", long(), "c > 10", true),
+        ("long", int(), "c > 10", true),
+        ("long", int(), "10 < c", true),
+        ("long", int(), "c = 20", true),
+        ("long", int(), "c >= 20", true),
+        ("short", int(), "c > 10", true),
+        ("byte", int(), "c > 10", true),
+        (
+            "date",
+            pair(5, 20, |v| Arc::new(Date32Array::from(v))),
+            "c > DATE '1970-01-11'",
+            false,
+        ),
+        ("timestamp", millis("UTC"), after, false),
+        ("timestamp", millis("UTC"), "c > 1000", false),
+        ("timestamp", micros("UTC"), after, false),
+        ("timestamp", micros("UTC"), "c > 1000000", false),
+        ("timestamp", micros("+05:00"), after, false),
+        ("decimal(9,3)", decimal(9, 3), "c > 10", false),
+        ("decimal(18,4)", decimal(18, 4), "c > 10", false),
+        ("decimal(38,4)", decimal(38, 4), "c > 10", false),
+        ("decimal(9,3)", decimal32, "c > 10", false),
+        ("decimal(18,4)", decimal64, "c > 10", false),
+        (
+            "float",
+            pair(5.0, 20.0, |v| Arc::new(Float32Array::from(v))),
+            "c > 10",
+            false,
+        ),
+        (
+            "double",
+            pair(5.0, 20.0, |v| Arc::new(Float64Array::from(v))),
+            "c > 10",
+            false,
+        ),
+        (
+            "boolean",
+            pair(false, true, |v| Arc::new(BooleanArray::from(v))),
+            "c",
+            false,
+        ),
+        (
+            "string",
+            pair("a", "b", |v| Arc::new(StringArray::from(v))),
+            "c > 'a'",
+            false,
+        ),
+        (
+            "string",
+            pair("a", "b", |v| Arc::new(LargeStringArray::from(v))),
+            "c > 'a'",
+            false,
+        ),
+        (
+            "string",
+            pair("a", "b", |v| Arc::new(StringViewArray::from(v))),
+            "c > 'a'",
+            false,
+        ),
+        (
+            "binary",
+            pair(b"a", b"b", |v| Arc::new(BinaryArray::from_iter_values(v))),
+            "c > X'61'",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (declared, files, filter, narrows) in cases {
+        for embed in [true, false] {
+            let stored = files[0].data_type().clone();
+            let files = files
+                .iter()
+                .map(|c| parquet(&file(&[("c", c.clone())]), embed));
+            let mut table = Table::try_open(
+                &[("c", declared, true)],
+                files.collect(),
+                vec![BTreeMap::new(); 2],
+                BTreeMap::new(),
+                STRONG_ETAG,
+                Some(3),
+            )
+            .await
+            .unwrap();
+            let outcome = table
+                .query(&format!("SELECT c FROM t WHERE {filter}"))
+                .await;
+            let narrowed = match outcome {
+                Ok(answer) => answer.rows.len() == 2,
+                Err(error) => {
+                    assert!(error.message.contains("row estimate"), "{}", error.message);
+                    false
+                }
+            };
+            println!("{stored} | {declared} | {filter} | {embed} | narrowed: {narrowed}");
+            if narrowed != narrows {
+                wrong.push(format!(
+                    "{stored} as {declared}, {filter}, embedded {embed}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn row_group_statistics_narrow_integers_read_as_the_declared_type() {
+    let group = |values: [Option<i32>; 2]| {
+        file(&[("c", Arc::new(Int32Array::from(values.to_vec())) as ArrayRef)])
+    };
+    let numbers = |values: [i32; 2]| group(values.map(Some));
+    let found = [vec![Some("50".to_string())], vec![Some("60".to_string())]];
+    for declared in ["integer", "long", "short", "byte"] {
+        for groups in [
+            vec![numbers([1, 2]), numbers([50, 60])],
+            vec![numbers([1, 2]), group([None, None]), numbers([50, 60])],
+        ] {
+            let bytes = row_groups(&groups, true);
+            let mut table = Table::open_files(&[("c", declared, true)], vec![bytes]).await;
+            let answer = table.query("SELECT c FROM t WHERE c > 10").await.unwrap();
+            assert_eq!(answer.rows, found, "{declared}");
+            assert_eq!(answer.row_groups_skipped, 1, "{declared}");
+        }
+    }
+}
+
+/// Skipping data that holds a value outside the declared type would hide the error.
+#[tokio::test]
+async fn statistics_do_not_hide_a_value_outside_the_declared_type() {
+    for (declared, outside) in [
+        ("short", 70_000),
+        ("short", -70_000),
+        ("byte", 200),
+        ("byte", -129),
+    ] {
+        let sql = format!(
+            "SELECT c FROM t WHERE c {} 10",
+            if outside > 0 { "<" } else { ">=" }
+        );
+        let groups = [[1, 20], [outside, outside]]
+            .map(|values| file(&[("c", Arc::new(Int32Array::from(values.to_vec())) as ArrayRef)]));
+        let fields = &[("c", declared, true)];
+
+        let mut table = Table::open_files(fields, vec![row_groups(&groups, true)]).await;
+        let message = table.refusal(&sql).await;
+        assert!(message.contains("cast"), "{declared} {outside}: {message}");
+
+        // The same values in two files, with and without room in the budget for both.
+        for (max_rows, expected) in [(4, "cast"), (3, "row estimate")] {
+            let mut table = Table::try_open(
+                fields,
+                groups.iter().map(|batch| parquet(batch, true)).collect(),
+                vec![BTreeMap::new(); 2],
+                BTreeMap::new(),
+                STRONG_ETAG,
+                Some(max_rows),
+            )
+            .await
+            .unwrap();
+            let message = table.refusal(&sql).await;
+            assert!(
+                message.contains(expected),
+                "{declared} {outside}: {message}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn aggregates_over_footer_statistics_see_only_declared_columns() {
     let files =
@@ -800,6 +1070,45 @@ async fn a_dotted_name_is_not_taken_for_a_nested_field() {
     assert_eq!(actual, rows(&[&[Some("1"), Some("7")]]));
     let mut table = Table::open(declared, vec![nested], STRONG_ETAG).await;
     table.refusal("SELECT * FROM t").await;
+}
+
+#[tokio::test]
+async fn a_dotted_column_does_not_stand_for_a_missing_one() {
+    let declared = &[("id", "long", true), ("customer", "string", true)];
+    let batch = file(&[("id", longs(&[1])), ("customer.secret", longs(&[7]))]);
+    let mut table = Table::open(declared, vec![batch], STRONG_ETAG).await;
+    let (names, actual) = table.names_and_rows("SELECT * FROM t").await;
+    assert_eq!(names, ["id", "customer"]);
+    assert_eq!(actual, rows(&[&[Some("1"), None]]));
+}
+
+#[tokio::test]
+async fn a_struct_with_a_dotted_name_is_not_taken_for_a_missing_column() {
+    let declared = &[("id", "long", true), ("customer.details", "string", true)];
+    let child = Arc::new(Field::new("name", DataType::Utf8, true));
+    let details = StructArray::from(vec![(child, strings(&[Some("a")]))]);
+    for (name, nullable) in [
+        ("customer.details", true),
+        ("customer.details", false),
+        ("Customer.Details", true),
+    ] {
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("id", longs(&[1]), true),
+            (name, Arc::new(details.clone()) as ArrayRef, nullable),
+        ])
+        .unwrap();
+        let mut table = Table::open(declared, vec![batch], STRONG_ETAG).await;
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT COUNT(\"customer.details\") FROM t",
+        ] {
+            let message = table.refusal(sql).await;
+            assert!(
+                message.contains("'customer.details' has an unsupported name or shape"),
+                "{name}: {message}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -1890,10 +1890,32 @@ async fn stream_planned_scan_targets(
             state.cancellation.check_cancelled_at("scan stream")?;
             let target = scan_target_for_planned_index(state.descriptor.as_ref(), file_index)?;
 
+            let missing = state
+                .file_schema_prefixes
+                .get(&target.path)
+                .map(|&physical_fields| {
+                    state
+                        .descriptor
+                        .schema
+                        .fields()
+                        .iter()
+                        .filter(|field| !state.descriptor.partition_columns.contains(field.name()))
+                        .skip(physical_fields)
+                        .filter(|field| state.required_columns.contains(field.name()))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let absent_columns = missing
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>();
+
             let scan = stream_scan_target_batches_with_conjunctive_row_group_pruning(
                 &state.reader,
                 &target,
                 &state.required_columns,
+                &absent_columns,
                 &state.partition_column_types,
                 None,
                 &state.row_group_predicates,
@@ -1912,23 +1934,12 @@ async fn stream_planned_scan_targets(
             record_scan_parquet_metrics(&state.metrics, metrics_snapshot.clone());
             validate_scan_budget_for_metrics(&metrics_snapshot, state.query_budget)?;
             state.current_metrics = Some(scan.metrics);
-            state.current_batches = Some(match state.file_schema_prefixes.get(&target.path) {
-                Some(&physical_fields) => {
-                    let missing = state
-                        .descriptor
-                        .schema
-                        .fields()
-                        .iter()
-                        .filter(|field| !state.descriptor.partition_columns.contains(field.name()))
-                        .skip(physical_fields)
-                        .filter(|field| state.required_columns.contains(field.name()))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    scan.batches
-                        .map(move |batch| fill_snapshot_columns(batch?, &missing))
-                        .boxed()
-                }
-                None => scan.batches,
+            state.current_batches = Some(if missing.is_empty() {
+                scan.batches
+            } else {
+                scan.batches
+                    .map(move |batch| fill_snapshot_columns(batch?, &missing))
+                    .boxed()
             });
         }
     })
@@ -1945,19 +1956,6 @@ fn fill_snapshot_columns(
         return Ok(batch);
     }
     let schema = batch.schema();
-    // The scan resolves names without regard to case if no exact match exists.
-    if missing.iter().any(|field| {
-        schema
-            .fields()
-            .iter()
-            .any(|present| present.name().eq_ignore_ascii_case(field.name()))
-    }) {
-        return Err(QueryError::new(
-            QueryErrorCode::ObjectStoreProtocol,
-            "Parquet schema changed after Kernel scan admission",
-            runtime_target(),
-        ));
-    }
     let fields = schema
         .fields()
         .iter()
@@ -3536,22 +3534,6 @@ mod tests {
         assert_eq!(filled.num_rows(), 2);
         assert_eq!(filled.column(0).data_type(), &DataType::Int64);
         assert_eq!(filled.column(0).null_count(), 2);
-        assert_eq!(
-            fill_snapshot_columns(filled, &[field]).unwrap_err().code,
-            QueryErrorCode::ObjectStoreProtocol
-        );
-
-        // The scan also finds a column whose name differs only by case.
-        let appeared = RecordBatch::try_from_iter([(
-            "Added",
-            Arc::new(StringArray::from(vec!["value"])) as arrow_array::ArrayRef,
-        )])
-        .unwrap();
-        let added = Arc::new(Field::new("added", DataType::Utf8, true));
-        assert_eq!(
-            fill_snapshot_columns(appeared, &[added]).unwrap_err().code,
-            QueryErrorCode::ObjectStoreProtocol
-        );
     }
     use std::io::{Read, Write};
     use std::net::TcpListener;

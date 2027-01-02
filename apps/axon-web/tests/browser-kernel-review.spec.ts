@@ -303,7 +303,9 @@ test('the bundled SDK worker opens a named local table and keeps it after a refu
 });
 
 // A folder input gives Files that read the disk, so these replace a data file behind an open table.
-// The new file also holds `score`, which the old one lacks and the declared schema has.
+// The new file also holds `score`, which the old one lacks and the declared schema has. Each file is
+// replaced between queries. Nothing here forces a change between the first footer read of a query
+// and its scan. An engine test covers the footer check that guards that gap.
 for (const queriedBefore of [false, true]) {
   for (const sameTime of [false, true]) {
     const when = queriedBefore ? 'after a query' : 'before the first query';
@@ -383,7 +385,10 @@ for (const queriedBefore of [false, true]) {
       ] as const) {
         const outcome = await query(sql);
         outcomes.push(outcome);
-        if (outcome.error === undefined) expect(outcome.rows, sql).toEqual(rows);
+        // The browser cannot notice a change that keeps the time, so the query must succeed. It may
+        // refuse to read a file with a new time, and no other error is expected.
+        if (sameTime || outcome.error === undefined) expect(outcome, sql).toEqual({ rows });
+        else expect(outcome.error, sql).toMatch(/^browser fetch for 'blob:[^']+' failed: /);
       }
       testInfo.annotations.push({ type: 'outcome', description: JSON.stringify(outcomes) });
     });

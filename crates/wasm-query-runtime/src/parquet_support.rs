@@ -239,6 +239,7 @@ fn unsupported_execution_array(
 fn browser_field_from_engine(field: parquet_engine::ParquetColumnField) -> BrowserParquetField {
     BrowserParquetField {
         name: field.name,
+        path: field.path,
         physical_type: browser_physical_type_from_engine(field.physical_type),
         logical_type: field.logical_type.map(browser_logical_type_from_engine),
         converted_type: field.converted_type.map(browser_converted_type_from_engine),

@@ -45,6 +45,7 @@ pub use wasm_datafusion_poc::{
     IpcPreview, IpcStreamLimits, IpcTransportChunk, KernelReplayUsage, ManifestLogObject,
     QueryTerminalStatus,
 };
+use wasm_parquet_engine::column_path_may_hold;
 use wasm_query_runtime::{
     runtime_target, BootstrappedBrowserFile, BootstrappedBrowserSnapshot, BrowserExecutionBudget,
     BrowserParquetConvertedType, BrowserParquetField, BrowserParquetLogicalType,
@@ -1014,20 +1015,31 @@ impl BrowserDataFusionSession {
                 .iter()
                 .filter_map(|file| Some((file.path.as_str(), file.object_etag.as_deref()?)))
                 .collect::<BTreeMap<_, _>>();
-            // Statistics are in the stored type, so they bound only a column declared as that type.
-            let is_declared = |stored: &BrowserParquetField| {
-                kernel_schema.as_ref().is_none_or(|declared| {
-                    declared.fields.iter().any(|field| {
-                        field.name == stored.name
-                            && datafusion_data_type_from_parquet_field(stored)
-                                .is_ok_and(|stored_type| stored_type == field.data_type)
-                    })
-                })
+            let readable_values = |stored: &BrowserParquetField| {
+                let Some(declared) = &kernel_schema else {
+                    return Some(i64::MIN..=i64::MAX);
+                };
+                let field = declared
+                    .fields
+                    .iter()
+                    .find(|field| stored.path == [field.name.as_str()])?;
+                let stored_type = datafusion_data_type_from_parquet_field(stored).ok()?;
+                if !parquet_type_reads_as(&stored_type, &field.data_type) {
+                    return None;
+                }
+                // Footer bounds exist only for integers, and conversion keeps their values.
+                match field.data_type {
+                    DeltaTableFieldDataType::Int8 => Some(i8::MIN.into()..=i8::MAX.into()),
+                    DeltaTableFieldDataType::Int16 => Some(i16::MIN.into()..=i16::MAX.into()),
+                    DeltaTableFieldDataType::Int32 => Some(i32::MIN.into()..=i32::MAX.into()),
+                    DeltaTableFieldDataType::Int64 => Some(i64::MIN..=i64::MAX),
+                    _ => None,
+                }
             };
             bootstrapped_snapshot.retain_datafusion_footer_candidates(
                 name,
                 sql,
-                is_declared,
+                readable_values,
                 |file| {
                     expected_etags
                         .get(file.path())
@@ -1371,15 +1383,15 @@ fn held_declared_columns(
     let physical = &file.metadata().fields;
     let mut first_missing = None;
     for (index, field) in data_fields.iter().enumerate() {
-        let mut matches = physical.iter().filter(|stored| stored.name == field.name);
+        let mut matches = physical
+            .iter()
+            .filter(|stored| stored.path == [field.name.as_str()]);
         let Some(stored) = matches.next() else {
-            // The file may hold the column after all: nested, which lists its leaves by path, or
-            // with other capitals. Nulls would then hide its values.
-            if physical.iter().any(|stored| {
-                let root = stored.name.split('.').next().unwrap_or_default();
-                stored.name.eq_ignore_ascii_case(&field.name)
-                    || root.eq_ignore_ascii_case(&field.name)
-            }) {
+            // Nulls would hide the values of a column that the file holds in another form.
+            if physical
+                .iter()
+                .any(|stored| column_path_may_hold(&stored.path, &field.name))
+            {
                 return Err(mismatch(
                     field,
                     "has an unsupported name or shape in the file".to_string(),
@@ -4045,6 +4057,7 @@ mod tests {
     ) -> BrowserParquetField {
         BrowserParquetField {
             name: name.to_string(),
+            path: vec![name.to_string()],
             physical_type,
             logical_type,
             converted_type,

@@ -91,6 +91,7 @@ fn preflight_api_surface_constructs_futures_and_summaries_in_wasm() {
                 row_count: 0,
                 fields: vec![BrowserParquetField {
                     name: "id".to_string(),
+                    path: vec!["id".to_string()],
                     physical_type: BrowserParquetPhysicalType::Int32,
                     logical_type: None,
                     converted_type: None,
@@ -170,6 +171,7 @@ fn browser_runtime_analysis_and_planning_apis_construct_in_wasm() {
                 row_count: 0,
                 fields: vec![BrowserParquetField {
                     name: "id".to_string(),
+                    path: vec!["id".to_string()],
                     physical_type: BrowserParquetPhysicalType::Int32,
                     logical_type: None,
                     converted_type: None,
@@ -221,6 +223,7 @@ fn browser_runtime_execution_plan_api_constructs_in_wasm() {
                 row_count: 0,
                 fields: vec![BrowserParquetField {
                     name: "id".to_string(),
+                    path: vec!["id".to_string()],
                     physical_type: BrowserParquetPhysicalType::Int32,
                     logical_type: None,
                     converted_type: None,
@@ -273,6 +276,7 @@ fn browser_runtime_execute_plan_api_constructs_in_wasm() {
                 row_count: 0,
                 fields: vec![BrowserParquetField {
                     name: "id".to_string(),
+                    path: vec!["id".to_string()],
                     physical_type: BrowserParquetPhysicalType::Int32,
                     logical_type: None,
                     converted_type: None,
@@ -334,6 +338,7 @@ fn browser_runtime_aggregate_execution_plan_api_constructs_in_wasm() {
                 row_count: 0,
                 fields: vec![BrowserParquetField {
                     name: "value".to_string(),
+                    path: vec!["value".to_string()],
                     physical_type: BrowserParquetPhysicalType::Int32,
                     logical_type: None,
                     converted_type: None,
@@ -385,6 +390,7 @@ fn browser_runtime_grouped_order_limit_execution_plan_constructs_in_wasm() {
                 row_count: 0,
                 fields: vec![BrowserParquetField {
                     name: "value".to_string(),
+                    path: vec!["value".to_string()],
                     physical_type: BrowserParquetPhysicalType::Int32,
                     logical_type: None,
                     converted_type: None,
