@@ -17,8 +17,8 @@ publication_ref = "refs/heads/candidate/df55-async-spill-writer-20261126"
 
 [[pins]]
 repository = "https://github.com/daxis-io/delta-kernel-rs"
-revision = "cea34bedbbdbeb791fd982079d818c8e89c864e1"
-publication_ref = "refs/heads/candidate/canonical-checkpoint-20261104"
+revision = "662e30821fa80dc39863d2a6351c3ff96be00bb8"
+publication_ref = "refs/heads/candidate/canonical-checkpoint-sidecar-names-20270102"
 
 [[pins]]
 repository = "https://github.com/daxis-io/delta-rs"

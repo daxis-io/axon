@@ -12,11 +12,13 @@ for (const fixtureName of [
   'canonical-checkpoint-v2-json-inline',
   'canonical-checkpoint-v2-sidecar',
   'canonical-checkpoint-v2-json-sidecar',
+  'canonical-checkpoint-v2-json-sidecar-uuid',
   'canonical-checkpoint-v2-parquet-sidecar-tail',
   'canonical-checkpoint-v2-json-sidecar-tail',
   'canonical-checkpoint-v2-json-multi-sidecar-tail',
 ] as const) {
-  const fixtureRoot = fileURLToPath(new URL(`./fixtures/${fixtureName}/`, import.meta.url));
+  const source = fixtureName.replace(/-uuid$/, '');
+  const fixtureRoot = fileURLToPath(new URL(`./fixtures/${source}/`, import.meta.url));
   const manifest = JSON.parse(readFileSync(join(fixtureRoot, 'fixture-manifest.json'), 'utf8')) as {
     objects: Array<{ relative_path: string; sha256: string; size_bytes: number }>;
     oracle_sha256: string;
@@ -32,6 +34,25 @@ for (const fixtureName of [
       version: number;
     }>;
   };
+  const overrides = new Map<string, Buffer>();
+  const readObject = (path: string) =>
+    overrides.get(path) ?? readFileSync(join(fixtureRoot, 'table', path));
+  if (fixtureName.endsWith('-uuid')) {
+    const sidecar = manifest.objects.find((o) =>
+      o.relative_path.startsWith('_delta_log/_sidecars/'),
+    )!;
+    const checkpoint = manifest.objects.find((o) => o.relative_path.endsWith('.json'))!;
+    const oldName = sidecar.relative_path.split('/').pop()!;
+    const name = 'aec23d5c-e86d-4012-adcc-d4f08ad67230.parquet';
+    overrides.set(`_delta_log/_sidecars/${name}`, readObject(sidecar.relative_path));
+    sidecar.relative_path = `_delta_log/_sidecars/${name}`;
+    const bytes = Buffer.from(
+      readObject(checkpoint.relative_path).toString().replace(oldName, name),
+    );
+    overrides.set(checkpoint.relative_path, bytes);
+    checkpoint.size_bytes = bytes.length;
+    checkpoint.sha256 = createHash('sha256').update(bytes).digest('hex');
+  }
   const objects = new Map(
     manifest.objects.map((object) => [object.relative_path, object] as const),
   );
@@ -51,7 +72,7 @@ for (const fixtureName of [
           .at(-1)?.relative_path;
   const corruptRequiredPath = omittedRequiredObject;
   const corruptRequiredBytes = corruptRequiredPath
-    ? Buffer.from(readFileSync(join(fixtureRoot, 'table', corruptRequiredPath)))
+    ? Buffer.from(readObject(corruptRequiredPath))
     : undefined;
   if (corruptRequiredBytes) {
     const index = corruptRequiredPath?.endsWith('.parquet') ? corruptRequiredBytes.length - 1 : 0;
@@ -70,7 +91,7 @@ for (const fixtureName of [
     let driftObjectRequests = 0;
     expect(createHash('sha256').update(oracleBytes).digest('hex')).toBe(manifest.oracle_sha256);
     for (const object of manifest.objects) {
-      const bytes = readFileSync(join(fixtureRoot, 'table', object.relative_path));
+      const bytes = readObject(object.relative_path);
       expect(bytes.byteLength, object.relative_path).toBe(object.size_bytes);
       expect(createHash('sha256').update(bytes).digest('hex'), object.relative_path).toBe(
         object.sha256,
@@ -140,7 +161,7 @@ for (const fixtureName of [
           (prefix === corruptPrefix || prefix === driftPrefix) &&
           relativePath === corruptRequiredPath
             ? corruptRequiredBytes!
-            : readFileSync(join(fixtureRoot, 'table', relativePath));
+            : readObject(relativePath);
         if (
           prefix === corruptPrefix &&
           relativePath === corruptRequiredPath &&
