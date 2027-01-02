@@ -3,11 +3,17 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { brotliDecompressSync } from 'node:zlib';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FACADE_GLUE_SHA256 } from '../../scripts/facade-assets.ts';
 import { ResolvedBrowserReadSchema } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import { QueryRequestSchema } from '../generated/contracts/protobuf/axon/exec/v1/exec_pb.ts';
 import { runBrokeredQuery } from './brokered-query.ts';
+import {
+  comparableRows,
+  schemaChangeFiles,
+  schemaChangeVersions,
+  scoreQueries,
+} from './delta-schema-changes-fixture.ts';
 import { FACADE_MODULE_SHA256 } from './facade-assets.ts';
 
 const query = vi.fn();
@@ -23,8 +29,9 @@ function member(name: string) {
 
 afterEach(() => vi.unstubAllGlobals());
 
-// Exercise the pinned engine and editor preview without the worker's grant, path or provider checks.
-async function readFixture(fixture: string, sql: string, version = 0, enableCdf = false) {
+// Unpacking the engine is slow, and each query opens its own table.
+let engine: ReturnType<typeof loadEngine> | undefined;
+async function loadEngine() {
   const glue = member('proof.js');
   const wasm = brotliDecompressSync(member('proof_bg.wasm.br'));
   expect(createHash('sha256').update(glue).digest('hex')).toBe(FACADE_GLUE_SHA256);
@@ -33,12 +40,24 @@ async function readFixture(fixture: string, sql: string, version = 0, enableCdf 
     /* @vite-ignore */ 'data:text/javascript;base64,' + glue.toString('base64')
   );
   await api.default({ module_or_path: wasm });
+  return api;
+}
+
+// Exercise the pinned engine and editor preview without the worker's grant, path or provider checks.
+async function readFixture(
+  fixture: string,
+  sql: string,
+  version = 0,
+  enableCdf = false,
+  files?: Map<string, Buffer<ArrayBuffer>>,
+) {
+  const api = await (engine ??= loadEngine());
   const root = 'https://delta.invalid/table/';
   const dir = '../../dist-exec/crates/scan-coordinator/tests/data/' + fixture + '/';
   const logs = new Map<string, Buffer<ArrayBuffer>>();
   for (let i = 0; i <= version; i++) {
     const path = '_delta_log/' + String(i).padStart(20, '0') + '.json';
-    let log = readFileSync(dir + path, 'utf8');
+    let log = files?.get(path)?.toString() ?? readFileSync(dir + path, 'utf8');
     if (enableCdf) {
       log = log
         .replace('"minWriterVersion":2', '"minWriterVersion":4')
@@ -54,7 +73,8 @@ async function readFixture(fixture: string, sql: string, version = 0, enableCdf 
       Object.defineProperty(response, 'url', { value: request.url });
     if (key === '_delta_log/_last_checkpoint') return reply(new Response(null, { status: 404 }));
     // The NTZ fixture stores literal %3A in its partition directories.
-    const bytes = logs.get(key) ?? readFileSync(dir + key.replaceAll('%20', ' '));
+    const bytes =
+      logs.get(key) ?? files?.get(key) ?? readFileSync(dir + key.replaceAll('%20', ' '));
     const range = request.headers.get('range');
     const [, first, last] = range?.match(/^bytes=(\d+)-(\d+)$/) ?? [];
     const body = range ? bytes.subarray(Number(first), Number(last) + 1) : bytes;
@@ -135,5 +155,63 @@ it('reads a CDF-enabled snapshot but cannot query change rows', async () => {
   expect(result.preview?.rows).toEqual(Array.from({ length: 10 }, (_, i) => [i]));
   await expect(read("SELECT * FROM table_changes('fixture', 0, 0)")).rejects.toThrow(
     "table function 'table_changes' not found",
+  );
+});
+
+// The private reader opens an exact version, so the last version also stands for the latest.
+describe('private-table engine on tables whose columns change', () => {
+  const reader = (table: string, version: number, withStats: boolean) => {
+    const files = schemaChangeFiles(table, withStats);
+    return async (sql: string) => (await readFixture(table, sql, version, false, files)).preview!;
+  };
+  const noScore = 'No field named score';
+
+  async function expectVersion(
+    read: ReturnType<typeof reader>,
+    schema: [string, string][],
+    rows: (number | string | null)[][],
+  ) {
+    const all = await read('SELECT * FROM demo');
+    expect(all.columns).toEqual(schema.map(([name]) => name));
+    expect(comparableRows(all.rows)).toEqual(comparableRows(rows));
+    if (schema.at(-1)![0] !== 'score') {
+      await expect(read('SELECT score FROM demo')).rejects.toThrow(noScore);
+      return;
+    }
+    for (const [sql, expected] of scoreQueries('demo', rows))
+      expect(comparableRows((await read(sql)).rows), sql).toEqual(comparableRows(expected));
+  }
+
+  it.each([false, true])(
+    'fills an added column with nulls for old rows (log statistics: %s)',
+    async (withStats) => {
+      for (const [version, { schema, rows }] of schemaChangeVersions('added-column').entries())
+        await expectVersion(reader('added-column', version, withStats), schema, rows);
+    },
+  );
+
+  // Version 6 is the important one: `score` was dropped and added again with a new column ID and
+  // physical name, and the old files still hold the dropped values 10 to 40.
+  it.each([
+    ['name', false],
+    ['name', true],
+    ['id', false],
+    ['id', true],
+  ])(
+    'follows %s-mapped columns through rename, drop and re-add (log statistics: %s)',
+    async (mode, withStats) => {
+      for (const [version, { schema, rows }] of schemaChangeVersions('column-mapping').entries())
+        await expectVersion(reader(`column-mapping-${mode}`, version, withStats), schema, rows);
+    },
+  );
+
+  // The old file already holds a physical `score`. Delta resolves an unmapped column by name, so its
+  // values are the correct result once the table declares `score`, and must stay hidden before that.
+  it.each([false, true])(
+    'reads existing values only once their column is declared (log statistics: %s)',
+    async (withStats) => {
+      for (const [version, { schema, rows }] of schemaChangeVersions('hidden-column').entries())
+        await expectVersion(reader('hidden-column', version, withStats), schema, rows);
+    },
   );
 });
