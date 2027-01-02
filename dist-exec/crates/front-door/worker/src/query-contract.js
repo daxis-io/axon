@@ -1,8 +1,11 @@
 // Shared by the private query Worker and its trusted host. See QUERY.md.
+import { MAX_ENVELOPE } from "./pinned-payload.js";
 import { QueryError, requireQuery } from "./query-common.js";
+import { isDay, planReport } from "./query-report.js";
 
 const ERRORS = new Set(["invalid_request", "snapshot_mismatch", "manifest_mismatch", "unsupported_table", "unsupported_file",
-  "schema_mismatch", "object_changed", "read_denied", "read_failed", "resource_limit", "null_value", "overflow", "engine_failed"]);
+  "unsupported_compression", "schema_mismatch", "object_changed", "read_denied", "read_failed", "resource_limit",
+  "invalid_source", "null_value", "overflow", "engine_failed"]);
 
 export function canonicalJson(value) {
   if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
@@ -14,7 +17,8 @@ export function canonicalJson(value) {
 
 // Snapshot admission is shared. Each query owns the rest: its typed parameters, the
 // schema it needs, its SQL, checks before the engine runs (`admit`) and on the engine's
-// BigInt rows (`finish`), and the columns it returns. Callers never supply SQL.
+// BigInt rows (`finish`), the columns it returns, and a check on the returned rows
+// (`validRows`). Callers never supply SQL.
 const QUERIES = {
   "count-sum-v1": params => {
     requireQuery(canonicalJson(params) === "{}", "invalid_request");
@@ -32,9 +36,10 @@ const QUERIES = {
         return rows;
       },
       columns: [{ name: "n", type: "int64" }, { name: "ids", type: "int64" }],
-      validRowCount: count => count === 1,
+      validRows: rows => rows.length === 1,
     };
   },
+  "orders-revenue-v1": planReport,
 };
 
 export function planQuery(query) {
@@ -82,7 +87,8 @@ export function queryExecutor(service, read) {
   };
 }
 
-// Column encodings, shared by both sides. Values cross as canonical text.
+// Column encodings, shared by both sides. Values cross as canonical text, and counts as
+// JSON integers that every reader keeps exact.
 export const COLUMN_TYPES = {
   int64: {
     encode(value) {
@@ -93,16 +99,36 @@ export const COLUMN_TYPES = {
     valid: text => typeof text === "string" && /^(0|-?[1-9]\d{0,18})$/.test(text) &&
       BigInt.asIntN(64, BigInt(text)) === BigInt(text),
   },
+  date: { encode: text => text, valid: isDay },
+  count: {
+    encode(value) {
+      requireQuery(typeof value === "bigint", "engine_failed");
+      requireQuery(value <= BigInt(Number.MAX_SAFE_INTEGER), "overflow");
+      return Number(value);
+    },
+    valid: value => Number.isSafeInteger(value) && value > 0,
+  },
 };
+
+// The dispatcher drops a longer reply without a code. Measures the whole reply, row by row,
+// so that an oversized one is refused before it is built.
+export function requireSendable(reply) {
+  const bytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
+  let size = bytes({ ...reply, rows: [] });
+  requireQuery(size <= MAX_ENVELOPE, "resource_limit");
+  for (const [i, row] of reply.rows.entries()) {
+    requireQuery((size += bytes(row) + (i ? 1 : 0)) <= MAX_ENVELOPE, "resource_limit");
+  }
+}
 
 // For the dispatcher's `verify` callback. `expected` comes from the host's grant.
 export function verifyQueryReply(reply, { descriptor_sha256, query }) {
   if (reply?.ok === false) throw new QueryError(ERRORS.has(reply.error) ? reply.error : "engine_failed");
-  const { columns, validRowCount } = planQuery(query);
+  const { columns, validRows } = planQuery(query);
   requireQuery(reply?.ok === true && reply.descriptor_sha256 === descriptor_sha256 &&
     canonicalJson(reply.query) === canonicalJson(query), "snapshot_mismatch");
   requireQuery(canonicalJson(reply.columns) === canonicalJson(columns) && Array.isArray(reply.rows) &&
-    validRowCount(reply.rows.length) && reply.rows.every(row => Array.isArray(row) &&
-      row.length === columns.length && row.every((value, i) => COLUMN_TYPES[columns[i].type].valid(value))), "engine_failed");
+    reply.rows.every(row => Array.isArray(row) && row.length === columns.length &&
+      row.every((value, i) => COLUMN_TYPES[columns[i].type].valid(value))) && validRows(reply.rows), "engine_failed");
   return { ok: true, value: { columns, rows: reply.rows } };
 }

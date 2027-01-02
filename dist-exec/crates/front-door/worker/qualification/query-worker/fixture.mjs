@@ -41,29 +41,48 @@ function levels(values) {
   return Buffer.concat([size, body]);
 }
 
-// Values are INT64, or DOUBLE for columns named in `doubles`. Columns are optional unless in `required`.
+// PLAIN encoding of a type's values, with its physical, converted and logical type.
+const KINDS = {
+  long: { physical: 2, annotations: [], plain: values => Buffer.from(BigInt64Array.from(values).buffer) },
+  double: { physical: 5, annotations: [], plain: values => Buffer.from(Float64Array.from(values).buffer) },
+  // Dates are ISO text, or a number of days since 1970.
+  date: { physical: 1, annotations: [[6, I32, 6], [10, STRUCT, [[6, STRUCT, []]]]], plain: values => Buffer.from(
+    Int32Array.from(values, day => typeof day === "number" ? day : Date.parse(day) / 86400000).buffer) },
+  string: { physical: 6, annotations: [[6, I32, 0], [10, STRUCT, [[1, STRUCT, []]]]], plain: values => Buffer.concat(
+    values.flatMap(text => {
+      const bytes = Buffer.from(text), size = Buffer.alloc(4);
+      size.writeUInt32LE(bytes.length);
+      return [size, bytes];
+    })) },
+};
+
+// Values are INT64, DOUBLE for columns named in `doubles`, or as `types` says. Columns are optional unless in `required`.
+// `codec` is a compression codec's number and its function, for the one page of each column.
 // `edit` may change the footer's fields before they are encoded, and `encode` its bytes.
-export function parquet(columns, { doubles = [], required = [], edit = () => {}, encode = bytes => bytes } = {}) {
+export function parquet(columns, { doubles = [], types = {}, required = [], codec: [codec, compress] = [0, bytes => bytes],
+  edit = () => {}, encode = bytes => bytes } = {}) {
   const names = Object.keys(columns), count = columns[names[0]].length;
   const optional = name => !required.includes(name);
-  const physical = name => doubles.includes(name) ? 5 : 2;
+  const kind = name => KINDS[doubles.includes(name) ? "double" : types[name] ?? "long"];
+  const physical = name => kind(name).physical;
   const parts = [Buffer.from("PAR1")];
   let offset = 4;
   const chunks = names.map(name => {
     const values = columns[name].filter(value => value !== null);
-    const plain = doubles.includes(name) ? Float64Array.from(values) : BigInt64Array.from(values);
-    const data = Buffer.concat([optional(name) ? levels(columns[name]) : Buffer.alloc(0), Buffer.from(plain.buffer)]);
-    const page = Buffer.concat([thrift(STRUCT, [[1, I32, 0], [2, I32, data.length], [3, I32, data.length],
-      [5, STRUCT, [[1, I32, count], [2, I32, 0], [3, I32, 3], [4, I32, 3]]]]), data]);
+    const data = Buffer.concat([optional(name) ? levels(columns[name]) : Buffer.alloc(0), kind(name).plain(values)]);
+    const packed = compress(data);
+    const page = Buffer.concat([thrift(STRUCT, [[1, I32, 0], [2, I32, data.length], [3, I32, packed.length],
+      [5, STRUCT, [[1, I32, count], [2, I32, 0], [3, I32, 3], [4, I32, 3]]]]), packed]);
     const start = offset;
     parts.push(page);
     offset += page.length;
-    return [[2, I64, start], [3, STRUCT, [[1, I32, physical(name)], [2, LIST, [0], I32], [3, LIST, [name], TEXT], [4, I32, 0],
-      [5, I64, count], [6, I64, page.length], [7, I64, page.length], [9, I64, start]]]];
+    return [[2, I64, start], [3, STRUCT, [[1, I32, physical(name)], [2, LIST, [0], I32], [3, LIST, [name], TEXT], [4, I32, codec],
+      [5, I64, count], [6, I64, page.length - packed.length + data.length], [7, I64, page.length], [9, I64, start]]]];
   });
   const fields = [[1, I32, 1],
     [2, LIST, [[[4, TEXT, "schema"], [5, I32, names.length]],
-      ...names.map(name => [[1, I32, physical(name)], [3, I32, Number(optional(name))], [4, TEXT, name]])], STRUCT],
+      ...names.map(name => [[1, I32, physical(name)], [3, I32, Number(optional(name))], [4, TEXT, name],
+        ...kind(name).annotations])], STRUCT],
     [3, I64, count], [4, LIST, [[[1, LIST, chunks, STRUCT], [2, I64, offset - 4], [3, I64, count]]], STRUCT]];
   edit(fields);
   const footer = encode(thrift(STRUCT, fields));
@@ -72,17 +91,20 @@ export function parquet(columns, { doubles = [], required = [], edit = () => {},
   return Buffer.concat([...parts, footer, size, Buffer.from("PAR1")]);
 }
 
-// files: one [[id, v], ...] array per data file, or none for an empty table.
+const LONGS = ["id", "v"].map(name => ({ name, type: "long", nullable: true }));
+
+// files: one array of rows per data file, or none for an empty table. Rows follow `columns`.
 // `edit({ commits, data })` may change the actions or file bytes before they are pinned.
-export function deltaTable(files, edit = () => {}) {
-  const field = name => ({ name, type: "long", nullable: true, metadata: {} });
+export function deltaTable(files, edit = () => {}, columns = LONGS) {
+  const options = { types: Object.fromEntries(columns.map(({ name, type }) => [name, type])),
+    required: columns.filter(({ nullable }) => !nullable).map(({ name }) => name) };
   const commits = [[{ protocol: { minReaderVersion: 1, minWriterVersion: 2 } }, { metaData: {
     id: "00000000-0000-4000-8000-000000000001", format: { provider: "parquet", options: {} }, partitionColumns: [],
-    configuration: {}, schemaString: JSON.stringify({ type: "struct", fields: [field("id"), field("v")] }) } }]];
+    configuration: {}, schemaString: JSON.stringify({ type: "struct", fields: columns.map(column => ({ ...column, metadata: {} })) }) } }]];
   const data = new Map();
   files.forEach((rows, version) => {
     const path = `part-${version}.parquet`;
-    const bytes = parquet({ id: rows.map(r => r[0]), v: rows.map(r => r[1]) });
+    const bytes = parquet(Object.fromEntries(columns.map(({ name }, i) => [name, rows.map(row => row[i])])), options);
     (commits[version] ??= []).push({ add: { path, size: bytes.length, partitionValues: {}, modificationTime: 0, dataChange: true } });
     data.set(path, bytes);
   });

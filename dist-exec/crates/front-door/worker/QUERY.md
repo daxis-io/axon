@@ -1,8 +1,8 @@
 # Private query Worker
 
 `src/query-worker.js` runs the pinned compact Delta engine inside a Cloudflare Worker.
-It is experimental: nothing deploys it, and it answers one fixed query,
-`count-sum-v1`. It has no HTTP handler, storage binding or credential.
+It is experimental: nothing deploys it, and it answers two fixed queries,
+`count-sum-v1` and [`orders-revenue-v1`](#orders-revenue-v1). It has no HTTP handler, storage binding or credential.
 
 The host calls it through [`dispatchPinnedRead`](PRIVATE.md#pinned-read-dispatcher-for-service-bindings)
 in the default JSON format, using three helpers from `src/query-contract.js`:
@@ -31,13 +31,14 @@ must have validated it. See [snapshot admission](SNAPSHOT.md#trust-boundary).
 
 ## Results and errors
 
-`int64` values cross as decimal text, never as a JavaScript `Number`. A failed query returns no rows.
+`int64` values cross as decimal text, never as a JavaScript `Number`. A `count` is a JSON integer of
+at most 2^53 - 1, and a `date` is `YYYY-MM-DD`. A failed query returns no rows.
 
 The engine's sums wrap: `BIGINT` at 64 bits and `DECIMAL(38, 0)` at 128. This query sums int64
 values as decimals. Fewer than 2^63 of them total less than 2^126, so the sum is exact. The
 Worker checks the admitted snapshot's [row bound](SNAPSHOT.md#supported-snapshots), then checks that the total fits int64.
 
-Only rows with `v = 42` count. A null `v` does not match. A null `id` in a matching row
+In `count-sum-v1`, only rows with `v = 42` count. A null `v` does not match. A null `id` in a matching row
 is an error, because `COUNT(*)` would include it and `SUM` would not.
 
 | Code | Meaning |
@@ -47,10 +48,12 @@ is an error, because `COUNT(*)` would include it and `SUM` would not.
 | `manifest_mismatch` | The log or active files do not match the manifest exactly |
 | `unsupported_table` | The table is outside the supported profile |
 | `unsupported_file` | A Parquet footer is malformed or its layout is unsupported |
+| `unsupported_compression` | A Parquet file uses a codec that the engine cannot read |
 | `schema_mismatch` | The Delta schema or a Parquet file's schema is not the expected one |
 | `object_changed` | A file's length or SHA-256 differs from the manifest |
 | `read_denied`, `read_failed` | The host's reader refused, failed or found the wrong size |
-| `resource_limit` | The manifest exceeds 16 MiB or 512 objects, or a Parquet footer 1 MiB |
+| `resource_limit` | The manifest exceeds 16 MiB or 512 objects, a Parquet footer 1 MiB, the engine's result 4 MiB, or the reply 256 KiB |
+| `invalid_source` | A row of the snapshot breaks a rule of `orders-revenue-v1` |
 | `null_value` | A value the query needs is null |
 | `overflow` | A value does not fit its declared column |
 | `engine_failed` | Any other engine or result fault, without its text |
@@ -63,12 +66,47 @@ Snapshot admission is shared by all queries. Each query supplies its own paramet
 and result columns, and its own checks before and after the engine runs. A query that depends on
 more, such as unique IDs across files or one currency, must add those checks.
 
+## orders-revenue-v1
+
+Revenue by day for one status. `params` is exactly `{ start_date, end_date, status }`: two real dates of
+the years 0001 to 9999, and text. The range excludes `end_date`. An end on or before the start selects
+nothing. The status is compared byte for byte.
+
+The table has exactly `order_id`, `day`, `status`, `currency` and `amount_cents`, in that order. `day` is a
+`date`, `amount_cents` is a `long` and the others are `string`.
+
+The rows are `day` (`date`), `total_cents` (`int64`) and `order_count` (`count`), earliest day first. Days without
+selected orders are left out. A negative amount lowers its own day's total and counts as an order.
+
+The Worker reads every row of the snapshot and checks these rules itself, including for rows that the
+request does not select:
+
+* No value is null, every currency is `USD`, every day is in the years 0001 to 9999, and no order ID occurs
+  twice. Otherwise the answer is `invalid_source`.
+* The exact total of each selected day, and of every `paid` day of the snapshot, fits int64. Otherwise
+  the answer is `overflow`. Only final totals are checked, so the order of rows and files does not matter.
+
+Source rules are checked before totals. The query has no filter, so statistics in the log or the files
+cannot make the engine skip a row. The Worker still trusts that each file's pages match its footer.
+
+A file that allows nulls in a column where the table does not gets `schema_mismatch` before the engine runs.
+
+The request's status and dates never enter the SQL. The Worker does not know whether the snapshot
+holds all of the company's orders. That is for whoever grants it to say.
+
 ## Limits
 
 Each request gets a fresh engine instance. Files are held whole, up to 16 MiB and 512 manifest
 objects per query. Overlapping queries share the isolate's 128 MB, so the host must limit concurrency.
 
-The compact engine cannot read Zstandard-compressed Parquet. Such a file fails with `engine_failed`.
+The compact engine is built without Zstandard and Brotli. Only uncompressed, Snappy, gzip and raw LZ4 files
+are accepted. Any other codec is refused with `unsupported_compression` before the engine runs.
+
+A reply has at most 256 KiB, the dispatcher's limit, including the echoed query and digest. For
+`orders-revenue-v1` that is about 12,000 days with one-digit totals, and fewer with longer ones. The engine may return at most 4 MiB of Arrow data to the Worker, where
+that query takes one row for each pair of day and status in the snapshot, selected or not. Past either limit the
+answer is `resource_limit`. These limits do not bound the engine's own memory: it holds every order ID
+and every such pair while it runs. That memory has not been measured.
 
 The suite reports the bundle size against Cloudflare's
 [64 MiB uncompressed limit](https://developers.cloudflare.com/workers/platform/limits/#worker-size),
@@ -94,5 +132,5 @@ needs its pinned Linux x86-64 Binaryen. Both commands check the engine's SHA-256
 npm ci --prefix ../../scan-leaf-worker
 npm ci --prefix qualification/query-worker
 node tools/build-query-worker.mjs "$ENGINE_DIR" "$NEW_OUTPUT_DIR"
-AXON_QUERY_ENGINE_DIR="$ENGINE_DIR" node --test test/query-worker.test.mjs
+AXON_QUERY_ENGINE_DIR="$ENGINE_DIR" node --test test/query-worker.test.mjs test/query-report.test.mjs
 ```

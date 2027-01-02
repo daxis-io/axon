@@ -6,10 +6,12 @@ import module from "./engine.wasm";
 import { bind } from "axon-query-glue";
 import { createPinnedExecutor } from "./pinned-executor.js";
 import { QueryError, requireQuery, sha256 } from "./query-common.js";
-import { canonicalJson, COLUMN_TYPES, planQuery } from "./query-contract.js";
+import { canonicalJson, COLUMN_TYPES, planQuery, requireSendable } from "./query-contract.js";
 import { admitManifest, loadSnapshot, requireSchema } from "./query-snapshot.js";
 
 const ROOT = "https://delta.invalid/table/";
+// The most Arrow data that one query may return to JavaScript.
+const MAX_ENGINE_BYTES = 4 * 1024 * 1024;
 const PROVIDER = "deltalake_core::delta_datafusion::table_provider::next::DeltaScan";
 
 const take = createPinnedExecutor(() => {
@@ -67,12 +69,14 @@ function respond(files, request) {
   return reply(bytes.subarray(start, end), 206, headers);
 }
 
-// Arrow integers and scale-zero decimals decode to BigInt, never Number.
+// Arrow int64 and scale-zero decimals decode to BigInt, never Number. Text must be selected
+// as bytes: the Arrow reader's own decoder drops a leading byte order mark.
 function decode(chunks, names) {
   const table = tableFromIPC(chunks, { useBigInt: true, useDecimalInt: true });
   const { fields } = table.schema;
   requireQuery(fields.map(f => f.name).join() === names.join() && fields.every(f => !f.type.scale), "engine_failed");
-  const columns = names.map(name => Array.from(table.getChild(name)));
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const columns = names.map(name => Array.from(table.getChild(name), value => value instanceof Uint8Array ? text.decode(value) : value));
   return Array.from({ length: table.numRows }, (_, row) => Object.fromEntries(names.map((name, i) => [name, columns[i][row]])));
 }
 
@@ -94,14 +98,24 @@ async function run(body, read) {
   });
   const logs = snapshot.logs.map(({ path, byte_size }) => ({ path, size: byte_size }));
   const chunks = [];
-  const receipt = await engine.api.facade_query(ROOT, BigInt(snapshot.version), logs, plan.sql, batch => chunks.push(batch));
+  let engineBytes = 0;
+  const receipt = await engine.api.facade_query(ROOT, BigInt(snapshot.version), logs, plan.sql, batch => {
+    if ((engineBytes += batch.length) > MAX_ENGINE_BYTES) throw new QueryError("resource_limit");
+    chunks.push(batch);
+  }).catch(error => {
+    requireQuery(engineBytes <= MAX_ENGINE_BYTES, "resource_limit");
+    throw error;
+  });
+  requireQuery(engineBytes <= MAX_ENGINE_BYTES, "resource_limit");
   requireQuery(!faulted && receipt.provider === PROVIDER && receipt.version === snapshot.version, "engine_failed");
   requireSchema(receipt.schema, plan.schema);
   const rows = plan.finish(decode(chunks, plan.engineColumns))
     .map(row => plan.columns.map(({ name, type }) => COLUMN_TYPES[type].encode(row[name])));
-  requireQuery(plan.validRowCount(rows.length), "engine_failed");
-  return { ok: true, descriptor_sha256, query, columns: plan.columns, rows,
+  requireQuery(plan.validRows(rows), "engine_failed");
+  const reply = { ok: true, descriptor_sha256, query, columns: plan.columns, rows,
     wasm_memory_bytes_at_end: engine.memory.buffer.byteLength };
+  requireSendable(reply);
+  return reply;
 }
 
 export default class QueryWorker extends WorkerEntrypoint {
