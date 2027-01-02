@@ -35,6 +35,10 @@ expect_rejected() {
 }
 
 reset_workflows
+sed -i.bak 's/shipping-fork-pins, //' "$tmpdir/repo/.github/workflows/ci.yml"
+expect_rejected "release qualification without shipping fork pins"
+
+reset_workflows
 sed -i.bak 's/::warning title=Release not qualified::/::notice::/' "$tmpdir/repo/.github/workflows/ci.yml"
 expect_rejected "an unqualified main run reported only as a notice"
 
