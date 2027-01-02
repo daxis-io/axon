@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
 
 const archive = new URL('../kernel-candidate/checksum-package.tar.gz', import.meta.url);
-const pins = {
+export const pins = {
   archive: 'ed430d7c2647da27f72f37eaa32f7d37dc04a001d0553c2fe7f353ee3d6f9835',
   glue: '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f',
   source: '3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019',
