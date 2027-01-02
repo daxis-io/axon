@@ -169,7 +169,7 @@ Daxis runner commands:
 - `cargo test -p wasm-datafusion-poc --test daxis_query_corpus`
 - `bash tests/conformance/verify_daxis_query_corpus_coverage.sh`
 - `cargo test -p wasm-datafusion-session`
-- `cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker`
+- `cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker`
 - `bash tests/conformance/verify_browser_worker_dependency_boundary.sh`
 - `bash tests/conformance/verify_browser_observability_contract.sh`
 - `bash tests/conformance/verify_axon_web_datafusion_runtime.sh`
@@ -216,7 +216,7 @@ cargo test -p query-contract
 cargo test -p wasm-datafusion-poc --test daxis_query_corpus
 bash tests/conformance/verify_daxis_query_corpus_coverage.sh
 cargo test -p wasm-datafusion-session
-cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
+cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
 bash tests/conformance/verify_browser_worker_dependency_boundary.sh
 bash tests/conformance/verify_browser_observability_contract.sh
 bash tests/conformance/verify_axon_web_datafusion_runtime.sh
@@ -438,7 +438,7 @@ for item_id in item_ids:
             "cargo test -p query-contract",
             "cargo test -p wasm-datafusion-poc --test daxis_query_corpus",
             "cargo test -p wasm-datafusion-session",
-            "cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker",
+            "cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker",
         ]
     if item_id == "supported_sql_delta_feature_matrix":
         item["evidence"] = [

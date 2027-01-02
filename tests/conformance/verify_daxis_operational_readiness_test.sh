@@ -30,7 +30,7 @@ bash tests/conformance/verify_daxis_query_corpus_coverage_test.sh
 bash tests/conformance/verify_daxis_query_corpus_coverage.sh
 cargo test -p wasm-datafusion-session
 cargo test -p axon-web-wasm
-cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
+cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
 bash tests/conformance/verify_daxis_contract_artifacts_test.sh
 bash tests/conformance/verify_daxis_contract_artifacts.sh
 bash tests/conformance/verify_browser_worker_dependency_boundary.sh
@@ -308,7 +308,7 @@ write_valid_contract() {
       "bash tests/conformance/verify_daxis_query_corpus_coverage.sh",
       "cargo test -p wasm-datafusion-session",
       "cargo test -p axon-web-wasm",
-      "cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker",
+      "cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker",
       "bash tests/conformance/verify_daxis_contract_artifacts_test.sh",
       "bash tests/conformance/verify_daxis_contract_artifacts.sh",
       "bash tests/conformance/verify_browser_worker_dependency_boundary.sh",
@@ -725,7 +725,7 @@ cargo test -p wasm-datafusion-poc -- --test-threads=1
 cargo test -p query-contract
 cargo test -p wasm-datafusion-session
 cargo test -p axon-web-wasm
-cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
+cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker
 bash tests/conformance/verify_daxis_contract_artifacts.sh
 bash tests/conformance/verify_browser_worker_dependency_boundary.sh
 bash tests/conformance/verify_browser_observability_contract_test.sh

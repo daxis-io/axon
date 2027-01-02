@@ -42,6 +42,8 @@ Create and enforce the boundaries for:
 - `wasm-http-object-store`
 - `query-router`
 
+Note (2027-01-01): the `query-router` crate was removed because nothing used it.
+
 ## References
 
 - [Apache DataFusion WASM epic](https://github.com/apache/datafusion/issues/13815)

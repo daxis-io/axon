@@ -2,6 +2,8 @@
 
 These documents are written so they can be used directly as GitHub issue bodies.
 
+Note (2027-01-01): the unused `query-router`, `udf-abi` and `udf-host-wasi` crates named in EPIC-01, EPIC-04 and EPIC-06 were removed from the workspace.
+
 - [EPIC-01: Foundation, Repo Scaffolding, and Architectural Freeze](./EPIC-01-foundation-repo-scaffolding-and-architectural-freeze.md)
 - [EPIC-02: Native Delta-on-GCS Reference Runtime](./EPIC-02-native-delta-on-gcs-reference-runtime.md)
 - [EPIC-03: Trusted Control Plane and Browser-Safe GCS Access](./EPIC-03-trusted-control-plane-and-browser-safe-gcs-access.md)

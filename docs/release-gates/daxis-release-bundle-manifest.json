@@ -115,7 +115,7 @@
         "cargo test -p wasm-datafusion-poc -- --test-threads=1",
         "cargo test -p wasm-datafusion-session",
         "cargo test -p axon-web-wasm",
-        "cargo test -p query-router -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker"
+        "cargo test -p native-query-runtime -p delta-control-plane -p wasm-query-runtime -p wasm-query-session -p wasm-http-object-store -p wasm-parquet-engine -p wasm-delta-snapshot -p browser-sdk -p browser-engine-worker"
       ]
     },
     {

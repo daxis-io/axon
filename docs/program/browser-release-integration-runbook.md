@@ -50,14 +50,12 @@ Local commands:
 
 ```bash
 cargo test -p wasm-query-runtime --locked
-cargo test -p query-router --locked
 cargo test -p browser-sdk --locked
 ```
 
 Look at:
 
 - `crates/wasm-query-runtime/tests/browser_runtime.rs`
-- `crates/query-router/src/lib.rs`
 - `crates/browser-sdk/tests/ipc.rs`
 
 ## 3. Terminal Unsupported Failure
