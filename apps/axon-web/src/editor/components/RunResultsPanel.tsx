@@ -23,7 +23,6 @@ const idle = createDefaultRunState();
 type RunResultsPanelProps = {
   selectedSource: QueryTableSource | undefined;
   history: HistoryEntry[];
-  serverFallbackEnabled: boolean;
   commits: CommitEntry[];
   snapshotPin: number | null;
   tableSnapshot: number | undefined;
@@ -37,7 +36,6 @@ type RunResultsPanelProps = {
 export function RunResultsPanel({
   selectedSource,
   history,
-  serverFallbackEnabled,
   commits,
   snapshotPin,
   tableSnapshot,
@@ -73,7 +71,6 @@ export function RunResultsPanel({
     <Results
       {...visible}
       history={history}
-      serverFallbackEnabled={serverFallbackEnabled}
       commits={commits}
       snapshotPin={snapshotPin}
       tableSnapshot={tableSnapshot}

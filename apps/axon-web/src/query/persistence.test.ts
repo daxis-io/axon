@@ -129,7 +129,6 @@ function historyEntry(): HistoryEntry {
     rows: 3,
     status: 'ok',
     target: 'browser_wasm',
-    fallback: null,
     sql: 'select * from events',
   };
 }

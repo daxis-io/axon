@@ -319,9 +319,6 @@
 .cc-source-row .glyph.violet {
   background: #7a3cd7;
 }
-.cc-source-row .glyph.teal {
-  background: #0891b2;
-}
 
 .cc-source-row .cc-row-body {
   display: flex;
@@ -577,9 +574,6 @@
 }
 .cc-seg button .g.gcs {
   background: #1f4fe0;
-}
-.cc-seg button .g.abfss {
-  background: #0f9d74;
 }
 .cc-seg button .g.r2 {
   background: #b86e00;
@@ -1113,17 +1107,11 @@
 .cc-cat-head .glyph.gcs {
   background: #1f4fe0;
 }
-.cc-cat-head .glyph.abfss {
-  background: #0f9d74;
-}
 .cc-cat-head .glyph.r2 {
   background: #b86e00;
 }
 .cc-cat-head .glyph.uc {
   background: #7a3cd7;
-}
-.cc-cat-head .glyph.ds {
-  background: #0891b2;
 }
 .cc-cat-head .alias-block {
   min-width: 0;
@@ -1318,17 +1306,11 @@
 .cc-manage-drawer .hdr .glyph.gcs {
   background: #1f4fe0;
 }
-.cc-manage-drawer .hdr .glyph.abfss {
-  background: #0f9d74;
-}
 .cc-manage-drawer .hdr .glyph.r2 {
   background: #b86e00;
 }
 .cc-manage-drawer .hdr .glyph.uc {
   background: #7a3cd7;
-}
-.cc-manage-drawer .hdr .glyph.ds {
-  background: #0891b2;
 }
 .cc-manage-drawer .hdr .cc-x {
   margin-left: auto;
@@ -1502,13 +1484,6 @@
 .cc-page-illu .chip.uc .g {
   background: #7a3cd7;
 }
-.cc-page-illu .chip.ds {
-  right: 32px;
-  top: 66px;
-}
-.cc-page-illu .chip.ds .g {
-  background: #0891b2;
-}
 .cc-page-illu .chip.flow {
   left: 50%;
   transform: translateX(-50%);
@@ -1645,17 +1620,11 @@
 .cc-page-card .glyph.gcs {
   background: #1f4fe0;
 }
-.cc-page-card .glyph.abfss {
-  background: #0f9d74;
-}
 .cc-page-card .glyph.r2 {
   background: #b86e00;
 }
 .cc-page-card .glyph.uc {
   background: #7a3cd7;
-}
-.cc-page-card .glyph.ds {
-  background: #0891b2;
 }
 .cc-page-card .meta {
   min-width: 0;

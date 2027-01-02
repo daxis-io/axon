@@ -1,7 +1,6 @@
 import {
   DEFAULT_APPEARANCE_SETTINGS,
   DEFAULT_EXECUTION_SETTINGS,
-  coerceDefaultTargetForAvailability,
   sanitizeAppearanceSettings,
   sanitizeExecutionSettings,
   type SettingsActions,
@@ -11,10 +10,6 @@ import {
 export type ParseSettingsPatchJsonResult =
   | { ok: true; settings: SettingsState }
   | { ok: false; error: string };
-
-type ParseSettingsPatchJsonOptions = {
-  serverFallbackEnabled: boolean;
-};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -39,10 +34,7 @@ export function applySettingsState(
   settingsActions.updateExecution(settings.execution);
 }
 
-export function parseSettingsPatchJson(
-  raw: string,
-  options: ParseSettingsPatchJsonOptions,
-): ParseSettingsPatchJsonResult {
+export function parseSettingsPatchJson(raw: string): ParseSettingsPatchJsonResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -54,18 +46,11 @@ export function parseSettingsPatchJson(
     return { ok: false, error: 'Settings JSON must be an object.' };
   }
 
-  const execution = sanitizeExecutionSettings(parsed.execution, DEFAULT_EXECUTION_SETTINGS);
-
   return {
     ok: true,
     settings: {
       appearance: sanitizeAppearanceSettings(parsed.appearance, DEFAULT_APPEARANCE_SETTINGS),
-      execution: {
-        defaultTarget: coerceDefaultTargetForAvailability(
-          execution.defaultTarget,
-          options.serverFallbackEnabled,
-        ),
-      },
+      execution: sanitizeExecutionSettings(parsed.execution, DEFAULT_EXECUTION_SETTINGS),
     },
   };
 }

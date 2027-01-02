@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import { SERVER_QUERY_FALLBACK_ENABLED } from '../services/server-fallback.ts';
 import {
   selectAppearanceSettings,
   selectDefaultTarget,
@@ -10,10 +9,9 @@ import {
   ACCENT_VALUES,
   APPEARANCE_DENSITY_VALUES,
   APPEARANCE_THEME_VALUES,
+  EXECUTION_TARGET_VALUES,
   MONO_FONT_VALUES,
   UI_FONT_VALUES,
-  availableExecutionTargetValues,
-  coerceDefaultTargetForAvailability,
   type AccentSetting,
   type AppearanceDensitySetting,
   type AppearanceThemeSetting,
@@ -32,13 +30,8 @@ import { navigate } from './router.tsx';
 
 export function SettingsPage() {
   const appearance = useAxonClientStore(selectAppearanceSettings);
-  const configuredDefaultTarget = useAxonClientStore(selectDefaultTarget);
+  const defaultTarget = useAxonClientStore(selectDefaultTarget);
   const settingsActions = useAxonClientStore(selectSettingsActions);
-  const defaultTarget = coerceDefaultTargetForAvailability(
-    configuredDefaultTarget,
-    SERVER_QUERY_FALLBACK_ENABLED,
-  );
-  const executionTargets = availableExecutionTargetValues(SERVER_QUERY_FALLBACK_ENABLED);
   const settings = useMemo<SettingsState>(
     () => ({
       appearance,
@@ -60,9 +53,7 @@ export function SettingsPage() {
   }, [currentJson, draftDirty]);
 
   const applyRawJson = () => {
-    const result = parseSettingsPatchJson(draftJson, {
-      serverFallbackEnabled: SERVER_QUERY_FALLBACK_ENABLED,
-    });
+    const result = parseSettingsPatchJson(draftJson);
     if (!result.ok) {
       setAdvancedStatus({ kind: 'error', message: result.error });
       return;
@@ -153,7 +144,7 @@ export function SettingsPage() {
             <SegmentedControl
               label="Default target"
               value={defaultTarget}
-              options={executionTargets}
+              options={EXECUTION_TARGET_VALUES}
               onChange={settingsActions.setDefaultTarget}
             />
           </SettingsSection>

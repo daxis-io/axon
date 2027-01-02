@@ -132,7 +132,7 @@ const client = createAxonBrowserClient({
 });
 ```
 
-Production apps should use content-hashed worker and WASM filenames and update the manifest atomically with the app release. Don't point `workerUrl` at a blob URL unless the deployment CSP explicitly permits it. Don't mark SIMD, threaded, or SIMD-threaded bundle entries as `available` until those exact artifacts are built, hosted, size-gated, and covered by browser smoke tests.
+Production apps should use content-hashed worker and WASM filenames and update the manifest atomically with the app release. Don't point `workerUrl` at a blob URL unless the deployment CSP explicitly permits it. The default manifest lists only the baseline bundle. Don't add SIMD, threaded, or SIMD-threaded entries to a host manifest until those exact artifacts are built, hosted, size-gated, and covered by browser smoke tests.
 
 The default baseline is single-threaded and has to work without cross-origin isolation, SIMD, or shared memory.
 
@@ -486,7 +486,7 @@ What's still missing after the current docs-only deployment guidance:
 - No publishable npm package in the main checkout.
 - The private sandbox package has no package `exports` map because it isn't meant for publication.
 - The repo has a private Vite-packaged worker bridge in `apps/axon-web/src/sandbox-query-worker.ts`, but not a standalone npm-package asset pipeline that copies `axon-web-worker.js` and `axon_web_wasm_bg.wasm` into `dist/worker/`.
-- SIMD, threaded, and SIMD-threaded bundle entries are future tiers, not shipped artifacts.
+- Axon doesn't ship SIMD, threaded, or SIMD-threaded bundles. The default manifest lists only the baseline.
 - Signed URL issuance, proxy-mode request issuance, signed URL renewal, audit logging, request correlation, and production CORS/origin validation are external service work.
 - The SDK does not yet expose one `ResolvedBrowserRead` binding or revalidate it
   at both table open and query dispatch.

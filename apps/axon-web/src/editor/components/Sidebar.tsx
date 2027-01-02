@@ -28,7 +28,6 @@ type SidebarProps = {
   activeTable?: ActiveConnectedTableRef;
   saved: SavedQuery[];
   history: HistoryEntry[];
-  serverFallbackEnabled: boolean;
   width: number;
   onInsert: (text: string) => void;
   onResize: (e: MouseEvent) => void;
@@ -44,7 +43,6 @@ export function Sidebar({
   activeTable,
   saved,
   history,
-  serverFallbackEnabled,
   width,
   onInsert,
   onResize,
@@ -479,14 +477,6 @@ LIMIT 100;`)
                 <span className={'tgt ' + (h.target === 'browser_wasm' ? 'browser' : 'native')}>
                   {h.target === 'browser_wasm' ? 'wasm' : 'native'}
                 </span>
-                {serverFallbackEnabled && h.fallback && (
-                  <span
-                    style={{ color: 'var(--warning)', fontSize: 10.5 }}
-                    title={`fallback: ${h.fallback}`}
-                  >
-                    ↪
-                  </span>
-                )}
                 <span
                   style={{
                     marginLeft: 'auto',

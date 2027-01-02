@@ -28,6 +28,7 @@ import {
 import type { ConnectedCatalog, ConnectResult } from './types.ts';
 import {
   buildCatalogFromResult,
+  catalogsAvailableForFeatures,
   loadConnectedCatalogs,
   saveConnectedCatalogs,
   SAMPLE_CONNECTED_CATALOG,
@@ -595,7 +596,7 @@ describe('connected catalog persistence', () => {
     [
       'unknown public provider',
       (candidate: ConnectedCatalog) => {
-        candidate.provider = 'abfss';
+        candidate.provider = 'abfss' as never;
       },
     ],
     [
@@ -620,6 +621,33 @@ describe('connected catalog persistence', () => {
 
     storage.setItem(STORAGE_KEY, JSON.stringify([malformed]));
     expect(loadConnectedCatalogs()).toEqual([]);
+  });
+
+  it('loads a stored Azure connection without throwing', () => {
+    const stored = catalog('azure');
+    const storageUri = 'abfss://lake@acme.dfs.core.windows.net/silver/orders';
+    stored.provider = 'abfss' as never;
+    stored.storage = storageUri;
+    const table = stored.schemas[0]!.tables[0]!;
+    table.logicalTable = undefined;
+    table.uri = storageUri;
+    table.source = undefined;
+    storage.setItem(STORAGE_KEY, JSON.stringify([stored]));
+
+    expect(loadConnectedCatalogs()).toEqual([]);
+  });
+
+  it('hides a stored Delta Sharing connection even when brokered connectors are enabled', () => {
+    const shared = catalog('shared');
+    shared.kind = 'delta_share' as never;
+    shared.provider = undefined;
+    shared.schemas[0]!.tables[0]!.source = undefined;
+
+    expect(
+      catalogsAvailableForFeatures([shared, catalog('events')], {
+        bffAuthServiceConnectors: true,
+      }).map((item) => item.alias),
+    ).toEqual(['events']);
   });
 
   it('fails the whole persisted record closed when one table is malformed', () => {
@@ -727,10 +755,6 @@ describe('connected catalog persistence', () => {
         objectStorage: null,
         uc_full_name: '',
         uc_version: '',
-        ds_mode: 'profile',
-        ds_profile_name: '',
-        ds_endpoint: '',
-        ds_share: '',
       },
     };
 
@@ -802,10 +826,6 @@ describe('connected catalog persistence', () => {
         },
         uc_full_name: '',
         uc_version: '',
-        ds_mode: 'profile',
-        ds_profile_name: '',
-        ds_endpoint: '',
-        ds_share: '',
       },
     };
 
@@ -862,10 +882,6 @@ describe('connected catalog persistence', () => {
         },
         uc_full_name: '',
         uc_version: '',
-        ds_mode: 'profile',
-        ds_profile_name: '',
-        ds_endpoint: '',
-        ds_share: '',
       },
     };
 
@@ -1017,10 +1033,6 @@ async function publicCatalog({
       },
       uc_full_name: '',
       uc_version: '',
-      ds_mode: 'profile',
-      ds_profile_name: '',
-      ds_endpoint: '',
-      ds_share: '',
     },
   });
 }

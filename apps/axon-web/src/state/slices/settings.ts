@@ -2,7 +2,6 @@ import {
   AccentColor,
   AppearanceDensity,
   AppearanceTheme,
-  ExecutionTarget,
 } from '../../generated/config/protobuf/axon/config/v1/settings_pb.ts';
 
 export const APPEARANCE_THEME_VALUES = ['light', 'dark'] as const;
@@ -15,8 +14,9 @@ export const MONO_FONT_VALUES = [
   'IBM Plex Mono',
   'Fira Code',
 ] as const;
-const EXECUTION_TARGET_VALUES = ['auto', 'browser_wasm', 'native'] as const;
-const BROWSER_ONLY_EXECUTION_TARGET_VALUES = ['browser_wasm'] as const;
+export const EXECUTION_TARGET_VALUES = ['browser_wasm'] as const;
+// Targets older builds could save. Stored values are read as 'browser_wasm'.
+const REMOVED_EXECUTION_TARGET_VALUES = ['auto', 'native'] as const;
 
 export type AppearanceThemeSetting = (typeof APPEARANCE_THEME_VALUES)[number];
 export type AppearanceDensitySetting = (typeof APPEARANCE_DENSITY_VALUES)[number];
@@ -69,10 +69,6 @@ const GENERATED_APPEARANCE_DEFAULTS = {
   monospaceFont: 'Geist Mono',
 } as const;
 
-const GENERATED_EXECUTION_DEFAULTS = {
-  target: ExecutionTarget.BROWSER,
-} as const;
-
 function includes<const T extends readonly string[]>(
   values: T,
   value: unknown,
@@ -104,17 +100,9 @@ export function isDefaultTargetSetting(value: unknown): value is DefaultTargetSe
   return includes(EXECUTION_TARGET_VALUES, value);
 }
 
-export function availableExecutionTargetValues(
-  serverFallbackEnabled: boolean,
-): readonly DefaultTargetSetting[] {
-  return serverFallbackEnabled ? EXECUTION_TARGET_VALUES : BROWSER_ONLY_EXECUTION_TARGET_VALUES;
-}
-
-export function coerceDefaultTargetForAvailability(
-  target: ExecutionSettings['defaultTarget'],
-  serverFallbackEnabled: boolean,
-): ExecutionSettings['defaultTarget'] {
-  return serverFallbackEnabled || target === 'browser_wasm' ? target : 'browser_wasm';
+export function storedExecutionTarget(value: unknown): DefaultTargetSetting | undefined {
+  if (isDefaultTargetSetting(value)) return value;
+  return includes(REMOVED_EXECUTION_TARGET_VALUES, value) ? 'browser_wasm' : undefined;
 }
 
 export function appearanceThemeToSetting(theme: AppearanceTheme): AppearanceSettings['theme'] {
@@ -144,21 +132,6 @@ export function monospaceFontToSetting(font: string): AppearanceSettings['monoFo
   return isMonoFontSetting(font) ? font : 'Geist Mono';
 }
 
-export function executionTargetToSetting(
-  target: ExecutionTarget,
-): ExecutionSettings['defaultTarget'] {
-  switch (target) {
-    case ExecutionTarget.AUTO:
-      return 'auto';
-    case ExecutionTarget.NATIVE:
-      return 'native';
-    case ExecutionTarget.BROWSER:
-    case ExecutionTarget.UNSPECIFIED:
-    default:
-      return 'browser_wasm';
-  }
-}
-
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   theme: appearanceThemeToSetting(GENERATED_APPEARANCE_DEFAULTS.theme),
   density: appearanceDensityToSetting(GENERATED_APPEARANCE_DEFAULTS.density),
@@ -168,7 +141,7 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
 };
 
 export const DEFAULT_EXECUTION_SETTINGS: ExecutionSettings = {
-  defaultTarget: executionTargetToSetting(GENERATED_EXECUTION_DEFAULTS.target),
+  defaultTarget: 'browser_wasm',
 };
 
 export const DEFAULT_SETTINGS_STATE: SettingsState = {

@@ -47,7 +47,9 @@ The one production browser worker artifact enables OPFS-backed external memory w
 
 The public SDK remains atomic while lazy Arrow delivery is pending. The editor requests 501 final rows, displays 500, and uses the extra row only to indicate that more results exist. It never exposes provisional aggregate values. Every SDK query result reports the row limit it ran under as `rowLimit` (`limit`, `offset`, `defaulted`, `complete`); a query that names no `result_page` gets the first 501 rows, and `complete` is true only when the result holds fewer rows than the limit. “Load more” is explicit and reruns the original SQL at the next 500-row offset; it does not retain a cursor. Because each page recomputes the query, the editor offers Load more only when the rerun page is known to continue the loaded rows: rows that nothing in the query sorts keep their scan order, and sorted rows qualify when the last loaded row and the next row differ in one of the leading top-level `ORDER BY` keys that are SELECT-list column names or positions. Otherwise Load more is disabled and the results panel says why: the next row may tie with the last one (end `ORDER BY` with a unique SELECT-list column), or the query sorts in a way the page cannot check (an expression or qualified `ORDER BY` key, a window with `PARTITION BY` or `ORDER BY`, `DISTINCT ON`, or a subquery `ORDER BY`); in both cases `LIMIT` and `OFFSET` in the SQL can still narrow the query. Pages line up only over an immutable or pinned snapshot.
 
-Server query fallback is an opt-in build mode. The default app build has it disabled and does not show server fallback controls or labels. To expose that path in your own environment, build with `VITE_AXON_SERVER_QUERY_FALLBACK=server` and provide a separate authenticated server query module.
+The workbench runs queries only in the browser. A query that needs an unsupported feature stops with a structured error. SDK hosts can still supply their own SQL fallback to `openUnityCatalogTable()` with `executeSqlFallback` and `serverFallbackEnabled: true`.
+
+The Connect flow does not support Azure storage or Delta Sharing. The TypeScript SDK still provides a Delta Sharing client and accepts Azure table URIs that a host-supplied resolver handles.
 
 The Connect flow supports selected local Delta folders through browser-owned snapshot reconstruction and browser WASM query execution. It persists only local registry metadata in catalog state; local file bytes stay in browser storage where supported. ZIP import, object-registry import, and broad "any local table" guarantees are outside the current UI claim.
 
@@ -207,11 +209,11 @@ The Daxis read-access-plan helper in [`examples/daxis-read-access-plan.ts`](exam
 
 The Daxis object-grant helper in [`examples/daxis-object-grant-adapter.ts`](examples/daxis-object-grant-adapter.ts) exposes a grant-scoped client for `list`, `head`, `batch-sign`, and `range` routes, plus a `BrokeredDeltaPlanAdapter` wrapper for the SDK batch-sign step. It keeps grant IDs in Daxis route calls instead of worker commands, forwards `x-daxis-request-id`, rejects expired grants, denied route capabilities, malformed route payloads, invalid ranges, and malformed range responses before handoff, returns range bytes through the grant route, and preserves structured grant errors with HTTP status and correlation IDs.
 
-`AXON_BROWSER_BUNDLE_MANIFEST` ships the current single-threaded baseline bundle and records future
-SIMD / threaded / SIMD-threaded bundle IDs as `status: 'future'`. `selectBundle` ignores future
-entries until a deployment changes them to `available` and hosts the matching worker and WASM
-assets. Threaded bundles require cross-origin isolation, `SharedArrayBuffer`, and shared WASM
-memory; SIMD bundles require WASM SIMD; bundles can also declare a `BigInt64Array` requirement.
+`AXON_BROWSER_BUNDLE_MANIFEST` lists only the single-threaded baseline bundle, which is the only
+bundle Axon ships. A host that builds and serves its own SIMD or threaded assets can pass its own
+manifest to `selectBundle` or `createAxonBrowserClient`. `selectBundle` skips entries marked
+`status: 'future'`. Threaded bundles require cross-origin isolation, `SharedArrayBuffer`, and shared
+WASM memory; SIMD bundles require WASM SIMD; bundles can also declare a `BigInt64Array` requirement.
 
 The SDK expects `BrowserHttpSnapshotDescriptor.active_files[*].url` to contain browser-safe object URLs supplied by a trusted control-plane seam. It does not mint cloud credentials or put cloud secrets in browser code.
 

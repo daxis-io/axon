@@ -1,5 +1,5 @@
 import type { DefaultTargetSetting } from './settings.ts';
-import { isDefaultTargetSetting } from './settings.ts';
+import { isDefaultTargetSetting, storedExecutionTarget } from './settings.ts';
 import type { SavedQuery } from '../../services/types.ts';
 
 export type SqlTab = {
@@ -136,6 +136,7 @@ function sanitizeTab(input: unknown, seenIds: Set<string>): EditorTab | undefine
     return undefined;
   }
 
+  const preferred = storedExecutionTarget(input.preferred);
   if (
     input.kind !== 'sql' ||
     !isNonEmptyString(input.id) ||
@@ -143,7 +144,7 @@ function sanitizeTab(input: unknown, seenIds: Set<string>): EditorTab | undefine
     !isNonEmptyString(input.title) ||
     typeof input.sql !== 'string' ||
     typeof input.dirty !== 'boolean' ||
-    !isDefaultTargetSetting(input.preferred)
+    !preferred
   ) {
     return undefined;
   }
@@ -161,7 +162,7 @@ function sanitizeTab(input: unknown, seenIds: Set<string>): EditorTab | undefine
     sql: input.sql,
     dirty: input.dirty,
     pin: input.pin,
-    preferred: input.preferred,
+    preferred,
     ...(savedQueryId ? { savedQueryId } : {}),
   };
 }
