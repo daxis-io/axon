@@ -13,7 +13,6 @@ while IFS= read -r verifier; do
 done < <(
   find \
     "$repo_root/apps/axon-web/scripts" \
-    "$repo_root/poc/upstream-wasm-fork-stack" \
     "$repo_root/tests/conformance" \
     "$repo_root/tests/security" \
     -type f \

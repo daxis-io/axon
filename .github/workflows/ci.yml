@@ -46,6 +46,11 @@ jobs:
       - name: Install verifier dependencies
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ripgrep
 
+      - name: Verify approved shipping fork pins
+        run: |
+          bash tests/conformance/verify_shipping_fork_pins_test.sh
+          bash tests/conformance/verify_shipping_fork_pins.sh
+
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@v2
 

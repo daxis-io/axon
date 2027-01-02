@@ -13,8 +13,7 @@ Current contents:
 - `verify_daxis_query_corpus_coverage_test.sh`: regression coverage for the query-corpus compatibility coverage verifier.
 - `verify_embedding_sketch_contract.sh`: verifies the minimal embedding sketch uses the SDK client contract rather than obsolete raw worker messages.
 - `verify_patch_inventory_state.sh`: verifies the patch inventory is real state, not a template, and that vendoring or `[patch]` sections cannot appear without an inventory entry.
-- `verify_upstream_wasm_fork_stack.sh`: verifies the retained Daxis upstream-WASM POC by default. With `--production`, it verifies the root schema-v2 stack lock using real locked Cargo metadata, remote tag and revision evidence, ancestry, DCO identity, immutable dependency sources, and one canonical source/version for each component in the selected WASM closure. Production `--bootstrap` permits `UNSET` release revisions, `--final` requires complete release evidence, and `--ci` selects bootstrap only while revisions remain `UNSET` and otherwise enforces final mode. Every mode checks each linked component's release version, package source, and any pinned `stack_sha` against the locked WASM closure, and a component declared `wasm_closure = "absent"` must have no package in that closure and carries no release fields.
-- `verify_upstream_wasm_fork_stack_test.sh`: regression coverage for stack-lock shape, revision reachability, bootstrap/final mode separation, immutable dependency pins, Cargo lock provenance, and duplicate guarded package sources.
+- `verify_upstream_wasm_fork_stack.sh`: with `--production`, verifies the root schema-v2 stack lock using real locked Cargo metadata, remote tag and revision evidence, ancestry, DCO identity, immutable dependency sources, and one canonical source/version for each component in the selected WASM closure. Production `--bootstrap` permits `UNSET` release revisions, `--final` requires complete release evidence, and `--ci` selects bootstrap only while revisions remain `UNSET` and otherwise enforces final mode. Every mode checks each linked component's release version, package source, and any pinned `stack_sha` against the locked WASM closure, and a component declared `wasm_closure = "absent"` must have no package in that closure and carries no release fields.
 - `verify_wasm_stack_lock_v2_test.sh`: deterministic real-Cargo-metadata coverage for schema v2 bootstrap/final/CI mode selection, bootstrap version/source/revision drift, components declared absent from the WASM closure, fork reachability and retry, revision ancestry, annotated release tags, identity-bound DCO, stale locks, branch and external WASM path dependencies, and duplicate component sources.
 - `generate_wasm_stack_attestation.sh`: emits the CI release attestation binding the Axon commit, production stack lock, Cargo lock, generated WASM, and compressed asset hashes.
 - `generate_wasm_stack_attestation_test.sh`: regression coverage for all release-attestation digests.
@@ -84,15 +83,12 @@ Useful local commands:
 - `bash tests/conformance/verify_embedding_sketch_contract.sh`
 - `bash tests/conformance/verify_patch_inventory_state.sh`
 - `bash tests/conformance/verify_patch_inventory_state_test.sh`
-- `bash tests/conformance/verify_upstream_wasm_fork_stack_test.sh`
 - `bash tests/conformance/verify_wasm_stack_lock_v2_test.sh`
 - `bash tests/conformance/generate_wasm_stack_attestation_test.sh`
 - `bash tests/conformance/verify_wasm_stack_attestation_test.sh`
 - `bash tests/conformance/verify_wasm_release_workflows_test.sh`
 - `bash tests/conformance/verify_browser_lakehouse_strategy_v2_test.sh`
 - `bash tests/conformance/verify_verifiers_require_rg_test.sh`
-- `bash tests/conformance/verify_upstream_wasm_fork_stack.sh --bootstrap`
-- `bash tests/conformance/verify_upstream_wasm_fork_stack.sh`
 - `bash tests/conformance/verify_upstream_wasm_fork_stack.sh --production --ci`
 - `bash tests/conformance/verify_daxis_operational_readiness_test.sh`
 - `bash tests/conformance/verify_daxis_operational_readiness.sh`
