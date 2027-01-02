@@ -1,9 +1,7 @@
 # Upstream Patch Inventory
 
 Axon's shipping workspace uses revision-pinned public Daxis forks through the root
-`[patch.crates-io]` table. The independent `dist-exec` workspace vendors its own patched Kernel, as recorded below. The
-excluded upstream-WASM POC workspace also uses public forks and immutable revisions until
-compatible canonical releases are available.
+`[patch.crates-io]` table. The independent `dist-exec` workspace vendors its own patched Kernel.
 
 ## Active Shipping Workspace Patches
 
@@ -32,7 +30,7 @@ Protected release qualification requires approved candidate revisions and annota
 
 This small 0.30.1 patch is separate from the older POC target-safety fork below; it does not replace or incorporate that fork's broader changes.
 
-## Active POC Patches
+## Historical POC Patches
 
 | Patch                                                      | Public fork                                                                           | Compatibility base                         | Candidate revision                         | Stack revision                             | Draft Daxis PR                                                 | Upstream disposition | Removal condition                                                                                                                                                                                                 |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------ | ------------------------------------------ | -------------------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

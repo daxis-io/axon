@@ -617,41 +617,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axon-kernel-wasm-check"
-version = "0.1.0"
-dependencies = [
- "arrow",
- "arrow-arith",
- "arrow-array",
- "arrow-buffer",
- "arrow-cast",
- "arrow-csv",
- "arrow-data",
- "arrow-ipc",
- "arrow-json",
- "arrow-ord",
- "arrow-row",
- "arrow-schema",
- "arrow-select",
- "arrow-string",
- "base64",
- "datafusion",
- "delta_kernel",
- "delta_kernel_default_engine",
- "futures",
- "getrandom 0.3.4",
- "object_store",
- "parquet",
- "roaring",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "uuid",
- "worker",
-]
-
-[[package]]
 name = "axon-leaf-client"
 version = "0.1.0"
 dependencies = [

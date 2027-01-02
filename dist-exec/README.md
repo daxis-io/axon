@@ -730,11 +730,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check -p axon-scan-task --target wasm32-unknown-unknown --locked
-cargo check -p axon-kernel-wasm-check --target wasm32-unknown-unknown --locked
 cargo check -p axon-object-commit --target wasm32-unknown-unknown --locked
 cargo check -p axon-scan-leaf --target wasm32-unknown-unknown --locked   # needs clang for wasm (below)
 ```
 
-The check crate activates the wasm randomness shims when compiling the vendored kernel. Later Parquet wasm builds with zstd require clang with the wasm target (on macOS use Homebrew LLVM and `CC_wasm32_unknown_unknown`; Apple clang may lack that target).
+Parquet wasm builds with zstd require clang with the wasm target (on macOS use Homebrew LLVM and `CC_wasm32_unknown_unknown`; Apple clang may lack that target).
 
 Milestone 1 roadmap: (1) contract and patched kernel; (2) native coordinator; (3) native/wasm leaf core; (4) reducer, local fan-out and oracle tests; (5) workers-rs leaf shim. Milestone 2 adds contract version 2 and partitioned final aggregation (above). The [fan-out harness](crates/dist-harness/README.md) can dispatch these contracts over HTTP to Worker and native pools selected by plan placement. Final reduction and the bounded exchange still run in the harness process.

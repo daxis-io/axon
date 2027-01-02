@@ -45,7 +45,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo check -p axon-scan-task --target wasm32-unknown-unknown --locked
-      - run: cargo check -p axon-kernel-wasm-check --target wasm32-unknown-unknown --locked
 
   worker:
     runs-on: ubuntu-latest
