@@ -30,7 +30,6 @@ type ResultsProps = {
   metrics: QueryMetricsSummary | undefined;
   events: QueryEvent[];
   history: HistoryEntry[];
-  serverFallbackEnabled: boolean;
   plan: PlanSummary | undefined;
   commits: CommitEntry[];
   snapshotPin: number | null;
@@ -41,6 +40,8 @@ type ResultsProps = {
   loadingMoreRows?: boolean;
   onLoadMoreRows?: () => void;
 };
+
+type VisibleEvent = Exclude<QueryEvent, { kind: 'fallback' }>;
 
 type ResultsTab = 'results' | 'plan' | 'snapshot' | 'messages' | 'history';
 
@@ -96,7 +97,6 @@ export function Results({
   metrics,
   events,
   history,
-  serverFallbackEnabled,
   plan,
   commits,
   snapshotPin,
@@ -278,11 +278,7 @@ export function Results({
   const totalRG = (metrics?.row_groups_touched ?? 0) + (metrics?.row_groups_skipped ?? 0);
   const touchedPct = totalFiles ? ((metrics?.files_touched ?? 0) / totalFiles) * 100 : 0;
   const rgTouchedPct = totalRG ? ((metrics?.row_groups_touched ?? 0) / totalRG) * 100 : 0;
-  const fallback =
-    serverFallbackEnabled && runState.status === 'completed' ? runState.fallback : undefined;
-  const visibleEvents = serverFallbackEnabled
-    ? events
-    : events.filter((event) => event.kind !== 'fallback');
+  const visibleEvents = events.filter((event): event is VisibleEvent => event.kind !== 'fallback');
   const reservationPresentation = externalMemoryReservationPresentation(
     metrics?.spill_peak_reservation_bytes ?? 0,
     metrics?.spill_working_set_limit_bytes ?? 0,
@@ -368,8 +364,6 @@ export function Results({
           )}
         </div>
       </div>
-
-      {fallback && <FallbackBanner code={fallback.code} detail={fallback.detail} />}
 
       {(runState.status === 'failed' || runState.status === 'rejected') && tab === 'results' && (
         <div style={{ padding: 20 }}>
@@ -841,11 +835,6 @@ export function Results({
                 <span className={'tgt ' + (h.target === 'browser_wasm' ? 'browser' : 'native')}>
                   {h.target === 'browser_wasm' ? 'wasm' : 'native'}
                 </span>
-                {serverFallbackEnabled && h.fallback && (
-                  <span style={{ color: 'var(--warning)' }} title={`fallback: ${h.fallback}`}>
-                    ↪
-                  </span>
-                )}
               </span>
               <span className="sql">{h.sql}</span>
             </div>
@@ -892,23 +881,6 @@ function KpiTile({
   );
 }
 
-function FallbackBanner({ code, detail }: { code: string; detail: string }) {
-  return (
-    <div className="fallback-banner">
-      <span className="arrow">↪</span>
-      <span>
-        Rerouted from <b>Browser (WASM)</b> → <b>Native</b>
-      </span>
-      <span className="reason">{code}</span>
-      <span style={{ color: 'var(--ink-3)' }}>· {detail}</span>
-      <span className="spacer" />
-      <button className="btn ghost" style={{ height: 22, padding: '0 8px', fontSize: 11 }}>
-        Always run native
-      </button>
-    </div>
-  );
-}
-
 function isNumeric(type: string | undefined): boolean {
   if (!type) return false;
   return ['long', 'double', 'integer', 'int', 'bigint', 'float'].includes(type);
@@ -951,19 +923,18 @@ function timestampForFilename(): string {
   return new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
 }
 
-function classifyEvent(e: QueryEvent): string {
+function classifyEvent(e: VisibleEvent): string {
   if (e.kind === 'log') {
     if (e.level === 'warn') return 'warn';
     if (e.level === 'error') return 'warn';
     return 'info';
   }
-  if (e.kind === 'fallback') return 'warn';
   if (e.kind === 'metrics') return 'info';
   if (e.kind === 'progress' && e.stage === 'finished') return 'ok';
   return 'info';
 }
 
-function labelEvent(e: QueryEvent): string {
+function labelEvent(e: VisibleEvent): string {
   switch (e.kind) {
     case 'progress':
       return e.stage.toUpperCase();
@@ -971,12 +942,10 @@ function labelEvent(e: QueryEvent): string {
       return e.level.toUpperCase();
     case 'metrics':
       return 'METRICS';
-    case 'fallback':
-      return 'FALLBACK';
   }
 }
 
-function messageText(e: QueryEvent): string {
+function messageText(e: VisibleEvent): string {
   switch (e.kind) {
     case 'progress':
       return `stage = ${e.stage}`;
@@ -986,9 +955,5 @@ function messageText(e: QueryEvent): string {
       return `${e.metrics.files_touched}/${
         e.metrics.files_touched + e.metrics.files_skipped
       } files touched, ${formatBytes(e.metrics.bytes_fetched)} fetched`;
-    case 'fallback':
-      return typeof e.reason === 'string'
-        ? `reason = ${e.reason}`
-        : `capability_gate: ${e.reason.capability_gate.capability} (${e.reason.capability_gate.required_state})`;
   }
 }

@@ -2,7 +2,6 @@ import {
   AccentColor,
   AppearanceDensity,
   AppearanceTheme,
-  ExecutionTarget,
 } from '../../generated/config/protobuf/axon/config/v1/settings_pb.ts';
 import { describe, expect, it } from 'vitest';
 import {
@@ -17,9 +16,6 @@ import {
   accentColorToSetting,
   appearanceDensityToSetting,
   appearanceThemeToSetting,
-  availableExecutionTargetValues,
-  coerceDefaultTargetForAvailability,
-  executionTargetToSetting,
 } from './settings.ts';
 
 describe('settings slice', () => {
@@ -27,7 +23,6 @@ describe('settings slice', () => {
     expect(appearanceThemeToSetting(AppearanceTheme.LIGHT)).toBe('light');
     expect(appearanceDensityToSetting(AppearanceDensity.COMFORTABLE)).toBe('regular');
     expect(accentColorToSetting(AccentColor.BLUE)).toBe('#1F4FE0');
-    expect(executionTargetToSetting(ExecutionTarget.BROWSER)).toBe('browser_wasm');
 
     const store = createAxonClientStore({ storage: createMemoryClientStateStorage() });
     expect(store.getState().settings.appearance).toEqual(DEFAULT_APPEARANCE_SETTINGS);
@@ -61,31 +56,19 @@ describe('settings slice', () => {
     expect(store.getState().settings.appearance.uiFont).toBe('Geist');
   });
 
-  it('applies sparse execution patches and exposes the default target selector', () => {
-    const store = createAxonClientStore({ storage: createMemoryClientStateStorage() });
+  it.each(['auto', 'native'])('loads a stored %s default target as browser wasm', (target) => {
+    const storage = createMemoryClientStateStorage({
+      [CLIENT_STATE_STORAGE_KEY]: JSON.stringify({
+        version: 1,
+        state: {
+          settings: { appearance: { theme: 'dark' }, execution: { defaultTarget: target } },
+        },
+      }),
+    });
+    const store = createAxonClientStore({ storage });
 
     expect(selectDefaultTarget(store.getState())).toBe('browser_wasm');
-
-    store.getState().settingsActions.updateExecution({ defaultTarget: 'auto' });
-    expect(store.getState().settings.execution).toEqual({ defaultTarget: 'auto' });
-    expect(selectDefaultTarget(store.getState())).toBe('auto');
-
-    store.getState().settingsActions.setDefaultTarget('native');
-    expect(selectDefaultTarget(store.getState())).toBe('native');
-  });
-
-  it('limits default target choices to browser wasm when server fallback is unavailable', () => {
-    expect(availableExecutionTargetValues(false)).toEqual(['browser_wasm']);
-    expect(coerceDefaultTargetForAvailability('auto', false)).toBe('browser_wasm');
-    expect(coerceDefaultTargetForAvailability('native', false)).toBe('browser_wasm');
-    expect(coerceDefaultTargetForAvailability('browser_wasm', false)).toBe('browser_wasm');
-  });
-
-  it('keeps all default target choices available when server fallback is available', () => {
-    expect(availableExecutionTargetValues(true)).toEqual(['auto', 'browser_wasm', 'native']);
-    expect(coerceDefaultTargetForAvailability('auto', true)).toBe('auto');
-    expect(coerceDefaultTargetForAvailability('native', true)).toBe('native');
-    expect(coerceDefaultTargetForAvailability('browser_wasm', true)).toBe('browser_wasm');
+    expect(store.getState().settings.appearance.theme).toBe('dark');
   });
 
   it('persists settings and falls back to defaults when stored JSON is invalid', () => {
@@ -97,7 +80,6 @@ describe('settings slice', () => {
       uiFont: 'IBM Plex Sans',
       monoFont: 'Fira Code',
     });
-    first.getState().settingsActions.setDefaultTarget('native');
 
     const second = createAxonClientStore({ storage });
     expect(second.getState().settings).toEqual({
@@ -107,7 +89,7 @@ describe('settings slice', () => {
         uiFont: 'IBM Plex Sans',
         monoFont: 'Fira Code',
       },
-      execution: { defaultTarget: 'native' },
+      execution: { defaultTarget: 'browser_wasm' },
     });
 
     storage.setItem(CLIENT_STATE_STORAGE_KEY, '{not valid json');

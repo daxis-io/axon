@@ -4,7 +4,6 @@ import { IconBolt, IconClose } from './icons.tsx';
 
 type CapabilitiesProps = {
   matrix: CapabilityMatrixRow[];
-  serverFallbackEnabled: boolean;
   onClose: () => void;
   anchorRight?: number;
   anchorTop?: number;
@@ -12,7 +11,6 @@ type CapabilitiesProps = {
 
 export function CapabilityPopover({
   matrix,
-  serverFallbackEnabled,
   onClose,
   anchorRight = 12,
   anchorTop = 52,
@@ -33,9 +31,7 @@ export function CapabilityPopover({
       <div className="hdr">
         <IconBolt size={13} />
         <span>Engine capabilities</span>
-        <span className="sub">
-          {serverFallbackEnabled ? '· browser vs native' : '· browser build'}
-        </span>
+        <span className="sub">· browser build</span>
         <button
           className="iconbtn"
           style={{ marginLeft: 'auto' }}
@@ -46,23 +42,19 @@ export function CapabilityPopover({
         </button>
       </div>
 
-      <div className={'cap-head ' + (serverFallbackEnabled ? '' : 'browser-only')}>
+      <div className="cap-head">
         <span>Capability</span>
         <span>Browser</span>
-        {serverFallbackEnabled && <span>Native</span>}
       </div>
 
       <div className="cap-matrix">
         {matrix.map((row) => (
-          <div className={'cap-row ' + (serverFallbackEnabled ? '' : 'browser-only')} key={row.key}>
+          <div className="cap-row" key={row.key}>
             <div>
               <div className="name">{row.label}</div>
               <div className="desc">{row.desc}</div>
             </div>
             <span className={'state state-' + row.browser}>{row.browser.replace('_', ' ')}</span>
-            {serverFallbackEnabled && (
-              <span className={'state state-' + row.native}>{row.native.replace('_', ' ')}</span>
-            )}
           </div>
         ))}
       </div>

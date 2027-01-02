@@ -26,6 +26,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
+  shipping-fork-pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install verifier dependencies
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ripgrep
+      - name: Verify approved shipping fork pins
+        run: |
+          bash tests/conformance/verify_shipping_fork_pins_test.sh
+          bash tests/conformance/verify_shipping_fork_pins.sh
+
   rust:
     if: ${{ !(inputs.private_reader_candidate && inputs.turntable_benchmark_system_fonts) }}
     runs-on: ubuntu-latest
@@ -35,6 +46,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Verify the Snappy preview fixture
+        working-directory: poc/upstream-wasm-fork-stack
+        run: sha256sum --check SHA256SUMS
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -344,6 +359,8 @@ jobs:
         run: |
           node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
             "$RUNNER_TEMP/axon-web-private-reader-candidate"
+          (cd ../.. && bash tests/security/verify_browser_dependency_guardrails.sh --shipped \
+            apps/axon-web/dist "$RUNNER_TEMP/axon-web-private-reader-candidate")
 
       - name: Enforce the shipped WASM name-section and Brotli budget gate
         run: |
@@ -447,6 +464,12 @@ jobs:
           node --test packages/browser-engine/worker-assets.test.mjs
           echo 'stage=pack' >> "$log"
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
+          sdk_tarballs=("$RUNNER_TEMP"/sdk-preview/*.tgz)
+          [[ ${#sdk_tarballs[@]} -eq 1 && -f "${sdk_tarballs[0]}" ]] || { echo 'expected exactly one SDK tarball' >&2; exit 1; }
+          sdk_tarball="${sdk_tarballs[0]}"
+          echo 'stage=scan-shipped-wasm' >> "$log"
+          bash tests/security/verify_browser_dependency_guardrails.sh --shipped \
+            apps/axon-web/dist "$sdk_tarball"
           echo 'stage=generate-loopback-fixture' >> "$log"
           fixture="$RUNNER_TEMP/sdk-range-fixture"
           env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
@@ -454,8 +477,8 @@ jobs:
               --bin generate-s3-perf-fixture -- "$fixture"
           echo 'stage=verify-installed-package-on-loopback' >> "$log"
           env -u AXON_SDK_VERIFY_LIVE_S3 TMPDIR="$consumer" AXON_SDK_LOCAL_FIXTURE_ROOT="$fixture" \
-            node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
-          sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
+            node packages/browser-engine/verify.mjs "$sdk_tarball" chromium firefox webkit
+          sha256sum "$sdk_tarball"
 
       - name: Encrypt failed preview verification diagnostics
         id: encrypt_sdk_diagnostics
@@ -763,7 +786,7 @@ jobs:
     name: Qualified WASM stack release artifact
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs:
-      [rust, browser-external-memory-artifact, browser-datafusion-wasm-size, browser-webkit-opfs]
+      [shipping-fork-pins, rust, browser-external-memory-artifact, browser-datafusion-wasm-size, browser-webkit-opfs]
     runs-on: ubuntu-latest
 
     steps:
@@ -884,6 +907,7 @@ jobs:
           bash apps/axon-web/scripts/verify-build-output.sh .vercel/output/static
           node --experimental-strip-types apps/axon-web/scripts/browser-runtime-build.ts verify \
             .vercel/output/static "$GITHUB_SHA"
+          bash tests/security/verify_browser_dependency_guardrails.sh --shipped .vercel/output/static
 
       - name: Generate immutable WASM stack release attestation
         if: steps.release.outputs.ready == 'true' && steps.release.outputs.credentials == 'true'

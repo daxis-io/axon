@@ -158,7 +158,6 @@ describe('run slice', () => {
         target: 'browser_wasm',
         ms: 4,
         rows: 1,
-        fallback: null,
       },
       resultData: rows,
       resultPageRun: run,
@@ -178,7 +177,6 @@ describe('run slice', () => {
         target: 'browser_wasm',
         ms: 5,
         rows: 1,
-        fallback: null,
       },
       resultData: rows,
       resultPageRun: run,
@@ -251,7 +249,6 @@ describe('run slice', () => {
         target: 'browser_wasm',
         ms: 42,
         rows: rows.row_count,
-        fallback: null,
       },
       resultData: rows,
       resultPageRun: run,
@@ -266,7 +263,6 @@ describe('run slice', () => {
       target: 'browser_wasm',
       ms: 42,
       rows: 1,
-      fallback: null,
     });
     expect(selectRunResultData(store.getState())).toEqual(rows);
     expect(selectRunResultPageRun(store.getState())).toEqual(run);
@@ -343,7 +339,6 @@ describe('run slice', () => {
         target: 'native',
         ms: 20,
         rows: 1,
-        fallback: null,
       },
       resultData: rows,
       resultPageRun: run,
@@ -408,7 +403,6 @@ describe('run slice', () => {
         target: 'native',
         ms: 20,
         rows: 1,
-        fallback: null,
       },
       resultData: rows,
       resultPageRun: run,
@@ -478,7 +472,6 @@ describe('run slice', () => {
         target: 'browser_wasm',
         ms: 10,
         rows: 2,
-        fallback: null,
       },
       resultData: result(
         [
@@ -553,7 +546,6 @@ describe('run slice', () => {
         target: 'browser_wasm',
         ms: 10,
         rows: 2,
-        fallback: null,
       },
       resultData: result(
         [
@@ -599,7 +591,6 @@ describe('run slice', () => {
         target: 'browser_wasm',
         ms: 10,
         rows: 1,
-        fallback: null,
       },
       resultData: result([[1, 'a']]),
       resultPageRun: runFor('select * from events'),

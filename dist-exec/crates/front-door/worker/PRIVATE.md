@@ -457,6 +457,7 @@ A trusted Worker can import `dispatchPinnedRead` from `src/pinned-dispatch.js` f
 single pre-admitted, authenticated read. It is an opt-in adapter with no public route,
 deployment change or implicit fallback to the native door. See
 `test/pinned-dispatch.test.mjs` for an executable host example.
+The experimental [query Worker](QUERY.md) is one executor for it.
 
 * Pass a catalog Durable Object namespace, the tenant-scoped `catalogName` derived
   from authenticated server state, a private `executor` service binding and a signal

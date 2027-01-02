@@ -225,10 +225,6 @@ test.describe('query source', () => {
           objectStorage: null,
           uc_full_name: '',
           uc_version: '',
-          ds_mode: 'profile',
-          ds_profile_name: '',
-          ds_endpoint: '',
-          ds_share: '',
         },
         selection: { default: 'all' },
         discovered: {
@@ -271,10 +267,6 @@ test.describe('query source', () => {
         objectStorage: null,
         uc_full_name: '',
         uc_version: '',
-        ds_mode: 'profile',
-        ds_profile_name: '',
-        ds_endpoint: '',
-        ds_share: '',
       },
       selection: { default: 'all' },
       discovered: {

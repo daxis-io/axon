@@ -28,6 +28,7 @@ import {
 import type { ConnectedCatalog, ConnectResult } from './types.ts';
 import {
   buildCatalogFromResult,
+  catalogsAvailableForFeatures,
   loadConnectedCatalogs,
   saveConnectedCatalogs,
   SAMPLE_CONNECTED_CATALOG,
@@ -110,6 +111,19 @@ function catalog(id: string, alias = id): ConnectedCatalog {
       },
     ],
   };
+}
+
+// A record from before connections stored a logical identity or generated metadata.
+function legacyProviderCatalog(provider: string, storage: string): ConnectedCatalog {
+  const stored = catalog(provider);
+  stored.provider = provider as never;
+  stored.storage = storage;
+  const table = stored.schemas[0]!.tables[0]!;
+  table.uri = storage;
+  table.logicalTable = undefined;
+  table.catalogMetadataJson = undefined;
+  table.source = undefined;
+  return stored;
 }
 
 function legacySampleCatalog(): ConnectedCatalog {
@@ -595,7 +609,7 @@ describe('connected catalog persistence', () => {
     [
       'unknown public provider',
       (candidate: ConnectedCatalog) => {
-        candidate.provider = 'abfss';
+        candidate.provider = 'abfss' as never;
       },
     ],
     [
@@ -620,6 +634,57 @@ describe('connected catalog persistence', () => {
 
     storage.setItem(STORAGE_KEY, JSON.stringify([malformed]));
     expect(loadConnectedCatalogs()).toEqual([]);
+  });
+
+  it('rejects a stored Azure connection because of its provider, without throwing', () => {
+    const azure = legacyProviderCatalog(
+      'abfss',
+      'abfss://lake@acme.dfs.core.windows.net/silver/orders',
+    );
+    storage.setItem(STORAGE_KEY, JSON.stringify([azure]));
+    expect(loadConnectedCatalogs()).toEqual([]);
+
+    // The same record shape loads for a supported provider.
+    const gcs = legacyProviderCatalog('gcs', 'gs://lake/silver/orders');
+    storage.setItem(STORAGE_KEY, JSON.stringify([gcs]));
+    expect(loadConnectedCatalogs().map((item) => item.alias)).toEqual(['gcs']);
+  });
+
+  it('rejects the whole stored list when one connection is unreadable', () => {
+    const valid = catalog('valid');
+    storage.setItem(STORAGE_KEY, JSON.stringify([valid]));
+    expect(loadConnectedCatalogs().map((item) => item.alias)).toEqual(['valid']);
+
+    const azure = legacyProviderCatalog(
+      'abfss',
+      'abfss://lake@acme.dfs.core.windows.net/silver/orders',
+    );
+    storage.setItem(STORAGE_KEY, JSON.stringify([valid, azure]));
+    expect(loadConnectedCatalogs()).toEqual([]);
+  });
+
+  it('loads a stored Delta Sharing connection but hides it with brokered connectors enabled', () => {
+    const shared = catalog('shared');
+    shared.kind = 'delta_share' as never;
+    shared.provider = undefined;
+    shared.storage = 'partner-profile';
+    const table = shared.schemas[0]!.tables[0]!;
+    table.logicalTable!.resource!.providerNamespace = 'axon.delta-sharing/v1';
+    table.catalogMetadataJson = undefined;
+    table.uri = undefined;
+    table.source = undefined;
+    storage.setItem(STORAGE_KEY, JSON.stringify([shared, catalog('events')]));
+
+    const loaded = loadConnectedCatalogs();
+    expect(loaded.map((item) => [item.alias, item.kind])).toEqual([
+      ['shared', 'delta_share'],
+      ['events', 'object_store'],
+    ]);
+    expect(
+      catalogsAvailableForFeatures(loaded, { bffAuthServiceConnectors: true }).map(
+        (item) => item.alias,
+      ),
+    ).toEqual(['events']);
   });
 
   it('fails the whole persisted record closed when one table is malformed', () => {
@@ -727,10 +792,6 @@ describe('connected catalog persistence', () => {
         objectStorage: null,
         uc_full_name: '',
         uc_version: '',
-        ds_mode: 'profile',
-        ds_profile_name: '',
-        ds_endpoint: '',
-        ds_share: '',
       },
     };
 
@@ -802,10 +863,6 @@ describe('connected catalog persistence', () => {
         },
         uc_full_name: '',
         uc_version: '',
-        ds_mode: 'profile',
-        ds_profile_name: '',
-        ds_endpoint: '',
-        ds_share: '',
       },
     };
 
@@ -862,10 +919,6 @@ describe('connected catalog persistence', () => {
         },
         uc_full_name: '',
         uc_version: '',
-        ds_mode: 'profile',
-        ds_profile_name: '',
-        ds_endpoint: '',
-        ds_share: '',
       },
     };
 
@@ -1017,10 +1070,6 @@ async function publicCatalog({
       },
       uc_full_name: '',
       uc_version: '',
-      ds_mode: 'profile',
-      ds_profile_name: '',
-      ds_endpoint: '',
-      ds_share: '',
     },
   });
 }

@@ -37,11 +37,6 @@ export type ConnectForm = {
   uc_full_name: string;
   uc_version: string;
   brokeredDiscovery?: CatalogDiscoverySnapshot;
-  // delta sharing
-  ds_mode: 'profile' | 'manual';
-  ds_profile_name: string;
-  ds_endpoint: string;
-  ds_share: string;
 };
 
 export type ConnectedTableSourceBinding = {

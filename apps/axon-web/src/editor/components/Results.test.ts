@@ -71,7 +71,6 @@ describe('result page notices', () => {
         metrics: undefined,
         events: [],
         history: [],
-        serverFallbackEnabled: false,
         plan: undefined,
         commits: [],
         snapshotPin: null,

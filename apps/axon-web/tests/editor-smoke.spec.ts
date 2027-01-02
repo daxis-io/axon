@@ -113,17 +113,6 @@ test.describe('editor (Phase 1 smoke)', () => {
     ).toBe(false);
   });
 
-  test('fallback environment gate accepts only the server mode', () => {
-    const source = readFileSync(
-      new URL('../src/services/server-fallback.ts', import.meta.url),
-      'utf8',
-    );
-
-    expect(source).toContain("rawMode === 'server'");
-    expect(source).not.toContain("rawMode === 'enabled'");
-    expect(source).not.toContain("rawMode === 'true'");
-  });
-
   test('workspace topbar does not expose placeholder controls', () => {
     const source = readFileSync(new URL('../src/editor/App.tsx', import.meta.url), 'utf8');
 
@@ -1002,7 +991,7 @@ test.describe('editor (Phase 1 smoke)', () => {
     await page.goto('/connect');
 
     await expect(page.getByRole('button', { name: 'Unity Catalog' })).toBeDisabled();
-    await expect(page.getByRole('button', { name: 'Delta Sharing' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Delta Sharing' })).toHaveCount(0);
 
     await page.getByRole('button', { name: 'Connect a source' }).click();
     const dialog = page.getByRole('dialog', { name: 'Connect a Delta source' });
@@ -1020,16 +1009,12 @@ test.describe('editor (Phase 1 smoke)', () => {
     await expect(dialog.locator('.cc-source-row', { hasText: 'Object storage' })).toContainText(
       /Query\s*Browser/i,
     );
-    await expect(dialog.locator('.cc-source-row', { hasText: 'Delta Sharing' })).toContainText(
-      /Snapshot\s*Browser materialized/i,
-    );
+    await expect(dialog.locator('.cc-source-row', { hasText: 'Delta Sharing' })).toHaveCount(0);
+    await expect(dialog).toContainText('Azure storage and Delta Sharing are not supported here.');
 
     const unityCatalogCard = dialog.locator('.cc-source-row', { hasText: 'Unity Catalog' });
-    const deltaSharingCard = dialog.locator('.cc-source-row', { hasText: 'Delta Sharing' });
     await expect(unityCatalogCard).toHaveAttribute('aria-disabled', 'true');
-    await expect(deltaSharingCard).toHaveAttribute('aria-disabled', 'true');
     await expect(unityCatalogCard).toContainText(/coming soon/i);
-    await expect(deltaSharingCard).toContainText(/coming soon/i);
     await expect(dialog.getByRole('button', { name: /Continue/ })).toBeDisabled();
 
     await dialog.locator('.cc-source-row', { hasText: 'Local files' }).click();
@@ -1081,7 +1066,7 @@ test.describe('editor (Phase 1 smoke)', () => {
     await configDialog.getByRole('button', { name: /Google Cloud Storage/ }).click();
     await configDialog.locator('input.has-prefix').fill('acme-lake/silver');
     await expect(configDialog.locator('.prefix')).toHaveText('gs://');
-    await expect(configDialog.getByRole('button', { name: /Azure ADLS Gen2/ })).toBeDisabled();
+    await expect(configDialog.getByRole('button', { name: /Azure/ })).toHaveCount(0);
     await expect(
       configDialog.getByText(
         /secret key|access key|SAS|bearer token|service-account JSON|encrypted/i,
@@ -1576,7 +1561,7 @@ test.describe('editor (Phase 1 smoke)', () => {
     await expect(page.getByText('legacy-uc')).toHaveCount(0);
     await expect(page.getByText('legacy-share')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Unity Catalog' })).toBeDisabled();
-    await expect(page.getByRole('button', { name: 'Delta Sharing' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Delta Sharing' })).toHaveCount(0);
 
     const persisted = await page.evaluate(
       () => localStorage.getItem('axon.connect.catalogs.v1') ?? '',
@@ -2758,10 +2743,6 @@ function connectResultFixture({
       objectStorage: null,
       uc_full_name: '',
       uc_version: '',
-      ds_mode: 'profile',
-      ds_profile_name: '',
-      ds_endpoint: '',
-      ds_share: '',
     },
     selection: { [schemaName]: 'all' },
     discovered: {

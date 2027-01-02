@@ -12,7 +12,6 @@ import { IconBolt, IconChevR, IconPlus, IconSettings } from './components/icons.
 import { displaceActiveEditorExecution } from './execution-ownership.ts';
 import { navigate } from './router.tsx';
 import { CONNECTOR_FEATURES } from '../services/connector-features.ts';
-import { SERVER_QUERY_FALLBACK_ENABLED } from '../services/server-fallback.ts';
 import {
   selectAvailableConnectedCatalogs,
   selectConnectionActions,
@@ -65,7 +64,6 @@ export function ConnectPage() {
     0,
   );
   const unityCatalogAvailability = availabilityForSource('unity_catalog', CONNECTOR_FEATURES);
-  const deltaSharingAvailability = availabilityForSource('delta_share', CONNECTOR_FEATURES);
 
   return (
     <div className="cc-page">
@@ -100,7 +98,6 @@ export function ConnectPage() {
             <svg className="wire" viewBox="0 0 220 132" fill="none">
               <path d="M58,40 C88,40 100,68 120,72" strokeDasharray="3 3" />
               <path d="M114,82 C130,90 132,98 130,110" strokeDasharray="3 3" />
-              <path d="M178,42 C160,52 148,60 138,68" strokeDasharray="3 3" />
             </svg>
             <div className="chip local">
               <span className="g">L</span> orders.parquet
@@ -111,9 +108,6 @@ export function ConnectPage() {
             <div className="chip uc">
               <span className="g">UC</span> main.analytics
             </div>
-            <div className="chip ds">
-              <span className="g">DS</span> acme-partner.share
-            </div>
             <div className="chip flow">
               <IconBolt size={9} style={{ color: 'var(--accent)' }} /> SQL · Axon
             </div>
@@ -121,9 +115,9 @@ export function ConnectPage() {
 
           <h1>Connect a Delta source</h1>
           <p>
-            Axon ships with a browser-local sample catalog. Object storage sources should resolve
-            snapshots in the browser; governed UC and Delta Sharing flows can still use brokered
-            contracts when policy requires them.
+            Axon ships with a browser-local sample catalog. Local folders and public object storage
+            are read in the browser. Unity Catalog reads need an authenticated Axon broker. Azure
+            storage and Delta Sharing are not supported here.
           </p>
 
           <div className="cc-page-actions">
@@ -155,15 +149,6 @@ export function ConnectPage() {
               onClick={() => open(2, 'unity_catalog')}
             >
               Unity Catalog
-            </button>
-            <span>·</span>
-            <button
-              type="button"
-              disabled={!deltaSharingAvailability.enabled}
-              title={deltaSharingAvailability.enabled ? undefined : deltaSharingAvailability.reason}
-              onClick={() => open(2, 'delta_share')}
-            >
-              Delta Sharing
             </button>
             {availabilityForSource('turntable_preview', CONNECTOR_FEATURES).enabled && (
               <>
@@ -210,7 +195,6 @@ export function ConnectPage() {
           <ConnectModal
             initialStep={modalStep}
             initialSource={modalSource}
-            serverFallbackEnabled={SERVER_QUERY_FALLBACK_ENABLED}
             connectorFeatures={CONNECTOR_FEATURES}
             onClose={() => setModalOpen(false)}
             onConnect={onConnect}
@@ -238,12 +222,10 @@ function glyphLabel(c: ConnectedCatalog) {
   if (c.kind === 'local') return 'L';
   if (c.kind === 'unity_catalog') return 'UC';
   if (c.kind === 'turntable_preview') return 'TT';
-  if (c.kind === 'delta_share') return 'DS';
   return (c.provider || 'OS').toUpperCase();
 }
 function glyphClass(c: ConnectedCatalog) {
   if (c.kind === 'local') return 'local';
   if (c.kind === 'unity_catalog' || c.kind === 'turntable_preview') return 'uc';
-  if (c.kind === 'delta_share') return 'ds';
   return c.provider || 'gcs';
 }

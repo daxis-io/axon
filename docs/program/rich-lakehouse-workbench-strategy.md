@@ -77,8 +77,7 @@ The following statements describe landed implementation, not the target architec
   retain their existing strong-identity gates.
 - **Contract substrate has landed:** Buf-managed `axon/common/v1`,
   `axon/catalog/v1`, `axon/dataaccess/v1`, `axon/exec/v1`, and `axon/fs/v1`
-  messages have generated TypeScript output. Buffa Rust output exists for
-  common, data-access, execution, and filesystem proof, not catalog. The
+  messages have generated TypeScript output. The
   filesystem package is messages-only substrate; its E8 provider, adapter, UI,
   and runtime adoption remain proposed. Axon has completed E9 local/public
   adoption. App-layer E1 `CatalogProvider` discovery has landed for local Delta

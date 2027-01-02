@@ -60,7 +60,7 @@ describe('tabs slice', () => {
   it('adds SQL tabs using the provided default target and activates them', () => {
     const store = createAxonClientStore({ storage: createMemoryClientStateStorage() });
 
-    selectTabActions(store.getState()).addSqlTab('native');
+    selectTabActions(store.getState()).addSqlTab('browser_wasm');
 
     const { items, activeTabId } = selectTabs(store.getState());
     const added = items[2];
@@ -72,7 +72,7 @@ describe('tabs slice', () => {
       sql: 'SELECT ',
       dirty: true,
       pin: null,
-      preferred: 'native',
+      preferred: 'browser_wasm',
     });
     expect(added?.id).toMatch(/^q3-[a-z0-9]{4}$/);
     expect(activeTabId).toBe(added?.id);
@@ -127,11 +127,11 @@ describe('tabs slice', () => {
     const store = createAxonClientStore({ storage: createMemoryClientStateStorage() });
     const actions = selectTabActions(store.getState());
 
-    actions.setActivePreferred('native');
+    actions.setActivePreferred('browser_wasm');
     actions.toggleActivePin(42);
 
     expect(selectActiveSqlTab(store.getState())).toMatchObject({
-      preferred: 'native',
+      preferred: 'browser_wasm',
       pin: 42,
     });
 
@@ -206,7 +206,7 @@ describe('tabs slice', () => {
       sql: 'SELECT revenue FROM daily_revenue',
       dirty: false,
       pin: null,
-      preferred: 'native',
+      preferred: 'browser_wasm',
       savedQueryId: 'saved-1',
     });
     expect(selectTabs(store.getState()).items).toHaveLength(3);
@@ -235,7 +235,7 @@ describe('tabs slice', () => {
     const first = createAxonClientStore({ storage });
     const actions = selectTabActions(first.getState());
 
-    actions.addSqlTab('auto');
+    actions.addSqlTab('browser_wasm');
     actions.updateActiveSql('SELECT 42');
     actions.toggleActivePin(5);
     actions.markActiveSaved('answer.sql');
@@ -259,7 +259,7 @@ describe('tabs slice', () => {
           sql: 'SELECT 42',
           dirty: false,
           pin: 5,
-          preferred: 'auto',
+          preferred: 'browser_wasm',
         },
       ],
     });
@@ -371,10 +371,25 @@ describe('tabs slice', () => {
           sql: 'SELECT 1',
           dirty: true,
           pin: 7,
-          preferred: 'native',
+          preferred: 'browser_wasm',
           savedQueryId: 'safe-saved-query',
         },
       ],
+    });
+  });
+
+  it.each(['auto', 'native'])('keeps a stored tab that used the removed %s target', (preferred) => {
+    const tab = { kind: 'sql', id: 'old', title: 'old.sql', sql: 'SELECT 1', dirty: true, pin: 7 };
+    const storage = createMemoryClientStateStorage({
+      [CLIENT_STATE_STORAGE_KEY]: JSON.stringify({
+        version: 1,
+        state: { tabs: { activeTabId: 'old', items: [{ ...tab, preferred }] } },
+      }),
+    });
+
+    expect(selectTabs(createAxonClientStore({ storage }).getState())).toEqual({
+      activeTabId: 'old',
+      items: [{ ...tab, preferred: 'browser_wasm' }],
     });
   });
 });
