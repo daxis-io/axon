@@ -3654,6 +3654,7 @@ fn validate_uniform_schema_rejects_mixed_logical_types_with_the_same_physical_ty
                     row_count: 3,
                     fields: vec![BrowserParquetField {
                         name: "name".to_string(),
+                        path: vec!["name".to_string()],
                         physical_type: BrowserParquetPhysicalType::ByteArray,
                         logical_type: Some(BrowserParquetLogicalType::String),
                         converted_type: Some(BrowserParquetConvertedType::Utf8),
@@ -3679,6 +3680,7 @@ fn validate_uniform_schema_rejects_mixed_logical_types_with_the_same_physical_ty
                     row_count: 4,
                     fields: vec![BrowserParquetField {
                         name: "name".to_string(),
+                        path: vec!["name".to_string()],
                         physical_type: BrowserParquetPhysicalType::ByteArray,
                         logical_type: None,
                         converted_type: None,
@@ -4949,6 +4951,7 @@ fn bootstrapped_file_without_etag(
 fn required_field(name: &str, physical_type: BrowserParquetPhysicalType) -> BrowserParquetField {
     BrowserParquetField {
         name: name.to_string(),
+        path: vec![name.to_string()],
         physical_type,
         logical_type: None,
         converted_type: None,

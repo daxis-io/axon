@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -713,7 +713,9 @@ impl fmt::Display for BrowserParquetRepetition {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrowserParquetField {
+    /// The path joined with dots, which does not tell a nested field from a name with a dot.
     pub name: String,
+    pub path: Vec<String>,
     pub physical_type: BrowserParquetPhysicalType,
     pub logical_type: Option<BrowserParquetLogicalType>,
     pub converted_type: Option<BrowserParquetConvertedType>,
@@ -1373,11 +1375,14 @@ impl BootstrappedBrowserSnapshot {
     }
 
     /// Narrows an over-budget SDK scan using only the footers read during this bootstrap.
-    /// The caller must not reuse a narrowed snapshot across queries.
+    /// The caller must not reuse a narrowed snapshot across queries. `readable_values` gives the
+    /// values that a column can return. A file with any other value stays, so that its error is not
+    /// hidden. It gives none for a column whose statistics must not affect the query.
     pub fn retain_datafusion_footer_candidates(
         &mut self,
         table_name: &str,
         sql: &str,
+        readable_values: impl Fn(&BrowserParquetField) -> Option<RangeInclusive<i64>>,
         identity_matches: impl Fn(&BootstrappedBrowserFile) -> bool,
     ) -> usize {
         let Ok(analyzed) = analyze_datafusion_prebootstrap_query(sql, table_name) else {
@@ -1418,10 +1423,17 @@ impl BootstrappedBrowserSnapshot {
                 .filter(|field| field.name.eq_ignore_ascii_case(&name))
                 .count()
                 != 1
-            || !schema.fields.iter().any(|field| field.name == name)
         {
             return 0;
         }
+        let Some(readable) = schema
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .and_then(readable_values)
+        else {
+            return 0;
+        };
         let Some(constraint) = lower_file_stats_pruning_constraint(
             selection,
             PruningColumns::Exact(&BTreeSet::from([name.clone()])),
@@ -1434,7 +1446,8 @@ impl BootstrappedBrowserSnapshot {
                     .footer_pruning_bounds
                     .get(&name)
                     .is_none_or(|&(min, max)| {
-                        integer_stats_constraint_matches(min, max, constraint.comparison)
+                        !(readable.contains(&min) && readable.contains(&max))
+                            || integer_stats_constraint_matches(min, max, constraint.comparison)
                     })
         };
         // Keep a schema-bearing selection for empty results, as with prebootstrap pruning.

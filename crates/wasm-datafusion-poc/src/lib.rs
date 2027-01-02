@@ -36,7 +36,8 @@ use std::{
 use arrow_array::{new_null_array, Int32Array, RecordBatch, RecordBatchOptions, StringArray};
 use arrow_ipc::writer::StreamWriter;
 pub use arrow_schema::DataType as DeltaTableFieldDataType;
-use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, TableReference};
@@ -1889,10 +1890,32 @@ async fn stream_planned_scan_targets(
             state.cancellation.check_cancelled_at("scan stream")?;
             let target = scan_target_for_planned_index(state.descriptor.as_ref(), file_index)?;
 
+            let missing = state
+                .file_schema_prefixes
+                .get(&target.path)
+                .map(|&physical_fields| {
+                    state
+                        .descriptor
+                        .schema
+                        .fields()
+                        .iter()
+                        .filter(|field| !state.descriptor.partition_columns.contains(field.name()))
+                        .skip(physical_fields)
+                        .filter(|field| state.required_columns.contains(field.name()))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let absent_columns = missing
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>();
+
             let scan = stream_scan_target_batches_with_conjunctive_row_group_pruning(
                 &state.reader,
                 &target,
                 &state.required_columns,
+                &absent_columns,
                 &state.partition_column_types,
                 None,
                 &state.row_group_predicates,
@@ -1911,23 +1934,12 @@ async fn stream_planned_scan_targets(
             record_scan_parquet_metrics(&state.metrics, metrics_snapshot.clone());
             validate_scan_budget_for_metrics(&metrics_snapshot, state.query_budget)?;
             state.current_metrics = Some(scan.metrics);
-            state.current_batches = Some(match state.file_schema_prefixes.get(&target.path) {
-                Some(&physical_fields) => {
-                    let missing = state
-                        .descriptor
-                        .schema
-                        .fields()
-                        .iter()
-                        .filter(|field| !state.descriptor.partition_columns.contains(field.name()))
-                        .skip(physical_fields)
-                        .filter(|field| state.required_columns.contains(field.name()))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    scan.batches
-                        .map(move |batch| fill_snapshot_columns(batch?, &missing))
-                        .boxed()
-                }
-                None => scan.batches,
+            state.current_batches = Some(if missing.is_empty() {
+                scan.batches
+            } else {
+                scan.batches
+                    .map(move |batch| fill_snapshot_columns(batch?, &missing))
+                    .boxed()
             });
         }
     })
@@ -1944,16 +1956,6 @@ fn fill_snapshot_columns(
         return Ok(batch);
     }
     let schema = batch.schema();
-    if missing
-        .iter()
-        .any(|field| schema.field_with_name(field.name()).is_ok())
-    {
-        return Err(QueryError::new(
-            QueryErrorCode::ObjectStoreProtocol,
-            "Parquet schema changed after Kernel scan admission",
-            runtime_target(),
-        ));
-    }
     let fields = schema
         .fields()
         .iter()
@@ -2101,6 +2103,24 @@ fn delta_active_file_to_scan_target(active_file: &DeltaActiveFile) -> DataFusion
     })
 }
 
+/// Whether a column stored as `stored` can be returned as `declared` without changing a value.
+///
+/// Besides equal types, this admits other encodings of the declared logical type: millisecond
+/// timestamps, strings without the Parquet string annotation, and integers stored as 32 bits. A
+/// stored integer that does not fit the declared type is an error when it is read.
+pub fn parquet_type_reads_as(stored: &DataType, declared: &DataType) -> bool {
+    stored == declared
+        || match (stored, declared) {
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, stored_zone),
+                DataType::Timestamp(TimeUnit::Microsecond, declared_zone),
+            ) => stored_zone == declared_zone,
+            (DataType::Binary, DataType::Utf8)
+            | (DataType::Int32, DataType::Int8 | DataType::Int16 | DataType::Int64) => true,
+            _ => false,
+        }
+}
+
 fn align_record_batch_to_schema(
     batch: RecordBatch,
     schema: SchemaRef,
@@ -2115,8 +2135,29 @@ fn align_record_batch_to_schema(
         .project(&projection)
         .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
 
+    let columns = projected
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() != field.data_type()
+                && parquet_type_reads_as(column.data_type(), field.data_type())
+            {
+                // A value that does not convert is an error, not a null.
+                let options = CastOptions {
+                    safe: false,
+                    ..CastOptions::default()
+                };
+                cast_with_options(column, field.data_type(), &options)
+            } else {
+                Ok(Arc::clone(column))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+
     let options = RecordBatchOptions::new().with_row_count(Some(projected.num_rows()));
-    RecordBatch::try_new_with_options(schema, projected.columns().to_vec(), &options)
+    RecordBatch::try_new_with_options(schema, columns, &options)
         .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
 }
 
@@ -3493,10 +3534,6 @@ mod tests {
         assert_eq!(filled.num_rows(), 2);
         assert_eq!(filled.column(0).data_type(), &DataType::Int64);
         assert_eq!(filled.column(0).null_count(), 2);
-        assert_eq!(
-            fill_snapshot_columns(filled, &[field]).unwrap_err().code,
-            QueryErrorCode::ObjectStoreProtocol
-        );
     }
     use std::io::{Read, Write};
     use std::net::TcpListener;

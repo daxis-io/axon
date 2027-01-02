@@ -245,7 +245,9 @@ pub enum ParquetRepetition {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParquetColumnField {
+    /// The path joined with dots, which does not tell a nested field from a name with a dot.
     pub name: String,
+    pub path: Vec<String>,
     pub physical_type: ParquetPhysicalType,
     pub logical_type: Option<ParquetLogicalType>,
     pub converted_type: Option<ParquetConvertedType>,
@@ -1951,6 +1953,16 @@ pub trait ScanTargetMetricsHandle {
     fn snapshot(&self) -> ScanTargetMetricsSnapshot;
 }
 
+/// Whether a file that has no top-level column of this name may hold it under other capitals or as
+/// a struct. `path` is the path of one of the file's columns.
+///
+/// A nested field whose joined path equals the name counts too, because scans select by joined path.
+pub fn column_path_may_hold(path: &[String], name: &str) -> bool {
+    path.first()
+        .is_some_and(|root| root.eq_ignore_ascii_case(name))
+        || path.join(".").eq_ignore_ascii_case(name)
+}
+
 pub struct ScanTargetBatchStream<S> {
     pub batches: S,
     pub metrics: Arc<dyn ScanTargetMetricsHandle + Send + Sync>,
@@ -3590,6 +3602,7 @@ pub async fn stream_scan_target_batches_with_adaptive_page_index_policy(
         reader,
         target,
         required_columns,
+        &[],
         partition_column_types,
         request_timeout,
         row_group_predicate
@@ -3608,11 +3621,15 @@ pub async fn stream_scan_target_batches_with_adaptive_page_index_policy(
 
 /// Streams groups that could match every supported conjunct. Page selection still uses at most
 /// one predicate, and the caller owns residual filtering.
+///
+/// `absent_columns` are those that an earlier read of the footer did not find. The scan refuses a
+/// file that holds one of them, because the caller would return nulls for its values.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
     reader: &HttpRangeReader,
     target: &ScanTarget,
     required_columns: &[String],
+    absent_columns: &[String],
     partition_column_types: &BTreeMap<String, PartitionColumnType>,
     request_timeout: Option<Duration>,
     row_group_predicates: &[ParquetRowGroupPruningPredicate],
@@ -3658,7 +3675,10 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
     }
     let decode_context = async_reader.adaptive_page_index_context.clone();
     let fallback_reader = async_reader.clone();
-    let mut reader_options = ArrowReaderOptions::new();
+    // A caller that expects a schema derived it from the Parquet types. An embedded Arrow schema would
+    // decode the same values as another type, such as a large or view string.
+    let mut reader_options =
+        ArrowReaderOptions::new().with_skip_arrow_metadata(expected_schema.is_some());
     let open_error = |error| {
         query_error_from_parquet_error(error, |message| {
             format!(
@@ -3671,6 +3691,21 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
         ArrowReaderMetadata::load_async(&mut async_reader, reader_options.clone())
             .await
             .map_err(open_error)?;
+    let appeared = arrow_metadata
+        .parquet_schema()
+        .columns()
+        .iter()
+        .any(|column| {
+            absent_columns
+                .iter()
+                .any(|name| column_path_may_hold(column.path().parts(), name))
+        });
+    if appeared {
+        return Err(parquet_protocol_error(format!(
+            "Parquet schema of file '{}' changed after Kernel scan admission",
+            target.path
+        )));
+    }
     let expected_decimals = expected_schema.filter(|schema| {
         schema
             .fields()
@@ -3717,8 +3752,13 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
                 return false;
             };
             signed_arrow_width(builder.schema(), name) == Some(width)
-                && expected_schema
-                    .is_none_or(|schema| signed_arrow_width(schema, name) == Some(width))
+                && expected_schema.is_none_or(|schema| {
+                    // The comparison is between values, so a wider type gives the same answer.
+                    // Skipping data read as a narrower type could hide a value that does not fit.
+                    signed_arrow_width(schema, name).is_some_and(|declared| {
+                        declared >= width || integer_column_fits(builder.metadata(), name, declared)
+                    })
+                })
         };
         let row_group_predicate = row_group_predicates.iter().find(compatible);
         let row_group_plan = plan_parquet_row_group_conjuncts(
@@ -4849,10 +4889,17 @@ fn projection_mask_for_required_columns(
             }
         }
     }
-    let columns = projected
-        .keys()
-        .filter(|name| !target.partition_values.contains_key(*name));
-    let mask = ProjectionMask::columns(schema, columns.map(String::as_str));
+    // By whole path. `ProjectionMask::columns` would split a top-level name that contains a dot.
+    let leaves = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| {
+            let name = column.path().string();
+            projected.contains_key(&name) && !target.partition_values.contains_key(&name)
+        })
+        .map(|(leaf, _)| leaf);
+    let mask = ProjectionMask::leaves(schema, leaves);
     Ok((mask, projected))
 }
 
@@ -5961,11 +6008,12 @@ fn decimal_scan_schema(
 ) -> Result<Option<Arc<ArrowSchema>>, QueryError> {
     let mut projected_decimal = false;
     for (index, column) in parquet_schema.columns().iter().enumerate() {
-        if column.converted_type() != RawParquetConvertedType::DECIMAL
-            && !matches!(
-                column.logical_type_ref(),
-                Some(RawParquetLogicalType::Decimal { .. })
-            )
+        if !projection.leaf_included(index)
+            || (column.converted_type() != RawParquetConvertedType::DECIMAL
+                && !matches!(
+                    column.logical_type_ref(),
+                    Some(RawParquetLogicalType::Decimal { .. })
+                ))
         {
             continue;
         }
@@ -5979,7 +6027,7 @@ fn decimal_scan_schema(
                 runtime_target(),
             ));
         }
-        projected_decimal |= projection.leaf_included(index);
+        projected_decimal = true;
     }
     if !projected_decimal
         && !expected
@@ -6169,6 +6217,24 @@ fn signed_integer_stats_column(metadata: &ParquetMetaData, name: &str) -> Option
     Some((index, width))
 }
 
+/// Whether exact statistics prove that every value of a column fits a signed type of `width` bits.
+fn integer_column_fits(metadata: &ParquetMetaData, name: &str, width: i8) -> bool {
+    let Some((index, stored_width)) = signed_integer_stats_column(metadata, name) else {
+        return false;
+    };
+    let max_value = i64::MAX >> (64 - width);
+    metadata.row_groups().iter().all(|group| {
+        let all_null = || {
+            let nulls = group.column(index).statistics()?.null_count_opt()?;
+            Some(u64::try_from(group.num_rows()).ok()? == nulls)
+        };
+        ordered_integer_stats(group, index, stored_width)
+            .map(|(min, max)| min >= !max_value && max <= max_value)
+            .or_else(all_null)
+            .unwrap_or(false)
+    })
+}
+
 fn ordered_integer_stats(
     row_group: &parquet::file::metadata::RowGroupMetaData,
     column_index: usize,
@@ -6228,6 +6294,7 @@ fn parquet_field_from_descriptor(
 
     ParquetColumnField {
         name: column.path().string(),
+        path: column.path().parts().to_vec(),
         physical_type: parquet_physical_type(column.physical_type()),
         logical_type,
         converted_type,

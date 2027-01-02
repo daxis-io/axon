@@ -891,6 +891,117 @@ fn descriptor_schema() -> SchemaRef {
     ]))
 }
 
+/// Admission found that the file lacks the last column. The scan reads the footer again.
+#[test]
+fn a_column_that_appeared_after_admission_is_refused_in_any_shape() {
+    let _guard = PARQUET_SCAN_TEST_LOCK
+        .lock()
+        .expect("Parquet scan tests should serialize local HTTP servers");
+    test_runtime().block_on(async {
+        for (declared, stored, appeared) in [
+            ("customer", "REQUIRED INT64 other;", false),
+            ("customer", "REQUIRED INT64 customer.secret;", false),
+            ("customer", "REQUIRED INT64 customer;", true),
+            ("customer", "REQUIRED INT64 Customer;", true),
+            (
+                "customer",
+                "REQUIRED group customer { REQUIRED INT64 name; }",
+                true,
+            ),
+            (
+                "customer",
+                "REQUIRED group Customer { REQUIRED INT64 name; }",
+                true,
+            ),
+            ("customer.details", "REQUIRED INT64 customer.details;", true),
+            (
+                "customer.details",
+                "REQUIRED group customer.details { REQUIRED INT64 name; }",
+                true,
+            ),
+            (
+                "customer.details",
+                "REQUIRED group customer { REQUIRED INT64 details; }",
+                true,
+            ),
+        ] {
+            let schema = format!("message schema {{ REQUIRED INT64 id; {stored} }}");
+            let mut bytes = Vec::new();
+            let mut writer = SerializedFileWriter::new(
+                &mut bytes,
+                Arc::new(parse_message_type(&schema).unwrap()),
+                Arc::new(WriterProperties::builder().build()),
+            )
+            .unwrap();
+            let mut group = writer.next_row_group().unwrap();
+            while let Some(mut column) = group.next_column().unwrap() {
+                column
+                    .typed::<Int64Type>()
+                    .write_batch(&[7], None, None)
+                    .unwrap();
+                column.close().unwrap();
+            }
+            group.close().unwrap();
+            writer.close().unwrap();
+            let size_bytes = bytes.len() as u64;
+            let server = RequestCapturingServer::new(bytes);
+            let mut engine = WasmDataFusionEngine::new();
+            engine
+                .open_delta_table_with_file_schema_prefixes(
+                    DeltaTableDescriptor {
+                        table_name: "events".into(),
+                        table_version: 1,
+                        schema: Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::Int64, true),
+                            Field::new(declared, DataType::Int64, true),
+                        ])),
+                        partition_columns: Vec::new(),
+                        partition_column_types: BTreeMap::new(),
+                        active_files: vec![DeltaActiveFile {
+                            path: "part.parquet".into(),
+                            url: server.url(),
+                            size_bytes,
+                            partition_values: BTreeMap::new(),
+                            object_etag: None,
+                            stats_json: None,
+                            deletion_vector: None,
+                        }],
+                    },
+                    BTreeMap::from([("part.parquet".to_string(), 1)]),
+                )
+                .await
+                .unwrap();
+            let all = engine.sql_to_record_batches("SELECT * FROM events").await;
+            if appeared {
+                let error = all
+                    .err()
+                    .unwrap_or_else(|| panic!("{declared}: {stored} read as null"));
+                assert_eq!(
+                    error.code,
+                    QueryErrorCode::ObjectStoreProtocol,
+                    "{stored}: {}",
+                    error.message
+                );
+            } else {
+                let (_, batches) =
+                    all.unwrap_or_else(|error| panic!("{stored}: {}", error.message));
+                assert_eq!(
+                    batches
+                        .iter()
+                        .map(|b| b.column(1).null_count())
+                        .sum::<usize>(),
+                    1
+                );
+            }
+            // A query that does not read the column is unaffected.
+            engine
+                .sql_to_record_batches("SELECT id FROM events")
+                .await
+                .unwrap();
+        }
+    });
+}
+
 fn mixed_case_descriptor_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("Id", DataType::Int64, false),

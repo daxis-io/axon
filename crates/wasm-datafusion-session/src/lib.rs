@@ -35,18 +35,19 @@ pub use arrow_ipc_table::{
     DEFAULT_ARROW_IPC_TABLE_MAX_ROWS,
 };
 
+use wasm_datafusion_poc::{
+    parquet_type_reads_as, BrowserQueryCancellation, CursorFault, DataFusionIpcCursor,
+    DataFusionScanMetricsSummary, DeltaTableDescriptor, DeltaTableFieldDataType, DeltaTableSchema,
+    DeltaTableSchemaField, IpcCursorItem, QueryCancelHandle, QueryTerminal, WasmDataFusionEngine,
+};
 pub use wasm_datafusion_poc::{
     resolve_kernel_snapshot, ArrowIpcPhase, BrowserDataFusionMemoryMetrics, IpcCursorMetrics,
     IpcPreview, IpcStreamLimits, IpcTransportChunk, KernelReplayUsage, ManifestLogObject,
     QueryTerminalStatus,
 };
-use wasm_datafusion_poc::{
-    BrowserQueryCancellation, CursorFault, DataFusionIpcCursor, DataFusionScanMetricsSummary,
-    DeltaTableDescriptor, DeltaTableFieldDataType, DeltaTableSchema, DeltaTableSchemaField,
-    IpcCursorItem, QueryCancelHandle, QueryTerminal, WasmDataFusionEngine,
-};
+use wasm_parquet_engine::column_path_may_hold;
 use wasm_query_runtime::{
-    runtime_target, BootstrappedBrowserSnapshot, BrowserExecutionBudget,
+    runtime_target, BootstrappedBrowserFile, BootstrappedBrowserSnapshot, BrowserExecutionBudget,
     BrowserParquetConvertedType, BrowserParquetField, BrowserParquetLogicalType,
     BrowserParquetPhysicalType, BrowserParquetRepetition, BrowserParquetTimeUnit,
     BrowserPrebootstrapPruningSummary, BrowserRuntimeConfig, BrowserRuntimeInstant,
@@ -934,6 +935,7 @@ impl BrowserDataFusionSession {
             cached_prepared,
             pending_reuse_metrics,
             use_footer_admission,
+            kernel_schema,
         ) = {
             let table = self
                 .tables
@@ -945,6 +947,7 @@ impl BrowserDataFusionSession {
                 table.last_prepared.clone(),
                 table.pending_reuse_metrics,
                 table.use_footer_admission,
+                table.kernel_schema.clone(),
             )
         };
 
@@ -1012,11 +1015,37 @@ impl BrowserDataFusionSession {
                 .iter()
                 .filter_map(|file| Some((file.path.as_str(), file.object_etag.as_deref()?)))
                 .collect::<BTreeMap<_, _>>();
-            bootstrapped_snapshot.retain_datafusion_footer_candidates(name, sql, |file| {
-                expected_etags
-                    .get(file.path())
-                    .is_none_or(|etag| file.object_etag() == Some(etag.trim()))
-            }) as u64
+            let readable_values = |stored: &BrowserParquetField| {
+                let Some(declared) = &kernel_schema else {
+                    return Some(i64::MIN..=i64::MAX);
+                };
+                let field = declared
+                    .fields
+                    .iter()
+                    .find(|field| stored.path == [field.name.as_str()])?;
+                let stored_type = datafusion_data_type_from_parquet_field(stored).ok()?;
+                if !parquet_type_reads_as(&stored_type, &field.data_type) {
+                    return None;
+                }
+                // Footer bounds exist only for integers, and conversion keeps their values.
+                match field.data_type {
+                    DeltaTableFieldDataType::Int8 => Some(i8::MIN.into()..=i8::MAX.into()),
+                    DeltaTableFieldDataType::Int16 => Some(i16::MIN.into()..=i16::MAX.into()),
+                    DeltaTableFieldDataType::Int32 => Some(i32::MIN.into()..=i32::MAX.into()),
+                    DeltaTableFieldDataType::Int64 => Some(i64::MIN..=i64::MAX),
+                    _ => None,
+                }
+            };
+            bootstrapped_snapshot.retain_datafusion_footer_candidates(
+                name,
+                sql,
+                readable_values,
+                |file| {
+                    expected_etags
+                        .get(file.path())
+                        .is_none_or(|etag| file.object_etag() == Some(etag.trim()))
+                },
+            ) as u64
         } else {
             0
         };
@@ -1249,82 +1278,17 @@ fn datafusion_delta_schema(
 ) -> Result<(DeltaTableSchema, BTreeMap<String, usize>), QueryError> {
     let mut fields = Vec::new();
     let mut field_names = BTreeSet::new();
-    let mut prefixes = BTreeMap::new();
 
     if let Some(bootstrapped) = bootstrapped.filter(|snapshot| !snapshot.active_files().is_empty())
     {
-        let partition_columns = descriptor_partition_columns(descriptor);
-        let uniform = bootstrapped.validate_uniform_schema();
-        let logical_fields = kernel_schema.map(|schema| {
-            schema
-                .fields
-                .iter()
-                .filter(|field| !partition_columns.contains(&field.name))
-                .cloned()
-                .collect::<Vec<_>>()
-        });
-        // A Kernel snapshot may retain older files without newly added nullable columns.
-        if let Some(logical_fields) = logical_fields.filter(|logical| {
-            !uniform.as_ref().is_ok_and(|physical| {
-                logical.iter().all(|field| {
-                    physical
-                        .fields
-                        .iter()
-                        .any(|present| present.name == field.name)
-                })
-            })
-        }) {
-            for file in bootstrapped.active_files() {
-                if !file.partition_values().keys().eq(partition_columns.iter()) {
-                    return Err(session_execution_error(
-                        "Kernel snapshot file has incompatible partition columns",
-                    ));
-                }
-                let physical = file
-                    .metadata()
-                    .fields
-                    .iter()
-                    .map(datafusion_schema_field_from_parquet_field)
-                    .collect::<Result<Vec<_>, _>>()?;
-                if physical.len() > logical_fields.len()
-                    || !physical
-                        .iter()
-                        .zip(&logical_fields)
-                        .all(|(actual, expected)| {
-                            actual.name == expected.name
-                                && actual.data_type == expected.data_type
-                                && (!actual.nullable || expected.nullable)
-                        })
-                    || logical_fields[physical.len()..]
-                        .iter()
-                        .any(|field| !field.nullable)
-                {
-                    return Err(session_execution_error(format!(
-                        "Parquet file '{}' does not match the selected Kernel schema",
-                        file.path()
-                    )));
-                }
-                if physical.len() < logical_fields.len() {
-                    if file
-                        .object_etag()
-                        .and_then(strong_quoted_object_etag)
-                        .is_none()
-                    {
-                        return Err(session_execution_error(format!(
-                            "Parquet file '{}' requires a strong identity for missing Kernel columns",
-                            file.path()
-                        )));
-                    }
-                    prefixes.insert(file.path().to_string(), physical.len());
-                }
-            }
-            field_names.extend(logical_fields.iter().map(|field| field.name.clone()));
-            fields = logical_fields;
-        } else {
-            for field in uniform?.fields {
-                if field_names.insert(field.name.clone()) {
-                    fields.push(datafusion_schema_field_from_parquet_field(&field)?);
-                }
+        if let Some(declared) = kernel_schema {
+            return declared_delta_schema(descriptor, bootstrapped, declared);
+        }
+        // A Parquet dataset declares no schema. A Delta caller that omits it gets the same
+        // treatment, so the web app refuses to open a table without one.
+        for field in bootstrapped.validate_uniform_schema()?.fields {
+            if field_names.insert(field.name.clone()) {
+                fields.push(datafusion_schema_field_from_parquet_field(&field)?);
             }
         }
     } else if let Some(kernel_schema) = kernel_schema {
@@ -1342,7 +1306,144 @@ fn datafusion_delta_schema(
         }
     }
 
+    Ok((DeltaTableSchema::new(fields), BTreeMap::new()))
+}
+
+/// Takes the table's columns from its declared schema and checks that every file can supply them.
+///
+/// Files are matched by column name. Their undeclared columns are ignored, and so is a physical copy
+/// of a partition column, whose value comes from the log. Also returns, for each file that lacks the
+/// last declared columns, how many data columns it does hold.
+fn declared_delta_schema(
+    descriptor: &BrowserHttpSnapshotDescriptor,
+    bootstrapped: &BootstrappedBrowserSnapshot,
+    declared: &DeltaTableSchema,
+) -> Result<(DeltaTableSchema, BTreeMap<String, usize>), QueryError> {
+    let partition_columns = descriptor_partition_columns(descriptor);
+    if let Some(column) = partition_columns
+        .iter()
+        .find(|column| !declared.fields.iter().any(|field| field.name == **column))
+    {
+        return Err(session_execution_error(format!(
+            "partition column '{column}' is not in the selected Kernel schema"
+        )));
+    }
+    let data_fields = declared
+        .fields
+        .iter()
+        .filter(|field| !partition_columns.contains(&field.name))
+        .collect::<Vec<_>>();
+
+    let mut prefixes = BTreeMap::new();
+    for file in bootstrapped.active_files() {
+        if !file.partition_values().keys().eq(partition_columns.iter()) {
+            return Err(session_execution_error(
+                "Kernel snapshot file has incompatible partition columns",
+            ));
+        }
+        let held = held_declared_columns(file, &data_fields)?;
+        if held < data_fields.len() {
+            if !has_usable_identity(descriptor, file) {
+                return Err(session_execution_error(format!(
+                    "Parquet file '{}' requires a strong identity for missing Kernel columns",
+                    file.path()
+                )));
+            }
+            prefixes.insert(file.path().to_string(), held);
+        }
+    }
+
+    let fields = declared
+        .fields
+        .iter()
+        .map(|field| {
+            let mut field = field.clone();
+            if partition_columns.contains(&field.name) {
+                field.data_type = datafusion_partition_column_type(descriptor, &field.name)?;
+            }
+            Ok(field)
+        })
+        .collect::<Result<Vec<_>, QueryError>>()?;
     Ok((DeltaTableSchema::new(fields), prefixes))
+}
+
+/// Counts the declared data columns that a file holds. Refuses the file unless the ones it lacks are
+/// nullable and come last.
+fn held_declared_columns(
+    file: &BootstrappedBrowserFile,
+    data_fields: &[&DeltaTableSchemaField],
+) -> Result<usize, QueryError> {
+    let mismatch = |field: &DeltaTableSchemaField, reason: String| {
+        session_execution_error(format!(
+            "Parquet file '{}' does not match the selected Kernel schema: column '{}' {reason}",
+            file.path(),
+            field.name
+        ))
+    };
+    let physical = &file.metadata().fields;
+    let mut first_missing = None;
+    for (index, field) in data_fields.iter().enumerate() {
+        let mut matches = physical
+            .iter()
+            .filter(|stored| stored.path == [field.name.as_str()]);
+        let Some(stored) = matches.next() else {
+            // Nulls would hide the values of a column that the file holds in another form.
+            if physical
+                .iter()
+                .any(|stored| column_path_may_hold(&stored.path, &field.name))
+            {
+                return Err(mismatch(
+                    field,
+                    "has an unsupported name or shape in the file".to_string(),
+                ));
+            }
+            if !field.nullable {
+                return Err(mismatch(
+                    field,
+                    "is missing but is not nullable".to_string(),
+                ));
+            }
+            first_missing.get_or_insert((index, *field));
+            continue;
+        };
+        if let Some((_, missing)) = first_missing {
+            return Err(mismatch(
+                missing,
+                format!("is missing but '{}' follows it", field.name),
+            ));
+        }
+        if matches.next().is_some() {
+            return Err(mismatch(field, "occurs more than once".to_string()));
+        }
+        let stored_type = datafusion_data_type_from_parquet_field(stored)?;
+        if !parquet_type_reads_as(&stored_type, &field.data_type) {
+            return Err(mismatch(
+                field,
+                format!("is {stored_type} but {} is declared", field.data_type),
+            ));
+        }
+    }
+    Ok(first_missing.map_or(data_fields.len(), |(index, _)| index))
+}
+
+/// Whether the scan can be expected to read the file whose footer showed that a column is missing.
+///
+/// A published object needs a strong ETag, which the scan sends as `If-Range`. A `blob:` URL has no
+/// ETag and is accepted on best effort. Browsers should fail the read of a file that changed on disk
+/// after it was selected, but the File API does not require it and a change can go unnoticed. The
+/// scan therefore reads the footer again and refuses the file if the column has appeared. A file
+/// that changes during the scan itself can still give wrong data, as in every other local read.
+fn has_usable_identity(
+    descriptor: &BrowserHttpSnapshotDescriptor,
+    file: &BootstrappedBrowserFile,
+) -> bool {
+    file.object_etag()
+        .and_then(strong_quoted_object_etag)
+        .is_some()
+        || descriptor
+            .active_files
+            .iter()
+            .any(|active| active.path == file.path() && active.url.starts_with("blob:"))
 }
 
 fn descriptor_partition_columns(descriptor: &BrowserHttpSnapshotDescriptor) -> Vec<String> {
@@ -3387,6 +3488,39 @@ mod tests {
         assert!(error.message.contains("read only from table 'events'"));
     }
 
+    // Host tests cannot fetch a blob URL, so this checks the admission decision alone. The web
+    // app's delta-schema-changes tests read such files.
+    #[test]
+    fn a_browser_local_file_is_accepted_without_an_etag() {
+        let snapshot = large_bootstrapped_snapshot();
+        let declared = DeltaTableSchema::new(vec![
+            DeltaTableSchemaField::new("payload", DeltaTableFieldDataType::Binary, true),
+            DeltaTableSchemaField::new("added", DeltaTableFieldDataType::Int32, true),
+        ]);
+        let mut descriptor = delta_descriptor(snapshot.table_uri(), snapshot.snapshot_version());
+        descriptor.active_files.push(BrowserHttpFileDescriptor {
+            path: "part-000.parquet".to_string(),
+            url: "blob:https://axon.invalid/2cf91b7c".to_string(),
+            size_bytes: 128,
+            partition_values: BTreeMap::new(),
+            stats: None,
+            object_etag: None,
+        });
+
+        let (schema, prefixes) =
+            datafusion_delta_schema(&descriptor, Some(&snapshot), Some(&declared)).unwrap();
+        assert_eq!(schema, declared);
+        assert_eq!(
+            prefixes,
+            BTreeMap::from([("part-000.parquet".to_string(), 1)])
+        );
+
+        descriptor.active_files[0].url = "https://axon.invalid/part-000.parquet".to_string();
+        let error =
+            datafusion_delta_schema(&descriptor, Some(&snapshot), Some(&declared)).unwrap_err();
+        assert!(error.message.contains("requires a strong identity"));
+    }
+
     #[test]
     fn datafusion_sql_rejects_bootstrapped_tables_over_configured_byte_budget() {
         let snapshot = large_bootstrapped_snapshot();
@@ -3923,6 +4057,7 @@ mod tests {
     ) -> BrowserParquetField {
         BrowserParquetField {
             name: name.to_string(),
+            path: vec![name.to_string()],
             physical_type,
             logical_type,
             converted_type,

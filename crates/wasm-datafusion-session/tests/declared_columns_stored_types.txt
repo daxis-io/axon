@@ -1,0 +1,67 @@
+Utf8 | string | Utf8 [[Some("x")]]
+Utf8, no Arrow schema | string | Utf8 [[Some("x")]]
+LargeUtf8 | string | Utf8 [[Some("x")]]
+LargeUtf8, no Arrow schema | string | Utf8 [[Some("x")]]
+Utf8View | string | Utf8 [[Some("x")]]
+Utf8View, no Arrow schema | string | Utf8 [[Some("x")]]
+Dictionary(Int32, Utf8) | string | Utf8 [[Some("x")]]
+Dictionary(Int32, Utf8), no Arrow schema | string | Utf8 [[Some("x")]]
+Binary | string | Utf8 [[Some("x")]]
+Binary, no Arrow schema | string | Utf8 [[Some("x")]]
+Binary | binary | Binary [[Some("[120]")]]
+Binary, no Arrow schema | binary | Binary [[Some("[120]")]]
+LargeBinary | binary | Binary [[Some("[120]")]]
+LargeBinary, no Arrow schema | binary | Binary [[Some("[120]")]]
+BinaryView | binary | Binary [[Some("[120]")]]
+BinaryView, no Arrow schema | binary | Binary [[Some("[120]")]]
+Timestamp(ms, UTC) | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(ms, UTC), no Arrow schema | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(us, UTC) | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(us, UTC), no Arrow schema | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(us, +00:00) | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(us, +00:00), no Arrow schema | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(us, +05:00) | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(us, +05:00), no Arrow schema | timestamp | Timestamp(µs, "UTC") [[Some("1500000 us")]]
+Timestamp(ns, UTC) | timestamp | refused (UnsupportedFeature)
+Timestamp(ns, UTC), no Arrow schema | timestamp | refused (UnsupportedFeature)
+Timestamp(ms) | timestamp | refused (UnsupportedFeature)
+Timestamp(ms), no Arrow schema | timestamp | refused (UnsupportedFeature)
+Timestamp(us) | timestamp | refused (UnsupportedFeature)
+Timestamp(us), no Arrow schema | timestamp | refused (UnsupportedFeature)
+Timestamp(ms) | timestamp_ntz | refused (UnsupportedFeature)
+Timestamp(ms), no Arrow schema | timestamp_ntz | refused (UnsupportedFeature)
+Timestamp(us) | timestamp_ntz | refused (UnsupportedFeature)
+Timestamp(us), no Arrow schema | timestamp_ntz | refused (UnsupportedFeature)
+Decimal128(9,3) INT32 | decimal(9,3) | Decimal128(9, 3) [[Some("123.456")]]
+Decimal128(9,3) INT32, no Arrow schema | decimal(9,3) | Decimal128(9, 3) [[Some("123.456")]]
+Decimal128(18,4) INT64 | decimal(18,4) | Decimal128(18, 4) [[Some("12.3456")]]
+Decimal128(18,4) INT64, no Arrow schema | decimal(18,4) | Decimal128(18, 4) [[Some("12.3456")]]
+Decimal128(38,10) FIXED | decimal(38,10) | Decimal128(38, 10) [[Some("0.0000123456")]]
+Decimal128(38,10) FIXED, no Arrow schema | decimal(38,10) | Decimal128(38, 10) [[Some("0.0000123456")]]
+Decimal32(9,3) INT32 | decimal(9,3) | Decimal128(9, 3) [[Some("123.456")]]
+Decimal32(9,3) INT32, no Arrow schema | decimal(9,3) | Decimal128(9, 3) [[Some("123.456")]]
+Decimal64(18,4) INT64 | decimal(18,4) | Decimal128(18, 4) [[Some("12.3456")]]
+Decimal64(18,4) INT64, no Arrow schema | decimal(18,4) | Decimal128(18, 4) [[Some("12.3456")]]
+Decimal256(38,10) FIXED | decimal(38,10) | Decimal128(38, 10) [[Some("0.0000123456")]]
+Decimal256(38,10) FIXED, no Arrow schema | decimal(38,10) | Decimal128(38, 10) [[Some("0.0000123456")]]
+Int8 | byte | refused (UnsupportedFeature)
+Int8, no Arrow schema | byte | refused (UnsupportedFeature)
+Int16 | short | refused (UnsupportedFeature)
+Int16, no Arrow schema | short | refused (UnsupportedFeature)
+Int32 | integer | Int32 [[Some("5")]]
+Int32, no Arrow schema | integer | Int32 [[Some("5")]]
+Int64 | long | Int64 [[Some("5")]]
+Int64, no Arrow schema | long | Int64 [[Some("5")]]
+Int32 | short | Int16 [[Some("5")]]
+Int32, no Arrow schema | short | Int16 [[Some("5")]]
+Int32 | long | Int64 [[Some("5")]]
+Int32, no Arrow schema | long | Int64 [[Some("5")]]
+Date32 | date | Date32 [[Some("day 5")]]
+Date32, no Arrow schema | date | Date32 [[Some("day 5")]]
+Float32 | float | Float32 [[Some("5.5")]]
+Float32, no Arrow schema | float | Float32 [[Some("5.5")]]
+Float64 | double | Float64 [[Some("5.5")]]
+Float64, no Arrow schema | double | Float64 [[Some("5.5")]]
+Boolean | boolean | Boolean [[Some("true")]]
+Boolean, no Arrow schema | boolean | Boolean [[Some("true")]]
+INT96 | timestamp | refused (UnsupportedFeature)

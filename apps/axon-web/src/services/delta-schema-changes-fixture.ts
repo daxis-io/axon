@@ -11,8 +11,6 @@ type Cell = number | string | null;
 type VersionCase = {
   schema: [name: string, type: string][];
   rows: Cell[][];
-  // Set where the data file holds a column that the version does not declare.
-  rows_if_undeclared_column_shown?: Cell[][];
 };
 type TableCase = { stats?: Record<string, unknown>; versions?: VersionCase[] };
 

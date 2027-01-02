@@ -130,6 +130,7 @@ fn latest_resolved_snapshot_bootstraps_browser_preflight_and_matches_native_row_
         vec![
             wasm_query_runtime::BrowserParquetField {
                 name: "id".to_string(),
+                path: vec!["id".to_string()],
                 physical_type: BrowserParquetPhysicalType::Int32,
                 logical_type: None,
                 converted_type: None,
@@ -143,6 +144,7 @@ fn latest_resolved_snapshot_bootstraps_browser_preflight_and_matches_native_row_
             },
             wasm_query_runtime::BrowserParquetField {
                 name: "value".to_string(),
+                path: vec!["value".to_string()],
                 physical_type: BrowserParquetPhysicalType::Int32,
                 logical_type: None,
                 converted_type: None,
@@ -267,6 +269,7 @@ fn historical_resolved_snapshot_bootstraps_browser_preflight_and_matches_native_
         vec![
             wasm_query_runtime::BrowserParquetField {
                 name: "id".to_string(),
+                path: vec!["id".to_string()],
                 physical_type: BrowserParquetPhysicalType::Int32,
                 logical_type: None,
                 converted_type: None,
@@ -280,6 +283,7 @@ fn historical_resolved_snapshot_bootstraps_browser_preflight_and_matches_native_
             },
             wasm_query_runtime::BrowserParquetField {
                 name: "category".to_string(),
+                path: vec!["category".to_string()],
                 physical_type: BrowserParquetPhysicalType::ByteArray,
                 logical_type: Some(BrowserParquetLogicalType::String),
                 converted_type: Some(BrowserParquetConvertedType::Utf8),
@@ -293,6 +297,7 @@ fn historical_resolved_snapshot_bootstraps_browser_preflight_and_matches_native_
             },
             wasm_query_runtime::BrowserParquetField {
                 name: "value".to_string(),
+                path: vec!["value".to_string()],
                 physical_type: BrowserParquetPhysicalType::Int32,
                 logical_type: None,
                 converted_type: None,

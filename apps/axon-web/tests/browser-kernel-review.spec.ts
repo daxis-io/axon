@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { cpSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -301,6 +301,99 @@ test('the bundled SDK worker opens a named local table and keeps it after a refu
   );
   expect(result).toEqual({ before: [['4']], refusal: 'unsupported_feature', after: [['4']] });
 });
+
+// A folder input gives Files that read the disk, so these replace a data file behind an open table.
+// The new file also holds `score`, which the old one lacks and the declared schema has. Each file is
+// replaced between queries. Nothing here forces a change between the first footer read of a query
+// and its scan. An engine test covers the footer check that guards that gap.
+for (const queriedBefore of [false, true]) {
+  for (const sameTime of [false, true]) {
+    const when = queriedBefore ? 'after a query' : 'before the first query';
+    const change = sameTime ? 'the same size and modification time' : 'the same size';
+    test(`a local data file replaced ${when} with ${change} never reads as nulls`, async ({
+      page,
+      browserName,
+    }, testInfo) => {
+      test.skip(browserName !== 'chromium', 'Playwright folder uploads can stall elsewhere.');
+      const conformance = new URL('../../../tests/conformance/delta-schema-changes/', import.meta.url);
+      const folder = testInfo.outputPath('table');
+      cpSync(fileURLToPath(new URL('added-column/', conformance)), folder, { recursive: true });
+      const replacement = readFileSync(new URL('hidden-column/part-v0.parquet', conformance));
+      // Pad between the data and the footer, which leaves the old file valid at the new size.
+      const dataFile = join(folder, 'part-v0.parquet');
+      const old = readFileSync(dataFile);
+      const footer = old.length - 8 - old.readUInt32LE(old.length - 8);
+      const padding = Buffer.alloc(replacement.length - old.length);
+      writeFileSync(dataFile, Buffer.concat([old.subarray(0, footer), padding, old.subarray(footer)]));
+      const commit = join(folder, commitPath(0));
+      const log = readFileSync(commit, 'utf8');
+      const resized = log.replace(`"size":${old.length}`, `"size":${replacement.length}`);
+      expect(resized).not.toBe(log);
+      writeFileSync(commit, resized);
+      const modified = new Date('2026-01-01T00:00:00Z');
+      utimesSync(dataFile, modified, modified);
+
+      await page.goto('/');
+      await page.evaluate(() => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.webkitdirectory = true;
+        input.id = 'disk-folder';
+        document.body.append(input);
+      });
+      await page.locator('#disk-folder').setInputFiles(folder);
+      await page.evaluate(async () => {
+        const { createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
+        const sdk = createAxonBrowserClient({
+          workerUrl: new URL('/src/sandbox-query-worker.ts', location.href),
+        });
+        const files = [...document.querySelector<HTMLInputElement>('#disk-folder')!.files!];
+        await sdk.openDeltaLocation('events', { source: { kind: 'local_files', files } });
+        Object.assign(window, {
+          querySchemaChange: (sql: string) =>
+            sdk.query('events', sql).then(
+              (result) => ({ rows: result.preview?.rows }),
+              (error: Error) => ({ error: error.message }),
+            ),
+        });
+      });
+      const query = (sql: string): Promise<{ rows?: unknown[][]; error?: string }> =>
+        page.evaluate(
+          (text) =>
+            (
+              window as unknown as {
+                querySchemaChange: (sql: string) => Promise<{ rows?: unknown[][]; error?: string }>;
+              }
+            ).querySchemaChange(text),
+          sql,
+        );
+      const all = 'SELECT id, score FROM events ORDER BY id';
+      const added = [['4', 40], ['5', null], ['6', 60]];
+      if (queriedBefore) {
+        expect(await query(all)).toEqual({ rows: [['1', null], ['2', null], ['3', null], ...added] });
+      }
+
+      writeFileSync(dataFile, replacement);
+      if (sameTime) utimesSync(dataFile, modified, modified);
+      expect(statSync(dataFile).mtimeMs === modified.getTime()).toBe(sameTime);
+
+      const outcomes = [];
+      for (const [sql, rows] of [
+        [all, [['1', 10], ['2', 20], ['3', 30], ...added]],
+        ['SELECT id FROM events WHERE score IS NULL', [['5']]],
+        ['SELECT COUNT(score) FROM events', [['5']]],
+      ] as const) {
+        const outcome = await query(sql);
+        outcomes.push(outcome);
+        // The browser cannot notice a change that keeps the time, so the query must succeed. It may
+        // refuse to read a file with a new time, and no other error is expected.
+        if (sameTime || outcome.error === undefined) expect(outcome, sql).toEqual({ rows });
+        else expect(outcome.error, sql).toMatch(/^browser fetch for 'blob:[^']+' failed: /);
+      }
+      testInfo.annotations.push({ type: 'outcome', description: JSON.stringify(outcomes) });
+    });
+  }
+}
 
 async function serveUnversionedR2(
   page: Page,

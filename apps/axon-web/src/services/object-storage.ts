@@ -15,6 +15,7 @@ import {
   generatedCapabilityReport,
   type ResolvedCapabilityReport,
 } from './delta-capability-report.ts';
+import { kernelSchemas } from './kernel-schemas.ts';
 
 export type PublicObjectStorageProvider = 'gcs' | 's3' | 'r2';
 
@@ -133,7 +134,6 @@ const MAX_PUBLIC_DELTA_LOG_LIST_PAGES =
 const MAX_PUBLIC_DELTA_LOG_LIST_PAGE_BYTES = MAX_PUBLIC_R2_INDEX_BYTES;
 const DEFAULT_PUBLIC_DELTA_LOG_LIST_TIMEOUT_MS = DEFAULT_PUBLIC_R2_INDEX_TIMEOUT_MS;
 const publicObjectStorageRuntimeCache = new Map<string, PublicObjectStorageRuntimeCacheEntry>();
-export const publicKernelSchemas = new WeakMap<BrowserHttpSnapshotDescriptor, string>();
 
 type ResolvedPublicSnapshot = {
   snapshot_reader?: string;
@@ -930,7 +930,7 @@ export async function resolvePublicObjectStorageDescriptor(input: {
     ),
   });
   if (snapshot.snapshot_reader === 'delta_kernel' && typeof snapshot.kernel_schema === 'string') {
-    publicKernelSchemas.set(descriptor, snapshot.kernel_schema);
+    kernelSchemas.set(descriptor, snapshot.kernel_schema);
   }
   return descriptor;
 }

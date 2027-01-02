@@ -10,8 +10,8 @@ use arrow_array::cast::{
     as_boolean_array, as_largestring_array, as_primitive_array, as_string_array,
 };
 use arrow_array::types::{
-    Date32Type, Float32Type, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType,
-    TimestampMillisecondType,
+    Date32Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type,
+    TimestampMicrosecondType, TimestampMillisecondType,
 };
 use arrow_array::{Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
@@ -1288,6 +1288,8 @@ fn preview_value(array: &dyn Array, row_index: usize) -> Value {
     }
     match array.data_type() {
         DataType::Boolean => json!(as_boolean_array(array).value(row_index)),
+        DataType::Int8 => json!(as_primitive_array::<Int8Type>(array).value(row_index)),
+        DataType::Int16 => json!(as_primitive_array::<Int16Type>(array).value(row_index)),
         DataType::Int32 => json!(as_primitive_array::<Int32Type>(array).value(row_index)),
         DataType::Int64 => json!(as_primitive_array::<Int64Type>(array)
             .value(row_index)
@@ -1350,7 +1352,7 @@ mod tests {
 
     use arrow_schema::{DataType, Field, Fields};
 
-    use super::{contains_dictionary, preview_prefix_len};
+    use super::{contains_dictionary, preview_prefix_len, preview_value};
 
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
@@ -1516,6 +1518,15 @@ mod tests {
         assert_eq!(preview_prefix_len(10, 1, 2), 1);
         assert_eq!(preview_prefix_len(10, 2, 2), 0);
         assert_eq!(preview_prefix_len(1, 0, usize::MAX), 1);
+    }
+
+    #[test]
+    fn preview_shows_small_integers_as_numbers() {
+        let byte = arrow_array::Int8Array::from(vec![Some(-5), None]);
+        let short = arrow_array::Int16Array::from(vec![300]);
+        assert_eq!(preview_value(&byte, 0), serde_json::json!(-5));
+        assert_eq!(preview_value(&byte, 1), serde_json::Value::Null);
+        assert_eq!(preview_value(&short, 0), serde_json::json!(300));
     }
 
     #[test]
