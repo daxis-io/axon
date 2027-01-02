@@ -5,61 +5,68 @@ import type {
   ExecutionTarget,
 } from './types.ts';
 
-// Defaults use the capability keys and states from crates/query-contract/src/lib.rs.
-// Successful queries overlay the active snapshot's capability report at runtime.
-// wasm-delta-snapshot marks timestamp_ntz as native_only, which the browser gate refuses.
-// Both standard engines reject mapped tables. The private Delta facade reports no capabilities.
+// Snapshot admission uses NativeOnly to reject a browser read. It does not establish native support.
+// Standard engines supply the defaults. Private reads override only verified capabilities.
 const BROWSER: Partial<Record<CapabilityKey, CapabilityState>> = {
   browser_external_memory: 'unsupported',
-  change_data_feed: 'native_only',
+  change_data_feed: 'unsupported',
   column_mapping: 'unsupported',
-  deletion_vectors: 'native_only',
-  multi_partition_execution: 'experimental',
+  deletion_vectors: 'unsupported',
+  multi_partition_execution: 'unsupported',
   proxy_access: 'supported',
   range_reads: 'supported',
   signed_url_access: 'supported',
   time_travel: 'supported',
-  timestamp_ntz: 'native_only',
+  timestamp_ntz: 'unsupported',
   unknown_protocol_features: 'unsupported',
 };
 
 const NATIVE: Partial<Record<CapabilityKey, CapabilityState>> = {
   browser_external_memory: 'unsupported',
-  change_data_feed: 'supported',
+  change_data_feed: 'unsupported',
   column_mapping: 'unsupported',
-  deletion_vectors: 'supported',
+  deletion_vectors: 'unsupported',
   multi_partition_execution: 'supported',
-  proxy_access: 'supported',
+  proxy_access: 'unsupported',
   range_reads: 'supported',
-  signed_url_access: 'native_only',
+  signed_url_access: 'unsupported',
   time_travel: 'supported',
-  timestamp_ntz: 'supported',
-  unknown_protocol_features: 'experimental',
+  timestamp_ntz: 'unsupported',
+  unknown_protocol_features: 'unsupported',
 };
 
 const META: Record<CapabilityKey, { label: string; desc: string }> = {
   browser_external_memory: {
     label: 'External Memory',
-    desc: 'Spill bounded operator state to browser-private storage',
+    desc: 'Requires a successful browser storage probe',
   },
   range_reads: { label: 'HTTP Range Reads', desc: 'Validated byte-range object reads' },
-  signed_url_access: { label: 'Signed URL Access', desc: 'Read via pre-signed object URLs' },
-  time_travel: { label: 'Time Travel', desc: 'Pin snapshot_version or timestamp' },
+  signed_url_access: { label: 'Signed URL Access', desc: 'Browser SDK with signed object URLs' },
+  time_travel: { label: 'Time Travel', desc: 'Select a Delta snapshot by version' },
   column_mapping: {
     label: 'Column Mapping',
-    desc: 'Status applies to standard engines. Some private-table connections can read mapped tables.',
+    desc: 'Private Delta reads support Name and Id modes',
   },
-  timestamp_ntz: { label: 'Timestamp NTZ', desc: 'TIMESTAMP without time zone' },
+  timestamp_ntz: {
+    label: 'Timestamp NTZ',
+    desc: 'The private Delta engine reads NTZ. Cast to text for preview.',
+  },
   multi_partition_execution: {
     label: 'Multi-partition Scan',
-    desc: 'Execute across >1 partition concurrently',
+    desc: 'Run scan partitions concurrently',
   },
-  change_data_feed: { label: 'Change Data Feed', desc: 'Read CDF version range' },
+  change_data_feed: {
+    label: 'Change Data Feed',
+    desc: 'Standard engines reject CDF-enabled tables. Private Delta reads support snapshots only, without change rows.',
+  },
   deletion_vectors: { label: 'Deletion Vectors', desc: 'DV-encoded row deletions' },
-  proxy_access: { label: 'Proxy Access', desc: 'Route reads through control plane' },
+  proxy_access: {
+    label: 'Proxy Access',
+    desc: 'Browser SDK proxy or private session proxy',
+  },
   unknown_protocol_features: {
     label: 'Unknown Protocol',
-    desc: 'Fall back when protocol unknown',
+    desc: 'Unrecognized protocol features block reads',
   },
 };
 
@@ -96,8 +103,7 @@ export function overlayCapabilityReport(
   return base.map((row) => {
     const override = report[row.key];
     if (!override) return row;
-    // Column mapping can vary by engine. Other rows retain the browser-only overlay.
-    const column = row.key === 'column_mapping' && target === 'native' ? 'native' : 'browser';
+    const column = target === 'native' ? 'native' : 'browser';
     return { ...row, [column]: override };
   });
 }

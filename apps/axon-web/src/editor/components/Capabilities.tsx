@@ -68,18 +68,8 @@ export function CapabilityPopover({
       </div>
 
       <div className="cap-foot">
-        {serverFallbackEnabled ? (
-          <>
-            Unsupported on the preferred target returns a{' '}
-            <b style={{ color: 'var(--ink-2)' }}>structured fallback</b> instead of a wrong answer.
-            See <span style={{ fontFamily: 'var(--mono)' }}>FallbackReason</span>.
-          </>
-        ) : (
-          <>
-            Unsupported browser features return a{' '}
-            <b style={{ color: 'var(--ink-2)' }}>structured error</b> instead of a wrong answer.
-          </>
-        )}
+        Values are standard engine defaults, updated by the last successful query for this source.
+        Private Delta reads require an enabled connector or preview.
       </div>
     </div>
   );

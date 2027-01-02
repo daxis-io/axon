@@ -1,4 +1,9 @@
 import { useStore } from 'zustand/react';
+import { defaultCapabilityMatrix } from '../services/capabilities.ts';
+import {
+  sameAvailableQuerySourceSelection,
+  type QuerySourceSelection,
+} from '../services/query-source.ts';
 import { CONNECTOR_FEATURES } from '../services/connector-features.ts';
 import { catalogsAvailableForFeatures } from '../editor/connect/store.ts';
 import type { ConnectedCatalog } from '../editor/connect/types.ts';
@@ -39,7 +44,12 @@ export const selectRunLoadingMoreRows = (state: AxonClientState) => state.run.lo
 export const selectRunMetrics = (state: AxonClientState) => state.run.metrics;
 export const selectRunEvents = (state: AxonClientState) => state.run.events;
 export const selectRunPlan = (state: AxonClientState) => state.run.plan;
-export const selectRunCapabilities = (state: AxonClientState) => state.run.capabilities;
+export const selectRunCapabilities = (state: AxonClientState, selection: QuerySourceSelection) =>
+  selection.kind !== 'unavailable' &&
+  state.run.capabilitySelection &&
+  sameAvailableQuerySourceSelection(state.run.capabilitySelection, selection)
+    ? state.run.capabilities
+    : defaultCapabilityMatrix();
 export const selectRunActions = (state: AxonClientState) => state.runActions;
 
 let availableCatalogInput: ConnectedCatalog[] | undefined;

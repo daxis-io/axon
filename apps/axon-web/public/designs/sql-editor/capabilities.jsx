@@ -49,9 +49,7 @@ function CapabilityPopover({ onClose, anchorRight = 12, anchorTop = 52 }) {
       </div>
 
       <div className="cap-foot">
-        Unsupported on the preferred target returns a{' '}
-        <b style={{ color: 'var(--ink-2)' }}>structured fallback</b> instead of a wrong answer. See{' '}
-        <span style={{ fontFamily: 'var(--mono)' }}>FallbackReason</span>.
+        Standard engine defaults. Private Delta reads require an enabled connector or preview.
       </div>
     </div>
   );

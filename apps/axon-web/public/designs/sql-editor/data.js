@@ -4,35 +4,11 @@
 // ─── Capability matrix ──────────────────────────────────────────────────────
 // CapabilityKey × CapabilityState, per execution target.
 const CAPABILITIES = {
-  ChangeDataFeed: {
-    browser: 'native_only',
-    native: 'supported',
-    label: 'Change Data Feed',
-    desc: 'Read CDF version range',
-  },
-  ColumnMapping: {
+  BrowserExternalMemory: {
     browser: 'unsupported',
     native: 'unsupported',
-    label: 'Column Mapping',
-    desc: 'Status applies to standard engines. Some private-table connections can read mapped tables.',
-  },
-  DeletionVectors: {
-    browser: 'native_only',
-    native: 'supported',
-    label: 'Deletion Vectors',
-    desc: 'DV-encoded row deletions',
-  },
-  MultiPartitionExecution: {
-    browser: 'experimental',
-    native: 'supported',
-    label: 'Multi-partition Scan',
-    desc: 'Execute across >1 partition concurrently',
-  },
-  ProxyAccess: {
-    browser: 'supported',
-    native: 'supported',
-    label: 'Proxy Access',
-    desc: 'Route reads through control plane',
+    label: 'External Memory',
+    desc: 'Requires a successful browser storage probe',
   },
   RangeReads: {
     browser: 'supported',
@@ -42,41 +18,60 @@ const CAPABILITIES = {
   },
   SignedUrlAccess: {
     browser: 'supported',
-    native: 'native_only',
+    native: 'unsupported',
     label: 'Signed URL Access',
-    desc: 'Read via pre-signed object URLs',
+    desc: 'Browser SDK with signed object URLs',
   },
   TimeTravel: {
     browser: 'supported',
     native: 'supported',
     label: 'Time Travel',
-    desc: 'Pin snapshot_version or timestamp',
+    desc: 'Select a Delta snapshot by version',
+  },
+  ColumnMapping: {
+    browser: 'unsupported',
+    native: 'unsupported',
+    label: 'Column Mapping',
+    desc: 'Private Delta reads support Name and Id modes',
   },
   TimestampNtz: {
-    browser: 'experimental',
-    native: 'supported',
+    browser: 'unsupported',
+    native: 'unsupported',
     label: 'Timestamp NTZ',
-    desc: 'TIMESTAMP without time zone',
+    desc: 'The private Delta engine reads NTZ. Cast to text for preview.',
+  },
+  MultiPartitionExecution: {
+    browser: 'unsupported',
+    native: 'supported',
+    label: 'Multi-partition Scan',
+    desc: 'Run scan partitions concurrently',
+  },
+  ChangeDataFeed: {
+    browser: 'unsupported',
+    native: 'unsupported',
+    label: 'Change Data Feed',
+    desc: 'Standard engines reject CDF-enabled tables. Private Delta reads support snapshots only, without change rows.',
+  },
+  DeletionVectors: {
+    browser: 'unsupported',
+    native: 'unsupported',
+    label: 'Deletion Vectors',
+    desc: 'DV-encoded row deletions',
+  },
+  ProxyAccess: {
+    browser: 'supported',
+    native: 'unsupported',
+    label: 'Proxy Access',
+    desc: 'Browser SDK proxy or private session proxy',
   },
   UnknownProtocolFeatures: {
     browser: 'unsupported',
-    native: 'experimental',
+    native: 'unsupported',
     label: 'Unknown Protocol',
-    desc: 'Fall back when protocol unknown',
+    desc: 'Unrecognized protocol features block reads',
   },
 };
-const CAPABILITY_ORDER = [
-  'RangeReads',
-  'SignedUrlAccess',
-  'TimeTravel',
-  'ColumnMapping',
-  'TimestampNtz',
-  'MultiPartitionExecution',
-  'ChangeDataFeed',
-  'DeletionVectors',
-  'ProxyAccess',
-  'UnknownProtocolFeatures',
-];
+const CAPABILITY_ORDER = Object.keys(CAPABILITIES);
 
 const FALLBACK_REASONS = {
   access_denied: { label: 'Access denied', kind: 'danger' },
@@ -309,7 +304,7 @@ FROM base
 GROUP BY week
 ORDER BY week;`;
 
-const THIRD_QUERY = `-- CDF — reads change_data_feed (NativeOnly capability)
+const THIRD_QUERY = `-- CDF — unsupported by standard engines
 SELECT _change_type, sku, title, inventory, _commit_version
 FROM table_changes('products', 38, 41)
 WHERE _change_type IN ('update_preimage','update_postimage')

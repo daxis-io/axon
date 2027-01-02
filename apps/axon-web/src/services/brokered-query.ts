@@ -76,7 +76,8 @@ export async function runBrokeredQuery(
     request_id: read.correlationId,
     response: {
       executed_on: 'browser_wasm',
-      capabilities: { capabilities: {} },
+      // Report what the pinned engine supports, independent of this table’s requirements.
+      capabilities: { capabilities: { column_mapping: 'supported' } },
       explain: result.provider + ' · snapshot v' + result.version,
       metrics: {
         duration_ms: Math.round(performance.now() - started),
