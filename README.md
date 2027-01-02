@@ -1,6 +1,6 @@
 # Axon
 
-Axon is an embeddable query engine and SQL workbench for open lakehouse data. It reads Delta tables and Parquet files directly from the browser: DataFusion, compiled to WebAssembly, fetches only the byte ranges a query needs and runs the SQL in the tab. Supported browser queries need no warehouse or query service.
+Axon is an embeddable query engine and SQL workbench for open lakehouse data. It reads Delta tables and Parquet files directly from the browser. DataFusion, compiled to WebAssembly, uses byte-range reads and runs SQL in the tab. Supported browser queries need no warehouse or query service.
 
 > Axon is early. It supports a bounded set of tables and SQL, and interfaces will change. When it cannot answer a query correctly, it returns a typed error instead of a guess.
 
@@ -20,7 +20,7 @@ npm run dev
 
 Open <https://127.0.0.1:5173>. The dev server uses a local certificate, so your browser may warn about it. `npm run dev` builds the release WASM module before it starts the server.
 
-To embed Axon in your own page, start with the [embedding sketch](examples/embed/README.md), which shows the SDK, worker and WASM files your host must supply. `@axon/browser-engine` is a [preview npm package](packages/browser-engine/README.md) that you can build from this repository; it is not in the public npm registry.
+To embed Axon in your own page, start with the [embedding sketch](examples/embed/README.md), which shows the SDK, worker and WASM files your host must supply. You can also build `@axon/browser-engine`, a [preview npm package](packages/browser-engine/README.md), from this repository and install the tarball locally.
 
 ## What works today
 
@@ -31,6 +31,7 @@ To embed Axon in your own page, start with the [embedding sketch](examples/embed
 | Local Delta table folder | Yes | Yes |
 | Public Delta tables on GCS, S3 or Cloudflare R2 | Yes | Yes |
 | Parquet files without a Delta log | No | Yes, through file descriptors |
+| In-memory Arrow IPC streams | No | Yes, through `registerArrowIpcTable()` |
 | Signed or proxied URLs | No general-purpose source | Yes, supplied by the host |
 | Unity Catalog | Opt-in, through a broker and a separate private reader | Yes, with a host-supplied resolver |
 | Delta Sharing | Not yet; the form is a placeholder | Yes |
@@ -52,16 +53,16 @@ The standard browser engine does not support:
 - Delta tables that require column mapping, timestamp NTZ, change data feed or deletion vectors. The private reader has different limits.
 - Partition columns other than string, boolean and integer types.
 
-Refusals are typed:
+Common browser query errors:
 
 | Code | Meaning |
 |---|---|
-| `invalid_request` | The SQL is outside the supported scope. |
-| `unsupported_feature` | The table uses a schema or Delta feature that Axon cannot read. |
-| `fallback_required` | The browser runtime cannot run this request within its capabilities or limits. |
-| `remote_required` | The host's read decision requires remote execution. This is decided before the browser runs anything. |
+| `invalid_request` | The SQL or request parameters are outside the supported scope. |
+| `unsupported_feature` | The engine cannot support the requested schema, feature or operation. |
+| `fallback_required` | The browser cannot run the request within its supported capabilities or budgets. |
+| `resource_exhausted` | A required resource, such as operator memory or spill storage, is exhausted or unavailable. |
 
-A browser refusal is final: Axon does not rerun the query elsewhere. The [compatibility matrix](docs/program/browser-delta-compatibility-matrix.md) has the details.
+A browser refusal is final: Axon does not automatically rerun the query elsewhere. Separately, a host can return `remote_required` while it resolves a read, before browser execution starts. The [compatibility matrix](docs/program/browser-delta-compatibility-matrix.md) has the details.
 
 ## How it fits together
 
@@ -86,7 +87,7 @@ A browser refusal is final: Axon does not rerun the query elsewhere. The [compat
 
 - **Sources are separate from execution.** A provider describes how to open data. It does not decide where a query runs. See the [provider model](docs/program/provider-model.md).
 - **The host owns product concerns.** Axon is the engine. The product embedding it supplies identity, tenancy, policy, governance and billing. Hosts also supply signed URL issuance, proxy-mode request issuance, audit logging, and CORS/origin validation.
-- **Secrets stay outside the engine.** Hosts pass browser-safe descriptors and approved read plans. See [integrations](docs/integrations/).
+- **The query engine receives browser-safe descriptors and approved read plans.** Hosts own credential issuance. The SDK's Delta Sharing client can also use an uploaded bearer profile to resolve a snapshot. See [integrations](docs/integrations/).
 
 ### Distributed execution
 
@@ -172,7 +173,7 @@ cargo test -p wasm-parquet-engine --target wasm32-unknown-unknown --locked --tes
 
 ### Web app
 
-Run from `apps/axon-web/`. Stop any running dev server before the browser tests, because they start their own on the same port.
+Run from `apps/axon-web/`. Browser tests use `https://127.0.0.1:5173` by default. Locally, Playwright reuses a server already running there or starts one.
 
 ```bash
 npm test                                          # unit tests
@@ -187,7 +188,7 @@ npm run build                                     # production build
 - [Performance budgets and WASM size gates](tests/perf/README.md)
 - [Security guidance and dependency guardrails](tests/security/README.md)
 - [Optional GCS smoke tests](crates/native-query-runtime/tests/native_runtime.rs), which need Application Default Credentials and `AXON_GCS_TEST_*` variables
-- [CI configuration](.github/workflows/ci.yml), the full list of required checks
+- [Root workspace and browser CI checks](.github/workflows/ci.yml)
 
 ## Documentation
 
