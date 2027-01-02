@@ -160,7 +160,6 @@ export type DiscoveredTable = {
   manifestUrl?: string;
   descriptorResolutionMetrics?: PublicObjectStorageDescriptorResolutionMetrics;
   governed?: boolean;
-  shared?: boolean;
   perm?: string;
   expires?: string;
   columns?: { name: string; type: string; pk?: boolean; fk?: boolean; part?: boolean }[];
@@ -171,7 +170,6 @@ export type DiscoveredSchema = {
   tableCount: number;
   included: boolean;
   governed?: boolean;
-  shared?: boolean;
   tables: DiscoveredTable[];
 };
 

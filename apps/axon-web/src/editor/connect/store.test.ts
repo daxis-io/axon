@@ -113,6 +113,19 @@ function catalog(id: string, alias = id): ConnectedCatalog {
   };
 }
 
+// A record from before connections stored a logical identity or generated metadata.
+function legacyProviderCatalog(provider: string, storage: string): ConnectedCatalog {
+  const stored = catalog(provider);
+  stored.provider = provider as never;
+  stored.storage = storage;
+  const table = stored.schemas[0]!.tables[0]!;
+  table.uri = storage;
+  table.logicalTable = undefined;
+  table.catalogMetadataJson = undefined;
+  table.source = undefined;
+  return stored;
+}
+
 function legacySampleCatalog(): ConnectedCatalog {
   return {
     id: 'sample-lake-fixture',
@@ -623,30 +636,54 @@ describe('connected catalog persistence', () => {
     expect(loadConnectedCatalogs()).toEqual([]);
   });
 
-  it('loads a stored Azure connection without throwing', () => {
-    const stored = catalog('azure');
-    const storageUri = 'abfss://lake@acme.dfs.core.windows.net/silver/orders';
-    stored.provider = 'abfss' as never;
-    stored.storage = storageUri;
-    const table = stored.schemas[0]!.tables[0]!;
-    table.logicalTable = undefined;
-    table.uri = storageUri;
-    table.source = undefined;
-    storage.setItem(STORAGE_KEY, JSON.stringify([stored]));
+  it('rejects a stored Azure connection because of its provider, without throwing', () => {
+    const azure = legacyProviderCatalog(
+      'abfss',
+      'abfss://lake@acme.dfs.core.windows.net/silver/orders',
+    );
+    storage.setItem(STORAGE_KEY, JSON.stringify([azure]));
+    expect(loadConnectedCatalogs()).toEqual([]);
 
+    // The same record shape loads for a supported provider.
+    const gcs = legacyProviderCatalog('gcs', 'gs://lake/silver/orders');
+    storage.setItem(STORAGE_KEY, JSON.stringify([gcs]));
+    expect(loadConnectedCatalogs().map((item) => item.alias)).toEqual(['gcs']);
+  });
+
+  it('rejects the whole stored list when one connection is unreadable', () => {
+    const valid = catalog('valid');
+    storage.setItem(STORAGE_KEY, JSON.stringify([valid]));
+    expect(loadConnectedCatalogs().map((item) => item.alias)).toEqual(['valid']);
+
+    const azure = legacyProviderCatalog(
+      'abfss',
+      'abfss://lake@acme.dfs.core.windows.net/silver/orders',
+    );
+    storage.setItem(STORAGE_KEY, JSON.stringify([valid, azure]));
     expect(loadConnectedCatalogs()).toEqual([]);
   });
 
-  it('hides a stored Delta Sharing connection even when brokered connectors are enabled', () => {
+  it('loads a stored Delta Sharing connection but hides it with brokered connectors enabled', () => {
     const shared = catalog('shared');
     shared.kind = 'delta_share' as never;
     shared.provider = undefined;
-    shared.schemas[0]!.tables[0]!.source = undefined;
+    shared.storage = 'partner-profile';
+    const table = shared.schemas[0]!.tables[0]!;
+    table.logicalTable!.resource!.providerNamespace = 'axon.delta-sharing/v1';
+    table.catalogMetadataJson = undefined;
+    table.uri = undefined;
+    table.source = undefined;
+    storage.setItem(STORAGE_KEY, JSON.stringify([shared, catalog('events')]));
 
+    const loaded = loadConnectedCatalogs();
+    expect(loaded.map((item) => [item.alias, item.kind])).toEqual([
+      ['shared', 'delta_share'],
+      ['events', 'object_store'],
+    ]);
     expect(
-      catalogsAvailableForFeatures([shared, catalog('events')], {
-        bffAuthServiceConnectors: true,
-      }).map((item) => item.alias),
+      catalogsAvailableForFeatures(loaded, { bffAuthServiceConnectors: true }).map(
+        (item) => item.alias,
+      ),
     ).toEqual(['events']);
   });
 

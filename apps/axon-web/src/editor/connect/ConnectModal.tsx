@@ -1441,7 +1441,6 @@ function SchemaRow({
         <span className="name">{schema.name}</span>
         <span className="count">{schema.tables.length} tables</span>
         {schema.governed && <span className="pill">governed</span>}
-        {schema.shared && <span className="pill">shared</span>}
         <div className="right">
           {partial && <span style={{ color: 'var(--accent)' }}>partial</span>}
         </div>

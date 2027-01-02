@@ -388,59 +388,7 @@ LIMIT 100;`)
           </div>
           <div className="sb-scroll" style={{ padding: 0 }}>
             <div className="sb-section">Recent</div>
-            {saved.length === 0 && (
-              <div
-                style={{
-                  padding: '12px 12px',
-                  color: 'var(--ink-4)',
-                  fontSize: 12,
-                }}
-              >
-                No saved queries yet.
-              </div>
-            )}
-            {saved.map((s) => (
-              <div
-                key={s.id}
-                className="sb-saved-item"
-                role="button"
-                tabIndex={0}
-                onClick={() => onOpenSavedQuery?.(s)}
-                onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
-                  if (event.key !== 'Enter' && event.key !== ' ') return;
-                  event.preventDefault();
-                  onOpenSavedQuery?.(s);
-                }}
-              >
-                <span className="ico" style={{ color: 'var(--accent)' }}>
-                  <IconBookmark size={13} />
-                </span>
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div
-                    className="name"
-                    style={{
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {s.name}
-                  </div>
-                  <div className="sub" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span>
-                      {s.owner} · {s.edited}
-                    </span>
-                    <span style={{ marginLeft: 'auto' }}>
-                      <span
-                        className={'tgt ' + (s.target === 'browser_wasm' ? 'browser' : 'native')}
-                      >
-                        {s.target === 'browser_wasm' ? 'wasm' : 'native'}
-                      </span>
-                    </span>
-                  </div>
-                </div>
-              </div>
-            ))}
+            <SavedQueryList saved={saved} onOpen={onOpenSavedQuery} />
           </div>
         </>
       )}
@@ -575,5 +523,64 @@ function TableDetailFlyout({ table, left }: { table: CatalogTable | undefined; l
         </div>
       )}
     </div>
+  );
+}
+
+export function SavedQueryList({
+  saved,
+  onOpen,
+}: {
+  saved: SavedQuery[];
+  onOpen?: (query: SavedQuery) => void;
+}) {
+  return (
+    <>
+      {saved.length === 0 && (
+        <div
+          style={{
+            padding: '12px 12px',
+            color: 'var(--ink-4)',
+            fontSize: 12,
+          }}
+        >
+          No saved queries yet.
+        </div>
+      )}
+      {saved.map((s) => (
+        <div
+          key={s.id}
+          className="sb-saved-item"
+          role="button"
+          tabIndex={0}
+          onClick={() => onOpen?.(s)}
+          onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            onOpen?.(s);
+          }}
+        >
+          <span className="ico" style={{ color: 'var(--accent)' }}>
+            <IconBookmark size={13} />
+          </span>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div
+              className="name"
+              style={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {s.name}
+            </div>
+            <div className="sub" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span>
+                {s.owner} · {s.edited}
+              </span>
+            </div>
+          </div>
+        </div>
+      ))}
+    </>
   );
 }

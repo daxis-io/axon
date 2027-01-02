@@ -292,6 +292,5 @@ function catalogGlyph(kind: string | undefined): string {
   if (kind === 'local') return 'L';
   if (kind === 'unity_catalog') return 'UC';
   if (kind === 'turntable_preview') return 'TT';
-  if (kind === 'delta_share') return 'DS';
   return 'OS';
 }
