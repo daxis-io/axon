@@ -82,10 +82,35 @@ rm "$package_file"
 expect_rejected 'no such file' scan_one
 printf '{"dependencies":{}}\n' > "$package_file"
 
-fixture wasm "$artifact" 'service_account private_key'
-expect_rejected 'secret-like marker detected in artifact' scan_one
+# Secret markers are joined at run time so this file never holds one that a secret scanner would flag.
+for parts in 'service account' 'private key'; do
+  fixture wasm "$artifact" "${parts/ /_}"
+  expect_rejected 'secret-like marker detected in artifact' scan_one
+done
 rm "$artifact"
 expect_rejected 'no such file' scan_one
+
+# Blank overrides mean the defaults, so they must not switch off the browser package denylist.
+repo="$tmpdir/repo"
+default_artifact=target/wasm32-unknown-unknown/release/browser_engine_worker.wasm
+mkdir -p "$repo/apps/axon-web" "$repo/$(dirname "$default_artifact")"
+fixture wasm "$repo/$default_artifact" 'browser-safe artifact'
+guardrails_path="$PWD/$guardrails"
+scan_defaults() {
+  local package_files="$1"
+  shift
+  (cd "$repo" && AXON_BROWSER_DEPENDENCY_PACKAGE='' AXON_BROWSER_WORKER_TREE_FILE="$tree_file" \
+    AXON_BROWSER_PACKAGE_FILES="$package_files" bash "$guardrails_path" "$@")
+}
+printf '{}\n' > "$repo/apps/axon-web/package-lock.json"
+for package_files in '' $' \t\n'; do
+  printf '{"dependencies":{"@aws-sdk/client-s3":"3.0.0"}}\n' > "$repo/apps/axon-web/package.json"
+  expect_rejected 'denylisted browser package detected' scan_defaults "$package_files"
+  expect_rejected 'denylisted browser package detected' scan_defaults "$package_files" "$default_artifact"
+  printf '{"dependencies":{}}\n' > "$repo/apps/axon-web/package.json"
+  expect_passed scan_defaults "$package_files"
+  expect_passed scan_defaults "$package_files" ''
+done
 
 # --shipped resolves the graph itself, so a stand-in cargo supplies it.
 mkdir "$tmpdir/bin"
@@ -136,8 +161,12 @@ printf '' > "$tree_file"
 expect_rejected 'empty or truncated dependency graph' scan_shipped "$dist"
 printf 'axon-web-wasm v0.1.0\nserde v1.0' > "$tree_file"
 expect_rejected 'empty or truncated dependency graph' scan_shipped "$dist"
-printf 'axon-web-wasm v0.1.0\n\nserde v1.0.0\n' > "$tree_file"
-expect_rejected 'malformed dependency record' scan_shipped "$dist"
+for record in '' 'serde v1.0.0?' 'serde v1.0.0-' 'serde v1.0.0+a+b' 'serde v1.0.0 trailing'; do
+  printf 'axon-web-wasm v0.1.0\n%s\nserde v1.0.0\n' "$record" > "$tree_file"
+  expect_rejected 'malformed dependency record' scan_shipped "$dist"
+done
+printf 'axon-web-wasm v0.1.0\nserde v1.0.0-rc.1+build-2 (*)\n' > "$tree_file"
+expect_passed scan_shipped "$dist"
 printf "$clean_tree" > "$tree_file"
 # Output that looks complete does not excuse a failed command.
 expect_rejected 'Command failed: cargo tree' env FAKE_CARGO_STATUS=2 PATH="$tmpdir/bin:$PATH" \
@@ -159,7 +188,6 @@ for planted in \
   expect_rejected 'denylisted crate detected in artifact' scan_shipped "$dist" "$tarball"
 done
 
-# Secret markers are joined at run time so this file never holds one that a secret scanner would flag.
 for parts in 'AWS_SECRET ACCESS_KEY' 'GOOGLE_APPLICATION CREDENTIALS' 'private key'; do
   write_shipped "config ${parts/ /_}=fake"
   expect_rejected 'secret-like marker detected in artifact' scan_shipped "$dist" "$tarball"

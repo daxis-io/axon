@@ -9,7 +9,7 @@
 //       Scan axon-web-wasm as shipped. Each target must hold exactly one engine WASM file, and
 //       every copy must be byte-identical, so the bytes are scanned once.
 //
-// Anything missing, ambiguous, malformed or unreadable throws, which fails the check.
+// Any error throws, which fails the check. Empty AXON_BROWSER_* overrides mean the defaults.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -57,7 +57,7 @@ function scanGraph(packageName, treeFile) {
     .slice(0, -1)
     .split('\n')
     .map((line) => {
-      const record = /^([\w-]+) (v\d+\.\d+\.\d+\S*)(?: \([^()]+\))*$/.exec(line);
+      const record = /^([\w-]+) (v\d+\.\d+\.\d+(?:-[\dA-Za-z.-]+)?(?:\+[\dA-Za-z.-]+)?)(?: \([^()]+\))*$/.exec(line);
       if (!record) fail(`browser dependency guardrails failed: malformed dependency record ${JSON.stringify(line)}`);
       return { name: record[1], id: `${record[1]} ${record[2]}` };
     });
@@ -184,8 +184,8 @@ function main(args) {
   } else {
     if (args.length > 1) fail('usage: [artifact.wasm]');
     scanGraph(AXON_BROWSER_DEPENDENCY_PACKAGE || 'browser-engine-worker', AXON_BROWSER_WORKER_TREE_FILE);
-    scanBrowserPackages(AXON_BROWSER_PACKAGE_FILES?.split(/\s+/).filter(Boolean) ?? packageFiles);
-    const label = args[0] ?? 'target/wasm32-unknown-unknown/release/browser_engine_worker.wasm';
+    scanBrowserPackages(AXON_BROWSER_PACKAGE_FILES?.trim() ? AXON_BROWSER_PACKAGE_FILES.trim().split(/\s+/) : packageFiles);
+    const label = args[0] || 'target/wasm32-unknown-unknown/release/browser_engine_worker.wasm';
     wasm = { label, bytes: readFileSync(label) };
     identifyWasm(wasm);
   }
