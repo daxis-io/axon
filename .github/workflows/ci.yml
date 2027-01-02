@@ -455,9 +455,12 @@ jobs:
           node --test packages/browser-engine/worker-assets.test.mjs
           echo 'stage=pack' >> "$log"
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
+          sdk_tarballs=("$RUNNER_TEMP"/sdk-preview/*.tgz)
+          [[ ${#sdk_tarballs[@]} -eq 1 && -f "${sdk_tarballs[0]}" ]] || { echo 'expected exactly one SDK tarball' >&2; exit 1; }
+          sdk_tarball="${sdk_tarballs[0]}"
           echo 'stage=scan-shipped-wasm' >> "$log"
           bash tests/security/verify_browser_dependency_guardrails.sh --shipped \
-            apps/axon-web/dist "$RUNNER_TEMP"/sdk-preview/*.tgz
+            apps/axon-web/dist "$sdk_tarball"
           echo 'stage=generate-loopback-fixture' >> "$log"
           fixture="$RUNNER_TEMP/sdk-range-fixture"
           env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
@@ -465,8 +468,8 @@ jobs:
               --bin generate-s3-perf-fixture -- "$fixture"
           echo 'stage=verify-installed-package-on-loopback' >> "$log"
           env -u AXON_SDK_VERIFY_LIVE_S3 TMPDIR="$consumer" AXON_SDK_LOCAL_FIXTURE_ROOT="$fixture" \
-            node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
-          sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
+            node packages/browser-engine/verify.mjs "$sdk_tarball" chromium firefox webkit
+          sha256sum "$sdk_tarball"
 
       - name: Encrypt failed preview verification diagnostics
         id: encrypt_sdk_diagnostics
