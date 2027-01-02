@@ -97,15 +97,10 @@ async fn run(
     Ok(batch)
 }
 
-/// Checks the schema and every row at `version`, then each query shape over `score` if the
-/// version has that column. The answers are computed from the whole expected rows.
-async fn assert_version(
-    what: &str,
-    table: &Path,
-    version: Option<u64>,
-    case: &Value,
-    rows_key: &str,
-) {
+/// Projects every column the version declares and checks their names and every row. Column types are
+/// not checked. Then runs each query shape over `score`, or checks that the scan refuses `score` if
+/// the version does not declare it. The answers are computed from the whole expected rows.
+async fn assert_version(what: &str, table: &Path, version: Option<u64>, case: &Value) {
     let what = format!("{what} at {version:?}");
     let columns: Vec<&str> = case["schema"]
         .as_array()
@@ -123,15 +118,21 @@ async fn assert_version(
         .map(|field| field.name().clone())
         .collect();
     assert_eq!(names, columns, "{what}");
-    assert_eq!(rows(&all), json_rows(&case[rows_key]), "{what}");
+    assert_eq!(rows(&all), json_rows(&case["rows"]), "{what}");
 
     if columns.last() != Some(&"score") {
-        run(table, version, request(&what, &["score"], None, u64::MAX))
+        let error = run(table, version, request(&what, &["score"], None, u64::MAX))
             .await
-            .expect_err("this version does not declare score");
+            .map(|batch| rows(&batch))
+            .expect_err("this version does not declare score")
+            .to_string();
+        assert!(
+            error.contains("column score is not in the table schema"),
+            "{what}: {error}"
+        );
         return;
     }
-    let expected = case[rows_key].as_array().unwrap();
+    let expected = case["rows"].as_array().unwrap();
     let only_score: Vec<Value> = expected.iter().map(|row| json!([row[2]])).collect();
     let only = run(table, version, request(&what, &["score"], None, u64::MAX))
         .await
@@ -147,7 +148,7 @@ async fn assert_version(
             !v.is_null()
         }),
         ("= 40", equals(40), |v| v == 40),
-        // 10 exists only as an undeclared or dropped value.
+        // 10 exists only in files written at version 0.
         ("= 10", equals(10), |v| v == 10),
     ];
     for (name, predicate, keep) in filters {
@@ -182,21 +183,16 @@ async fn assert_version(
     assert_eq!(rows(&actual), json_rows(&totals), "{what}: aggregate");
 }
 
-async fn assert_every_version(table: &str, versions: &Value, rows_key: &str) {
+async fn assert_every_version(table: &str, versions: &Value) {
     let versions = versions.as_array().unwrap();
     for with_stats in [false, true] {
         let dir = copy_table(table, with_stats);
         let what = format!("{table} with_stats={with_stats}");
         for (version, case) in versions.iter().enumerate() {
-            let key = if case[rows_key].is_null() {
-                "rows"
-            } else {
-                rows_key
-            };
-            assert_version(&what, &dir, Some(version as u64), case, key).await;
+            assert_version(&what, &dir, Some(version as u64), case).await;
         }
         let latest = versions.last().unwrap();
-        assert_version(&what, &dir, None, latest, rows_key).await;
+        assert_version(&what, &dir, None, latest).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -204,7 +200,7 @@ async fn assert_every_version(table: &str, versions: &Value, rows_key: &str) {
 #[tokio::test]
 async fn distributed_scan_fills_an_added_column_with_nulls_for_old_rows() {
     let versions = &expected()["added-column"]["versions"];
-    assert_every_version("added-column", versions, "rows").await;
+    assert_every_version("added-column", versions).await;
 }
 
 /// Version 6 is the important one: `score` was dropped and added again with a new column ID and
@@ -213,19 +209,14 @@ async fn distributed_scan_fills_an_added_column_with_nulls_for_old_rows() {
 async fn distributed_scan_follows_mapped_columns_through_rename_drop_and_re_add() {
     let versions = &expected()["column-mapping"]["versions"];
     for mode in ["name", "id"] {
-        assert_every_version(&format!("column-mapping-{mode}"), versions, "rows").await;
+        assert_every_version(&format!("column-mapping-{mode}"), versions).await;
     }
 }
 
-/// Delta matches columns by name when there is no column mapping, so this is a hazard of the
-/// table, not of the engine: after the add, old undeclared values appear under the new column.
+/// The old file already holds a physical `score`. Delta resolves an unmapped column by name, so its
+/// values are the correct result once the table declares `score`, and must stay hidden before that.
 #[tokio::test]
-async fn distributed_scan_shows_undeclared_old_values_after_a_column_with_that_name_is_added() {
-    let mut versions = expected()["hidden-column"]["versions"].take();
-    // Version 0 does not declare `score`, and the scan keeps it hidden.
-    versions[0]
-        .as_object_mut()
-        .unwrap()
-        .remove("rows_showing_hidden_values");
-    assert_every_version("hidden-column", &versions, "rows_showing_hidden_values").await;
+async fn distributed_scan_reads_existing_values_only_once_their_column_is_declared() {
+    let versions = &expected()["hidden-column"]["versions"];
+    assert_every_version("hidden-column", versions).await;
 }

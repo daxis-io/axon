@@ -205,17 +205,13 @@ describe('private-table engine on tables whose columns change', () => {
     },
   );
 
-  // Delta matches columns by name when there is no column mapping, so this is a hazard of the
-  // table, not of the engine. At version 0 the engine keeps the undeclared column hidden.
+  // The old file already holds a physical `score`. Delta resolves an unmapped column by name, so its
+  // values are the correct result once the table declares `score`, and must stay hidden before that.
   it.each([false, true])(
-    'shows undeclared old values after a column with that name is added (log statistics: %s)',
+    'reads existing values only once their column is declared (log statistics: %s)',
     async (withStats) => {
-      for (const [version, expected] of schemaChangeVersions('hidden-column').entries())
-        await expectVersion(
-          reader('hidden-column', version, withStats),
-          expected.schema,
-          version === 0 ? expected.rows : expected.rows_showing_hidden_values!,
-        );
+      for (const [version, { schema, rows }] of schemaChangeVersions('hidden-column').entries())
+        await expectVersion(reader('hidden-column', version, withStats), schema, rows);
     },
   );
 });

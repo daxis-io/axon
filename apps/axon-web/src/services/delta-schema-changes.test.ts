@@ -84,6 +84,7 @@ afterEach(() => {
   discardQuerySession();
   releaseLocalDeltaObjectUrls();
   clearPublicObjectStorageRuntimeCache();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -113,13 +114,20 @@ describe('published Delta tables in the standard browser engine', () => {
     },
   );
 
-  // Without column mapping Delta matches columns by name, so from version 1 on this is a hazard of
-  // the table. At version 0 it is a defect of the reader: the table does not declare `score`.
-  it('DEFECT: show an undeclared physical column at version 0, and its old values later', async () => {
+  it('DEFECT: show a physical column at version 0 that the table does not declare', async () => {
+    await expectShowsUndeclaredColumn(
+      await openTable(await publishedDescriptor('hidden-column', 0)),
+    );
+  });
+
+  // Delta resolves an unmapped column by name, so the values already in the old file are correct
+  // once the table declares `score`.
+  it('read existing values by name once their column is declared', async () => {
     const versions = schemaChangeVersions('hidden-column');
-    for (const [version, expected] of ALL_VERSIONS) {
+    for (const [version, expected] of ALL_VERSIONS.slice(1)) {
       const query = await openTable(await publishedDescriptor('hidden-column', version));
-      await expectShowsHiddenValues(query, versions[2]!.schema, versions[expected]!);
+      await expectAllRows(query, versions[expected]!.schema, versions[expected]!.rows);
+      await expectScoreQueries(query, versions[expected]!.rows);
     }
   });
 
@@ -132,6 +140,7 @@ describe('published Delta tables in the standard browser engine', () => {
       await expect(publishedDescriptor(`column-mapping-${mode}`, version)).rejects.toThrow(
         'Public object-storage resolution was unavailable.',
       );
+      expect(resolve.mock.lastCall![2]).toBe(version);
       // The app hides the reason, so read it from the resolver.
       await expect(resolve.mock.results.at(-1)!.value).rejects.toContain(MAPPED_REFUSAL);
     }
@@ -180,7 +189,9 @@ describe('conditions for filling in an added column', () => {
       await expect(query(sql)).rejects.toThrow('contained a schema mismatch');
   });
 
-  it('DEFECT: omits the added column without the Kernel schema while only old files exist', async () => {
+  // This describes the engine, not the app, which always sends the Kernel schema for published
+  // tables. Without it the engine can only take the columns from the Parquet files.
+  it('uses only the columns of the old files if the caller omits the Kernel schema', async () => {
     const descriptor = await publishedDescriptor('added-column', 1);
     const query = await openTable({ ...descriptor, kernel_schema: undefined });
     const { schema, rows } = schemaChangeVersions('added-column')[0]!;
@@ -227,21 +238,35 @@ describe('local Delta folders in the standard browser engine', () => {
     }
   });
 
-  it('DEFECT: show an undeclared physical column at version 0, and its old values later', async () => {
+  it('DEFECT: show a physical column at version 0 that the table does not declare', async () => {
+    await expectShowsUndeclaredColumn(await openTable(await localDescriptor('hidden-column', 0)));
+  });
+
+  // Delta resolves an unmapped column by name, so the values already in the old file are correct
+  // once the table declares `score`.
+  it('read existing values by name once their column is declared', async () => {
     const versions = schemaChangeVersions('hidden-column');
-    for (const [version, expected] of ALL_VERSIONS) {
+    for (const [version, expected] of ALL_VERSIONS.slice(1)) {
       const query = await openTable(await localDescriptor('hidden-column', version));
-      await expectShowsHiddenValues(query, versions[2]!.schema, versions[expected]!);
+      await expectAllRows(query, versions[expected]!.schema, versions[expected]!.rows);
+      await expectScoreQueries(query, versions[expected]!.rows);
     }
   });
 
   it.each(['name', 'id'])('refuse every version of a %s-mapped table', async (mode) => {
-    for (const version of [0, 1, 2, 3, 4, 5, 6, undefined])
+    const resolve = vi.spyOn(
+      await import('../wasm/axon_web_wasm.js'),
+      'resolve_delta_snapshot_from_manifest',
+    );
+    for (const version of [0, 1, 2, 3, 4, 5, 6, undefined]) {
+      resolve.mockClear();
       await expect(localDescriptor(`column-mapping-${mode}`, version)).rejects.toMatchObject({
         name: 'LocalDeltaError',
         code: 'unsupported_delta_feature',
         message: MAPPED_REFUSAL,
       });
+      expect(resolve.mock.calls.map((call) => call[2])).toEqual([version]);
+    }
   });
 });
 
@@ -275,13 +300,10 @@ async function expectScoreQueries(query: Query, rows: (number | string | null)[]
     expect(comparableRows((await query(sql)).rows), sql).toEqual(comparableRows(expected));
 }
 
-async function expectShowsHiddenValues(
-  query: Query,
-  schemaWithScore: [string, string][],
-  expected: { rows_showing_hidden_values?: (number | string | null)[][] },
-) {
-  const rows = expected.rows_showing_hidden_values!;
-  await expectAllRows(query, schemaWithScore, rows);
+async function expectShowsUndeclaredColumn(query: Query) {
+  const [undeclared, declared] = schemaChangeVersions('hidden-column');
+  const rows = undeclared!.rows_if_undeclared_column_shown!;
+  await expectAllRows(query, declared!.schema, rows);
   await expectScoreQueries(query, rows);
 }
 
@@ -311,7 +333,8 @@ async function localDescriptor(table: string, version?: number) {
     }),
   );
   const local = { registryId: 'schema-changes', schemaName: 'default', tableName: 't' };
-  await openLocalDeltaTableFromFileList(files, local);
+  // Opening a folder resolves a version of its own, so request the same one here as from the query.
+  await openLocalDeltaTableFromFileList(files, { ...local, snapshotVersion: version });
   return appDescriptor(
     {
       kind: 'local_delta',
@@ -346,6 +369,7 @@ async function appDescriptor(
   });
   if (request.binding.case !== 'browserRead') throw new Error('expected a browser read');
   const { descriptor } = await getSession(source, request.binding.value);
+  expect(descriptor.snapshot_version).toBe(version ?? 2);
   return descriptor;
 }
 

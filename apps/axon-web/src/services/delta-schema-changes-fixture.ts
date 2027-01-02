@@ -11,7 +11,8 @@ type Cell = number | string | null;
 type VersionCase = {
   schema: [name: string, type: string][];
   rows: Cell[][];
-  rows_showing_hidden_values?: Cell[][];
+  // Set where the data file holds a column that the version does not declare.
+  rows_if_undeclared_column_shown?: Cell[][];
 };
 type TableCase = { stats?: Record<string, unknown>; versions?: VersionCase[] };
 
@@ -68,7 +69,7 @@ export function scoreQueries(table: string, rows: Cell[][]): [sql: string, rows:
     [`SELECT id FROM ${table} WHERE score IS NULL`, ids((score) => score === null)],
     [`SELECT id FROM ${table} WHERE score IS NOT NULL`, ids((score) => score !== null)],
     [`SELECT id FROM ${table} WHERE score = 40`, ids((score) => score === 40)],
-    // 10 exists only as an undeclared or dropped value.
+    // 10 exists only in files written at version 0.
     [`SELECT id FROM ${table} WHERE score = 10`, ids((score) => score === 10)],
     [
       `SELECT COUNT(*), COUNT(score), SUM(score) FROM ${table}`,

@@ -118,6 +118,15 @@ fn assert_rows(table: &Path, version: Option<i64>, sql: &str, expected: &Value) 
     );
 }
 
+#[track_caller]
+fn assert_score_is_not_declared(table: &Path, version: i64) {
+    let error = query(table, Some(version), "SELECT score FROM axon_table").unwrap_err();
+    assert!(
+        error.message.contains("No field named score"),
+        "version {version}: {error:?}"
+    );
+}
+
 /// Every query shape over `score`, with the answers computed from the whole expected rows.
 #[track_caller]
 fn assert_score_queries(table: &Path, version: Option<i64>, rows: &Value) {
@@ -141,7 +150,7 @@ fn assert_score_queries(table: &Path, version: Option<i64>, rows: &Value) {
             "SELECT id FROM axon_table WHERE score IS NOT NULL",
             ids(&|score| !score.is_null()),
         ),
-        // 40 exists only in new data, 10 only as an undeclared value of `hidden-column`.
+        // 40 exists only in new data. 10 exists only in the old file of `hidden-column`.
         (
             "SELECT id FROM axon_table WHERE score = 40",
             ids(&|score| score == 40),
@@ -167,30 +176,27 @@ fn native_engine_fills_an_added_column_with_nulls_for_old_rows() {
         let table = copy_table("added-column", with_stats);
         let before = "SELECT * FROM axon_table";
         assert_rows(table.path(), Some(0), before, &versions[0]["rows"]);
-        query(table.path(), Some(0), "SELECT score FROM axon_table")
-            .expect_err("version 0 does not declare score");
+        assert_score_is_not_declared(table.path(), 0);
         assert_score_queries(table.path(), Some(1), &versions[1]["rows"]);
         assert_score_queries(table.path(), Some(2), &versions[2]["rows"]);
         assert_score_queries(table.path(), None, &versions[2]["rows"]);
     }
 }
 
-/// Delta matches columns by name when there is no column mapping, so this is a hazard of the
-/// table, not of the engine: after the add, old undeclared values appear under the new column.
+/// The old file already holds a physical `score`. Delta resolves an unmapped column by name, so its
+/// values are the correct result once the table declares `score`, and must stay hidden before that.
 #[test]
-fn native_engine_shows_undeclared_old_values_after_a_column_with_that_name_is_added() {
+fn native_engine_reads_existing_values_only_once_their_column_is_declared() {
     let expected = expected();
     let versions = expected["hidden-column"]["versions"].as_array().unwrap();
     for with_stats in [false, true] {
         let table = copy_table("hidden-column", with_stats);
         let before = "SELECT * FROM axon_table";
         assert_rows(table.path(), Some(0), before, &versions[0]["rows"]);
-        query(table.path(), Some(0), "SELECT score FROM axon_table")
-            .expect_err("version 0 does not declare score");
-        let leaked = "rows_showing_hidden_values";
-        assert_score_queries(table.path(), Some(1), &versions[1][leaked]);
-        assert_score_queries(table.path(), Some(2), &versions[2][leaked]);
-        assert_score_queries(table.path(), None, &versions[2][leaked]);
+        assert_score_is_not_declared(table.path(), 0);
+        assert_score_queries(table.path(), Some(1), &versions[1]["rows"]);
+        assert_score_queries(table.path(), Some(2), &versions[2]["rows"]);
+        assert_score_queries(table.path(), None, &versions[2]["rows"]);
     }
 }
 
