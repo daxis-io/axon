@@ -2107,8 +2107,9 @@ fn delta_active_file_to_scan_target(active_file: &DeltaActiveFile) -> DataFusion
 
 /// Whether a column stored as `stored` can be returned as `declared` without changing a value.
 ///
-/// Besides equal types, this admits the two encodings that Delta tables commonly use for a declared
-/// type: millisecond timestamps, and strings without the Parquet string annotation.
+/// Besides equal types, this admits other encodings of the declared logical type: millisecond
+/// timestamps, strings without the Parquet string annotation, and integers stored as 32 bits. A
+/// stored integer that does not fit the declared type is an error when it is read.
 pub fn parquet_type_reads_as(stored: &DataType, declared: &DataType) -> bool {
     stored == declared
         || match (stored, declared) {
@@ -2116,7 +2117,8 @@ pub fn parquet_type_reads_as(stored: &DataType, declared: &DataType) -> bool {
                 DataType::Timestamp(TimeUnit::Millisecond, stored_zone),
                 DataType::Timestamp(TimeUnit::Microsecond, declared_zone),
             ) => stored_zone == declared_zone,
-            (DataType::Binary, DataType::Utf8) => true,
+            (DataType::Binary, DataType::Utf8)
+            | (DataType::Int32, DataType::Int8 | DataType::Int16 | DataType::Int64) => true,
             _ => false,
         }
 }

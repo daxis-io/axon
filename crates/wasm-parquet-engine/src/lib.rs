@@ -3658,7 +3658,10 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
     }
     let decode_context = async_reader.adaptive_page_index_context.clone();
     let fallback_reader = async_reader.clone();
-    let mut reader_options = ArrowReaderOptions::new();
+    // A caller that expects a schema derived it from the Parquet types. An embedded Arrow schema would
+    // decode the same values as another type, such as a large or view string.
+    let mut reader_options =
+        ArrowReaderOptions::new().with_skip_arrow_metadata(expected_schema.is_some());
     let open_error = |error| {
         query_error_from_parquet_error(error, |message| {
             format!(
@@ -4849,10 +4852,17 @@ fn projection_mask_for_required_columns(
             }
         }
     }
-    let columns = projected
-        .keys()
-        .filter(|name| !target.partition_values.contains_key(*name));
-    let mask = ProjectionMask::columns(schema, columns.map(String::as_str));
+    // By whole path. `ProjectionMask::columns` would split a top-level name that contains a dot.
+    let leaves = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| {
+            let name = column.path().string();
+            projected.contains_key(&name) && !target.partition_values.contains_key(&name)
+        })
+        .map(|(leaf, _)| leaf);
+    let mask = ProjectionMask::leaves(schema, leaves);
     Ok((mask, projected))
 }
 
@@ -5961,11 +5971,12 @@ fn decimal_scan_schema(
 ) -> Result<Option<Arc<ArrowSchema>>, QueryError> {
     let mut projected_decimal = false;
     for (index, column) in parquet_schema.columns().iter().enumerate() {
-        if column.converted_type() != RawParquetConvertedType::DECIMAL
-            && !matches!(
-                column.logical_type_ref(),
-                Some(RawParquetLogicalType::Decimal { .. })
-            )
+        if !projection.leaf_included(index)
+            || (column.converted_type() != RawParquetConvertedType::DECIMAL
+                && !matches!(
+                    column.logical_type_ref(),
+                    Some(RawParquetLogicalType::Decimal { .. })
+                ))
         {
             continue;
         }
@@ -5979,7 +5990,7 @@ fn decimal_scan_schema(
                 runtime_target(),
             ));
         }
-        projected_decimal |= projection.leaf_included(index);
+        projected_decimal = true;
     }
     if !projected_decimal
         && !expected

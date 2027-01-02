@@ -6,21 +6,28 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Int32Type, Int64Type, TimestampMicrosecondType, TimestampMillisecondType,
+    Date32Type, Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int16Type, Int32Type,
+    Int64Type, Int8Type, TimestampMicrosecondType, TimestampMillisecondType,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
-    TimestampMillisecondArray,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray, Date32Array,
+    Decimal128Array, Decimal256Array, Decimal32Array, Decimal64Array, DictionaryArray,
+    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
 };
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_writer::{ArrowWriter, ArrowWriterOptions};
+use parquet::data_type::{ByteArrayType, Int64Type as ParquetInt64, Int96, Int96Type};
+use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
+use parquet::schema::parser::parse_message_type;
 use query_contract::{
     BrowserHttpFileDescriptor, BrowserHttpSnapshotDescriptor, CapabilityReport, ExecutionTarget,
     PartitionColumnType, QueryError, QueryRequest,
 };
 use wasm_datafusion_session::BrowserDataFusionSession;
-use wasm_query_runtime::{BrowserObjectAccessMode, BrowserRuntimeConfig};
+use wasm_query_runtime::{BrowserExecutionBudget, BrowserObjectAccessMode, BrowserRuntimeConfig};
 
 #[path = "../../wasm-datafusion-poc/tests/support/mod.rs"]
 #[allow(dead_code)]
@@ -59,13 +66,44 @@ impl Table {
         partition_column_types: BTreeMap<String, PartitionColumnType>,
         etag: Option<&str>,
     ) -> Self {
+        let files = files.iter().map(|batch| parquet(batch, true)).collect();
+        Self::try_open(
+            declared,
+            files,
+            partitions,
+            partition_column_types,
+            etag,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn open_files(declared: &[(&str, &str, bool)], files: Vec<Vec<u8>>) -> Self {
+        let partitions = vec![BTreeMap::new(); files.len()];
+        Self::try_open(
+            declared,
+            files,
+            partitions,
+            BTreeMap::new(),
+            STRONG_ETAG,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn try_open(
+        declared: &[(&str, &str, bool)],
+        files: Vec<Vec<u8>>,
+        partitions: Vec<BTreeMap<String, Option<String>>>,
+        partition_column_types: BTreeMap<String, PartitionColumnType>,
+        etag: Option<&str>,
+        max_rows: Option<u64>,
+    ) -> Result<Self, QueryError> {
         let mut servers = Vec::new();
         let mut active_files = Vec::new();
-        for (index, (batch, partition_values)) in files.iter().zip(partitions).enumerate() {
-            let mut bytes = Vec::new();
-            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
-            writer.write(batch).unwrap();
-            writer.close().unwrap();
+        for (index, (bytes, partition_values)) in files.into_iter().zip(partitions).enumerate() {
             let size_bytes = bytes.len() as u64;
             let server = RequestCapturingServer::new_with_etag(bytes, etag.map(str::to_owned));
             active_files.push(BrowserHttpFileDescriptor {
@@ -81,8 +119,14 @@ impl Table {
         let fields = declared
             .iter()
             .map(|(name, data_type, nullable)| {
+                // A nested type is given as JSON.
+                let data_type = if data_type.starts_with('{') {
+                    data_type.to_string()
+                } else {
+                    format!("\"{data_type}\"")
+                };
                 format!(
-                    r#"{{"name":"{name}","type":"{data_type}","nullable":{nullable},"metadata":{{}}}}"#
+                    r#"{{"name":"{name}","type":{data_type},"nullable":{nullable},"metadata":{{}}}}"#
                 )
             })
             .collect::<Vec<_>>()
@@ -91,6 +135,10 @@ impl Table {
             BrowserRuntimeConfig {
                 object_access_mode: BrowserObjectAccessMode::BrowserSafeHttp,
                 allow_cloud_credentials: false,
+                execution_budget: max_rows.map(|max_rows| BrowserExecutionBudget {
+                    max_rows,
+                    max_bytes: u64::MAX,
+                }),
                 ..BrowserRuntimeConfig::default()
             },
             u64::MAX,
@@ -109,12 +157,11 @@ impl Table {
                 },
                 Some(&format!(r#"{{"type":"struct","fields":[{fields}]}}"#)),
             )
-            .await
-            .unwrap();
-        Self {
+            .await?;
+        Ok(Self {
             session,
             _servers: servers,
-        }
+        })
     }
 
     async fn query(&mut self, sql: &str) -> Result<Answer, QueryError> {
@@ -179,9 +226,16 @@ fn cell(column: &ArrayRef, row: usize) -> Option<String> {
         return None;
     }
     Some(match column.data_type() {
+        DataType::Int8 => column.as_primitive::<Int8Type>().value(row).to_string(),
+        DataType::Int16 => column.as_primitive::<Int16Type>().value(row).to_string(),
         DataType::Int32 => column.as_primitive::<Int32Type>().value(row).to_string(),
         DataType::Int64 => column.as_primitive::<Int64Type>().value(row).to_string(),
         DataType::Utf8 => column.as_string::<i32>().value(row).to_string(),
+        DataType::Boolean => column.as_boolean().value(row).to_string(),
+        DataType::Float32 => column.as_primitive::<Float32Type>().value(row).to_string(),
+        DataType::Float64 => column.as_primitive::<Float64Type>().value(row).to_string(),
+        DataType::Date32 => format!("day {}", column.as_primitive::<Date32Type>().value(row)),
+        DataType::Decimal128(..) => column.as_primitive::<Decimal128Type>().value_as_string(row),
         DataType::Binary => format!("{:?}", column.as_binary::<i32>().value(row)),
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
             let values = column.as_primitive::<TimestampMillisecondType>();
@@ -201,6 +255,34 @@ fn longs(values: &[i64]) -> ArrayRef {
 
 fn strings(values: &[Option<&str>]) -> ArrayRef {
     Arc::new(StringArray::from(values.to_vec()))
+}
+
+/// `embed` also stores the Arrow schema, as delta-rs, Polars and pyarrow do. The decoder follows it.
+fn parquet(batch: &RecordBatch, embed: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let options = ArrowWriterOptions::new().with_skip_arrow_metadata(!embed);
+    let mut writer =
+        ArrowWriter::try_new_with_options(&mut bytes, batch.schema(), options).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    bytes
+}
+
+/// A file of one row, for column types that the Arrow writer does not produce.
+fn raw_parquet(schema: &str, write: impl Fn(usize, &mut SerializedColumnWriter<'_>)) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let schema = Arc::new(parse_message_type(schema).unwrap());
+    let mut writer = SerializedFileWriter::new(&mut bytes, schema, Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let mut index = 0;
+    while let Some(mut column) = group.next_column().unwrap() {
+        write(index, &mut column);
+        column.close().unwrap();
+        index += 1;
+    }
+    group.close().unwrap();
+    writer.close().unwrap();
+    bytes
 }
 
 /// A file whose columns are all nullable, as Spark writes them.
@@ -364,14 +446,40 @@ async fn a_missing_declared_column_is_refused_unless_it_is_last_and_nullable() {
 }
 
 #[tokio::test]
-async fn a_file_with_another_type_is_refused() {
-    let batch = file(&[("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef)]);
+async fn a_file_with_another_logical_type_is_refused() {
+    let double: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
+    for (stored, declared) in [
+        (double.clone(), "long"),
+        (longs(&[1]), "double"),
+        (longs(&[1]), "integer"),
+        (longs(&[1]), "string"),
+        (longs(&[1]), "timestamp"),
+        (strings(&[Some("1")]), "long"),
+        (strings(&[Some("1")]), "binary"),
+    ] {
+        let batch = file(&[("id", stored)]);
+        let mut table = Table::open(&[("id", declared, true)], vec![batch], STRONG_ETAG).await;
+        let message = table.refusal("SELECT * FROM t").await;
+        assert!(
+            message.contains("does not match the selected Kernel schema"),
+            "{declared}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stored_integer_outside_the_declared_type_is_an_error() {
+    let batch = file(&[(
+        "id",
+        Arc::new(Int32Array::from(vec![5, 70_000])) as ArrayRef,
+    )]);
+    let mut table = Table::open(&[("id", "short", true)], vec![batch.clone()], STRONG_ETAG).await;
+    table.refusal("SELECT * FROM t").await;
     let mut table = Table::open(&[("id", "long", true)], vec![batch], STRONG_ETAG).await;
-    let message = table.refusal("SELECT * FROM t").await;
-    assert!(
-        message.contains("does not match the selected Kernel schema"),
-        "{message}"
-    );
+    for (filter, expected) in [("id = 70000", 1), ("id > 5000000000", 0), ("id < 70000", 1)] {
+        let sql = format!("SELECT id FROM t WHERE {filter}");
+        assert_eq!(table.names_and_rows(&sql).await.1.len(), expected, "{sql}");
+    }
 }
 
 #[tokio::test]
@@ -518,4 +626,330 @@ async fn reopening_with_another_declared_schema_changes_the_columns() {
             .unwrap();
         assert_eq!(table.names_and_rows("SELECT * FROM t").await.0, expected);
     }
+}
+
+#[tokio::test]
+async fn hidden_statistics_change_neither_the_result_nor_the_error() {
+    // Both files together exceed the row budget. Either one alone fits.
+    let files = |score: [i64; 2]| {
+        [(1, score[0]), (2, score[1])]
+            .map(|(id, score)| {
+                let batch = file(&[("id", longs(&[id, id + 10])), ("score", longs(&[score; 2]))]);
+                parquet(&batch, true)
+            })
+            .to_vec()
+    };
+    let open = |declared, score| {
+        let partitions = vec![BTreeMap::new(); 2];
+        Table::try_open(
+            declared,
+            files(score),
+            partitions,
+            BTreeMap::new(),
+            STRONG_ETAG,
+            Some(3),
+        )
+    };
+    let hidden: &[_] = &[("id", "long", true)];
+    for filter in ["score > 10", "(score > 10)", "10 < score", "score = 5"] {
+        let sql = format!("SELECT id FROM t WHERE {filter}");
+        let mut errors = Vec::new();
+        for score in [[5, 20], [20, 20], [5, 5]] {
+            let mut table = open(hidden, score).await.unwrap();
+            errors.push(table.refusal(&sql).await);
+        }
+        assert!(errors.iter().all(|e| *e == errors[0]), "{sql}: {errors:#?}");
+    }
+
+    // A declared column still narrows the same scan to fit the budget.
+    let shown: &[_] = &[("id", "long", true), ("score", "long", true)];
+    let mut table = open(shown, [5, 20]).await.unwrap();
+    let (_, actual) = table
+        .names_and_rows("SELECT id FROM t WHERE score > 10")
+        .await;
+    assert_eq!(actual, rows(&[&[Some("12")], &[Some("2")]]));
+}
+
+#[tokio::test]
+async fn aggregates_over_footer_statistics_see_only_declared_columns() {
+    let files =
+        [[1, 2], [3, 4]].map(|ids| file(&[("id", longs(&ids)), ("secret", longs(&[7, 70]))]));
+    let mut table = Table::open(&[("id", "long", true)], files.to_vec(), STRONG_ETAG).await;
+    let sql = "SELECT MIN(id), MAX(id), COUNT(id), COUNT(*) FROM t";
+    assert_eq!(
+        table.names_and_rows(sql).await.1,
+        rows(&[&[Some("1"), Some("4"), Some("4"), Some("4")]])
+    );
+    for sql in [
+        "SELECT MIN(secret) FROM t",
+        "SELECT MAX(secret), MIN(id) FROM t",
+    ] {
+        let message = table.refusal(sql).await;
+        assert!(
+            message.contains("No field named secret"),
+            "{sql}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_undeclared_byte_array_decimal_does_not_block_other_columns() {
+    let bytes = raw_parquet(
+        "message schema { REQUIRED INT64 id; REQUIRED BYTE_ARRAY amount (DECIMAL(10,2)); }",
+        |index, column| {
+            if index == 0 {
+                column
+                    .typed::<ParquetInt64>()
+                    .write_batch(&[1], None, None)
+                    .unwrap();
+            } else {
+                let value = vec![1_u8, 2].into();
+                column
+                    .typed::<ByteArrayType>()
+                    .write_batch(&[value], None, None)
+                    .unwrap();
+            }
+        },
+    );
+    let mut table = Table::open_files(&[("id", "long", true)], vec![bytes.clone()]).await;
+    for sql in [
+        "SELECT id FROM t",
+        "SELECT * FROM t",
+        "SELECT COUNT(*) FROM t",
+    ] {
+        assert_eq!(
+            table.names_and_rows(sql).await.1,
+            rows(&[&[Some("1")]]),
+            "{sql}"
+        );
+    }
+    table.expect_no_column("amount").await;
+
+    let declared = &[("id", "long", true), ("amount", "decimal(10,2)", true)];
+    let mut table = Table::open_files(declared, vec![bytes]).await;
+    let message = table.refusal("SELECT amount FROM t").await;
+    assert!(message.contains("BYTE_ARRAY DECIMAL"), "{message}");
+}
+
+#[tokio::test]
+async fn names_that_differ_only_by_case_are_not_confused() {
+    let batch = file(&[
+        ("id", longs(&[1])),
+        ("score", longs(&[10])),
+        ("Score", longs(&[99])),
+    ]);
+    for (name, value) in [("score", "10"), ("Score", "99")] {
+        let declared = &[("id", "long", true), (name, "long", true)];
+        let mut table = Table::open(declared, vec![batch.clone()], STRONG_ETAG).await;
+        let (names, actual) = table.names_and_rows("SELECT * FROM t").await;
+        assert_eq!(names, ["id", name]);
+        assert_eq!(actual, rows(&[&[Some("1"), Some(value)]]));
+        for (filter, expected) in [(value, 1), ("55", 0)] {
+            let sql = format!("SELECT id FROM t WHERE \"{name}\" = {filter}");
+            assert_eq!(table.names_and_rows(&sql).await.1.len(), expected, "{sql}");
+        }
+        let other = if name == "score" { "Score" } else { "score" };
+        table.refusal(&format!("SELECT \"{other}\" FROM t")).await;
+    }
+}
+
+#[tokio::test]
+async fn duplicate_declared_names_are_refused() {
+    for name in ["id", "ID"] {
+        let bytes = parquet(&file(&[("id", longs(&[1]))]), true);
+        let opened = Table::try_open(
+            &[("id", "long", true), (name, "long", true)],
+            vec![bytes],
+            vec![BTreeMap::new()],
+            BTreeMap::new(),
+            STRONG_ETAG,
+            None,
+        )
+        .await;
+        if let Ok(mut table) = opened {
+            table.refusal("SELECT * FROM t").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dotted_name_is_not_taken_for_a_nested_field() {
+    let dotted = file(&[("id", longs(&[1])), ("customer.secret", longs(&[7]))]);
+    // A required struct, so that its leaf has the depth of a top-level column.
+    let child = Arc::new(Field::new("secret", DataType::Int64, true));
+    let customer = StructArray::from(vec![(child, longs(&[7]))]);
+    let nested = RecordBatch::try_from_iter_with_nullable([
+        ("id", longs(&[1]), true),
+        ("customer", Arc::new(customer) as ArrayRef, false),
+    ])
+    .unwrap();
+    let only_id = &[("id", "long", true)];
+    for batch in [&dotted, &nested] {
+        let mut table = Table::open(only_id, vec![batch.clone()], STRONG_ETAG).await;
+        let (names, actual) = table.names_and_rows("SELECT * FROM t").await;
+        assert_eq!(names, ["id"]);
+        assert_eq!(actual, rows(&[&[Some("1")]]));
+        table.refusal("SELECT \"customer.secret\" FROM t").await;
+        table.refusal("SELECT customer FROM t").await;
+    }
+
+    let declared = &[("id", "long", true), ("customer.secret", "long", true)];
+    let mut table = Table::open(declared, vec![dotted], STRONG_ETAG).await;
+    let (names, actual) = table.names_and_rows("SELECT * FROM t").await;
+    assert_eq!(names, ["id", "customer.secret"]);
+    assert_eq!(actual, rows(&[&[Some("1"), Some("7")]]));
+    let mut table = Table::open(declared, vec![nested], STRONG_ETAG).await;
+    table.refusal("SELECT * FROM t").await;
+}
+
+#[tokio::test]
+async fn a_declared_struct_with_an_undeclared_child_is_refused() {
+    let fields = ["name", "secret"].map(|n| Arc::new(Field::new(n, DataType::Int64, true)));
+    let [name, secret] = fields;
+    let customer = StructArray::from(vec![(name, longs(&[1])), (secret, longs(&[7]))]);
+    let batch = file(&[("id", longs(&[1])), ("customer", Arc::new(customer))]);
+    let declared = &[
+        ("id", "long", true),
+        (
+            "customer",
+            r#"{"type":"struct","fields":[{"name":"name","type":"long","nullable":true,"metadata":{}}]}"#,
+            true,
+        ),
+    ];
+    let mut table = Table::open(declared, vec![batch], STRONG_ETAG).await;
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT customer FROM t",
+        "SELECT t.customer.secret FROM t",
+    ] {
+        table.refusal(sql).await;
+    }
+}
+
+/// The encodings in which writers store each declared type, and what a query returns for them.
+#[tokio::test]
+async fn stored_types_that_hold_the_declared_logical_type_are_read() {
+    type Wide = <Decimal256Type as ArrowPrimitiveType>::Native;
+    fn of<A: Array + 'static>(array: A) -> ArrayRef {
+        Arc::new(array)
+    }
+    let ms = || TimestampMillisecondArray::from(vec![1_500]);
+    let us = || TimestampMicrosecondArray::from(vec![1_500_000]);
+    let ns = TimestampNanosecondArray::from(vec![1_500_000_000]);
+    let decimal = |precision, scale| {
+        let array = Decimal128Array::from(vec![123_456]);
+        of(array.with_precision_and_scale(precision, scale).unwrap())
+    };
+    let decimal32 = Decimal32Array::from(vec![123_456]);
+    let decimal64 = Decimal64Array::from(vec![123_456]);
+    let decimal256 = Decimal256Array::from(vec![Wide::from_i128(123_456)]);
+    let dictionary = DictionaryArray::<Int32Type>::from_iter(["x"]);
+    let cases: Vec<(&str, &str, ArrayRef)> = vec![
+        ("Utf8", "string", strings(&[Some("x")])),
+        ("LargeUtf8", "string", of(LargeStringArray::from(vec!["x"]))),
+        ("Utf8View", "string", of(StringViewArray::from(vec!["x"]))),
+        ("Dictionary(Int32, Utf8)", "string", of(dictionary)),
+        ("Binary", "string", of(BinaryArray::from_vec(vec![b"x"]))),
+        ("Binary", "binary", of(BinaryArray::from_vec(vec![b"x"]))),
+        (
+            "LargeBinary",
+            "binary",
+            of(LargeBinaryArray::from_vec(vec![b"x"])),
+        ),
+        (
+            "BinaryView",
+            "binary",
+            of(BinaryViewArray::from(vec![b"x".as_slice()])),
+        ),
+        (
+            "Timestamp(ms, UTC)",
+            "timestamp",
+            of(ms().with_timezone("UTC")),
+        ),
+        (
+            "Timestamp(us, UTC)",
+            "timestamp",
+            of(us().with_timezone("UTC")),
+        ),
+        (
+            "Timestamp(us, +00:00)",
+            "timestamp",
+            of(us().with_timezone("+00:00")),
+        ),
+        (
+            "Timestamp(us, +05:00)",
+            "timestamp",
+            of(us().with_timezone("+05:00")),
+        ),
+        (
+            "Timestamp(ns, UTC)",
+            "timestamp",
+            of(ns.with_timezone("UTC")),
+        ),
+        ("Timestamp(ms)", "timestamp", of(ms())),
+        ("Timestamp(us)", "timestamp", of(us())),
+        ("Timestamp(ms)", "timestamp_ntz", of(ms())),
+        ("Timestamp(us)", "timestamp_ntz", of(us())),
+        ("Decimal128(9,3) INT32", "decimal(9,3)", decimal(9, 3)),
+        ("Decimal128(18,4) INT64", "decimal(18,4)", decimal(18, 4)),
+        ("Decimal128(38,10) FIXED", "decimal(38,10)", decimal(38, 10)),
+        (
+            "Decimal32(9,3) INT32",
+            "decimal(9,3)",
+            of(decimal32.with_precision_and_scale(9, 3).unwrap()),
+        ),
+        (
+            "Decimal64(18,4) INT64",
+            "decimal(18,4)",
+            of(decimal64.with_precision_and_scale(18, 4).unwrap()),
+        ),
+        (
+            "Decimal256(38,10) FIXED",
+            "decimal(38,10)",
+            of(decimal256.with_precision_and_scale(38, 10).unwrap()),
+        ),
+        ("Int8", "byte", of(Int8Array::from(vec![5]))),
+        ("Int16", "short", of(Int16Array::from(vec![5]))),
+        ("Int32", "integer", of(Int32Array::from(vec![5]))),
+        ("Int64", "long", longs(&[5])),
+        ("Int32", "short", of(Int32Array::from(vec![5]))),
+        ("Int32", "long", of(Int32Array::from(vec![5]))),
+        ("Date32", "date", of(Date32Array::from(vec![5]))),
+        ("Float32", "float", of(Float32Array::from(vec![5.5]))),
+        ("Float64", "double", of(Float64Array::from(vec![5.5]))),
+        ("Boolean", "boolean", of(BooleanArray::from(vec![true]))),
+    ];
+    let mut files = Vec::new();
+    for (stored, declared, array) in &cases {
+        for embed in [true, false] {
+            let label = format!("{stored}{}", if embed { "" } else { ", no Arrow schema" });
+            files.push((
+                label,
+                *declared,
+                parquet(&file(&[("c", array.clone())]), embed),
+            ));
+        }
+    }
+    // 1970-01-01T00:00:01.5Z
+    let int96 = raw_parquet("message schema { OPTIONAL INT96 c; }", |_, column| {
+        let mut value = Int96::new();
+        value.set_data(1_500_000_000, 0, 2_440_588);
+        column
+            .typed::<Int96Type>()
+            .write_batch(&[value], Some(&[1]), None)
+            .unwrap();
+    });
+    files.push(("INT96".into(), "timestamp", int96));
+
+    let mut actual = String::new();
+    for (stored, declared, bytes) in files {
+        let mut table = Table::open_files(&[("c", declared, true)], vec![bytes]).await;
+        let outcome = match table.query("SELECT * FROM t WHERE c IS NOT NULL").await {
+            Ok(answer) => format!("{} {:?}", answer.schema.field(0).data_type(), answer.rows),
+            Err(error) => format!("refused ({:?})", error.code),
+        };
+        actual += &format!("{stored} | {declared} | {outcome}\n");
+    }
+    println!("{actual}");
+    assert_eq!(actual, include_str!("declared_columns_stored_types.txt"));
 }

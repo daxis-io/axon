@@ -232,7 +232,8 @@ describe('conditions for filling in an added column', () => {
     await expect(getSession(source, read)).rejects.toThrow('omitted its Kernel schema');
   });
 
-  // A blob URL names one immutable Blob, so a local file needs no ETag. The other conditions hold.
+  // A blob URL has no ETag, so the engine relies on the browser's file snapshot and on reading the
+  // footer again. The other conditions hold.
   it('applies to local files, except for the ETag', async () => {
     const local = await localDescriptor('added-column', version);
     const schema = JSON.parse(local.kernel_schema!) as { fields: SchemaField[] };

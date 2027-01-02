@@ -1373,11 +1373,13 @@ impl BootstrappedBrowserSnapshot {
     }
 
     /// Narrows an over-budget SDK scan using only the footers read during this bootstrap.
-    /// The caller must not reuse a narrowed snapshot across queries.
+    /// The caller must not reuse a narrowed snapshot across queries. `may_narrow_by` refuses columns
+    /// that the query cannot name, whose statistics must not affect it.
     pub fn retain_datafusion_footer_candidates(
         &mut self,
         table_name: &str,
         sql: &str,
+        may_narrow_by: impl Fn(&BrowserParquetField) -> bool,
         identity_matches: impl Fn(&BootstrappedBrowserFile) -> bool,
     ) -> usize {
         let Ok(analyzed) = analyze_datafusion_prebootstrap_query(sql, table_name) else {
@@ -1418,7 +1420,10 @@ impl BootstrappedBrowserSnapshot {
                 .filter(|field| field.name.eq_ignore_ascii_case(&name))
                 .count()
                 != 1
-            || !schema.fields.iter().any(|field| field.name == name)
+            || !schema
+                .fields
+                .iter()
+                .any(|field| field.name == name && may_narrow_by(field))
         {
             return 0;
         }

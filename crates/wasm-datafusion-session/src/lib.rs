@@ -934,6 +934,7 @@ impl BrowserDataFusionSession {
             cached_prepared,
             pending_reuse_metrics,
             use_footer_admission,
+            kernel_schema,
         ) = {
             let table = self
                 .tables
@@ -945,6 +946,7 @@ impl BrowserDataFusionSession {
                 table.last_prepared.clone(),
                 table.pending_reuse_metrics,
                 table.use_footer_admission,
+                table.kernel_schema.clone(),
             )
         };
 
@@ -1012,11 +1014,26 @@ impl BrowserDataFusionSession {
                 .iter()
                 .filter_map(|file| Some((file.path.as_str(), file.object_etag.as_deref()?)))
                 .collect::<BTreeMap<_, _>>();
-            bootstrapped_snapshot.retain_datafusion_footer_candidates(name, sql, |file| {
-                expected_etags
-                    .get(file.path())
-                    .is_none_or(|etag| file.object_etag() == Some(etag.trim()))
-            }) as u64
+            // Statistics are in the stored type, so they bound only a column declared as that type.
+            let is_declared = |stored: &BrowserParquetField| {
+                kernel_schema.as_ref().is_none_or(|declared| {
+                    declared.fields.iter().any(|field| {
+                        field.name == stored.name
+                            && datafusion_data_type_from_parquet_field(stored)
+                                .is_ok_and(|stored_type| stored_type == field.data_type)
+                    })
+                })
+            };
+            bootstrapped_snapshot.retain_datafusion_footer_candidates(
+                name,
+                sql,
+                is_declared,
+                |file| {
+                    expected_etags
+                        .get(file.path())
+                        .is_none_or(|etag| file.object_etag() == Some(etag.trim()))
+                },
+            ) as u64
         } else {
             0
         };
@@ -1314,7 +1331,7 @@ fn declared_delta_schema(
         }
         let held = held_declared_columns(file, &data_fields)?;
         if held < data_fields.len() {
-            if !has_stable_identity(descriptor, file) {
+            if !has_usable_identity(descriptor, file) {
                 return Err(session_execution_error(format!(
                     "Parquet file '{}' requires a strong identity for missing Kernel columns",
                     file.path()
@@ -1397,13 +1414,14 @@ fn held_declared_columns(
     Ok(first_missing.map_or(data_fields.len(), |(index, _)| index))
 }
 
-/// Whether the scan is sure to read the file whose footer showed that a column is missing.
+/// Whether the scan can be expected to read the file whose footer showed that a column is missing.
 ///
 /// A published object needs a strong ETag, which the scan sends as `If-Range`. A `blob:` URL has no
-/// ETag and needs none: it names one immutable Blob for as long as it resolves, and the File API
-/// fails the read of a file that changed on disk after it was selected. The scan also reads the
-/// footer again, and refuses the file if the column has appeared.
-fn has_stable_identity(
+/// ETag and is accepted on best effort. Browsers should fail the read of a file that changed on disk
+/// after it was selected, but the File API does not require it and a change can go unnoticed. The
+/// scan therefore reads the footer again and refuses the file if the column has appeared. A file
+/// that changes during the scan itself can still give wrong data, as in every other local read.
+fn has_usable_identity(
     descriptor: &BrowserHttpSnapshotDescriptor,
     file: &BootstrappedBrowserFile,
 ) -> bool {
@@ -3461,7 +3479,7 @@ mod tests {
     // Host tests cannot fetch a blob URL, so this checks the admission decision alone. The web
     // app's delta-schema-changes tests read such files.
     #[test]
-    fn a_browser_local_file_has_a_stable_identity_without_an_etag() {
+    fn a_browser_local_file_is_accepted_without_an_etag() {
         let snapshot = large_bootstrapped_snapshot();
         let declared = DeltaTableSchema::new(vec![
             DeltaTableSchemaField::new("payload", DeltaTableFieldDataType::Binary, true),
