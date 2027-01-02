@@ -7,6 +7,20 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 127
 fi
 
+# Fails on a match, and also when rg itself fails: only exit status 1 means "not found".
+refuse_match() {
+  local message="$1" status=0
+  shift
+  rg -n "$@" || status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "$message" >&2
+    exit 1
+  elif [ "$status" -ne 1 ]; then
+    echo "dependency check could not run: rg exited with status $status" >&2
+    exit "$status"
+  fi
+}
+
 tree="$(cargo tree -p axon-web-wasm --target wasm32-unknown-unknown --locked)"
 artifact_report="docs/program/browser-lakehouse-release-handoff-examples/browser-worker-artifact-report.datafusion.json"
 release_handoff="docs/program/browser-lakehouse-release-handoff.md"
@@ -36,10 +50,11 @@ if ! rg -n '(^|[[:space:]])datafusion v' <<<"$tree"; then
   exit 1
 fi
 
-if rg -n '(^|[[:space:]])wasm-query-session v' <<<"$tree"; then
-  echo "axon-web-wasm production wasm runtime must not depend on the legacy narrow query session" >&2
-  exit 1
-fi
+refuse_match "axon-web-wasm production wasm runtime must not depend on the legacy narrow query session" \
+  '(^|[[:space:]])wasm-query-session v' <<<"$tree"
+
+refuse_match "axon-web-wasm must exclude wasm-delta-snapshot from its wasm32 dependency graph" \
+  '(^|[[:space:]])wasm-delta-snapshot v' <<<"$tree"
 
 if rg -n 'Browser execution V1 is the narrow runtime' "$release_handoff"; then
   echo "release handoff must not lead with the legacy narrow runtime as the current browser execution model" >&2

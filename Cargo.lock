@@ -623,7 +623,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-datafusion-session",
- "wasm-delta-snapshot",
  "wasm-http-object-store",
  "wasm-parquet-engine",
  "wasm-query-runtime",
@@ -2470,6 +2469,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "wasm-datafusion-session",
  "wasm-query-runtime",
 ]
 
@@ -5645,7 +5645,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
- "wasm-delta-snapshot",
  "wasm-http-object-store",
  "wasm-parquet-engine",
 ]
@@ -5751,7 +5750,6 @@ dependencies = [
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-test",
- "wasm-delta-snapshot",
  "wasm-http-object-store",
  "wasm-parquet-engine",
 ]

@@ -2,10 +2,9 @@
 //!
 //! `canonical_checkpoint` runs this classifier on the protocol, schema, partition and
 //! configuration values Kernel selected for a snapshot. It was moved here from the
-//! handwritten `wasm-delta-snapshot` crate, whose `SnapshotResolver` is now test-only.
-//! The logic is copied verbatim. The replay state is reduced to the two inputs this entry
-//! point ever populates, so no active files exist and the deletion-vector check that reads
-//! active file keys is unreachable here and omitted.
+//! handwritten legacy resolver, and its logic is unchanged. The replay state is reduced to
+//! the two inputs this entry point ever populates, so no active files exist and the
+//! deletion-vector check that reads active file keys is unreachable here and omitted.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -583,36 +582,68 @@ mod tests {
         )
     }
 
-    /// Runs the legacy handwritten classifier that serves as the differential oracle.
-    fn legacy(
-        protocol: JsonValue,
-        schema: &str,
-        partition_columns: &[&str],
-        pairs: &[(&str, &str)],
-    ) -> Admission {
-        wasm_delta_snapshot::classify_snapshot_metadata(
-            protocol,
-            schema.to_owned(),
-            names(partition_columns),
-            config(pairs),
-        )
-    }
-
     fn report(pairs: &[(CapabilityKey, CapabilityState)]) -> CapabilityReport {
         CapabilityReport::from_pairs(pairs.iter().copied())
     }
 
-    /// Every case here must produce exactly the same `Ok` or `Err` from both classifiers.
+    /// The expected outcome of one admission case.
+    enum Expected {
+        /// Admitted with these partition types and native-only capabilities.
+        Admitted(
+            &'static [(&'static str, PartitionColumnType)],
+            &'static [CapabilityKey],
+        ),
+        /// Malformed metadata: `ExecutionFailed` with a message that starts like this.
+        Malformed(&'static str),
+        /// Enabled features the browser never reads: `UnsupportedFeature` naming them.
+        Terminal(&'static str),
+        /// Features the protocol does not define: `UnsupportedFeature` naming them.
+        Unknown(&'static str),
+    }
+
+    /// Expected outcomes follow the Delta protocol: a feature counts only when the protocol versions
+    /// or feature lists support it and its table property or schema metadata turns it on.
     #[test]
-    fn production_classifier_matches_legacy_oracle_on_admission_corpus() {
-        let corpus: &[(&str, JsonValue, &str, &[&str], &[(&str, &str)])] = &[
-            ("plain v1 table", v1(), PLAIN_SCHEMA, &["region"], &[]),
+    fn admission_corpus_has_literal_outcomes() {
+        use Expected::{Admitted, Malformed, Terminal, Unknown};
+
+        type Case<'a> = (
+            &'a str,
+            JsonValue,
+            &'a str,
+            &'a [&'a str],
+            &'a [(&'a str, &'a str)],
+            Expected,
+        );
+        let corpus: &[Case] = &[
+            (
+                "plain v1 table",
+                v1(),
+                PLAIN_SCHEMA,
+                &["region"],
+                &[],
+                Admitted(&[("region", PartitionColumnType::String)], &[]),
+            ),
             (
                 "typed partitions",
                 v1(),
                 TYPED_PARTITIONS_SCHEMA,
                 &["s", "b", "sh", "i", "l", "f", "d", "t", "st"],
                 &[],
+                Admitted(
+                    &[
+                        ("s", PartitionColumnType::String),
+                        ("b", PartitionColumnType::Int64),
+                        ("sh", PartitionColumnType::Int64),
+                        ("i", PartitionColumnType::Int64),
+                        ("l", PartitionColumnType::Int64),
+                        ("f", PartitionColumnType::Boolean),
+                        ("d", PartitionColumnType::Unsupported),
+                        ("t", PartitionColumnType::Unsupported),
+                        ("st", PartitionColumnType::Unsupported),
+                    ],
+                    &[],
+                ),
             ),
             (
                 "partition absent from schema",
@@ -620,14 +651,23 @@ mod tests {
                 PLAIN_SCHEMA,
                 &["missing"],
                 &[],
+                Malformed("partition column 'missing' was absent from the Delta schema"),
             ),
-            ("schema is not json", v1(), "{not json", &[], &[]),
+            (
+                "schema is not json",
+                v1(),
+                "{not json",
+                &[],
+                &[],
+                Malformed("Delta schemaString could not be parsed"),
+            ),
             (
                 "schema root is not a struct",
                 v1(),
                 r#"{"type":"array","fields":[]}"#,
                 &[],
                 &[],
+                Malformed("Delta schema root expected 'type' == 'struct', found 'array'"),
             ),
             (
                 "schema field lacks type",
@@ -635,6 +675,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"x"}]}"#,
                 &[],
                 &[],
+                Malformed("Delta schema field was missing a 'type' value"),
             ),
             (
                 "schema struct lacks fields",
@@ -642,6 +683,7 @@ mod tests {
                 r#"{"type":"struct"}"#,
                 &[],
                 &[],
+                Malformed("Delta schema root was missing a 'fields' array"),
             ),
             (
                 "malformed protocol",
@@ -649,6 +691,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[],
+                Malformed("invalid selected Delta protocol: "),
             ),
             (
                 "change data feed at writer 4",
@@ -656,6 +699,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.enableChangeDataFeed", "TRUE")],
+                Admitted(&[], &[CapabilityKey::ChangeDataFeed]),
             ),
             (
                 "change data feed writer 7 without feature",
@@ -663,6 +707,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.enableChangeDataFeed", "true")],
+                Admitted(&[], &[]),
             ),
             (
                 "column mapping nested in array struct",
@@ -670,6 +715,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"a","type":{"type":"array","elementType":{"type":"struct","fields":[{"name":"m","type":"long","nullable":true,"metadata":{"delta.columnMapping.id":3}}]},"containsNull":true},"nullable":true,"metadata":{}}]}"#,
                 &[],
                 &[],
+                Admitted(&[], &[CapabilityKey::ColumnMapping]),
             ),
             (
                 "column mapping mode none",
@@ -677,6 +723,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.columnMapping.mode", "none")],
+                Admitted(&[], &[]),
             ),
             (
                 "deletion vectors by protocol and flag",
@@ -684,6 +731,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.enableDeletionVectors", "true")],
+                Admitted(&[], &[CapabilityKey::DeletionVectors]),
             ),
             (
                 "deletion vectors feature without flag",
@@ -691,6 +739,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[],
+                Admitted(&[], &[]),
             ),
             (
                 "timestamp_ntz column",
@@ -698,6 +747,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"ts","type":"timestamp_ntz","nullable":true,"metadata":{}}]}"#,
                 &[],
                 &[],
+                Admitted(&[], &[CapabilityKey::TimestampNtz]),
             ),
             (
                 "timestamp_ntz inside map",
@@ -705,6 +755,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"m","type":{"type":"map","keyType":"string","valueType":"timestamp_ntz","valueContainsNull":true},"nullable":true,"metadata":{}}]}"#,
                 &[],
                 &[],
+                Admitted(&[], &[CapabilityKey::TimestampNtz]),
             ),
             (
                 "malformed map type",
@@ -712,6 +763,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"m","type":{"type":"map","valueType":"string"},"nullable":true,"metadata":{}}]}"#,
                 &[],
                 &[],
+                Malformed("Delta map type was missing keyType"),
             ),
             (
                 "complex type lacks string type",
@@ -719,6 +771,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"m","type":{"foo":1},"nullable":true,"metadata":{}}]}"#,
                 &[],
                 &[],
+                Malformed("Delta complex type was missing a string 'type' field"),
             ),
             (
                 "append only flag is terminal",
@@ -726,6 +779,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.appendOnly", "true")],
+                Terminal("appendOnly"),
             ),
             (
                 "append only flag false is admitted",
@@ -733,6 +787,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.appendOnly", "false")],
+                Admitted(&[], &[]),
             ),
             (
                 "unknown reader feature",
@@ -740,6 +795,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[],
+                Unknown("fooBar"),
             ),
             (
                 "unknown writer feature",
@@ -747,6 +803,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[],
+                Unknown("zzzUnknown"),
             ),
             (
                 "generated columns are terminal",
@@ -754,6 +811,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"g","type":"long","nullable":true,"metadata":{"delta.generationExpression":"id + 1"}}]}"#,
                 &[],
                 &[],
+                Terminal("generatedColumns"),
             ),
             (
                 "invariants are terminal",
@@ -761,6 +819,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"c","type":"long","nullable":true,"metadata":{"delta.invariants":"{\"expression\":{\"expression\":\"c > 0\"}}"}}]}"#,
                 &[],
                 &[],
+                Terminal("invariants"),
             ),
             (
                 "identity columns are terminal",
@@ -768,6 +827,7 @@ mod tests {
                 r#"{"type":"struct","fields":[{"name":"k","type":"long","nullable":true,"metadata":{"delta.identity.start":1}}]}"#,
                 &[],
                 &[],
+                Terminal("identityColumns"),
             ),
             (
                 "check constraints are terminal",
@@ -775,6 +835,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.constraints.positive", "c > 0")],
+                Terminal("checkConstraints"),
             ),
             (
                 "row tracking is terminal",
@@ -782,6 +843,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.enableRowTracking", "true")],
+                Terminal("rowTracking"),
             ),
             (
                 "in-commit timestamps are terminal",
@@ -789,6 +851,7 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.enableInCommitTimestamps", "true")],
+                Terminal("inCommitTimestamp"),
             ),
             (
                 "iceberg compat v2 is terminal",
@@ -796,16 +859,70 @@ mod tests {
                 PLAIN_SCHEMA,
                 &[],
                 &[("delta.enableIcebergCompatV2", "true")],
+                Terminal("icebergCompatV2"),
+            ),
+            (
+                "legacy writer version enables three features at once",
+                json!({"minReaderVersion": 1, "minWriterVersion": 4}),
+                r#"{"type":"struct","fields":[{"name":"g","type":"long","nullable":true,"metadata":{"delta.generationExpression":"id","delta.invariants":"{}"}}]}"#,
+                &[],
+                &[("delta.constraints.positive", "g > 0")],
+                Terminal("checkConstraints, generatedColumns, invariants"),
+            ),
+            (
+                "listed but disabled features are admitted",
+                json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["typeWidening"], "writerFeatures": ["typeWidening", "rowTracking", "inCommitTimestamp", "icebergCompatV1"]}),
+                PLAIN_SCHEMA,
+                &[],
+                &[],
+                Admitted(&[], &[]),
+            ),
+            (
+                "known feature without a switch is terminal, not unknown",
+                json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["catalogManaged"], "writerFeatures": ["catalogManaged"]}),
+                PLAIN_SCHEMA,
+                &[],
+                &[],
+                Terminal("catalogManaged"),
             ),
         ];
 
-        for (name, protocol, schema, partition_columns, pairs) in corpus {
-            let production = admit(protocol.clone(), schema, partition_columns, pairs);
-            let oracle = legacy(protocol.clone(), schema, partition_columns, pairs);
-            assert_eq!(
-                production, oracle,
-                "case `{name}` diverged from the legacy oracle"
-            );
+        for (name, protocol, schema, partition_columns, pairs, expected) in corpus {
+            let actual = admit(protocol.clone(), schema, partition_columns, pairs);
+            let (code, message) = match expected {
+                Admitted(partitions, capabilities) => {
+                    let partitions = partitions
+                        .iter()
+                        .map(|(name, kind)| ((*name).to_owned(), *kind))
+                        .collect();
+                    let capabilities = CapabilityReport::from_pairs(
+                        capabilities
+                            .iter()
+                            .map(|key| (*key, CapabilityState::NativeOnly)),
+                    );
+                    assert_eq!(actual, Ok((partitions, capabilities)), "case `{name}`");
+                    continue;
+                }
+                Malformed(message) => (QueryErrorCode::ExecutionFailed, (*message).to_owned()),
+                Terminal(features) => (
+                    QueryErrorCode::UnsupportedFeature,
+                    format!("browser snapshot reconstruction classifies Delta feature(s) as terminal unsupported for browser routing: {features}"),
+                ),
+                Unknown(features) => (
+                    QueryErrorCode::UnsupportedFeature,
+                    format!("browser snapshot reconstruction does not support unknown Delta protocol feature(s): {features}"),
+                ),
+            };
+            let error = actual.expect_err(name);
+            assert_eq!(error.code, code, "case `{name}`");
+            match expected {
+                Malformed(_) => assert!(
+                    error.message.starts_with(&message),
+                    "case `{name}`: {}",
+                    error.message
+                ),
+                _ => assert_eq!(error.message, message, "case `{name}`"),
+            }
         }
     }
 
