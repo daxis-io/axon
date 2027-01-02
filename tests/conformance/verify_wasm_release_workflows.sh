@@ -39,6 +39,11 @@ if rg -q '::notice::Qualified release artifact is unavailable' "$ci"; then
 fi
 require 'AXON_RUNTIME_BUILD_SOURCE_COMMIT: \$\{\{ github\.sha \}\}\n[[:space:]]+AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"\n[[:space:]]+run: \|\n[[:space:]]+vercel pull' "$ci" "the qualified build is not bound to a clean build of the exact commit"
 require 'browser-runtime-build\.ts verify[[:space:]\\]+\.vercel/output/static "\$GITHUB_SHA"' "$ci" "the qualified artifact's runtime manifest is not checked against the qualified commit"
+# Each scan must directly follow the command that writes its bytes, as a command of its own.
+scan='bash tests/security/verify_browser_dependency_guardrails\.sh --shipped'
+require '\n +node packages/browser-engine/pack\.mjs --ci-dist [^\n]+\n +sdk_tarballs=\("\$RUNNER_TEMP"/sdk-preview/\*\.tgz\)\n +\[\[ [^\n]+ exit 1; \}\n +sdk_tarball="\$\{sdk_tarballs\[0\]\}"\n +echo [^\n]+\n +'"$scan"' \\\n +apps/axon-web/dist "\$sdk_tarball"\n' "$ci" "the built web app and packed SDK WASM are not scanned right after packing"
+require '\n +node [^\n]+ build-candidate \\\n +"\$RUNNER_TEMP/axon-web-private-reader-candidate"\n +\(cd \.\./\.\. && '"$scan"' \\\n +apps/axon-web/dist "\$RUNNER_TEMP/axon-web-private-reader-candidate"\)\n' "$ci" "the staging candidate WASM is not scanned right after it is built"
+require '\n +vercel build --prod [^\n]+\n( +[^-\s][^\n]*\n)+ +'"$scan"' \.vercel/output/static\n\n' "$ci" "the qualified production WASM is not scanned in the step that builds it"
 
 if rg -q '^  push:' "$deploy"; then
   echo "WASM release workflow verification failed: deployment still runs directly on push" >&2
