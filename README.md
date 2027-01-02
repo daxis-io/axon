@@ -24,9 +24,9 @@ To use Axon in your own app, see the [browser package](packages/browser-engine/R
 
 ## What it supports
 
-- **Data:** local Delta tables, and public Delta tables on GCS, S3 or Cloudflare R2. The SDK also reads Parquet files and data your host provides.
+- **Data:** local Delta tables and public Delta tables on GCS, S3 or [Cloudflare R2 with a published log index](apps/axon-web/README.md). The SDK also reads Parquet files and host-provided data.
 - **SQL:** single-table queries with filters, grouping, aggregates, ordering and limits.
-- **Not supported:** top-level joins, CTEs and set operations, or Delta tables that require column mapping, timestamp NTZ, change data feed or deletion vectors.
+- **Standard browser engine limits:** no top-level joins, CTEs or set operations, or Delta tables that require column mapping, timestamp NTZ, change data feed or deletion vectors.
 
 When the browser cannot run a query, Axon returns a typed error and does not automatically rerun it elsewhere. The [compatibility matrix](docs/program/browser-delta-compatibility-matrix.md) has the details.
 
@@ -56,7 +56,7 @@ npx playwright install chromium firefox webkit    # once
 npm run test:browser
 ```
 
-[CI](.github/workflows/ci.yml) has the full set of root workspace and browser checks.
+See [CI](.github/workflows/ci.yml) for root workspace and browser checks.
 
 ## License
 
