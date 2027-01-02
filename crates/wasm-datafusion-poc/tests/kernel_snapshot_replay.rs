@@ -514,6 +514,10 @@ async fn assert_json_only_table_opens(features: &[&str]) {
         &[file("category=A/a.parquet", 10, Some("A"))],
         &format!("{features:?}"),
     );
+    assert_eq!(
+        snapshot.partition_column_types,
+        BTreeMap::from([("category".to_owned(), PartitionColumnType::String)])
+    );
     assert_eq!(snapshot.required_capabilities, CapabilityReport::default());
 }
 
