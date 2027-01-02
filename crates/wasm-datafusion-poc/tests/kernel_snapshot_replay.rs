@@ -706,7 +706,8 @@ async fn commits_remove_checkpointed_deletion_vector_files_by_their_id() {
 #[tokio::test]
 async fn two_live_files_for_one_path_are_refused() {
     // The second add has a deletion vector and no matching remove, so the log leaves two logical
-    // files on one path. Reading either one alone would be a guess.
+    // files on one path. Reading either one alone would be a guess. Only deletion vectors can tell
+    // two such files apart, so the deletion-vector gate is what refuses them.
     let [protocol, metadata] = deletion_vector_table();
     let mut log = DeltaLog::default();
     log.classic_checkpoint(0, &[protocol, metadata, add("p.parquet", 10, json!({}))])
