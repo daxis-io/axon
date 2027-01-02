@@ -30,6 +30,8 @@ To use Axon in your own app, see the [browser package](packages/browser-engine/R
 
 When the browser cannot run a query, Axon returns a typed error and does not automatically rerun it elsewhere. The [compatibility matrix](docs/program/browser-delta-compatibility-matrix.md) has the details.
 
+Host applications handle sign-in, access policy, signed URLs and audit logging.
+
 ## Repository
 
 | Path | Contents |
@@ -55,13 +57,6 @@ npm run test:browser
 ```
 
 [CI](.github/workflows/ci.yml) has the full set of root workspace and browser checks.
-
-## Status
-
-- The Daxis-facing `axon-web-wasm` browser DataFusion app is the default worker. The legacy `browser-engine-worker` is kept for compatibility evidence.
-- Delta snapshot reconstruction is already repo-owned in `wasm-delta-snapshot`, but the app now uses Delta Kernel.
-- The legacy query session is in-memory only; OPFS / IndexedDB persistence is deferred.
-- Host applications handle signed URL issuance, proxy-mode request issuance, audit logging, and CORS/origin validation.
 
 ## License
 
